@@ -269,6 +269,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **PQC decrypt no longer logs raw ciphertext-payload bytes at DEBUG level**
+  (gitlab#304 security review, finding 4; hardening, no advisory):
+  `PQCipher._decrypt_impl` logged the first 50 bytes of the encrypted payload
+  unconditionally and outside the `debug_secret()` redaction chokepoint. Plain
+  `--debug` sets the root logger to DEBUG (and feeds the desktop GUI's
+  persistent debug log), and for legacy TESTDATA-form payloads those bytes
+  are plaintext. The length and the payload head are now logged only in debug
+  mode and the head only as a redacted fingerprint. Pinned by
+  `test_pqc_decrypt_debug_redaction_304.py`.
+
 - **Plugin sandbox hardening: `__getattribute__`/getattr-alias traversal and
   the unguarded `os.posix_spawn`/`exec*`/`fork` primitives** (gitlab#302,
   GHSA-mfpv-pq4w-727m; CWE-693): closes several plugin sandbox-escape vectors a

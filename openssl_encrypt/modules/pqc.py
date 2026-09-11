@@ -24,6 +24,7 @@ from .algorithm_warnings import (
     warn_deprecated_algorithm,
 )
 from .crypt_utils import eprint
+from .debug_redaction import debug_secret
 from .secure_memory import SecureBytes, secure_memzero, secure_string
 
 # Set up module-level logger
@@ -901,10 +902,14 @@ class PQCipher:
                 legacy bare-SHA256 scheme regardless of format_version (used
                 by the compatibility retry in decrypt()).
         """
-        logger.debug(
-            f"DECRYPT:PQC_KEM decrypt() called with encrypted_data length: {len(encrypted_data)}"
-        )
-        logger.debug(f"DECRYPT:PQC_KEM encrypted_data starts with: {encrypted_data[:50]}")
+        if self.debug:
+            logger.debug(
+                f"DECRYPT:PQC_KEM decrypt() called with encrypted_data length: {len(encrypted_data)}"
+            )
+            # The payload head can contain plaintext for legacy TESTDATA-form
+            # files: render it through the redaction chokepoint only
+            # (gitlab#304 security review, finding 4).
+            logger.debug(debug_secret("DECRYPT:PQC_KEM encrypted_data head", encrypted_data[:50]))
 
         if not self.is_kem:
             raise ValueError("This method is only supported for KEM algorithms")
