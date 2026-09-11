@@ -46,7 +46,7 @@ function installFlatpak(appId) {
     // Match the app id NOT followed by more id characters, so the CLI id
     // (a prefix of the GUI id) never matches the GUI id's occurrences.
     function idPattern(appId) {
-        return new RegExp(appId.replace(/\./g, '\\.') + '(?![A-Za-z0-9])');
+        return new RegExp(appId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9])');
     }
 
     function makeRef(appId, version) {

@@ -639,6 +639,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Flathub changelog page: full regex escape when building the app-id
+  matcher** (CodeQL js/incomplete-sanitization #395): `idPattern` in the
+  static `flatpak/flathub/apps/assets/js/scripts.js` escaped only `.` before
+  building a `RegExp` from the app id. The app id is a trusted constant (the
+  two hardcoded `FLATPAK_APPS` keys), so there was no injection or ReDoS path,
+  but the escape is now complete (`/[.*+?^${}()|[\]\\]/g`) so the helper is
+  correct for any future id and the scanner alert is cleared. No behavior
+  change for the current ids.
+
 - **Install guidance shows the pinned-commit form** (gitlab#253,
   github#184; gitlab#252 finding 5): the printed liboqs/liboqs-python
   instructions in `setup.py` and `versions.py` no longer steer users toward
