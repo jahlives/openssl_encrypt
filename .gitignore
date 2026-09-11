@@ -266,3 +266,6 @@ test_*.log
 # Python virtual environments (per-machine; never portable across hosts/containers)
 .venv/
 venv/
+
+# Node tooling (never commit; not a project dependency)
+node_modules/
