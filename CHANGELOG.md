@@ -279,8 +279,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are plaintext. Every one of them is now logged only in debug mode and only
   as a redacted fingerprint. Pinned by `test_pqc_decrypt_debug_redaction_304.py`
   (behavioural test plus an AST scan of `pqc.py` that rejects any f-string
-  interpolating a subscript/slice of anything or a bare secret-named value,
-  so the sites a stub cannot reach, and whole-value dumps, are covered too).
+  field or logging/print argument that subscripts anything or references a
+  secret-named value in any form, with only `len`/`type`/`debug_secret` and
+  size-like identifiers exempt, so the sites a stub cannot reach and wrapped
+  or whole-value dumps are covered too).
 
 - **Plugin sandbox hardening: `__getattribute__`/getattr-alias traversal and
   the unguarded `os.posix_spawn`/`exec*`/`fork` primitives** (gitlab#302,
@@ -706,9 +708,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   validator bool guard) and the Flatpak-era
   corpus vectors in `test_pqc.py`: all five BLAKE3 vectors and one
   `ml-kem-512-chacha20` vector flip from expected-failure to passing; the two
-  remaining `ml-kem-*-chacha20` entries fail on the stored PQC data layout of
-  the originating release ("missing nonce"), exactly as they do on 1.5.x, and
-  stay documented as expected failures. Confirmation-review follow-ups:
+  remaining `ml-kem-*-chacha20` entries are legacy PQC simulation payloads in
+  a length form that `pqc.decrypt` cannot reach (the generic length branch
+  shadows it), expected failures on 1.5.x too, and stay documented as such. Confirmation-review follow-ups:
   `rekey_file` validates an explicit `new_format_version` up front, before
   decrypting the input (non-int, below 7, the sequential-XOR 8/10, or above
   the latest write format are refused as `RekeyError`; previously

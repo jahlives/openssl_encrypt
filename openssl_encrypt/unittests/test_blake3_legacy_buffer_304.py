@@ -244,8 +244,9 @@ class TestLegacyFormatsAreReadOnly(unittest.TestCase):
                             quiet=True,
                             format_version=version,
                         )
-                    self.assertIn("Refusing to encrypt", str(ctx.exception))
-                    self.assertIn("format_version", str(ctx.exception))
+                    reason = str(getattr(ctx.exception, "details", "")) or str(ctx.exception)
+                    self.assertIn("Refusing to encrypt", reason)
+                    self.assertIn("format_version", reason)
                     # refused before any output was produced
                     self.assertFalse(os.path.exists(dst))
 
@@ -323,17 +324,17 @@ class TestReviewFollowUps304(unittest.TestCase):
                                 quiet=True,
                                 new_format_version=target,
                             )
-                    self.assertIn("Refusing to rekey", str(ctx.exception))
-                    self.assertIn(needle, str(ctx.exception))
+                    # SecureError puts the reason into str() only under pytest/DEBUG;
+                    # `.details` always carries it, so pin that (env-independent).
+                    reason = str(getattr(ctx.exception, "details", "")) or str(ctx.exception)
+                    self.assertIn("Refusing to rekey", reason)
+                    self.assertIn(needle, reason)
                     self.assertFalse(os.path.exists(dst))
 
     def test_validator_rejects_non_int_and_non_object_metadata(self):
         """Only a real int 1/2 (or an absent field) is a pre-schema document;
         bool/float look-alikes and a non-object top level fail closed."""
-        from openssl_encrypt.modules.json_validator import (
-            JSONValidationError,
-            SecureJSONValidator,
-        )
+        from openssl_encrypt.modules.json_validator import JSONValidationError, SecureJSONValidator
 
         validator = SecureJSONValidator()
         for doc in (
