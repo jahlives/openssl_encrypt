@@ -272,12 +272,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **PQC decrypt no longer logs raw ciphertext-payload bytes at DEBUG level**
   (gitlab#304 security review, finding 4; hardening, no advisory):
   `PQCipher._decrypt_impl` logged the first 50 bytes of the encrypted payload
-  unconditionally and outside the `debug_secret()` redaction chokepoint. Plain
-  `--debug` sets the root logger to DEBUG (and feeds the desktop GUI's
+  at three sites (one of them unconditionally) and the first 20 bytes of the
+  encapsulated key, all outside the `debug_secret()` redaction chokepoint.
+  Plain `--debug` sets the root logger to DEBUG (and feeds the desktop GUI's
   persistent debug log), and for legacy TESTDATA-form payloads those bytes
-  are plaintext. The length and the payload head are now logged only in debug
-  mode and the head only as a redacted fingerprint. Pinned by
-  `test_pqc_decrypt_debug_redaction_304.py`.
+  are plaintext. Every one of them is now logged only in debug mode and only
+  as a redacted fingerprint. Pinned by `test_pqc_decrypt_debug_redaction_304.py`
+  (behavioural test plus an AST scan of `pqc.py` that rejects any f-string
+  interpolating a subscript/slice of anything or a bare secret-named value,
+  so the sites a stub cannot reach, and whole-value dumps, are covered too).
 
 - **Plugin sandbox hardening: `__getattribute__`/getattr-alias traversal and
   the unguarded `os.posix_spawn`/`exec*`/`fork` primitives** (gitlab#302,
@@ -699,12 +702,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-file data-cipher field the chacha20 variants rely on. Regression tests:
   `test_blake3_legacy_buffer_304.py` (independent reference implementation of
   both buffer behaviours, boundary v6/v7, schema enum pins, encrypt refusal and
-  rekey upgrade for legacy versions) and the Flatpak-era
+  rekey upgrade for legacy versions, the explicit-target rekey refusal and the
+  validator bool guard) and the Flatpak-era
   corpus vectors in `test_pqc.py`: all five BLAKE3 vectors and one
   `ml-kem-512-chacha20` vector flip from expected-failure to passing; the two
   remaining `ml-kem-*-chacha20` entries fail on the stored PQC data layout of
   the originating release ("missing nonce"), exactly as they do on 1.5.x, and
-  stay documented as expected failures.
+  stay documented as expected failures. Confirmation-review follow-ups:
+  `rekey_file` validates an explicit `new_format_version` up front, before
+  decrypting the input (non-int, below 7, the sequential-XOR 8/10, or above
+  the latest write format are refused as `RekeyError`; previously
+  `encrypt_file` refused them only after the full decrypt and a temp file);
+  `SecureJSONValidator.validate_metadata` no longer lets a boolean or float
+  look-alike `format_version` (`true == 1`, `1.0 == 1`) pass as a pre-schema
+  document and rejects a non-object top level; and the v5 PQC fixture
+  discovery for the wrong-data tests uses the same classifier as the
+  decryption tests, so the Flatpak-era PQC vectors are covered there too.
 
 - **Flathub changelog page: full regex escape when building the app-id
   matcher** (CodeQL js/incomplete-sanitization #395): `idPattern` in the

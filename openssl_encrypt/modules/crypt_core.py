@@ -11946,7 +11946,9 @@ def rekey_file(
         True if rekey was successful.
 
     Raises:
-        RekeyError: If the rekey operation fails.
+        RekeyError: If the rekey operation fails, including a refused explicit
+            new_format_version (non-int, < 7, 8/10, or above the latest stable
+            write format), which is rejected before the input is decrypted.
         DecryptionError: If decryption with old password fails.
         EncryptionError: If re-encryption with new password fails.
     """
@@ -11957,6 +11959,32 @@ def rekey_file(
     in_place = output_file is None
 
     try:
+        # Pre-flight (gitlab#304 review): validate an explicit target version
+        # up front, before the input is decrypted and a temp file exists.
+        # encrypt_file applies the same contract, but only after the full
+        # decrypt. Raised inside the try so it surfaces as RekeyError like
+        # every other rekey failure.
+        if new_format_version is not None:
+            if isinstance(new_format_version, bool) or not isinstance(new_format_version, int):
+                raise ValueError(
+                    f"Refusing to rekey: new_format_version must be an int, got "
+                    f"{type(new_format_version).__name__}"
+                )
+            if new_format_version < 7:
+                raise ValueError(
+                    f"Refusing to rekey to format_version={new_format_version}: format "
+                    "versions below 7 are read-only (legacy BLAKE3 key stretching)."
+                )
+            if new_format_version in _UNSAFE_SEQUENTIAL_XOR_VERSIONS:
+                raise ValueError(
+                    f"Refusing to rekey to format_version={new_format_version}: the "
+                    "sequential-XOR formats are not written any more"
+                )
+            if new_format_version > LATEST_STABLE_FORMAT_VERSION:
+                raise ValueError(
+                    f"Refusing to rekey to unknown future format_version="
+                    f"{new_format_version} (highest supported: {LATEST_STABLE_FORMAT_VERSION})"
+                )
         # Validate input file exists
         if not os.path.isfile(input_file):
             raise RekeyError(f"Input file not found: {input_file}")

@@ -331,6 +331,8 @@ class SecureJSONValidator:
         """
         # Parse and perform basic security validation
         data = self.parse_and_validate_json(json_string)
+        if not isinstance(data, dict):
+            raise JSONValidationError("Metadata must be a JSON object")
 
         # Determine format version and validate against the version-specific
         # schema. The schema name is derived from the version so any registered
@@ -355,7 +357,14 @@ class SecureJSONValidator:
         # path) are still accepted under the generic security limits already
         # enforced by parse_and_validate_json - this preserves backward
         # compatibility for old files.
-        if format_version in (None, 1, 2):
+        # Structural check (gitlab#304 review): only a real int 1/2 (or an absent
+        # field) is a pre-schema document. `in (1, 2)` alone is ==-based, so a
+        # bool (True == 1) or a float (1.0) would otherwise bypass validation.
+        if format_version is None or (
+            isinstance(format_version, int)
+            and not isinstance(format_version, bool)
+            and format_version in (1, 2)
+        ):
             eprint(
                 f"Warning: metadata format version {format_version} predates schema "
                 f"validation; applying generic security limits only"

@@ -17,13 +17,17 @@ Bug 1 — BLAKE3 buffer size for legacy formats:
 
 Bug 2 — schema allowlist:
     ``ml-kem-512/768/1024-chacha20`` are implemented on this line but were
-    missing from the algorithm enums of the v3-v11 metadata schemas, so older
+    missing from the algorithm enums of the v5-v11 metadata schemas, so older
     files using them were rejected as "invalid file format" before key
-    derivation.
+    derivation. v3/v4 are deliberately left closed: those formats predate the
+    per-file data-cipher field the chacha20 variants rely on.
 
 The Flatpak-era corpus vectors in ``testfiles/v5/test1_fp1*`` (exercised by
-``test_pqc.py``) are the end-to-end regression tests; these unit tests pin the
-mechanism so it cannot drift again.
+``test_pqc.py``) are the end-to-end regression tests: the five BLAKE3 vectors
+for bug 1 and ``test1_fp103_mlkem512chacha20_blake3_sha512_scrypt.txt`` for
+bug 2 (the two other ``-chacha20`` vectors stay expected-fail for an
+unrelated TESTDATA payload-form reason). These unit tests pin the mechanism
+so it cannot drift again.
 """
 
 import glob
@@ -279,6 +283,78 @@ class TestLegacyFormatsAreReadOnly(unittest.TestCase):
             self.assertEqual(
                 crypt_core.decrypt_file(dst, None, b"5678", quiet=True), b"Hello World\n"
             )
+
+
+class TestReviewFollowUps304(unittest.TestCase):
+    """Follow-ups from the gitlab#304 confirmation review."""
+
+    _VECTOR = TestLegacyFormatsAreReadOnly._VECTOR
+
+    def test_rekey_refuses_bad_explicit_target_before_decrypting(self):
+        """The refusal is RekeyError (the documented contract) and happens
+        before any decrypt or temp file: both are stubbed to fail the test."""
+        import tempfile
+        from unittest import mock
+
+        from openssl_encrypt.modules.crypt_errors import RekeyError
+
+        def _must_not_run(*_a, **_k):  # pragma: no cover - only on regression
+            raise AssertionError("rekey_file touched decrypt/tempfile before the pre-flight")
+
+        for target, needle in (
+            (5, "below 7"),
+            (8, "sequential-XOR"),
+            (crypt_core.LATEST_STABLE_FORMAT_VERSION + 1, "future"),
+            (True, "must be an int"),
+            ("14", "must be an int"),
+        ):
+            with self.subTest(new_format_version=target):
+                with tempfile.TemporaryDirectory() as tmp:
+                    dst = os.path.join(tmp, "rekeyed.enc")
+                    with mock.patch.object(crypt_core, "decrypt_file", _must_not_run), mock.patch(
+                        "tempfile.mkstemp", _must_not_run
+                    ):
+                        with self.assertRaises(RekeyError) as ctx:
+                            crypt_core.rekey_file(
+                                self._VECTOR,
+                                dst,
+                                b"1234",
+                                b"5678",
+                                quiet=True,
+                                new_format_version=target,
+                            )
+                    self.assertIn("Refusing to rekey", str(ctx.exception))
+                    self.assertIn(needle, str(ctx.exception))
+                    self.assertFalse(os.path.exists(dst))
+
+    def test_validator_rejects_non_int_and_non_object_metadata(self):
+        """Only a real int 1/2 (or an absent field) is a pre-schema document;
+        bool/float look-alikes and a non-object top level fail closed."""
+        from openssl_encrypt.modules.json_validator import (
+            JSONValidationError,
+            SecureJSONValidator,
+        )
+
+        validator = SecureJSONValidator()
+        for doc in (
+            {"format_version": True},
+            {"format_version": 1.0},
+            {"format_version": 2.0},
+            {"format_version": "1"},
+            [],
+            [{"format_version": 1}],
+        ):
+            with self.subTest(doc=doc):
+                with pytest.raises(JSONValidationError):
+                    validator.validate_metadata(json.dumps(doc))
+
+    def test_validator_still_passes_real_legacy_versions(self):
+        from openssl_encrypt.modules.json_validator import SecureJSONValidator
+
+        validator = SecureJSONValidator()
+        for doc in ({"format_version": 1}, {"format_version": 2}, {}):
+            with self.subTest(doc=doc):
+                self.assertEqual(validator.validate_metadata(json.dumps(doc)), doc)
 
 
 def _minimal_v5_document(schema):

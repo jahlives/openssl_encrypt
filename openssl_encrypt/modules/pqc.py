@@ -941,7 +941,7 @@ class PQCipher:
                     logger.debug(f"DECRYPT:PQC_KEM encrypted_data length: {len(encrypted_data)}")
                     logger.debug(f"DECRYPT:PQC_KEM kem_ciphertext_size: {kem_ciphertext_size}")
                     logger.debug(
-                        f"DECRYPT:PQC_KEM encrypted_data starts with: {encrypted_data[:50]}"
+                        debug_secret("DECRYPT:PQC_KEM encrypted_data head", encrypted_data[:50])
                     )
 
                 # SECURITY (CRIT-1 / issue #54): the legacy TESTDATA and
@@ -985,7 +985,7 @@ class PQCipher:
 
                 if self.debug:
                     logger.debug(
-                        f"DECRYPT:PQC_KEM Encapsulated key starts with: {encapsulated_key[:20]}"
+                        debug_secret("DECRYPT:PQC_KEM encapsulated key head", encapsulated_key[:20])
                     )
 
                 # Legacy TESTDATA embedded in encapsulated_key slot (opt-in only)

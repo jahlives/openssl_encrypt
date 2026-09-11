@@ -1854,14 +1854,9 @@ def get_pqc_test_files_v5():
     """Get a list of PQC test files for v5 format (Kyber, HQC, MAYO, CROSS, ML-KEM)."""
     try:
         files = os.listdir(get_testfiles_dir() / "v5")
-        pqc_prefixes = [
-            "test1_kyber",
-            "test1_hqc",
-            "test1_mayo-",
-            "test1_cross-",
-            "test1_ml-kem-",
-        ]
-        return [f for f in files if any(f.startswith(prefix) for prefix in pqc_prefixes)]
+        # Same classifier as the decryption tests, so the Flatpak-era
+        # spellings (fp1xx_mlkem..., fp1xx_hqc...) are covered too (gitlab#304).
+        return [f for f in files if f.startswith("test1_") and _is_pqc_algorithm(f)]
     except Exception as e:
         print(f"Error getting PQC test files: {str(e)}")
         return []
