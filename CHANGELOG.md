@@ -656,6 +656,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Files encrypted before 1.3.5 with BLAKE3 hash rounds decrypt again**
+  (gitlab#304, github#186; ported from 1.5.x commit 808693b1): releases 1.0.3
+  through 1.3.3 (metadata `format_version` 3-6) stretched the password in a
+  buffer of exactly password+salt length and truncated each 64-byte keyed
+  BLAKE3 digest into it. 1.3.5 (commit 843ceb3d, "BLAKE3 Keyed Hashing
+  Integration") enlarged that buffer to a zero-padded 64 bytes whenever
+  BLAKE3 rounds are configured, without gating it by format version, which
+  changed the first BLAKE3 round's input and made every earlier BLAKE3 file
+  fail authentication on 1.3.5 and later, 1.4.x included. The 1.3.5 changelog
+  claim that "BLAKE3 was not used before this bugfix" was wrong. The
+  enlargement now applies only to `format_version >= 7`; legacy formats
+  reproduce the exact-size behaviour and derive the original key. Formats
+  below 7 are now read-only: `encrypt_file` refuses an explicit
+  `format_version < 7` before any side effect (like the existing v8/v10 and
+  future-version refusals), and `rekey` no longer passes an inherited legacy
+  version through to the writer but upgrades the rekeyed file to the current
+  write format (security review finding: a `rekey --blake3-rounds N` of a
+  legacy file would otherwise have written a new file with the weakened
+  truncated derivation). Every file the decrypt-side gate touches failed
+  before, so no currently decryptable file changes, with two known residuals:
+  1.3.4 already wrote `format_version` 7 with the exact-size buffer, so BLAKE3
+  files from that single release remain unreadable (the version gate cannot
+  tell them apart from 1.3.5 files); and a file that 1.3.5 through 1.4.9
+  produced by rekeying a `format_version <= 6` file with BLAKE3 rounds (the
+  inherit-version path above) carries the enlarged-buffer key at a legacy
+  version and is unreadable now, as it is on 1.5.x. Also added the
+  `ml-kem-512/768/1024-chacha20` algorithm names, implemented on this line, to
+  the v5-v11 metadata schema allowlists (they were only listed in v13/v14), so
+  older files using them are no longer rejected as "invalid file format"; v3
+  and v4 are deliberately left out because those formats predate the
+  per-file data-cipher field the chacha20 variants rely on. Regression tests:
+  `test_blake3_legacy_buffer_304.py` (independent reference implementation of
+  both buffer behaviours, boundary v6/v7, schema enum pins, encrypt refusal and
+  rekey upgrade for legacy versions) and the Flatpak-era
+  corpus vectors in `test_pqc.py`: all five BLAKE3 vectors and one
+  `ml-kem-512-chacha20` vector flip from expected-failure to passing; the two
+  remaining `ml-kem-*-chacha20` entries fail on the stored PQC data layout of
+  the originating release ("missing nonce"), exactly as they do on 1.5.x, and
+  stay documented as expected failures.
+
 - **Flathub changelog page: full regex escape when building the app-id
   matcher** (CodeQL js/incomplete-sanitization #395): `idPattern` in the
   static `flatpak/flathub/apps/assets/js/scripts.js` escaped only `.` before

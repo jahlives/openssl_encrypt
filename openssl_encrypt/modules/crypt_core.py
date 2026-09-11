@@ -1556,7 +1556,16 @@ def multi_hash_password(
         progress (bool): Whether to use progress bar for progress output
         debug (bool): Whether to show detailed debug output for each hash round
         hsm_pepper (bytes): Optional HSM-derived pepper for additional security
-        format_version (int): Metadata format version (default: 8). Version 9+ uses secure chained salt derivation.
+        format_version (int): Metadata format version of the file being
+            processed (default: 9). Version 9+ uses secure chained salt
+            derivation. Also selects the BLAKE3 key-stretching construction:
+            for <= 6 the BLAKE3 stage runs on the exact-size password+salt
+            buffer and truncates each digest into it (pre-1.3.5 behaviour,
+            decrypt-only: encrypt_file refuses these versions); for >= 7 the
+            buffer is enlarged to 64 zero-padded bytes. For <= 6 the redacted
+            debug output reports the exact buffer length, which reveals the
+            password length (as it already does for every non-BLAKE3 legacy
+            configuration).
         collect_intermediates (bool): If True, collect intermediate hash outputs for XOR composition (v10/v8)
         key_length (int): Target key length for normalizing intermediates (default: 32)
 
@@ -1648,8 +1657,16 @@ def multi_hash_password(
             else:
                 uses_blake3 = blake3_config > 0
 
-        if uses_blake3:
-            # BLAKE3 requires larger buffer for keyed hashing
+        if uses_blake3 and format_version >= 7:
+            # BLAKE3 keeps its full 64-byte keyed digest between rounds, so the
+            # buffer is enlarged to (at least) 64 zero-padded bytes.
+            # Only for format_version >= 7 (gitlab#304, ported from 1.5.x
+            # 808693b1): releases before 1.3.5 hashed the exact-size
+            # password+salt buffer and truncated each digest into it. 1.3.5
+            # (843ceb3d) introduced the enlargement without gating it, which
+            # changed the first-round input and made every earlier BLAKE3 file
+            # undecryptable. Legacy formats (<= 6) must reproduce the
+            # exact-size behaviour to derive the same key.
             buffer_size = max(64, initial_size)
             # Zero-initialize for deterministic hashing of padded bytes
             buffer_zero = True
@@ -7518,6 +7535,20 @@ def encrypt_file(
     # Post-v14 review INFO-1: an explicit legacy version is still honored for
     # API backward compatibility, but new files below the latest format lack
     # the v14 protections (#100 TLV KDF seed, #83 KEM transcript binding).
+    # Formats below 7 are READ-ONLY on this line (gitlab#304 security review,
+    # finding 1): their BLAKE3 key stretching is the pre-1.3.5 truncated
+    # construction that multi_hash_password reproduces for decryption only.
+    # Writing a new file with such a version would derive a weakened key and
+    # produce a file no other release can read. Raised here, before any
+    # archiving/temp files, like the refusals above.
+    if _explicit_format_version and format_version < 7:
+        raise ValueError(
+            f"Refusing to encrypt a new file with format_version={format_version}: "
+            "format versions below 7 are read-only (legacy BLAKE3 key stretching). "
+            "Omit format_version to use the current default "
+            f"({LATEST_STABLE_FORMAT_VERSION})."
+        )
+
     # Warn-only, NEVER raise.
     if _explicit_format_version and format_version < LATEST_STABLE_FORMAT_VERSION:
         logger.warning(
@@ -11974,6 +12005,11 @@ def rekey_file(
         # so rekey remains the migration path off a weak v10 file (audit #3).
         if new_format_version is None and format_version in _UNSAFE_SEQUENTIAL_XOR_VERSIONS:
             format_version = 9
+        # Legacy formats (< 7) are read-only (gitlab#304): a rekeyed file is a
+        # NEW file, so it gets the current write format instead of inheriting
+        # the pre-1.3.5 version (which encrypt_file would refuse anyway).
+        if new_format_version is None and format_version < 7:
+            format_version = LATEST_STABLE_FORMAT_VERSION
 
         # Save original file permissions for in-place rekey
         if in_place:

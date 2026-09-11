@@ -1478,8 +1478,10 @@ def get_test_files_v4():
 
 def _is_pqc_algorithm(algorithm_name: str) -> bool:
     """Check if an algorithm name refers to a PQC algorithm requiring liboqs."""
-    lower = algorithm_name.lower()
-    return any(prefix in lower for prefix in ["kyber", "ml-kem", "hqc", "mayo", "cross"])
+    # Normalise away "-"/"_" so the Flatpak-era corpus spellings (e.g.
+    # "fp103_mlkem512chacha20_...") are recognised as well as "ml-kem-512-...".
+    lower = algorithm_name.lower().replace("-", "").replace("_", "")
+    return any(prefix in lower for prefix in ["kyber", "mlkem", "hqc", "mayo", "cross"])
 
 
 # Create a test function for each file
@@ -1742,26 +1744,23 @@ def get_test_files_v5():
         return []
 
 
-# Flatpak-era v5 vectors (encrypted by Flatpak releases 1.0.0-1.3.6, tracked
-# on this line since 1.4.10) that the 1.4.x code base cannot decrypt. Each
-# entry names the root cause. The 1.5.x line fixed both causes in commit
-# 808693b1 (blake3 exact-size buffer for format_version <= 6; ml-kem-*-chacha20
-# names added to the v3-v11 metadata schemas); that fix is not ported to
-# 1.4.x yet.
+# Flatpak-era v5 vectors (encrypted by Flatpak releases 1.0.0-1.2.1, tracked on
+# this line since 1.4.10) that the 1.4.x code base cannot decrypt, with the root
+# cause. The legacy BLAKE3 buffer gap and the ml-kem-*-chacha20 schema gap were
+# closed by gitlab#304; the two entries left are the same vectors the 1.5.x line
+# marks incompatible (stored PQC key/ciphertext layout of the originating
+# release: decryption stops at "Encrypted data too short: missing nonce").
 _XFAIL_FLATPAK_FILES_V5 = {
-    # blake3 key stretching: files with format_version <= 6 were produced with
-    # the exact-size password buffer, 1.4.x always uses the enlarged blake3
-    # buffer -> different derived key -> authentication failure.
-    "test1_fp103_chacha_sha384_blake3_argon2.txt": "blake3 buffer size (format_version <= 6)",
-    "test1_fp103_fernet_sha3256_blake3_argon2_balloon.txt": "blake3 buffer size (format_version <= 6)",
-    "test1_fp110_fernet_blake3_shake128_scrypt.txt": "blake3 buffer size (format_version <= 6)",
-    "test1_fp121_aesgcm_blake3_sha3384_argon2.txt": "blake3 buffer size (format_version <= 6)",
-    "test1_fp121_hqc256hybrid_blake3_scrypt_hkdf.txt": "blake3 buffer size (format_version <= 6)",
-    # ml-kem-*-chacha20 algorithm names are absent from the 1.4.x metadata
-    # schemas -> rejected as invalid file format before any key derivation.
-    "test1_fp100_mlkem768chacha20_sha256_scrypt.txt": "ml-kem-*-chacha20 missing from metadata schema",
-    "test1_fp103_mlkem512chacha20_blake3_sha512_scrypt.txt": "ml-kem-*-chacha20 missing from metadata schema",
-    "test1_fp110_mlkem512chacha20_sha256_hkdf.txt": "ml-kem-*-chacha20 missing from metadata schema",
+    # Both payloads are the TESTDATA simulation in its ff-ff-ff-ff length form,
+    # which pqc.py's decrypt() cannot reach (the generic length branch shadows
+    # it); the same two vectors are xfail on 1.5.x. Do NOT fix by relaxing the
+    # legacy-TESTDATA gate (issue #54).
+    "test1_fp100_mlkem768chacha20_sha256_scrypt.txt": (
+        "TESTDATA ff-ff-ff-ff payload form unreachable in pqc.decrypt (also xfail on 1.5.x)"
+    ),
+    "test1_fp110_mlkem512chacha20_sha256_hkdf.txt": (
+        "TESTDATA ff-ff-ff-ff payload form unreachable in pqc.decrypt (also xfail on 1.5.x)"
+    ),
 }
 
 
