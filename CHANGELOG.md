@@ -87,6 +87,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Backward-compatibility test corpus committed on the 1.4.x line**: the
+  `openssl_encrypt/unittests/testfiles/` vectors that so far existed in git
+  only on the 1.5.x line (`v5/test1_fp1xx_*` Flatpak-era format vectors,
+  `v7/`, `v12/`, `openpgp/`, `openpgp_pubkey/`) are now tracked here too,
+  byte-identical to their 1.5.x versions. The 1.4.x suite already exercised
+  the `v5/test1_fp1xx_*` files through `test_pqc.py`'s v5 discovery whenever
+  they happened to be present in the working tree; tracking them makes that
+  coverage deterministic instead of depending on untracked files surviving a
+  branch switch. Eight of the Flatpak-era vectors do not decrypt on this line
+  and are marked as expected failures with their root cause
+  (`_XFAIL_FLATPAK_FILES_V5` in `test_pqc.py`): five blake3 vectors with
+  `format_version <= 6` (the 1.4.x key stretching always uses the enlarged
+  blake3 buffer, the originating releases used the exact-size buffer, so the
+  derived key differs) and three `ml-kem-*-chacha20` vectors whose algorithm
+  name is absent from the 1.4.x metadata schemas. Both causes are fixed on the
+  1.5.x line (commit 808693b1) and not yet ported. No production code change.
+
 - **`info` reports decryptability and 1.5.x upgrade readiness**
   (gitlab#298, github#177, 1.4.x port): a new Compatibility section (human
   view) and top-level `compatibility` key (`--json`, registered in the

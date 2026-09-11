@@ -1742,6 +1742,29 @@ def get_test_files_v5():
         return []
 
 
+# Flatpak-era v5 vectors (encrypted by Flatpak releases 1.0.0-1.3.6, tracked
+# on this line since 1.4.10) that the 1.4.x code base cannot decrypt. Each
+# entry names the root cause. The 1.5.x line fixed both causes in commit
+# 808693b1 (blake3 exact-size buffer for format_version <= 6; ml-kem-*-chacha20
+# names added to the v3-v11 metadata schemas); that fix is not ported to
+# 1.4.x yet.
+_XFAIL_FLATPAK_FILES_V5 = {
+    # blake3 key stretching: files with format_version <= 6 were produced with
+    # the exact-size password buffer, 1.4.x always uses the enlarged blake3
+    # buffer -> different derived key -> authentication failure.
+    "test1_fp103_chacha_sha384_blake3_argon2.txt": "blake3 buffer size (format_version <= 6)",
+    "test1_fp103_fernet_sha3256_blake3_argon2_balloon.txt": "blake3 buffer size (format_version <= 6)",
+    "test1_fp110_fernet_blake3_shake128_scrypt.txt": "blake3 buffer size (format_version <= 6)",
+    "test1_fp121_aesgcm_blake3_sha3384_argon2.txt": "blake3 buffer size (format_version <= 6)",
+    "test1_fp121_hqc256hybrid_blake3_scrypt_hkdf.txt": "blake3 buffer size (format_version <= 6)",
+    # ml-kem-*-chacha20 algorithm names are absent from the 1.4.x metadata
+    # schemas -> rejected as invalid file format before any key derivation.
+    "test1_fp100_mlkem768chacha20_sha256_scrypt.txt": "ml-kem-*-chacha20 missing from metadata schema",
+    "test1_fp103_mlkem512chacha20_blake3_sha512_scrypt.txt": "ml-kem-*-chacha20 missing from metadata schema",
+    "test1_fp110_mlkem512chacha20_sha256_hkdf.txt": "ml-kem-*-chacha20 missing from metadata schema",
+}
+
+
 # Create a test function for each file
 @pytest.mark.parametrize(
     "filename",
@@ -1755,6 +1778,10 @@ def test_file_decryption_v5(filename, monkeypatch):
 
     if _is_pqc_algorithm(algorithm_name) and not LIBOQS_AVAILABLE:
         pytest.skip("liboqs not available - skipping PQC algorithm test")
+
+    xfail_reason = _XFAIL_FLATPAK_FILES_V5.get(filename)
+    if xfail_reason:
+        pytest.xfail(f"Known 1.4.x backward compatibility gap: {xfail_reason}")
 
     if _is_pqc_algorithm(algorithm_name):
         # Legacy v5 PQC fixtures use the insecure TESTDATA simulation format;
