@@ -96,6 +96,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **FORMAT.md 1.3.1: three targeted corrections from the Rust clean-room
+  review** (gitlab#306; `FORMAT_1_3_FOLLOWUP.md`). Appendix A.3 now states
+  that below v7 every keyed-stage round, `shake256` included, derives its
+  per-round value from `SHA256(salt ‖ ascii(i))` (the `buf[0:32]` rule begins
+  at v7); §13.39 labels its cascade-layer values by chunk index (the 1.3
+  values were chunk 2 of three) and adds chunks 0 and 1; §4/§5.2/§5.3/§5.4
+  agree that `argon2.hash_len` is ignored while `randomx.hash_len` is consumed
+  (default `key_length`, output at most 32 bytes). Two RandomX-free v5 corpus
+  files pin the A.3 rule; regression and lint tests added. Documentation
+  only — no format change.
+
 - **FORMAT.md 1.3: maintainer resolution of the Go conformance runs against
   the current and the 1,028-file historical corpus** (gitlab#306, github#188;
   `SPEC_REVIEW_RESOLUTION.md` is the maintainer-side record, the review

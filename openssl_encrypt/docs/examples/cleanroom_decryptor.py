@@ -1145,8 +1145,11 @@ def cascade_decrypt(
         )
         prev = k[:16]
         layers.append((c, k, n))
-        note(f"cascade.layer{i}.key", k)
-        note(f"cascade.layer{i}.salt", ls)
+        # Streaming files derive a cascade per chunk: label the values with the chunk index
+        # (§13.39); non-streaming files keep the bare label (index is None).
+        pfx = f"cascade.chunk{index}." if index is not None else "cascade."
+        note(f"{pfx}layer{i}.key", k)
+        note(f"{pfx}layer{i}.salt", ls)
     for i in range(len(chain) - 1, -1, -1):
         c, k, _ = layers[i]
         a = aad if (v >= 12 or i == 0) else None

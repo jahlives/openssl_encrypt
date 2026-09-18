@@ -1,6 +1,10 @@
 # openssl_encrypt — On-Disk Format Specification
 
-> **Spec version:** 1.3 (2026-09-18) — 1.2 plus the maintainer resolution of the Go conformance runs against the
+> **Spec version:** 1.3.1 (2026-09-18) — 1.3 plus three targeted corrections from the Rust clean-room review
+> (`FORMAT_1_3_FOLLOWUP.md`): Appendix A.3 states the pre-v7 rule for `shake256` (and restates blake2b/blake3);
+> §13.39 labels its cascade-layer values by chunk index; §4/§5.2/§5.3/§5.4 no longer contradict each other about
+> `randomx.hash_len` (consumed) versus `argon2.hash_len` (ignored). No format change.
+> **Spec version 1.3** (2026-09-18) — 1.2 plus the maintainer resolution of the Go conformance runs against the
 > current and the 1,028-file historical corpus (`CONFORMANCE_*.md`, `HISTORICAL_CONFORMANCE_*.md`; resolution record
 > `SPEC_REVIEW_RESOLUTION.md`): the Threefish CTR counter placement (§7.1.3, **[corrected in 1.3]** — affects every
 > multi-block Threefish file, current versions included), the sequential key-length rule for AES-SIV and Threefish
@@ -299,8 +303,11 @@ the file's bytes, not a re-serialisation). Schema for format_version 12–14
 Absent hash stages may be omitted or written with `rounds: 0`; both mean
 "not applied". `kdf_config` may also carry `kdf_flag_variant` (`"loud"` |
 `"quiet"`), relevant only to sequential files with a `pbkdf2` stage (§5.5). KDF entries with `enabled: false` may carry stale parameters;
-ignore them. `hash_len` in `argon2`/`randomx` is informational (the derivation
-uses the cipher's key length).
+ignore them. `argon2.hash_len` is informational and IGNORED by the derivation
+on both paths: the Argon2 output length is always the cipher's `key_length`
+(§5.2, §5.3). `randomx.hash_len`, when present, is consumed by the RandomX
+stage exactly as §5.2 / §5.3 state; when absent it defaults to `key_length`.
+The two members are not equivalent **[corrected in 1.3.1]**.
 
 ### 4.1 `encryption`
 
@@ -469,10 +476,11 @@ for each KDF k with enabled(k):   (input is the 32-byte x; salt is cs(k))
             C_balloon = b if len(b) == key_length else HKDF-SHA256(ikm = b, salt = cs(balloon), info = b"balloon-hkdf-expand", len = key_length)
   hkdf:     C_hkdf = HKDF-SHA256(ikm = x, salt = cs(hkdf), info = UTF-8(kdf_config.hkdf.info) if present else b"independent-xor-hkdf", len = key_length)
             (SHA-256 regardless of any "algorithm" field; rounds ignored)
-  randomx:  rounds (default 1), mode (default "light"), height (default 1), hash_len (default key_length)
+  randomx:  rounds (default 1), mode (default "light"), height (default 1), hash_len (default key_length; consumed, see §5.7:
+            the round output is RandomX's 32-byte hash cut to hash_len, so at most 32 bytes even when hash_len > 32)
             cur = x;  s = cs(randomx)
             repeat rounds times:  cur = RandomX_KDF(cur, s, mode, hash_len)   (§5.7);  s = cur[0:32]
-            C_randomx = N(cur)
+            C_randomx = N(cur)                                                  (N() brings any hash_len back to key_length)
 ```
 
 `pbkdf2` is never a component of this path, even if `kdf_config.pbkdf2` is
@@ -561,7 +569,7 @@ scrypt:   n, r, p REQUIRED (no defaults); rounds (default 1)
 hkdf:     algorithm = kdf_config.hkdf.algorithm (sha256 default; sha224/384/512 allowed); info = kdf_config.hkdf.info or b"openssl_encrypt_hkdf"; rounds (default 1)
           for i in rounds: p = HKDF-algorithm(ikm = p, salt = s_i, info, len = key_length)
 randomx:  s_0 = SHA256(salt || p[0:16] || b"randomx_salt")[0:16];  s_i (i ≥ 1) = p[0:32]
-          for i in rounds: p = RandomX_KDF(p, s_i, mode, hash_len)   (§5.7; defaults as in §5.2)
+          for i in rounds: p = RandomX_KDF(p, s_i, mode, hash_len)   (§5.7; hash_len consumed, default key_length, output ≤ 32 bytes)
 pbkdf2:   rounds = pbkdf2_rounds (§5.1: object form; boolean true = 1 round; v3 top-level); active iff rounds > 0
           for i in rounds: p = PBKDF2-HMAC-SHA256(password = p, salt = s_i, iterations = 1, dklen = key_length)
 after each ACTIVE KDF stage (even one whose rounds is 0):  acc.append( N(p) )
@@ -603,9 +611,10 @@ snapshot is normalised to it and `K` therefore has exactly this length. On
 the sequential path **without** an accumulator (v ≤ 7 and v9, `K = p`) the
 combined value keeps the length of the last stage that ran, which can be
 shorter than the table (HF-7): scrypt and Balloon always yield 32 bytes,
-hash-only chains yield the buffer length `L`; argon2, hkdf, pbkdf2 and randomx
-yield `key_length` (randomx: its `hash_len`). §5.5 says what each cipher does
-with a `K` of that length.
+hash-only chains yield the buffer length `L`; argon2, hkdf and pbkdf2 yield
+`key_length`; randomx yields `min(hash_len, 32)` bytes (`hash_len` defaults to
+`key_length`; every file the tool writes records 32). §5.5 says what each
+cipher does with a `K` of that length.
 
 | `encryption.algorithm`                                                                  | key_length |
 |-----------------------------------------------------------------------------------------|:----------:|
@@ -705,7 +714,8 @@ layer (no device): §13.48 and `testfiles/format_spec/pepper_kat.json`.
 ```
 seed = SHA256( s || uint32_le(0) || b"randomx_kdf_seed" )
 h    = RandomX(key = seed, flags: JIT + SECURE, full memory dataset if mode == "fast" else light mode)(input)   (32 bytes)
-return h[0:hash_len]
+return h[0:hash_len]                     (h is 32 bytes; hash_len is read from randomx.hash_len, bounded 1..256 by the
+                                          reference, and cannot lengthen the output beyond 32)
 ```
 
 RandomX is the tevador/RandomX v1.1.10 proof-of-work hash; the reference uses
@@ -1360,7 +1370,7 @@ Five levels of evidence are distinguished per row: **normatively specified** by 
 | v9 sequential, `K = p` (no accumulator) | yes | read/write | yes | 13.49, 13.53–13.58, corpus | yes |
 | Sequential short `K` (32 bytes) into AES-SIV / Threefish on v ≤ 9 (HF-7) | yes | read/write | yes | 13.55–13.58 | yes |
 | v7 chained round salts (A.3) | yes | read/write | yes | 13.64 (RandomX) | yes |
-| Pre-v7 round salts incl. the full-digest PBKDF2 salt (A.3) | yes | read | yes | 13.61–13.63, 13.65 | yes |
+| Pre-v7 round salts incl. the full-digest PBKDF2 salt and the salt-derived keyed-stage material (A.3) | yes | read | yes | 13.61–13.63, 13.65; corpus/v5 fp100 (shake256 × 2), fp110 (blake2b × 2) | yes |
 | v3 flat metadata, nested PBKDF2 count (A.1) | yes | read | yes | 13.61, 13.62 | yes |
 | XChaCha nonce format 1-S (one-shot, first 12 stored bytes) | yes | read | yes | 13.53, 13.63 (RandomX-free), 13.47 | yes |
 | XChaCha nonce format 1-C (cascade layer, HKDF funnel) | yes | read | yes | 13.54 (RandomX-free), `xchacha_legacy/cascade` | yes |
@@ -2583,6 +2593,8 @@ Literal header (`metadata_b64`, the §6.1 AAD bytes):
 ```
 eyJmb3JtYXRfdmVyc2lvbiI6IDE0LCAibW9kZSI6ICJzeW1tZXRyaWMiLCAiZGVyaXZhdGlvbl9jb25maWciOiB7InNhbHQiOiAiNlJzb1ExYSsra0R2blBzVm1QT3dydz09IiwgImhhc2hfY29uZmlnIjogeyJzaGE1MTIiOiB7InJvdW5kcyI6IDB9LCAic2hhMjU2IjogeyJyb3VuZHMiOiAwfSwgInNoYTNfMjU2IjogeyJyb3VuZHMiOiAwfSwgInNoYTNfNTEyIjogeyJyb3VuZHMiOiAxMDAwMH0sICJibGFrZTJiIjogeyJyb3VuZHMiOiAwfSwgImJsYWtlMyI6IHsicm91bmRzIjogMTAwMDB9LCAic2hha2UyNTYiOiB7InJvdW5kcyI6IDB9fSwgImtkZl9jb25maWciOiB7InNjcnlwdCI6IHsiZW5hYmxlZCI6IGZhbHNlfSwgImFyZ29uMiI6IHsiZW5hYmxlZCI6IHRydWUsICJ0aW1lX2Nvc3QiOiAzLCAibWVtb3J5X2Nvc3QiOiA2NTUzNiwgInBhcmFsbGVsaXNtIjogNCwgImhhc2hfbGVuIjogMzIsICJ0eXBlIjogMiwgInJvdW5kcyI6IDEwfSwgInJhbmRvbXgiOiB7ImVuYWJsZWQiOiB0cnVlLCAicm91bmRzIjogMTAsICJtb2RlIjogImxpZ2h0IiwgImhlaWdodCI6IDEsICJoYXNoX2xlbiI6IDMyfX19LCAiaGFzaGVzIjoge30sICJlbmNyeXB0aW9uIjogeyJjYXNjYWRlIjogdHJ1ZSwgImNpcGhlcl9jaGFpbiI6IFsiYWVzLTI1Ni1nY20iLCAiY2hhY2hhMjAtcG9seTEzMDUiXSwgImhrZGZfaGFzaCI6ICJzaGEyNTYiLCAiY2FzY2FkZV9zYWx0IjogIk1HWStKSHhweThsODFXT21KeVcvaXZRL0J3d0RhWGYydnNvaUJCSzJiL2c9IiwgImxheWVyX2luZm8iOiBbeyJjaXBoZXIiOiAiYWVzLTI1Ni1nY20iLCAia2V5X3NpemUiOiAzMiwgInRhZ19zaXplIjogMTZ9LCB7ImNpcGhlciI6ICJjaGFjaGEyMC1wb2x5MTMwNSIsICJrZXlfc2l6ZSI6IDMyLCAidGFnX3NpemUiOiAxNn1dLCAidG90YWxfb3ZlcmhlYWQiOiAzMiwgInBxX3NlY3VyaXR5X2JpdHMiOiAxMjh9LCAiYWVhZF9iaW5kaW5nIjogdHJ1ZSwgImVuY3J5cHRlZF9hdCI6ICIyMDI2LTA5LTE4VDA3OjM3OjU4WiIsICJzdHJlYW1pbmciOiB7ImVuYWJsZWQiOiB0cnVlLCAiY2h1bmtfc2l6ZSI6IDEwMjQsICJjaHVua19jb3VudCI6IDEsICJub25jZV9wcmVmaXgiOiAieVpxUS9kQ2NCMVpWbkw0NXplL3EvUT09IiwgImNhc2NhZGVfbm9uY2Vfc2NoZW1lIjogMn0sICJ4b3JfbW9kZSI6ICJpbmRlcGVuZGVudCJ9
 ```
+This file has a single chunk, so the bare `cascade.layer0.*` / `cascade.layer1.*` labels below are the values of chunk index 0 (the renderer now labels streaming cascades `cascade.chunkN.…`, §13.39).
+
 Intermediate values (hex):
 
 | value | bytes |
@@ -3475,6 +3487,8 @@ Literal header (`metadata_b64`, the §6.1 AAD bytes):
 ```
 eyJmb3JtYXRfdmVyc2lvbiI6IDE0LCAibW9kZSI6ICJzeW1tZXRyaWMiLCAiZGVyaXZhdGlvbl9jb25maWciOiB7InNhbHQiOiAiakR4SlFEcGVKQVNQL05hZ01zbjFLQT09IiwgImhhc2hfY29uZmlnIjogeyJzaGEyNTYiOiB7InJvdW5kcyI6IDJ9fSwgImtkZl9jb25maWciOiB7InNjcnlwdCI6IHsiZW5hYmxlZCI6IHRydWUsICJuIjogNjQsICJyIjogMSwgInAiOiAxLCAicm91bmRzIjogMX19fSwgImhhc2hlcyI6IHt9LCAiZW5jcnlwdGlvbiI6IHsiY2FzY2FkZSI6IHRydWUsICJjaXBoZXJfY2hhaW4iOiBbImFlcy0yNTYtZ2NtIiwgImNoYWNoYTIwLXBvbHkxMzA1Il0sICJoa2RmX2hhc2giOiAic2hhMjU2IiwgImNhc2NhZGVfc2FsdCI6ICI0ejlYVzhuQkFsd2ZhUGMzcmF0OEhIbFAvd2FObVFuZGU3T0hTakVJeE9JPSIsICJsYXllcl9pbmZvIjogW3siY2lwaGVyIjogImFlcy0yNTYtZ2NtIiwgImtleV9zaXplIjogMzIsICJ0YWdfc2l6ZSI6IDE2fSwgeyJjaXBoZXIiOiAiY2hhY2hhMjAtcG9seTEzMDUiLCAia2V5X3NpemUiOiAzMiwgInRhZ19zaXplIjogMTZ9XSwgInRvdGFsX292ZXJoZWFkIjogMzIsICJwcV9zZWN1cml0eV9iaXRzIjogMTI4fSwgImFlYWRfYmluZGluZyI6IHRydWUsICJlbmNyeXB0ZWRfYXQiOiAiMjAyNi0wOS0xOFQxMTozNTo1MloiLCAic3RyZWFtaW5nIjogeyJlbmFibGVkIjogdHJ1ZSwgImNodW5rX3NpemUiOiAxMDI0LCAiY2h1bmtfY291bnQiOiAzLCAibm9uY2VfcHJlZml4IjogIjlpOXd1VHE5aWdvODd4QVBjUVdMVmc9PSJ9LCAieG9yX21vZGUiOiAiaW5kZXBlbmRlbnQifQ==
 ```
+The cascade layer values below are labelled by chunk index (`cascade.chunkN.…`). Under the 1.4.x rule the per-chunk cascade salt is `cascade_salt || nonce_N`, so every chunk has its own layer salts and keys; the values that spec 1.3 published under the bare labels `cascade.layer0.*` / `cascade.layer1.*` were those of chunk index 2, the final chunk **[corrected in 1.3.1]**.
+
 Intermediate values (hex):
 
 | value | bytes |
@@ -3493,10 +3507,18 @@ Intermediate values (hex):
 | `stream.nonce0` | `a47957a7867ad3fcbf2c6ead` |
 | `stream.aad0` | `65794a6d62334a7459585266646d567963326c7662694936494445304c4341696257396b5a53493649434a7a655731745a58527961574d694c4341695a47567961585a6864476c76626c396a6232356d615763694f694237496e4e68624851694f694169616b5234536c46456347564b51564e514c3035685a30317a626a464c5154303949697767496d686863326866593239755a6d6c6e496a6f6765794a7a614745794e5459694f694237496e4a766457356b6379493649444a3966537767496d746b5a6c396a6232356d615763694f694237496e4e6a636e6c7764434936494873695a573568596d786c5a434936494852796457557349434a75496a6f674e6a517349434a79496a6f674d537767496e41694f6941784c434169636d3931626d527a496a6f674d58313966537767496d68686332686c63794936494874394c4341695a57356a636e6c7764476c7662694936494873695932467a5932466b5a534936494852796457557349434a6a6158426f5a584a6659326868615734694f694262496d466c637930794e5459745a324e7449697767496d4e6f59574e6f595449774c58427662486b784d7a4131496c307349434a6f6132526d58326868633267694f694169633268684d6a553249697767496d4e6863324e685a475666633246736443493649434930656a6c59567a6875516b467364325a6855474d7a636d46304f456849624641766432464f625646755a47553354306854616b564a6545394a5053497349434a7359586c6c636c3970626d5a76496a6f675733736959326c7761475679496a6f67496d466c637930794e5459745a324e7449697767496d746c6556397a6158706c496a6f674d7a497349434a305957646663326c365a534936494445326653776765794a6a6158426f5a5849694f69416959326868593268684d6a4174634739736554457a4d4455694c4341696132563558334e70656d55694f69417a4d697767496e52685a31397a6158706c496a6f674d545a3958537767496e527664474673583239325a584a6f5a57466b496a6f674d7a497349434a776356397a5a574e31636d6c30655639696158527a496a6f674d54493466537767496d466c59575266596d6c755a476c755a794936494852796457557349434a6c626d4e79655842305a575266595851694f6941694d6a41794e6930774f5330784f4651784d546f7a4e546f314d6c6f694c434169633352795a5746746157356e496a6f6765794a6c626d46696247566b496a6f6764484a315a537767496d4e6f6457357258334e70656d55694f6941784d4449304c43416959326831626d746659323931626e51694f69417a4c434169626d39755932566663484a6c5a6d6c34496a6f67496a6c704f58643156484535615764764f4464345156426a5556644d566d633950534a394c43416965473979583231765a4755694f6941696157356b5a58426c626d526c626e516966513d3d3a000000003a00000003` |
 | `stream.cascade_scheme` | `1.4.x (cascade_salt || chunk nonce)` |
-| `cascade.layer0.key` | `65018eddf71cbc4cbcce288dbd7cfa5027b53bf923790f263a1da6492e29dbc6` |
-| `cascade.layer0.salt` | `52c6972c9950eed32c5a8fe926c74a3879b9671f293f98031993694dbe45bf60` |
-| `cascade.layer1.key` | `2690c9a711c10b1dd9b1a9271c97190f7a399bf57787d5079d7184e2256bdfca` |
-| `cascade.layer1.salt` | `d810b799e8b7083b20788ec9186bc12d089e5deec7f3fe9586a2df37ec5b4dd2` |
+| `cascade.chunk0.layer0.salt` | `4754514aed08de042d48db43446870c15297a64660b889bc06eae7d546f5e7c7` |
+| `cascade.chunk0.layer0.key` | `b533f5e5aa6193531e5861ec9925dbef143be5501182987e1c2e9a88a9121179` |
+| `cascade.chunk0.layer1.salt` | `235584bb3675050920c4c8a6c81a178314c1de2c265196e878dc1bf09b95d98a` |
+| `cascade.chunk0.layer1.key` | `e90358c6fd922c32d4d0ae92e21ac398f76f00ad863b8431fce39ed92699d64b` |
+| `cascade.chunk1.layer0.salt` | `3660b5b5a2b7868cd51cb4da55aa19d15a65496e094ee8311dd8648908252795` |
+| `cascade.chunk1.layer0.key` | `0a54389c93615da11ab3a404cd39b1e5c6ab8e7298c16f8472c2a9df1735992e` |
+| `cascade.chunk1.layer1.salt` | `6a3a444a71f0c9c4e115dbb2c0063e783cca22f93bdfb72df3ad3369bdae14ca` |
+| `cascade.chunk1.layer1.key` | `de492af256f1568c0ac3476e6cec27b82969c02a0e4e47fede9e8e8fcb072f3b` |
+| `cascade.chunk2.layer0.salt` | `52c6972c9950eed32c5a8fe926c74a3879b9671f293f98031993694dbe45bf60` |
+| `cascade.chunk2.layer0.key` | `65018eddf71cbc4cbcce288dbd7cfa5027b53bf923790f263a1da6492e29dbc6` |
+| `cascade.chunk2.layer1.salt` | `d810b799e8b7083b20788ec9186bc12d089e5deec7f3fe9586a2df37ec5b4dd2` |
+| `cascade.chunk2.layer1.key` | `2690c9a711c10b1dd9b1a9271c97190f7a399bf57787d5079d7184e2256bdfca` |
 | `stream.hmac_key` | `e6be0c75accc9962245c14fd7e0e62795bc048faf2fb61a636dd32aae5f73e02` |
 
 Plaintext (2160 bytes): `b'openssl_encrypt FORMAT.md two-chunk streaming vector, line 00 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 01 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 02 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 03 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 04 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 05 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 06 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 07 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 08 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 09 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 10 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 11 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 12 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 13 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 14 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 15 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 16 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 17 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 18 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 19 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 20 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 21 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 22 of 24: the quick brown fox.\nopenssl_encrypt FORMAT.md two-chunk streaming vector, line 23 of 24: the quick brown fox.\n'`; SHA-256 `7d07fa2a504dceb5fc9440815c8fe9ec26628bb21ba7f918154d271390b18659`.
@@ -5182,8 +5204,22 @@ For argon2, balloon, scrypt and hkdf rounds `i ≥ 1`:
 `s_i = SHA256(salt || ascii(i))[0:16]` instead of `p[0:16]`; round 0 is
 unchanged (`s_0 = salt`). **pbkdf2 differs [corrected in 1.3]:** EVERY round
 including round 0 uses the FULL 32-byte digest, `s_i = SHA256(salt ||
-ascii(i))` (no truncation); §13.61 and §13.65. For blake2b and blake3 rounds
-`i ≥ 1`: `k = SHA256(salt || ascii(i))` instead of `buf[0:32]`. RandomX
+ascii(i))` (no truncation); §13.61 and §13.65.
+
+**Keyed hash stages below v7 [corrected in 1.3.1 — shake256 was omitted].**
+For blake2b, blake3 AND shake256 the per-round value is derived from the salt
+on EVERY round:
+
+```
+v <  7:  r_i = SHA256(salt || ascii(i))            for every round i, including i >= 1
+v >= 7:  r_0 = SHA256(salt || ascii(0));  r_i = buf[0:32] for i >= 1      (§5.3 step 2)
+blake2b: key  = r_i[0:32];   blake3: key = r_i[0:32];   shake256: the appended suffix m = r_i
+```
+
+The modern `buf[0:32]` rule begins at v7. Pinned by the v5 corpus files
+`format_spec/corpus/v5/test1_fp100_fernet_shake256_argon2.txt` (shake256 × 2)
+and `…/test1_fp110_xchacha_blake2b_sha256_argon2_scrypt.txt` (blake2b × 2),
+and by §13.59 / §13.60 (shake256 × 100 and blake2b × 100 at v5). RandomX
 always uses the chained rule of §5.3.
 
 ### A.4 The sequential-XOR cancellation (versions 8 and 10)

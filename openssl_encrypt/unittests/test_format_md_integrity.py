@@ -96,6 +96,13 @@ REQUIRED_PHRASES = [
     "Signature-key hybrids (fv 5–6 only; HF-8)",  # Appendix A.9
     "pbkdf2 differs [corrected in 1.3]",  # Appendix A.3
     "SPEC_REVIEW_RESOLUTION.md",  # maintainer record
+    "shake256: the appended suffix m = r_i",  # A.3 pre-v7 shake256 (1.3.1)
+    "those of chunk index 2, the final chunk",  # §13.39 (1.3.1)
+    "`randomx.hash_len`, when present, is consumed",  # §4 (1.3.1)
+]
+# Statements that must NOT reappear (documentation errors corrected in 1.3.1).
+FORBIDDEN_PHRASES = [
+    "`hash_len` in `argon2`/`randomx` is informational",
 ]
 MIN_LINES = 5200
 
@@ -159,6 +166,10 @@ class TestFormatMdIntegrity(unittest.TestCase):
     def test_required_phrases_present(self):
         for phrase in REQUIRED_PHRASES:
             self.assertIn(phrase, self.text, f"normative phrase missing: {phrase!r}")
+
+    def test_forbidden_phrases_absent(self):
+        for phrase in FORBIDDEN_PHRASES:
+            self.assertNotIn(phrase, self.text, f"corrected statement reappeared: {phrase!r}")
 
     def test_coverage_matrix_cites_existing_vectors(self):
         start = self.text.index("### 13.0 ")

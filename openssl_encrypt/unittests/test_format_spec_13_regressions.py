@@ -250,6 +250,45 @@ class TestFormat13Regressions(unittest.TestCase):
                 )
                 self.assertIn("pqc.sig_data_key", cr.INTER)
 
+    # --- A.3 (1.3.1): pre-v7 shake256/blake2b round material -------------------------
+    def test_prev7_shake256_round_material(self):
+        """Below v7 every keyed-stage round uses SHA256(salt || ascii(i)); the v7+ buf[0:32]
+        rule must NOT reproduce the v5 fixtures' K (RandomX-free corpus files)."""
+        cr = self.cr
+        for rel in (
+            "corpus/v5/test1_fp100_fernet_shake256_argon2.txt",  # shake256 x 2
+            "corpus/v5/test1_fp110_xchacha_blake2b_sha256_argon2_scrypt.txt",  # blake2b x 2
+        ):
+            with self.subTest(vector=rel):
+                path = os.path.join(SPEC_DIR, rel)
+                self.assertEqual(cr.decrypt_file(path, b"1234"), b"Hello World\n")
+                K5 = cr.INTER["K"]
+                meta = cr.normalize_v3(_meta(path)[0])
+                dc = meta["derivation_config"]
+                K7, _ = cr.derive_sequential(
+                    b"1234",
+                    base64.b64decode(dc["salt"]),
+                    dc["hash_config"],
+                    dc["kdf_config"],
+                    7,
+                    cr.key_length(meta["encryption"]["algorithm"]),
+                )
+                self.assertNotEqual(K5, K7.hex())
+
+    # --- §13.39 (1.3.1): per-chunk cascade labels --------------------------------------
+    def test_cascade_stream_values_are_labelled_per_chunk(self):
+        cr = self.cr
+        path = os.path.join(SPEC_DIR, "v14_cascade_stream_14x.enc")
+        with open(os.path.join(SPEC_DIR, "plain_2chunks.txt"), "rb") as fh:
+            expected = fh.read()
+        self.assertEqual(cr.decrypt_file(path, PW), expected)
+        for i in range(3):
+            self.assertIn(f"cascade.chunk{i}.layer0.key", cr.INTER)
+        self.assertEqual(cr.INTER["cascade.chunk2.layer0.key"][:16], "65018eddf71cbc4c")  # §13.39
+        self.assertNotEqual(
+            cr.INTER["cascade.chunk0.layer0.key"], cr.INTER["cascade.chunk2.layer0.key"]
+        )
+
     # --- §7.2: AES-SIV cascade layer stores no nonce ----------------------------------
     def test_cascade_aes_siv_layer_has_no_nonce(self):
         cr = self.cr
