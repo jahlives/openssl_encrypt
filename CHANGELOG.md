@@ -22,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The RandomX binding source moved to its own repository**
+  (`world/openssl_encrypt_randomx`, history preserved via subtree split): the
+  in-tree `randomx_native/` directory is gone and CI no longer builds it. The
+  test jobs run against the published `openssl-encrypt-randomx` wheel that
+  the hash-pinned requirements already install; the `randomx-wheel` and
+  manual `publish-randomx-pypi` jobs now live in the binding's repository.
+  The in-tree vendored-source integrity test skips (it already required a
+  source checkout); the binding's API/vector tests still run.
+
 - **RandomX installs as the published `openssl-encrypt-randomx` 1.0.0 on
   every architecture** (gitlab#293, github#172; gitlab#285 follow-up, review
   F3): all install surfaces — `requirements.txt`, `requirements-prod.in`,

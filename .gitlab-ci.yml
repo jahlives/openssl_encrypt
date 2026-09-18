@@ -331,10 +331,6 @@ test:
     - pip install maturin --break-system-packages
     - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && cd ..
     - pip install threefish_native/target/wheels/*.whl --break-system-packages
-    # Build the project-owned RandomX bindings (gitlab#285) so their test
-    # suite (incl. the vendored-tree integrity check) runs instead of skipping
-    - cd randomx_native && maturin build --release && cd ..
-    - pip install randomx_native/target/wheels/*.whl --break-system-packages
   script:
     - python3 -m pytest openssl_encrypt/unittests/ -n auto --dist=worksteal -v --durations=20 --cov=openssl_encrypt --cov-report=term --cov-report=html --cov-report=xml
   artifacts:
@@ -410,9 +406,6 @@ test-fallback:
     - pip install maturin --break-system-packages
     - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && cd ..
     - pip install threefish_native/target/wheels/*.whl --break-system-packages
-    # Build the project-owned RandomX bindings (gitlab#285)
-    - cd randomx_native && maturin build --release && cd ..
-    - pip install randomx_native/target/wheels/*.whl --break-system-packages
   script:
     - python3 -m pytest openssl_encrypt/unittests/ -n auto --dist=worksteal -v --durations=20 --cov=openssl_encrypt --cov-report=term --cov-report=html --cov-report=xml
   rules:
@@ -456,80 +449,6 @@ build:
     - if: $CI_COMMIT_BRANCH == "testing" && $DOCS_ONLY != "true"
     - if: $CI_COMMIT_BRANCH == "dev" && $DOCS_ONLY != "true"
 
-
-# Build distributable openssl-encrypt-randomx artifacts (gitlab#285) and run
-# the official RandomX v1.1.10 vector against the PRODUCED wheel — a
-# fast-math-poisoned or mis-flagged build would change KDF output silently.
-randomx-wheel:
-  stage: build
-  image: python:3.13
-  # No shared pip cache: this job produces a distributable artifact, and the
-  # branch-writable default cache is a plausible poisoning vector for it.
-  cache: {}
-  script:
-    - apt-get update && apt-get install -y --no-install-recommends cargo g++ patchelf
-    - pip install 'maturin>=1.4,<2.0' --break-system-packages
-    - cd randomx_native
-    # Vendored-tree integrity gate BEFORE building the artifact — the vector
-    # smoke below catches build-flag poisoning, not a modified source that
-    # still hashes to a different-but-self-consistent result.
-    - sha256sum -c --quiet RANDOMX_SRC.sha256
-    - maturin build --release -o ../randomx-dist
-    - maturin sdist -o ../randomx-dist
-    - cd ..
-    - pip install randomx-dist/openssl_encrypt_randomx-*.whl --break-system-packages
-    - |
-      python3 - <<'PYEOF'
-      import randomx_native
-      digest = randomx_native.RandomX(b"test key 000").calculate_hash(b"This is a test")
-      expected = "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f"
-      assert digest.hex() == expected, f"wheel KDF output diverges: {digest.hex()}"
-      print("wheel vector smoke OK", randomx_native.__version__,
-            randomx_native.RANDOMX_UPSTREAM_COMMIT)
-      PYEOF
-  artifacts:
-    paths:
-      - randomx-dist/
-    expire_in: 4 weeks
-  rules:
-    - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
-    - if: $CI_COMMIT_BRANCH =~ /^feature\/v1\.[45]\.x-development$/ && $DOCS_ONLY != "true"
-    - if: $CI_COMMIT_BRANCH == "main" && $DOCS_ONLY != "true"
-
-
-# Publish the CI-verified openssl-encrypt-randomx artifacts to PyPI
-# (gitlab#285, github#163): manual play-button job that consumes the
-# randomx-wheel artifact, so exactly the integrity-gated, vector-smoked
-# files are uploaded — never a locally rebuilt wheel. Reuses the existing
-# PYPI_API_TOKEN_PROD CI variable, which is account-scoped ("all
-# projects") and can therefore create the new PyPI project on the first
-# upload. If that token is ever narrowed to per-project scope, this job
-# needs its own token for openssl-encrypt-randomx.
-publish-randomx-pypi:
-  stage: publish
-  image: python:3.13-alpine
-  tags:
-    - amd64  # Exclude arm64-builder, use amd64 runners
-  needs:
-    - job: randomx-wheel
-      artifacts: true
-  script:
-    - pip install --upgrade twine --break-system-packages
-    - twine check randomx-dist/*
-    # PyPI rejects plain linux_x86_64-tagged wheels (manylinux/musllinux
-    # only). If the wheel upload is refused, publish the sdist alone and see
-    # randomx_native/README.md "Releasing".
-    - TWINE_PASSWORD=${PYPI_API_TOKEN_PROD} TWINE_USERNAME=__token__ python3 -m twine upload --verbose randomx-dist/*
-  rules:
-    - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
-      when: manual
-      allow_failure: true
-    - if: $CI_COMMIT_BRANCH =~ /^feature\/v1\.[45]\.x-development$/ && $DOCS_ONLY != "true"
-      when: manual
-      allow_failure: true
-    - if: $CI_COMMIT_BRANCH == "main" && $DOCS_ONLY != "true"
-      when: manual
-      allow_failure: true
 
 publish:
   stage: publish

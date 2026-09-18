@@ -772,7 +772,7 @@ pip install -e .
 **RandomX KDF binding:** the RandomX stage is served by the project-owned
 `openssl-encrypt-randomx` package (the `randomx_native` module — Rust/PyO3
 bindings over the official tevador/RandomX v1.1.10 tree, vendored and
-commit-pinned; see `randomx_native/README.md`). It installs on every
+commit-pinned; source and release process: https://gitlab.rm-rf.ch/world/openssl_encrypt_randomx). It installs on every
 architecture, including aarch64, where the abandoned PyPI `RandomX` binding
 could not import. Where no matching wheel exists for your platform or Python
 version, pip builds the sdist, which needs a Rust toolchain (`cargo`).
