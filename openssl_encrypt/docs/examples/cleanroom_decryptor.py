@@ -177,7 +177,8 @@ def open_hidden(data, second_password):
     header_len = struct.unpack(
         ">I", bytes(a ^ b for a, b in zip(wl, xchacha_keystream(len_key, nonce, 4)))
     )[0]
-    check(header_len <= 64 * 1024 * 1024, "header_len <= 64*1024*1024")
+    check(header_len <= 64 * 1024 * 1024, "hidden header length above 64 MiB")
+    check(60 + header_len <= len(data), "hidden header length does not fit the file")
     region, auth, body = (
         data[44 : 44 + header_len],
         data[44 + header_len : 60 + header_len],
@@ -325,7 +326,7 @@ def derive_independent(password, salt, hc, kc, v, L, pepper=None):
             )
         elif k == "balloon":
             sc = cfg.get("space_cost")
-            assert sc is not None or v < 14
+            check(sc is not None or v < 14, "balloon space_cost required at v >= 14")
             sc = 16 if sc is None else sc
             b = balloon(x.hex(), s, sc, cfg.get("time_cost", 20), cfg.get("delta", 4))
             comps.append(("C.balloon", b if len(b) == L else hkdf(b, s, b"balloon-hkdf-expand", L)))
@@ -768,8 +769,13 @@ def decrypt_single(alg, key, blob, aad, meta):
     if alg == "xchacha20-poly1305":
         if enc.get("xchacha_nonce_format", 1) == 2:
             return xchacha_aead_decrypt(key, blob[:24], blob[24:], aad)
-        n12 = hkdf(key, blob[:16], blob[16:24], 12) if len(blob) > 24 else blob[:12]
-        return ChaCha20Poly1305(key).decrypt(n12, blob[24:], aad)
+        # format 1 (legacy, not clean-room tested): the stored nonce is 24 bytes (HKDF funnel to 12) or
+        # 12 bytes (used directly); the layouts are indistinguishable by length, so try both, authenticated.
+        try:
+            n12 = hkdf(key, blob[:16], blob[16:24], 12)
+            return ChaCha20Poly1305(key).decrypt(n12, blob[24:], aad)
+        except Exception:
+            return ChaCha20Poly1305(key).decrypt(blob[:12], blob[12:], aad)
     if alg == "fernet":
         return Fernet(key).decrypt(blob)
     if alg in ("threefish-512", "threefish-1024"):
@@ -857,7 +863,7 @@ def decrypt_stream(payload, key, aad_prefix, meta):
         payload[:4] == b"OESC" and struct.unpack("<I", payload[4:8])[0] == 1, "format check failed"
     )
     count = st["chunk_count"]
-    assert struct.unpack("<I", payload[-36:-32])[0] == count
+    check(struct.unpack("<I", payload[-36:-32])[0] == count, "trailer chunk count mismatch")
     trailer = payload[-32:]
     prefix = base64.b64decode(st["nonce_prefix"])
     pos = 8
@@ -870,7 +876,7 @@ def decrypt_stream(payload, key, aad_prefix, meta):
     )  # cascade: 12
     for i in range(count):
         idx, ln = struct.unpack("<II", payload[pos : pos + 8])
-        assert idx == i
+        check(idx == i, "chunk index out of sequence")
         pos += 8
         ct = payload[pos : pos + ln]
         pos += ln
