@@ -68,6 +68,20 @@ RF1_FILES = {
 }
 
 
+# Readable by 1.4.x only (FORMAT.md §12: 1.5.x refuses sequential PBKDF2 files and AES-OCB3).
+RF1_14X_ONLY = {
+    "corpus/format_versions/v13_sequential.enc",
+    "corpus/v5/test1_aes-ocb3.txt",
+    "corpus/v3/test1_aes-gcm-siv.txt",
+}
+
+
+def _this_line():
+    from openssl_encrypt.modules import streaming
+
+    return "1.5.x" if hasattr(streaming, "CASCADE_NONCE_SCHEME_PER_CHUNK") else "1.4.x"
+
+
 def _split(path):
     with open(path, "rb") as fh:
         raw = fh.read()
@@ -151,6 +165,8 @@ class TestRF1PayloadDecoder(unittest.TestCase):
                 self.assertNotEqual(raw[-2:-1], b"\n")  # exactly one
                 with open(os.path.join(SPEC_DIR, plain_rel), "rb") as fh:
                     expected = fh.read()
+                if _this_line() == "1.5.x" and rel in RF1_14X_ONLY:
+                    continue  # 1.5.x refuses these formats (FORMAT.md §12); trailing byte checked above
                 quiet = (
                     "v3/test1_aes-gcm-siv" not in rel
                 )  # loud PBKDF2 flag variant, FORMAT.md §5.5
