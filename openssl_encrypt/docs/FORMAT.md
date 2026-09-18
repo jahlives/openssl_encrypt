@@ -54,8 +54,8 @@ step is specified in the section named.
                                            metadata_json = base64_decode(metadata_b64)
 4  metadata = parse_json(metadata_json)                                                  (§4)
    v = metadata.format_version            (13 or 14 for this spec; 12 streaming; else Appendix A)
-5  if metadata.mode == "asymmetric":       go to §9.2 (PQC recipient mode)
-6  if metadata.encryption.algorithm is a PQC hybrid id:   go to §9.1
+5  if metadata.mode == "asymmetric":       go to §9.2 (PQC recipient mode; its payload is payload_decode(payload), §3.3)
+6  if metadata.encryption.algorithm is a PQC hybrid id:   go to §9.1 (same: payload_decode(payload), §3.3)
 7  key = derive_key(password, metadata)                                                   (§5)
 8  if metadata.encryption.wrapped_dek:     key = unwrap_DEK(key, metadata); aad = envelope_aad(metadata)   (§8, §6.2)
    elif metadata.aead_binding == true:     aad = metadata_b64 bytes                      (§6.1)
@@ -241,7 +241,11 @@ tool chains end with exactly ONE `0x0A` after the payload: every fixture
 corpus of this repository produced up to 2026-07 does (1,030 historical
 files; 15 of the 60 standard containers under `format_spec/`, spanning
 format versions 3, 5, 7, 9, 13 and 14, listed in `FORMAT_1_3_2_RF1.md`).
-Such files are valid. A reader MUST therefore accept exactly one trailing
+Such files are valid. `payload_decode()` applies to every Base64-encoded
+non-streaming payload of a standard container: ordinary single-cipher,
+cascade, PQC-hybrid (§9.1) and recipient-mode (§9.2) files alike (the
+reference reads all of them through the same decoder line; binary metadata
+fields stay strict `base64_decode()`). A reader MUST therefore accept exactly one trailing
 LF after the payload; a reader SHOULD accept any trailing ASCII whitespace
 (the reference accepts far more, per the rule above, but no writer relies on
 it) and MUST reject a missing pad. The tolerance is a property of the Base64
@@ -1205,7 +1209,7 @@ Fields under `encryption` (top level for v3):
               (if that fails, retry with nonce = wrapped[0:12] and ciphertext = wrapped[16:] — 16-byte-nonce files)
 3. kem      = liboqs mechanism for the algorithm id: ml-kem-512-* → ML-KEM-512, ml-kem-768-* → ML-KEM-768,
               ml-kem-1024-* → ML-KEM-1024, hqc-*-hybrid → HQC-128/192/256, kyber*-hybrid → the ML-KEM of the same size
-4. payload  = base64_decode(payload text)
+4. payload  = payload_decode(payload text)                                   (§3.3: the lenient standard-container payload decoder)
    ct_len   = KEM ciphertext length of the mechanism (fixed per algorithm, no length prefix on disk)
    encaps   = payload[0:ct_len];  nonce = payload[ct_len : ct_len+12];  ct = payload[ct_len+12:]      (nonce is always 12 bytes here)
 5. ss       = KEM-decapsulate(kem, private, encaps)
@@ -1259,7 +1263,7 @@ recipient with ML-KEM.
 4. dk = SEQUENTIAL derivation (§5.3) of bulk_password with the file's derivation_config at the file's format_version (7:
         no XOR accumulator, K = chain output), key_length 32, finalised as for algorithm "fernet" (§5.5): with a KDF stage
         dk = urlsafe_b64(K) (44 ASCII bytes), without one dk = standard_b64(SHA256(K)). The PBKDF2 flag-variant rule applies.
-5. payload = base64_decode(payload);  plaintext = AES-256-GCM-decrypt(key = dk[0:32], payload[0:12], payload[12:], aad = none)
+5. payload = payload_decode(payload text);  plaintext = AES-256-GCM-decrypt(key = dk[0:32], payload[0:12], payload[12:], aad = none)   (§3.3)
    (the AES key is the first 32 bytes of the Base64 TEXT, a historical quirk that is normative)
 ```
 

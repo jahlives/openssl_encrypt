@@ -102,11 +102,14 @@ REQUIRED_PHRASES = [
     "Payload decoding (`payload_decode`, RF-1",  # §3.3 (1.3.2)
     "MUST therefore accept exactly one trailing",  # §3.3 (1.3.2)
     "rejects the file on a mismatch (constant-time compare)",  # §10 (1.3.2)
+    "4. payload  = payload_decode(payload text)",  # §9.1 (1.3.2 consistency)
+    "5. payload = payload_decode(payload text)",  # §9.2 (1.3.2 consistency)
 ]
 # Statements that must NOT reappear (documentation errors corrected in 1.3.1).
 FORBIDDEN_PHRASES = [
     "`hash_len` in `argon2`/`randomx` is informational",
     "the reference reader does **not** compare it against the ciphertext",  # §10 before 1.3.2
+    "base64_decode(payload",  # §9.1/§9.2 must use payload_decode() like §3.3 (1.3.2 consistency)
 ]
 MIN_LINES = 5200
 
