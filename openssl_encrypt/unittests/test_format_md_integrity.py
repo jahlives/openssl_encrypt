@@ -90,8 +90,14 @@ REQUIRED_PHRASES = [
     "ossl_encrypt_share",  # §8.2 share format
     "Threefish-512-encrypt (key = 64 zero bytes",  # §7.1.3 KAT
     "SPEC_REVIEW_HANDOFF.md",  # review record
+    "IMMEDIATELY AFTER the nonce tail",  # §7.1.3 counter placement (HF-3, corrected in 1.3)
+    "Dropped stages (HF-14)",  # §5.3 step 3
+    "1-S  one-shot file",  # §7.1.1 named constructions
+    "Signature-key hybrids (fv 5–6 only; HF-8)",  # Appendix A.9
+    "pbkdf2 differs [corrected in 1.3]",  # Appendix A.3
+    "SPEC_REVIEW_RESOLUTION.md",  # maintainer record
 ]
-MIN_LINES = 3900
+MIN_LINES = 5200
 
 
 def _read():
@@ -209,7 +215,7 @@ class TestFormatMdIntegrity(unittest.TestCase):
             )
             json.loads(base64.b64decode(head))
             checked += 1
-        self.assertGreaterEqual(checked, 30, "too few literal headers verified")
+        self.assertGreaterEqual(checked, 45, "too few literal headers verified")
 
     def test_manifest_vectors_have_sections(self):
         with open(os.path.join(SPEC_DIR, "manifest.json"), "r", encoding="utf-8") as fh:

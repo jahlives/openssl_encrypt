@@ -179,6 +179,108 @@
     "sender_sig_public_file": "sender_sig_public.bin"
    },
    "note": "\u00a79.2 wrap_version 3"
+  },
+  "v9_seq_blake2b_shake256_shortbuf": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "password": "short-pw",
+   "note": "HF-5 / A-1: 18-byte buffer, keyed stages with a short round key"
+  },
+  "v14_utf8_password_nfd": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "password": "cafe\u0301",
+   "note": "A-8: NFD spelling of caf\u00e9, distinct key"
+  },
+  "v14_threefish512_multiblock": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "plaintext_file": "plain_multiblock.txt",
+   "note": "HF-3: 300-byte plaintext, 5 Threefish-512 blocks"
+  },
+  "v14_threefish1024_multiblock": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "plaintext_file": "plain_multiblock.txt",
+   "note": "HF-3: 300-byte plaintext, 3 Threefish-1024 blocks"
+  },
+  "v9_seq_aessiv_scrypt": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "HF-7: 32-byte K used as the AES-SIV key (AES-128-SIV)"
+  },
+  "v9_seq_aessiv_balloon": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "HF-7: 32-byte K from Balloon"
+  },
+  "v9_seq_threefish512_scrypt": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "HF-7: 32-byte K HKDF-expanded to 64"
+  },
+  "v9_seq_threefish1024_scrypt": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "HF-7: 32-byte K HKDF-expanded to 128"
+  }
+ },
+ "corpus_vectors": {
+  "corpus/v12/test_v12_xchacha20-poly1305_sha512=2_scrypt=2.txt": {
+   "password": "1234",
+   "plaintext_file": "corpus/plain_hello.txt",
+   "format_version": 9,
+   "note": "XChaCha construction 1-S (first 12 stored bytes), RandomX-free"
+  },
+  "corpus/v12/test_v12_cascade~aes-gcm~aes-siv~xchacha20-poly1305_blake2b=2_argon2=2.txt": {
+   "password": "1234",
+   "plaintext_file": "corpus/plain_hello.txt",
+   "format_version": 9,
+   "note": "cascade alias aes-gcm + XChaCha layer construction 1-C, RandomX-free"
+  },
+  "corpus/v5/test1_mayo-1-hybrid-xchacha20-poly1305.txt": {
+   "password": "1234",
+   "plaintext_file": "corpus/plain_hello.txt",
+   "format_version": 5,
+   "note": "signature-key hybrid (MAYO-1), Appendix A.9"
+  },
+  "corpus/v5/test1_cross-128-hybrid-xchacha20-poly1305.txt": {
+   "password": "1234",
+   "plaintext_file": "corpus/plain_hello.txt",
+   "format_version": 5,
+   "note": "signature-key hybrid (CROSS-128), Appendix A.9"
+  },
+  "corpus/v5/test1_fp100_xchacha_sha256_sha3512_scrypt.txt": {
+   "password": "1234",
+   "plaintext_file": "corpus/plain_hello.txt",
+   "format_version": 5,
+   "note": "pre-v7 round salts (A.3), XChaCha 1-S"
+  },
+  "corpus/v5/test1_aes-ocb3.txt": {
+   "password": "1234",
+   "plaintext_file": "corpus/plain_hello.txt",
+   "format_version": 5,
+   "note": "AES-OCB3 [1.4.x only]; pbkdf2 10 000 + argon2\u00d710 (both flag variants agree); balloon disabled",
+   "readable_by": "1.4.x"
+  },
+  "corpus/v3/test1_aes-gcm-siv.txt": {
+   "password": "1234",
+   "plaintext_file": "corpus/plain_hello.txt",
+   "format_version": 3,
+   "note": "flat v3 shape; nested pbkdf2_iterations; loud-only (A-2); 1.5.x refuses sequential files with pbkdf2 rounds > 0 (FORMAT.md \u00a712)",
+   "readable_by": "1.4.x"
+  },
+  "corpus/v3/test1_aes-gcm.txt": {
+   "password": "1234",
+   "plaintext_file": "corpus/plain_hello.txt",
+   "format_version": 3,
+   "note": "flat v3 shape, argon2"
+  },
+  "corpus/v7/test1_fp136_chacha_sha256_sha3512_kdf1_scrypt.txt": {
+   "password": "1234",
+   "plaintext_file": "corpus/plain_hello.txt",
+   "format_version": 7,
+   "note": "dropped scrypt stage (n = 0), RandomX"
   }
  }
 }

@@ -1,5 +1,7 @@
 # FORMAT.md 1.2 — resolution of the Go clean-room review
 
+> Superseded for the conformance-run findings by `SPEC_REVIEW_RESOLUTION.md` (repository root, spec 1.3), which carries the complete per-finding table. This file records the 1.2 pass only.
+
 Companion to `SPEC_REVIEW_HANDOFF.md` (repository root), the independent Go
 clean-room review of FORMAT.md **1.1**. That report is the original review
 record and is kept unchanged; this file records what the maintainer verified

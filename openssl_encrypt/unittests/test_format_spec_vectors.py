@@ -118,6 +118,12 @@ def _recipient(info):
     return r
 
 
+def _this_line():
+    from openssl_encrypt.modules import streaming
+
+    return "1.5.x" if hasattr(streaming, "CASCADE_NONCE_SCHEME_PER_CHUNK") else "1.4.x"
+
+
 def _reference_can_read(name, info):
     """The reference on this line cannot read every vector: 1.5.x-written
     cascade-over-streaming files (scheme 2) need 1.5.x; Threefish needs the
@@ -205,6 +211,46 @@ class TestFormatSpecVectorsCleanRoom(unittest.TestCase):
                     _slot(info),
                     _recipient(info),
                 )
+
+    def test_cleanroom_decrypts_corpus_vectors(self):
+        """§13.49–13.65: frozen historical corpus files promoted to vectors (line-independent snapshots)."""
+        for rel, info in MANIFEST.get("corpus_vectors", {}).items():
+            with self.subTest(vector=rel):
+                if (
+                    "randomx" in info.get("note", "").lower()
+                    and importlib.util.find_spec("randomx_native") is None
+                ):
+                    self.skipTest("randomx_native not installed")
+                if "balloon (slow)" in info.get("note", ""):
+                    self.skipTest(
+                        "pure-Python Balloon with space_cost 65536 (minutes); covered by the reference test"
+                    )
+                with open(os.path.join(SPEC_DIR, info["plaintext_file"]), "rb") as fh:
+                    expected = fh.read()
+                self._check(os.path.join(SPEC_DIR, rel), info["password"].encode(), expected)
+
+    def test_reference_decrypts_corpus_vectors(self):
+        for rel, info in MANIFEST.get("corpus_vectors", {}).items():
+            with self.subTest(vector=rel):
+                if (
+                    "randomx" in info.get("note", "").lower()
+                    and importlib.util.find_spec("randomx_native") is None
+                ):
+                    self.skipTest("randomx_native not installed")
+                if "balloon (slow)" in info.get("note", ""):
+                    self.skipTest("pure-Python Balloon with space_cost 65536 (minutes)")
+                if info.get("readable_by") and info["readable_by"] != _this_line():
+                    self.skipTest(f"readable only by {info['readable_by']}")
+                with open(os.path.join(SPEC_DIR, info["plaintext_file"]), "rb") as fh:
+                    expected = fh.read()
+                out = os.path.join(tempfile.mkdtemp(), "corpus.out")
+                # v3 files with pbkdf2 need the loud variant (FORMAT.md §5.5 trial rule).
+                quiet = "loud" not in info.get("note", "")
+                decrypt_file(
+                    os.path.join(SPEC_DIR, rel), out, info["password"].encode(), quiet=quiet
+                )
+                with open(out, "rb") as fh:
+                    self.assertEqual(fh.read(), expected)
 
     def test_cleanroom_literal_header_is_the_file_header(self):
         """§6.1: the recorded metadata_b64 is the header bytes before the first ':'."""

@@ -96,6 +96,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **FORMAT.md 1.3: maintainer resolution of the Go conformance runs against
+  the current and the 1,028-file historical corpus** (gitlab#306, github#188;
+  `SPEC_REVIEW_RESOLUTION.md` is the maintainer-side record, the review
+  artifacts `CONFORMANCE_*.md` / `HISTORICAL_CONFORMANCE_*.md` are kept
+  unchanged). Verified against the writer, the reader and frozen fixtures and
+  corrected in the specification: the **Threefish CTR counter placement**
+  (§7.1.3: `counter = nonce[16:] ‖ uint64_le(i) ‖ zeros`, i.e. immediately
+  after the nonce tail — spec 1.1/1.2 put it at `block-16`, which only every
+  one-block vector could not expose; affects every multi-block Threefish file
+  of every version), the sequential key-length rule when scrypt or Balloon
+  yield 32 bytes for AES-SIV / Threefish on v ≤ 9 (§5.4/§5.5: AES-SIV takes
+  the 32-byte K as-is, Threefish always HKDF-expands), the pre-v7 PBKDF2
+  round salt (A.3: full 32-byte `SHA256(salt ‖ ascii(i))` for every round),
+  the v3 PBKDF2 count (A.1: the count nested in the flat `hash_config`; the
+  top-level `pbkdf2_iterations` is unused), the dropped-stage rule (§5.3: a
+  stage whose recorded parameters fail deterministically, e.g. scrypt `n = 0`,
+  was never run), the AES-SIV cascade layer layout (§7.2: `SIV ‖ ct`, no
+  stored nonce), the three named XChaCha nonce-format-1 constructions with
+  their context rule (§7.1.1: 1-S first 12 stored bytes, 1-C HKDF funnel,
+  1-T derived nonce), the historical signature-key hybrids `mayo-*` /
+  `cross-*` (A.9: AES-256-GCM under HKDF of the private key; fv 5–6 only) and
+  the simulation PQC payloads (`TESTDATA`, intentionally unsupported). Review
+  claims disproved by production: the `test1_<cipher>` credential is `1234`
+  (the Go failures were the A.1/A.3 defects), and the v5 Kyber "layout
+  difference" is the simulation marker. Seventeen more vectors (§13.49–13.65:
+  multi-block Threefish-512/-1024 with key, nonce, ciphertext, tag, counter
+  and keystream blocks; NFD password; fv-9 AES-SIV/Threefish with scrypt and
+  Balloon; short keyed-stage buffer; RandomX-free XChaCha 1-S and 1-C corpus
+  files; MAYO/CROSS, v3 flat, v5 pre-v7, v7 dropped-stage and AES-OCB3 corpus
+  files snapshotted under `format_spec/corpus/`), a five-level coverage matrix
+  (specified / production / clean-room / production ciphertext / end-to-end),
+  `unittests/test_format_spec_13_regressions.py` (each test fails under the
+  1.2 wording), the clean-room decryptor extended accordingly, and
+  `unittests/testfiles/CORPUS_MANIFEST.json` recording credential, on-disk
+  version and reference decryption status of every historical fixture.
+
 - **FORMAT.md 1.2: the Go clean-room review resolved with verified normative
   rules and fixtures** (gitlab#306, github#188; follow-up of gitlab#305). An
   independent Go decryptor written from spec 1.1 alone (`SPEC_REVIEW_HANDOFF.md`,

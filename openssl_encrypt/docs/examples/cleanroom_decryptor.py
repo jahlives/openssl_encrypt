@@ -11,7 +11,9 @@ dependencies are `cryptography`, `argon2-cffi`, `blake3`, the optional
 specification designates as references: `randomx_native`
 (openssl-encrypt-randomx) and `oqs` (liboqs-python). `--dump-intermediates`
 writes every recorded value, key material included, next to the input file
-(mode 0600, never overwriting): fixtures only.
+(mode 0600, never overwriting): fixtures only. The command line takes the
+password as part of `path::password` and is therefore visible in the process
+list and shell history — fixtures only, never a real credential.
 
 Its purpose is to prove that the document is sufficient to reimplement the
 format, and to record every intermediate value for the worked vectors. It
@@ -417,12 +419,11 @@ def derive_sequential(password, salt, hc, kc, v, L, pepper=None, pbkdf2_variant=
         ):
             continue  # §5.1: pbkdf2 is activated by rounds > 0, every other KDF by enabled
         rounds = cfg.get("rounds", 1)
+        _ks_before = key_stretch
         # §5.5: a stage counts as key stretching only if it ran at least one round
         # (enabled: true with rounds: 0 is writable on the sequential path: it runs
         # nothing, still appends its snapshot below, and does not stretch).
-        if k != "pbkdf2":
-            key_stretch = key_stretch or rounds >= 1
-        elif variant == "loud":
+        if k == "pbkdf2" and variant == "loud":
             key_stretch = True  # pbkdf2 counts as stretching only in the loud variant
         for i in range(rounds):
             if k == "argon2":
@@ -439,6 +440,18 @@ def derive_sequential(password, salt, hc, kc, v, L, pepper=None, pbkdf2_variant=
                     typ,
                 )
             elif k == "balloon":
+                sc_, tc_, pc_ = (
+                    cfg.get("space_cost", 65536),
+                    cfg.get("time_cost", 3),
+                    cfg.get("parallelism", 4),
+                )
+                if not all(
+                    isinstance(x, int) and not isinstance(x, bool) for x in (sc_, tc_, pc_)
+                ) or not (sc_ >= 1 and tc_ >= 1 and 1 <= pc_ <= 256 and sc_ <= 1_000_000):
+                    note(
+                        "kdf.dropped", f"balloon (parameters space={sc_} time={tc_} parallel={pc_})"
+                    )
+                    break  # §5.3 dropped stage
                 p = balloon_m(
                     p,
                     repr(rs(i, p)),
@@ -447,6 +460,13 @@ def derive_sequential(password, salt, hc, kc, v, L, pepper=None, pbkdf2_variant=
                     cfg.get("parallelism", 4),
                 )
             elif k == "scrypt":
+                check(all(m in cfg for m in ("n", "r", "p")), "scrypt n, r, p are required")
+                n_, r_, p_ = cfg["n"], cfg["r"], cfg["p"]
+                if not all(
+                    isinstance(x, int) and not isinstance(x, bool) for x in (n_, r_, p_)
+                ) or not (n_ >= 2 and n_ & (n_ - 1) == 0 and r_ >= 1 and p_ >= 1):
+                    note("kdf.dropped", f"scrypt (parameters n={n_} r={r_} p={p_})")
+                    break  # §5.3 dropped stage: no rounds, no snapshot, no key stretching
                 p = hashlib.scrypt(
                     p,
                     salt=rs(i, p),
@@ -471,11 +491,19 @@ def derive_sequential(password, salt, hc, kc, v, L, pepper=None, pbkdf2_variant=
                 s = sha256(salt + p[:16] + b"randomx_salt")[:16] if i == 0 else p[:32]
                 p = randomx_kdf(p, s, cfg.get("mode", "light"), cfg.get("hash_len", L))
             elif k == "pbkdf2":
-                p = PBKDF2HMAC(
-                    algorithm=hashes.SHA256(), length=L, salt=rs(i, p), iterations=1
-                ).derive(p)
-        acc.append(N(p, L))
-        note(f"acc.{k}", acc[-1])
+                # Appendix A.3: below v7 EVERY pbkdf2 round (round 0 included) uses the full
+                # 32-byte SHA256(salt || ascii(i)); v7+ uses salt / p[0:16] like the others.
+                ps = rs(i, p) if v >= 7 else sha256(salt + str(i).encode())
+                p = PBKDF2HMAC(algorithm=hashes.SHA256(), length=L, salt=ps, iterations=1).derive(p)
+        else:
+            acc.append(N(p, L))
+            note(f"acc.{k}", acc[-1])
+            if k == "randomx":
+                key_stretch = True  # §5.1: randomx stretches even with rounds 0
+            elif k != "pbkdf2":
+                key_stretch = key_stretch or rounds >= 1
+            continue
+        key_stretch = _ks_before  # the dropped stage did not stretch
     if not use_xor:
         note("K", p)
         return p, key_stretch  # v9 and below: the chain output is the key
@@ -525,7 +553,33 @@ def finalize(K, alg, salt, independent, key_stretch=True):
         return key
 
 
+def normalize_v3(meta):
+    """Appendix A.1: map the flat v1-v3 shape onto the v4 nested shape (in place, once)."""
+    if "derivation_config" in meta or meta.get("format_version", 4) > 3:
+        return meta
+    hc = dict(meta.get("hash_config") or {})
+    kc = {}
+    for k in ("scrypt", "argon2", "balloon"):
+        if isinstance(hc.get(k), dict):
+            kc[k] = hc.pop(k)
+    # The PBKDF2 count of a v2/v3 file is hash_config.pbkdf2_iterations (nested); the
+    # top-level pbkdf2_iterations is NOT used by the reader for v2/v3.
+    n = hc.pop("pbkdf2_iterations", 0)
+    hc.pop("type", None)
+    if n:
+        kc["pbkdf2"] = {"rounds": n}
+    meta["derivation_config"] = {
+        "salt": meta["salt"],
+        "hash_config": {k: {"rounds": r} for k, r in hc.items()},
+        "kdf_config": kc,
+    }
+    meta.setdefault("encryption", {})["algorithm"] = meta.get("algorithm", "fernet")
+    meta["hashes"] = {k: meta[k] for k in ("original_hash", "encrypted_hash") if k in meta}
+    return meta
+
+
 def derive_key(password, meta, pepper=None, cascade=False):
+    normalize_v3(meta)
     v = meta["format_version"]
     dc = meta["derivation_config"]
     salt = base64.b64decode(dc["salt"])
@@ -567,7 +621,12 @@ def derive_key_candidates(password, meta, pepper=None, cascade=False):
                 password, salt, dc.get("hash_config", {}), kc, v, L, pepper, pbkdf2_variant=variant
             )
             note("pbkdf2_variant_tried", variant)
-            yield finalize(K, alg, salt, False, ks)
+            try:
+                key = finalize(K, alg, salt, False, ks)
+                note("key", key)
+                yield key
+            except FormatError:
+                continue  # §5.5: the variant is impossible for this cipher; try the other one
     else:
         yield derive_key(password, meta, pepper, cascade)
 
@@ -643,9 +702,11 @@ def threefish_aead_decrypt(key, blob, aad, bits):
     note("threefish.ciphertext", ct)
     note("threefish.tag", tag)
     note("threefish.poly_key", poly_key)
-    _c0 = bytearray(nonce[16:].ljust(bs, b"\x00"))
-    _c0[bs - 16 : bs - 8] = u64le(0)
-    note("threefish.keystream0", threefish_encrypt_block(key, tweak, bytes(_c0)))
+    for _i in (0, 1):
+        _c = bytearray(nonce[16:].ljust(bs, b"\x00"))
+        _c[nlen - 16 : nlen - 8] = u64le(_i)
+        note(f"threefish.counter{_i}", bytes(_c))
+        note(f"threefish.keystream{_i}", threefish_encrypt_block(key, tweak, bytes(_c)))
     pad16 = lambda x: x + b"\x00" * ((16 - len(x) % 16) % 16)
     a = aad or b""
     p = Poly1305(poly_key)
@@ -653,8 +714,10 @@ def threefish_aead_decrypt(key, blob, aad, bits):
     check(hmac.compare_digest(p.finalize(), tag), "Threefish-Poly1305 tag mismatch")
     out = b""
     for i in range(0, len(ct), bs):
+        # §7.1.3 (corrected in 1.3, HF-3): counter block = nonce[16:] || uint64_le(i) || zeros,
+        # i.e. the counter sits immediately after the nonce tail (offset 16 for -512, 48 for -1024).
         counter = bytearray(nonce[16:].ljust(bs, b"\x00"))
-        counter[bs - 16 : bs - 8] = u64le(i // bs)
+        counter[nlen - 16 : nlen - 8] = u64le(i // bs)
         ks = threefish_encrypt_block(key, tweak, bytes(counter))
         blk = ct[i : i + bs]
         out += bytes(x ^ y for x, y in zip(blk, ks))
@@ -783,8 +846,18 @@ KEM_OF = {
 }
 
 
+SIG_HYBRIDS = (
+    "mayo-1-hybrid",
+    "mayo-3-hybrid",
+    "mayo-5-hybrid",
+    "cross-128-hybrid",
+    "cross-192-hybrid",
+    "cross-256-hybrid",
+)
+
+
 def is_pqc_hybrid(alg):
-    return any(alg.startswith(k + "-") for k in KEM_OF)
+    return any(alg.startswith(k + "-") for k in KEM_OF) or alg in SIG_HYBRIDS
 
 
 def decrypt_pqc_hybrid(meta, key, blob, aad):
@@ -793,7 +866,7 @@ def decrypt_pqc_hybrid(meta, key, blob, aad):
     enc = meta["encryption"]
     alg = enc["algorithm"]
     v = meta["format_version"]
-    kem_name = KEM_OF[next(k for k in KEM_OF if alg.startswith(k + "-"))]
+    kem_name = KEM_OF[next((k for k in KEM_OF if alg.startswith(k + "-")), "ml-kem-768")]
     check(
         enc.get("pqc_key_encrypted") is True,
         "unwrapped embedded PQC private key refused (opt-in only)",
@@ -806,6 +879,16 @@ def decrypt_pqc_hybrid(meta, key, blob, aad):
     except Exception:
         private = AESGCM(kk).decrypt(wrapped[:12], wrapped[16:], None)
     note("pqc.private_key_len", len(private))
+    if alg in SIG_HYBRIDS:  # Appendix A.9: historical signature-key hybrids (v5/v6 only)
+        check(v <= 6, "signature-key hybrid ids are only valid at format_version 5-6")
+        salt = (
+            base64.b64decode(enc["pqc_sig_hkdf_salt"])
+            if enc.get("pqc_sig_hkdf_salt")
+            else b"OpenSSL-Encrypt-PQ-Signature-Hybrid"
+        )
+        dk = hkdf(private, salt, b"encryption-key-" + alg.encode(), 32)
+        note("pqc.sig_data_key", dk)
+        return AESGCM(dk).decrypt(blob[:12], blob[12:], aad)
     kem = oqs.KeyEncapsulation(kem_name, secret_key=private)
     ct_len = kem.details["length_ciphertext"]
     encaps, nonce, ct = blob[:ct_len], blob[ct_len : ct_len + 12], blob[ct_len + 12 :]
@@ -930,10 +1013,16 @@ def decrypt_single(alg, key, blob, aad, meta, x1="single"):
     """x1 selects the XChaCha nonce-format-1 rule (§7.1.1): "single" (one-shot file),
     "cascade" (a cascade layer) or "stream" (a streaming chunk)."""
     enc = meta["encryption"]
+    if alg == "aes-siv" and x1 == "cascade":  # §7.2: SIV(16) || ct, no stored nonce
+        return AESSIV(key).decrypt(blob, [aad] if aad is not None else None)
     if alg == "aes-gcm":
         return AESGCM(key).decrypt(blob[:12], blob[12:], aad)
     if alg == "aes-gcm-siv":
         return AESGCMSIV(key).decrypt(blob[:12], blob[12:], aad)
+    if alg == "aes-ocb3":  # [1.4.x only], read-only
+        from cryptography.hazmat.primitives.ciphers.aead import AESOCB3
+
+        return AESOCB3(key).decrypt(blob[:12], blob[12:], aad)
     if alg == "aes-siv":
         return AESSIV(key).decrypt(blob[16:], [aad] if aad is not None else None)
     if alg == "chacha20-poly1305":
@@ -994,7 +1083,7 @@ NONCE = {
     "aes-256-gcm": 12,
     "aes-gcm": 12,
     "aes-256-gcm-siv": 12,
-    "aes-256-siv": 16,
+    "aes-256-siv": 0,  # §7.2: an AES-SIV cascade layer stores no nonce (nonce_size 0)
     "chacha20-poly1305": 12,
     "xchacha20-poly1305": 24,
 }
@@ -1049,7 +1138,11 @@ def cascade_decrypt(
         ls = hkdf(salt, None, b"cascade:salt:" + str(i).encode(), 32, H) if v >= 12 else salt
         cn = ALIAS.get(c, c)  # sizes and primitive by canonical name; info by literal name
         k = hkdf(master_key, ls, b"cascade:key:" + c.encode() + prev, KEYSZ[cn], H)
-        n = hkdf(master_key, ls, b"cascade:nonce:" + c.encode() + prev, NONCE[cn], H)
+        n = (
+            hkdf(master_key, ls, b"cascade:nonce:" + c.encode() + prev, NONCE[cn], H)
+            if NONCE[cn]
+            else b""
+        )
         prev = k[:16]
         layers.append((c, k, n))
         note(f"cascade.layer{i}.key", k)
@@ -1193,7 +1286,7 @@ def decrypt_file(path, password, second_password=None, slot=None, recipient=None
         meta_b64, payload = data.split(b":", 1)
         header = base64.b64decode(meta_b64)
         hidden = False
-    meta = json.loads(header)
+    meta = normalize_v3(json.loads(header))
     enc = meta["encryption"]
     v = meta["format_version"]
     note("metadata_b64_len", len(meta_b64))

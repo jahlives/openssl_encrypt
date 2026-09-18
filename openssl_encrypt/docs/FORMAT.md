@@ -1,6 +1,14 @@
 # openssl_encrypt — On-Disk Format Specification
 
-> **Spec version:** 1.2 (2026-09-18) — 1.1 plus the resolutions of the independent Go clean-room review
+> **Spec version:** 1.3 (2026-09-18) — 1.2 plus the maintainer resolution of the Go conformance runs against the
+> current and the 1,028-file historical corpus (`CONFORMANCE_*.md`, `HISTORICAL_CONFORMANCE_*.md`; resolution record
+> `SPEC_REVIEW_RESOLUTION.md`): the Threefish CTR counter placement (§7.1.3, **[corrected in 1.3]** — affects every
+> multi-block Threefish file, current versions included), the sequential key-length rule for AES-SIV and Threefish
+> with 32-byte KDF outputs (§5.5), the pre-v7 PBKDF2 round salt and the v3 PBKDF2 count (Appendix A.1, A.3), the
+> dropped-stage rule (§5.3), the three XChaCha nonce-format-1 constructions named (§7.1.1), the historical
+> signature-key hybrids and simulation payloads (Appendix A.9), seventeen more vectors (§13.49–13.65) and a five-level
+> coverage matrix (§13.0).
+> **Spec version 1.2** (2026-09-18) — 1.1 plus the resolutions of the independent Go clean-room review
 > (`SPEC_REVIEW_HANDOFF.md` at the repository root: findings A-1 … A-9, B-29, B-40, B-54 … B-57), each verified
 > against the reference implementation and fixtures before being written here; the corrected XChaCha
 > nonce-format-1 rule (§7.1.1); the Shamir share format (§8.2); the Dilithium naming of recipient-mode
@@ -350,7 +358,8 @@ rounds(name)  = hash_config[name].rounds, 0 if absent            (a bare integer
 enabled(name) = kdf_config[name].enabled == true, false if absent   — every KDF EXCEPT pbkdf2
 pbkdf2_rounds = kdf_config.pbkdf2.rounds   if kdf_config.pbkdf2 is an object
               = 1                          if kdf_config.pbkdf2 is the JSON boolean true (Appendix A.6)
-              = top-level pbkdf2_iterations on a v3 file (Appendix A.1), else 0
+              = hash_config.pbkdf2_iterations on a v1–v3 FLAT file (the member nested inside the flat hash_config;
+                the top-level pbkdf2_iterations is NOT read — Appendix A.1), else 0
 active(pbkdf2) = pbkdf2_rounds > 0         (B-54: pbkdf2 entries have no `enabled` member and it is never consulted)
 pepper      = the hardware/remote pepper bytes if the file requires one (§5.6), else absent
 key_length  = per encryption.algorithm (§5.5)
@@ -401,7 +410,9 @@ never activates it. `pbkdf2` runs iff `pbkdf2_rounds > 0`, whatever else its
 entry contains (§13.4, §13.11, §13.12 carry `{"rounds": n}` with no `enabled`).
 An entry with `enabled: true` and `rounds: 0` is writable on the sequential
 path: the stage runs zero rounds, still appends its accumulator snapshot
-(§5.3 step 3) and does **not** count as key stretching (§5.5). No independent-
+(§5.3 step 3) and does **not** count as key stretching (§5.5) — EXCEPT
+`randomx`, which counts as stretching even with zero rounds (the reference
+sets the flag after its loop). No independent-
 path file with `rounds: 0` exists (the writer fails); a reader MUST reject such
 an entry on the independent path (the reference raises a validation error).
 
@@ -519,6 +530,12 @@ shake256:           m = SHA256(salt || ascii(i)) if i == 0 else buf[0:32];  SHAK
 whirlpool:          Whirlpool(buf)  [1.4.x only]                               (64 bytes)
 ```
 
+`buf[0:32]` in the keyed-stage rules is the first **min(32, L)** bytes: when
+`L < 32` the round key of blake2b and the suffix `m` of shake256 are the
+whole, short buffer, used as-is (BLAKE2b accepts any key length up to 64;
+§13.49 uses an 18-byte buffer). A blake3 stage never meets this case because
+it forces `L >= 64`.
+
 Consequences a decryptor must reproduce: with the 20-byte password of §13
 and a 16-byte salt, `L = 36` unless blake3 runs, so a SHA-512 digest is cut to
 its first 36 bytes (§13.28); a SHA3-256 digest then overwrites only
@@ -540,6 +557,7 @@ balloon:  time_cost 3, space_cost 65536, parallelism 4 (defaults); rounds (defau
           (repr(s_i) is the Python byte-string literal of the salt, e.g. b'\x8c\x01…', encoded as UTF-8 — this quirk is normative)
 scrypt:   n, r, p REQUIRED (no defaults); rounds (default 1)
           for i in rounds: p = scrypt(password = p, salt = s_i, n, r, p, dklen = 32)                (always 32 bytes, even for 64/128-byte keys)
+          n MUST be a power of two >= 2 and r, p >= 1; otherwise the stage is DROPPED (rule below; §13.64 has n = 0)
 hkdf:     algorithm = kdf_config.hkdf.algorithm (sha256 default; sha224/384/512 allowed); info = kdf_config.hkdf.info or b"openssl_encrypt_hkdf"; rounds (default 1)
           for i in rounds: p = HKDF-algorithm(ikm = p, salt = s_i, info, len = key_length)
 randomx:  s_0 = SHA256(salt || p[0:16] || b"randomx_salt")[0:16];  s_i (i ≥ 1) = p[0:32]
@@ -548,6 +566,24 @@ pbkdf2:   rounds = pbkdf2_rounds (§5.1: object form; boolean true = 1 round; v3
           for i in rounds: p = PBKDF2-HMAC-SHA256(password = p, salt = s_i, iterations = 1, dklen = key_length)
 after each ACTIVE KDF stage (even one whose rounds is 0):  acc.append( N(p) )
 ```
+
+**Dropped stages (HF-14).** The reference reader drops a sequential KDF
+stage when the stage's own code raises a `ValueError` or `TypeError` from the
+recorded parameters (the writer failed identically and wrote the file with
+the stage never run). The stage then contributes no rounds, no accumulator
+snapshot and no key stretching, and the chain continues with `p` unchanged.
+The conditions, per stage, are exactly:
+- `scrypt`: `n` not a power of two ≥ 2, or `r` < 1, or `p` < 1 (all three
+  members present; a MISSING member is an error, not a drop);
+- `balloon`: `space_cost`, `time_cost` or `parallelism` < 1, and the
+  reference's own caps `parallelism` > 256 or `space_cost` > 1 000 000;
+- a parameter of the wrong JSON type (a string where an integer is expected)
+  for scrypt or balloon.
+`argon2`, `hkdf`, `pbkdf2` and `randomx` are NEVER dropped: their failures
+are library errors and the reference fails closed. Environmental failures (a
+missing library) are never a drop. A third-party reader MAY refuse instead of
+dropping (this is the only fail-open rule in this document); a reader that
+drops MUST report it. Pinned by §13.64 (scrypt `n = 0`).
 
 **Step 4: combine.**
 
@@ -560,6 +596,16 @@ v == 9 and v <= 7:                          K = p                   (no accumula
 stages ran (§5.5).
 
 ### 5.4 Key length by algorithm (both paths)
+
+`key_length` is the *target* length: it sizes `N()` on the independent path
+and on the sequential path with an XOR accumulator (v8, v10, v13), where every
+snapshot is normalised to it and `K` therefore has exactly this length. On
+the sequential path **without** an accumulator (v ≤ 7 and v9, `K = p`) the
+combined value keeps the length of the last stage that ran, which can be
+shorter than the table (HF-7): scrypt and Balloon always yield 32 bytes,
+hash-only chains yield the buffer length `L`; argon2, hkdf, pbkdf2 and randomx
+yield `key_length` (randomx: its `hash_len`). §5.5 says what each cipher does
+with a `K` of that length.
 
 | `encryption.algorithm`                                                                  | key_length |
 |-----------------------------------------------------------------------------------------|:----------:|
@@ -582,7 +628,8 @@ cascade files:                              key = K                             
 ```
 
 Sequential path. `key_stretch` is true when at least one of argon2, balloon,
-scrypt, hkdf or randomx ran. A `pbkdf2` stage counts **only** when the file
+scrypt or hkdf ran at least one round, or a randomx stage is active (even
+with `rounds: 0`), or a dropped stage did not occur in place of them. A `pbkdf2` stage counts **only** when the file
 records `derivation_config.kdf_config.kdf_flag_variant: "loud"`. Files with a
 pbkdf2 stage and no recorded variant (every file written before the field was
 introduced, including the tool's own fixture corpus) were derived according to
@@ -608,8 +655,16 @@ if not key_stretch:                          (no KDF stage ran at least one roun
                                             AES-GCM-SIV / AES-OCB3 require 16/24/32). A decryptor MUST treat it as impossible (below).
 else:                                       (at least one KDF ran a round; a pbkdf2 stage counts only in the loud variant)
     fernet:                                 key = urlsafe_b64(K)                                (44 ASCII bytes)
-    everything else:                        key = K                                             (key_length bytes)
-    then threefish-512 / threefish-1024:    key = HKDF-SHA256(ikm = K, salt = salt, info = b"threefish-…-key-expansion", len = 64 / 128)
+    aes-siv:                                key = K AS-IS, whatever its length: 32 bytes ⇒ AES-SIV with two 128-bit
+                                            halves (AES-128-SIV), 64 ⇒ AES-256-SIV (48 ⇒ AES-192 is accepted by the reader
+                                            but no production derivation yields it). On v ≤ 9 a scrypt or Balloon last stage
+                                            yields 32 (§13.55, §13.56); argon2 yields 64; v8/v10/v13 always 64. This is a
+                                            READ rule: a writer MUST NOT emit an aes-siv file whose derivation yields fewer
+                                            than 64 bytes (the 1.4.x writer still can with an explicit format_version 9 —
+                                            a defect tracked in the issue tracker, not a format).
+    threefish-512 / threefish-1024:         key = HKDF-SHA256(ikm = K, salt = salt, info = b"threefish-…-key-expansion", len = 64 / 128)
+                                            (K may be 32 bytes on v ≤ 9 — §13.57, §13.58 — the expansion always applies)
+    everything else:                        key = K                                             (32 bytes on every reachable file)
 ```
 
 Every cipher therefore receives a uniquely determined byte string (A-2):
@@ -720,7 +775,7 @@ listed.
 |-----------------------|:---------:|:--------------------------------:|-----------|:---:|
 | `aes-gcm`             | 32 | 12 (16: only the first 12 bytes are used) | AES-256-GCM, 16-byte tag | yes |
 | `aes-gcm-siv`         | 32 | 12 | AES-256-GCM-SIV (RFC 8452), 16-byte tag | yes |
-| `aes-siv`             | **64** | 16, random and **not used** (the reference tries 0, then 12, then 16) | AES-SIV (RFC 5297) with the 64-byte key; the 16-byte SIV precedes the ciphertext inside the library blob; AAD is passed as a one-element list `[aad]` | yes |
+| `aes-siv`             | **64** (32 or 48 on some v ≤ 9 files, §5.5) | 16 on every 1.4.x/1.5.x file (F-4), random and **not used**; a reader that must accept older files tries 0, then 12, then 16 | AES-SIV (RFC 5297) with the 64-byte key; the 16-byte SIV precedes the ciphertext inside the library blob; AAD is passed as a one-element list `[aad]` when AAD is present and as NO component when it is absent (an empty AAD is never written and MUST NOT be encoded as `[b""]`) | yes |
 | `chacha20-poly1305`   | 32 | 12 (16 → first 12 used) | IETF ChaCha20-Poly1305, 16-byte tag | yes |
 | `xchacha20-poly1305`  | 32 | 24 (legacy 12) | see §7.1.1 | yes |
 | `fernet`              | 32 | none | Fernet token, §7.1.2 | never |
@@ -747,22 +802,25 @@ format 2 (every file written by 1.4.x and 1.5.x):
     chacha_nonce = 4 zero bytes || nonce[16:24]                 (12 bytes)
     plaintext    = ChaCha20-Poly1305-decrypt(subkey, chacha_nonce, blob[24:], aad)
 
-format 1 (legacy; `xchacha_nonce_format` absent) — **[corrected in 1.2]**: the effective
-ChaCha20-Poly1305 nonce is 12 bytes and the rule depends on where the ciphertext sits:
-    one-shot file (§7.1):    the stored nonce is 24 bytes;  n12 = blob[0:12]  — the FIRST 12 STORED BYTES, used directly, no HKDF;
-                             ciphertext = blob[24:] (bytes 12..23 are ignored).  Older files stored 12 bytes: n12 = blob[0:12],
-                             ciphertext = blob[12:]; the layouts are told apart only by trial, 24-byte first, each authenticated.
-    cascade layer (§7.2):    the layer's nonce prefix is 24 bytes;  n12 = HKDF-SHA256(ikm = key, salt = nonce[0:16], info = nonce[16:24], len = 12);
-                             ciphertext = data[24:]
-    streaming chunk (§7.3):  nonce_size = 12; the derived 12-byte chunk nonce is n12 directly
+format 1 (legacy; `xchacha_nonce_format` absent) — **[corrected in 1.2, named in 1.3]**. Three
+constructions share the absent field; which one applies is decided by CONTEXT, never by trial between them:
+    1-S  one-shot file (§7.1):    the stored nonce is 24 bytes;  n12 = blob[0:12]  — the FIRST 12 STORED BYTES, used directly,
+                                  no HKDF, no HChaCha20;  ciphertext = blob[24:] (bytes 12..23 are ignored).
+                                  Every writer that ever omitted the field wrote this (the 1.2-era files of §13.53 and §13.63,
+                                  the 1.4.x files of §13.47). Older writers stored 12 bytes: n12 = blob[0:12], ciphertext =
+                                  blob[12:]; a reader that must accept both tries the 24-byte layout first, authenticated.
+    1-C  cascade layer (§7.2):    the layer's nonce prefix is 24 bytes;  n12 = HKDF-SHA256(ikm = key, salt = nonce[0:16],
+                                  info = nonce[16:24], len = 12);  ciphertext = data[24:]   (§13.54, §13.47's cascade fixture)
+    1-T  streaming chunk (§7.3):  nonce_size = 12; the derived 12-byte chunk nonce is n12 directly (no stored nonce)
     plaintext = ChaCha20-Poly1305-decrypt(key, n12, ciphertext, aad)
 ```
 
-Spec 1.1 described the HKDF funnel for one-shot files. That was wrong: the
-reference reader hands the cipher only the first 12 of the 24 stored bytes
-(`get_nonce_size` → `(24, 12)`), and the funnel is reached only through the
-cascade layer class, which receives the full 24-byte prefix. All three rules
-are pinned by the 1.4.x fixtures under `testfiles/xchacha_legacy/` (§13.47).
+The HKDF funnel is therefore never applied to a one-shot file and the direct
+truncation is never applied to a cascade layer; a reader MUST NOT fall back
+from one to the other. Spec 1.1 described 1-C for one-shot files, which was
+wrong; the historical conformance run (HF-4) rediscovered 1-S from the
+1.2-era corpus. Format 2 files carry `xchacha_nonce_format: 2` and use
+HChaCha20 in every context.
 
 HChaCha20 is the function of draft-irtf-cfrg-xchacha-03 §2.2.
 
@@ -790,9 +848,13 @@ Implemented in the optional `threefish_native` extension (Rust). A
 reimplementation needs Threefish-512/1024 (Skein 1.3) and Poly1305:
 
 ```
-block = 64 (Threefish-512) or 128 (Threefish-1024) bytes;  nonce = 32 or 64 bytes
-tweak   = nonce[0:16]
-counter = nonce[16:] padded with zero bytes to one block;  counter[block-16 : block-8] = uint64_le(i) for block i
+block = 64 (Threefish-512) or 128 (Threefish-1024) bytes;  nonce = 32 or 64 bytes;  N = len(nonce)
+tweak     = nonce[0:16]
+counter_i = nonce[16:N] || uint64_le(i) || zero bytes to one block            **[corrected in 1.3, HF-3]**
+            i.e. the 8-byte little-endian block index sits IMMEDIATELY AFTER the nonce tail:
+            Threefish-512:  counter_i[0:16] = nonce[16:32], counter_i[16:24] = uint64_le(i), counter_i[24:64] = 0
+            Threefish-1024: counter_i[0:48] = nonce[16:64], counter_i[48:56] = uint64_le(i), counter_i[56:128] = 0
+            block index i starts at 0 and increments by one per block; the nonce tail is never incremented
 keystream_i = Threefish-encrypt(key, tweak, counter_i);  plaintext_i = ct_i XOR keystream_i (last block truncated)
 
 poly_block = nonce || 0xFF || zero bytes to one block
@@ -816,15 +878,18 @@ Threefish-1024-encrypt(key = 128 zero bytes, tweak = 16 zero bytes, block = 128 
   f05c3d0a3d05b304f785ddc7d1e036015c8aa76e2f217b06c6e1544c0bc1a90df0accb9473c24e0fd54fea68057f43329cb454761d6df5cf7b2e9b3614fbd5a2
   0b2e4760b40603540d82eabc5482c171c832afbe68406bc39500367a592943fa9a5b4a43286ca3c4cf46104b443143d560a4b230488311df4feef7e1dfe8391e
 AEAD with key = zero bytes, nonce = zero bytes, plaintext = one zero block, no AAD:
-  ciphertext = the block above (keystream block 0 XOR zeros);
+  ciphertext = the block above (keystream block 0 XOR zeros; note that block 0 cannot distinguish the counter
+  position — spec 1.1/1.2 placed the counter at offset block-16 and every one-block vector still verified);
   poly_key   = 7f54cf1c204213eac33dbede00b65034bee18b842ef5443a84fbddee4d684984   (512)
              = 8310ee2e3231fd0e8f9e41a35783f783b61dd2f111917856eda9d76e906db3c7   (1024)
   tag        = 1d70d11328ea5a8a2c410895f671d43e (512);  764aa361c1d9e06ce807a123c0ea81b8 (1024)
 ```
 
 Production ciphertext material for both sizes (nonce, ciphertext, tag,
-`poly_key`, keystream block 0) is in §13.19 and §13.20; §13.32 exercises the
-64-byte key derived from a Base64 text.
+`poly_key`, counter and keystream blocks 0 and 1) is in §13.19 and §13.20
+(one block) and, decisively, in the multi-block vectors §13.51 (five
+Threefish-512 blocks) and §13.52 (three Threefish-1024 blocks); §13.32
+exercises the 64-byte key derived from a Base64 text.
 
 #### 7.1.4 Camellia **[1.4.x only]**
 
@@ -872,7 +937,11 @@ fixtures use `["aes-gcm", "xchacha20-poly1305"]`; §13.37 uses
 `["aesgcm", "chacha20"]`). Both lines derive identically.
 
 Each layer's output carries its own nonce prefix, so the HKDF-derived
-`nonce_i` is informational for decryption (the stored prefix is used). Cascade
+`nonce_i` is informational for decryption (the stored prefix is used) — with
+one exception: an `aes-256-siv` / `aes-siv` layer has `nonce_size(c) = 0`,
+derives no `nonce_i`, and its layer blob is exactly `SIV(16) || ct` with NO
+stored nonce (unlike the one-shot §7.1 row, which stores 16 unused bytes).
+§13.54 pins this together with the alias rule. Cascade
 layers are always AEAD ciphers (no Fernet, no Camellia). `layer_info` and
 `total_overhead` are informational and MUST NOT be trusted for parsing.
 
@@ -1176,7 +1245,11 @@ specification (the decryptor returns the archive bytes).
 `ml-kem-512-chacha20`, `ml-kem-768-chacha20`, `ml-kem-1024-chacha20`,
 `hqc-128-hybrid`, `hqc-192-hybrid`, `hqc-256-hybrid`; legacy
 `kyber512-hybrid`, `kyber768-hybrid`, `kyber1024-hybrid` (read as the ML-KEM
-equivalents on both lines).
+equivalents on both lines). **Historical, fv 5–6 only:** the signature-key
+hybrids `mayo-1-hybrid`, `mayo-3-hybrid`, `mayo-5-hybrid`, `cross-128-hybrid`,
+`cross-192-hybrid`, `cross-256-hybrid` (Appendix A.9); the metadata schemas of
+fv ≥ 7 reject them, so a reader MUST reject them at fv ≥ 7 and a current
+writer MUST NOT emit them.
 
 **Cascade `cipher_chain` entries (registry names):** `aes-256-gcm`
 (aliases `aes-gcm`, `aes256-gcm`, `aesgcm`), `aes-256-gcm-siv` (`aes-gcm-siv`,
@@ -1233,48 +1306,74 @@ cannot read 1.4.x cascade-over-streaming files.
 
 ### 13.0 Coverage matrix
 
-Three levels of evidence are distinguished: a path may be **normatively specified** by this document, **clean-room tested** (decrypted by `docs/examples/cleanroom_decryptor.py`, which imports nothing from the package), and backed by a **golden vector** in the repository (the vectors of this section or the tool's own fixtures). A row is clean-room tested only when the independent implementation decrypted a production-written fixture or reproduced a published known answer; code that merely exists does not count. Two independent reviews back this matrix: the Python clean-room decryptor above and the Go clean-room implementation whose report is `SPEC_REVIEW_HANDOFF.md` (repository root; written from spec 1.1 alone, it drove the 1.2 clarifications and is kept unchanged). Rows with "no" in the third column are specified but not independently exercised; rows with "no" in the fourth column cannot be tested by anyone until a fixture exists.
+Five levels of evidence are distinguished per row: **normatively specified** by this document; **production writer/reader** — the reference implementation implements the path (reads it; writes it unless marked read-only); **clean-room exercised** — `docs/examples/cleanroom_decryptor.py` (imports nothing from the package) decrypted it; **production golden ciphertext** — a fixture written by a shipped release is committed under the paths §13 cites; **end-to-end independently confirmed** — the clean-room decryptor decrypted that production ciphertext to the expected plaintext (a derivation-only vector or a round-trip of the reference against itself does NOT qualify). Two independent reviews back this matrix: the Python clean-room decryptor and the Go clean-room implementation whose reports are `SPEC_REVIEW_HANDOFF.md`, `CONFORMANCE_*.md` and `HISTORICAL_CONFORMANCE_*.md` (repository root; written from spec 1.1 alone, kept unchanged; maintainer resolution in `SPEC_REVIEW_RESOLUTION.md`). Historical-only and intentionally unsupported paths are kept in their own block.
 
-| Area | Normatively specified | Clean-room tested | Golden vector available |
-|---|:-:|:-:|---|
-| v14 independent-XOR (TLV seed, per-component salts) | yes | yes | yes (13.1, 13.2, fixture corpus) |
-| v13 sequential-XOR incl. PBKDF2 flag variant | yes | yes | yes (13.3, 13.4) |
-| v13 sequential hash buffer: long digest into a short buffer, unchanged tail, key order (A-1) | yes | yes | yes (13.28, 13.29) |
-| v13 sequential, no KDF stage: Base64-text key for fernet / threefish / cascade / PQC hybrid (A-2) | yes | yes | yes (13.31–13.34) |
-| v13 sequential, no KDF stage with xchacha / aes-gcm-siv / aes-ocb3 | specified as unreachable, MUST reject | n/a | none can exist |
-| v13 independent, v12, v11 (shared salt), v10 (A.4 cancellation), v9 (no XOR) | yes | yes | yes (13.30, fixture corpus) |
-| PBKDF2 activation by rounds (B-54); boolean form = one round (A.6) | yes | rounds form yes; boolean form no (no writer can produce it) | rounds form yes (13.4); boolean form none |
-| Hash stages sha256, blake3 | yes | yes | yes (13.2, 13.3) |
-| Hash stages sha512, sha3_256, sha3_512, blake2b, shake256 (incl. keyed round rules) | yes | yes | yes (13.29 sequential, 13.35 independent, 13.40 sha3_512) |
-| Whirlpool [1.4.x only] | yes | yes | yes (13.36) |
-| Argon2, scrypt, HKDF, Balloon (rounds ignored, A-9), RandomX, PBKDF2 | yes | yes | yes (13.2–13.6) |
-| KDF entry `enabled: true, rounds: 0` (sequential) | yes | yes (not published) | no |
-| Hardware / remote pepper mixing | yes | yes (derivation layer, deterministic fake pepper bytes; no device) | yes (13.48, `pepper_kat.json`) |
-| Non-ASCII UTF-8 password, no normalisation (A-8) | yes | yes | yes (13.41) |
-| AES-GCM, AES-GCM-SIV, AES-SIV, ChaCha20-Poly1305, XChaCha (format 2), Fernet | yes | yes | yes (13.1, 13.7–13.9, 13.17, 13.18) |
-| Threefish-512 / -1024: block-cipher known answers, production nonce / ciphertext / tag / poly key (B-57) | yes | yes | yes (§7.1.3, 13.19, 13.20, 13.32) |
-| XChaCha nonce format 1: one-shot, cascade layer, streaming chunk | yes | yes | yes (13.47; `testfiles/xchacha_legacy/`) |
-| Camellia, AES-OCB3 (legacy) | yes | no (1.4.x refuses to write either; no historical Camellia fixture) | AES-OCB3 yes (`testfiles/v5/`), Camellia none |
-| Cascade (non-streaming), canonical names | yes | yes | yes (13.10) |
-| Cascade with alias names in `cipher_chain` (A-4) | yes | yes | yes (13.37; `xchacha_legacy/cascade_*`) |
-| Streaming, single cipher | yes | yes | yes (13.11, 13.12) |
-| Streaming AES-SIV (derived nonce discarded, A-3) | yes | yes | yes (13.38) |
-| Cascade over streaming, 1.4.x rule | yes | yes | yes (13.39, three chunks) |
-| Cascade over streaming, 1.5.x scheme 2 | yes | yes | yes (13.21, written by 1.5.x) |
-| Cascade over streaming, 1.5.x scheme 1 | yes | no (no writer exists any more) | no |
-| Hidden container keyless / keyed | yes | yes | yes (13.13, 13.14) |
-| ASCII armor (header-line rule A-7: specified, never written) | yes | yes (no header lines) | yes (13.15) |
-| Envelope, main-password path incl. slot-set MAC | yes | yes | yes (13.16) |
-| Envelope with `dek_slot_count` 0, no MAC (A-6) | yes | yes | yes (13.43) |
-| Envelope, aes-siv bulk with the 32-byte DEK (B-40) | yes | yes | yes (13.42) |
-| Recovery-slot unlock: passphrase, recovery_code | yes | yes | yes (13.22, 13.23) |
-| Recovery-slot unlock: pqc | yes | yes | yes (13.44) |
-| Recovery-slot unlock: shamir (1.5.x; share format §8.2) | yes | yes | yes (13.46; `testfiles/recovery_slots/shamir*`) |
-| PQC hybrid single-keypair: v14 transcript binding, v13 HKDF, v13 legacy retry, sequential path | yes | yes | yes (13.24–13.26, 13.34) |
-| PQC recipient mode, wrap_version 3 (Dilithium3 signature, raw-ciphertext digest, B-55) | yes | yes | yes (13.45) |
-| PQC recipient mode, wrap_version 2 / absent | yes | no | yes (`testfiles/asymmetric_wrap/`) |
-| Canonical JSON with non-integer numbers (A-5) | prohibited; MUST reject | n/a | none can exist |
-Every file below is committed under `openssl_encrypt/unittests/testfiles/format_spec/` — this section's own vectors (45-byte plaintext `plain.txt`; §13.39 uses the 2160-byte `plain_2chunks.txt`), and under `format_spec/corpus/` line-independent snapshots of the cited fixture-corpus files (57-byte `plaintext.bin`) and recovery-slot files, taken from the 1.4.x tree; the per-line corpora `…/testfiles/format_versions/` and `…/testfiles/recovery_slots/` differ between 1.4.x and 1.5.x and are NOT the files whose values are published here. §13.47 cites `…/testfiles/xchacha_legacy/`, identical on both lines. All were produced by openssl_encrypt 1.4.x (13.21 and 13.46 by 1.5.x) and decrypted by an implementation written from this document alone (`openssl_encrypt/docs/examples/cleanroom_decryptor.py`), which also recorded the intermediate values; `scripts/format_spec_section.py` renders a section from a fixture. Every standard-container vector also publishes its literal header (`metadata_b64`), which is the §6.1 AAD and lets the bulk layer be reproduced without the repository. Byte values are hex; `C.*` are the XOR components of §5.2, `acc.*` the accumulator snapshots of §5.3, `K` the combined value and `key` the final cipher key (for Fernet, the 44-byte Base64 text shown as hex).
+**Current normative paths (v12–v14, both lines unless marked)**
+
+| Area | Specified | Prod. writer/reader | Clean-room | Prod. ciphertext | End-to-end |
+|---|:-:|:-:|:-:|:-:|---|
+| v14 independent-XOR (TLV seed, per-component salts) | yes | yes | yes | 13.1, 13.2, corpus | yes |
+| v13 sequential-XOR incl. PBKDF2 flag variant | yes | yes | yes | 13.3, 13.4 | yes |
+| v13 sequential hash buffer: truncation, unchanged tail, key order (A-1) | yes | yes | yes | 13.28, 13.29 | yes |
+| Short buffer (< 32) with keyed stages (HF-5) | yes | yes | yes | 13.49 (fv 9) | yes |
+| v13 sequential, no KDF: Base64-text key (fernet, Threefish, cascade, PQC) (A-2) | yes | yes | yes | 13.31–13.34 | yes |
+| v13 sequential, no KDF with xchacha / aes-gcm-siv / aes-ocb3 | unreachable, MUST reject | writer fails | rejects | none can exist | n/a |
+| PBKDF2 activation by rounds (B-54); boolean form = one round (A.6) | yes | yes | rounds form | 13.4; boolean none | rounds form yes |
+| KDF entry `enabled: true, rounds: 0` (sequential; randomx still stretches) | yes | yes | no (unpublished) | none | no |
+| Dropped stage (scrypt / Balloon parameter failure) (HF-14) | yes | yes (read; fail-open) | scrypt + balloon conditions | 13.64 (fv 7, RandomX) | yes (RandomX needed) |
+| Hash stages sha256, blake3 | yes | yes | yes | 13.2, 13.3 | yes |
+| Hash stages sha512, sha3_256, sha3_512, blake2b, shake256 | yes | yes | yes | 13.29, 13.35, 13.40, 13.49 | yes |
+| Whirlpool [1.4.x only] | yes | 1.4.x | yes | 13.36 | yes |
+| Argon2, scrypt, HKDF, Balloon (rounds ignored, A-9), RandomX, PBKDF2 | yes | yes | yes | 13.2–13.6 | yes |
+| Argon2 entry: only time_cost/memory_cost/parallelism/rounds/type read | yes | yes | yes | 13.40 | yes |
+| Pepper mixing (hardware / remote) | yes | yes | derivation layer only | none (KAT 13.48) | derivation KAT only |
+| Non-ASCII UTF-8 password, no normalisation (A-8) | yes | yes | yes | 13.41 (NFC), 13.50 (NFD) | yes |
+| AES-GCM, AES-GCM-SIV, AES-SIV (16-byte stored nonce), ChaCha20-Poly1305, XChaCha format 2, Fernet | yes | yes | yes | 13.1, 13.7–13.9, 13.17, 13.18 | yes |
+| Threefish-512 / -1024 derivation and one-block ciphertext | yes | yes | yes | 13.19, 13.20 | yes |
+| **Threefish-512 / -1024 multi-block CTR counter (HF-3)** | yes | yes | yes | 13.51, 13.52 | yes |
+| Threefish block-cipher known answers | yes | native | yes | §7.1.3 KATs | primitive KAT |
+| Cascade (non-streaming), canonical names | yes | yes | yes | 13.10 | yes |
+| Cascade with alias names in `cipher_chain` (A-4) | yes | yes | yes | 13.37, 13.54 | yes |
+| Streaming, single cipher | yes | yes | yes | 13.11, 13.12 | yes |
+| Streaming AES-SIV (derived nonce discarded) (A-3) | yes | yes | yes | 13.38 | yes |
+| Cascade over streaming, 1.4.x rule | yes | 1.4.x | yes | 13.39 (three chunks) | yes |
+| Cascade over streaming, 1.5.x scheme 2 | yes | 1.5.x | yes | 13.21 | yes |
+| Hidden container keyless / keyed | yes | yes | yes | 13.13, 13.14 | yes |
+| ASCII armor (header lines: specified, never written) | yes | yes | yes (no headers) | 13.15 | yes |
+| Envelope, main-password path incl. slot-set MAC | yes | yes | yes | 13.16 | yes |
+| Envelope, `dek_slot_count` 0 without MAC (A-6) | yes | yes | yes | 13.43 | yes |
+| Envelope, aes-siv bulk with the 32-byte DEK (B-40) | yes | yes | yes | 13.42 | yes |
+| Recovery-slot unlock: passphrase, recovery_code, pqc | yes | yes | yes | 13.22, 13.23, 13.44 | yes |
+| Recovery-slot unlock: shamir (1.5.x; share format §8.2) | yes | 1.5.x | yes | 13.46 | yes |
+| PQC hybrid single-keypair: v14 transcript, v13 HKDF, v13 retry, sequential path | yes | yes | yes | 13.24–13.26, 13.34 | yes |
+| PQC recipient mode, wrap_version 3 (Dilithium3 signature, raw-ciphertext digest) | yes | yes | yes | 13.45 | yes |
+| PQC recipient mode, wrap_version 2 / absent | yes | yes | no | `testfiles/asymmetric_wrap/` | no |
+| 1.5.x sparse `hash_config` / `kdf_config` shape (F-8) | yes | 1.5.x | yes | 13.21 | yes |
+| Canonical JSON with non-integer numbers (A-5) | prohibited; MUST reject | never written (schemas fv ≥ 3 declare integers; fv 1–2 are not schema-checked and were never written) | rejects | none exist | n/a |
+
+**Historical and read-only paths**
+
+| Area | Specified | Prod. writer/reader | Clean-room | Prod. ciphertext | End-to-end |
+|---|:-:|:-:|:-:|:-:|---|
+| v11, v12 independent (shared component salt) | yes | read | yes | corpus | yes |
+| v10 sequential (A.4 cancellation) | yes | read (write needs an override) | yes | 13.30 | yes |
+| v9 sequential, `K = p` (no accumulator) | yes | read/write | yes | 13.49, 13.53–13.58, corpus | yes |
+| Sequential short `K` (32 bytes) into AES-SIV / Threefish on v ≤ 9 (HF-7) | yes | read/write | yes | 13.55–13.58 | yes |
+| v7 chained round salts (A.3) | yes | read/write | yes | 13.64 (RandomX) | yes |
+| Pre-v7 round salts incl. the full-digest PBKDF2 salt (A.3) | yes | read | yes | 13.61–13.63, 13.65 | yes |
+| v3 flat metadata, nested PBKDF2 count (A.1) | yes | read | yes | 13.61, 13.62 | yes |
+| XChaCha nonce format 1-S (one-shot, first 12 stored bytes) | yes | read | yes | 13.53, 13.63 (RandomX-free), 13.47 | yes |
+| XChaCha nonce format 1-C (cascade layer, HKDF funnel) | yes | read | yes | 13.54 (RandomX-free), `xchacha_legacy/cascade` | yes |
+| XChaCha nonce format 1-T (streaming, derived nonce) | yes | read | yes | `xchacha_legacy/streaming` (RandomX) | yes (RandomX needed) |
+| AES-OCB3 [1.4.x only] | yes | 1.4.x read | yes | 13.65, `testfiles/v5/` | yes |
+| Camellia [1.4.x only] | yes | 1.4.x read | no | none exists | no |
+| Cascade over streaming, early-1.5.x scheme 1 | yes | 1.5.x read | no | none (no writer) | no |
+| Signature-key hybrids mayo-*/cross-* (fv 5–6) | yes (A.9) | read at fv 5–6 | yes | 13.59, 13.60 | yes |
+| Simulation PQC payloads (`TESTDATA`) | described, MUST reject | opt-in only | rejects | `testfiles/v3–v5` | n/a |
+| PBKDF2 boolean form | yes | read | no | none (no writer) | no |
+| Whirlpool SHA-512 substitution (A.7) | yes | 1.4.x read with env var | no | none | no |
+
+Every file below is committed under `openssl_encrypt/unittests/testfiles/format_spec/` — this section's own vectors (45-byte plaintext `plain.txt`; §13.39 uses the 2160-byte `plain_2chunks.txt`), and under `format_spec/corpus/` line-independent snapshots of the cited fixture-corpus files (57-byte `plaintext.bin`) and recovery-slot files, taken from the 1.4.x tree; the per-line corpora `…/testfiles/format_versions/` and `…/testfiles/recovery_slots/` differ between 1.4.x and 1.5.x and are NOT the files whose values are published here. §13.47 cites `…/testfiles/xchacha_legacy/`, identical on both lines. The historical corpora `…/testfiles/v3`, `v4`, `v5`, `v7`, `v12` (the directory is named after the tool version that produced it — every file inside declares `format_version` 9, HF-16), `xchacha_legacy` and `xchacha_v2` are described file by file in `…/testfiles/CORPUS_MANIFEST.json` (credential, on-disk version, algorithm, whether and under which variant the reference decrypts it, plaintext hash); their credential is `1234`. All were produced by openssl_encrypt 1.4.x (13.21 and 13.46 by 1.5.x) and decrypted by an implementation written from this document alone (`openssl_encrypt/docs/examples/cleanroom_decryptor.py`), which also recorded the intermediate values; `scripts/format_spec_section.py` renders a section from a fixture. Every standard-container vector also publishes its literal header (`metadata_b64`), which is the §6.1 AAD and lets the bulk layer be reproduced without the repository. Byte values are hex; `C.*` are the XOR components of §5.2, `acc.*` the accumulator snapshots of §5.3, `K` the combined value and `key` the final cipher key (for Fernet, the 44-byte Base64 text shown as hex).
 
 ### 13.1 v14, independent-XOR, AES-256-GCM, sha256×2 + scrypt(64,1,1)
 File: `openssl_encrypt/unittests/testfiles/format_spec/v14_aesgcm_min.enc`; password `spec-vector-password`; size 1605 bytes.
@@ -3952,6 +4051,1088 @@ v13 sequential (§5.3: the pepper is appended to the initial hash buffer, `L = 6
 | `K` | `21612cfd32817d5d9676e037dac18a817f24d6e1356d87830f02c52e680e86cc` |
 | `key` | `21612cfd32817d5d9676e037dac18a817f24d6e1356d87830f02c52e680e86cc` |
 
+### 13.49 v9 sequential, blake2b×2 + shake256×2, no KDF, 8-byte password: an 18-byte buffer and short round keys
+File: `openssl_encrypt/unittests/testfiles/format_spec/v9_seq_blake2b_shake256_shortbuf.enc`; password `short-pw`; size 549 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 9,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "gUWDENcnOeslT2JAjn/2KQ==",
+  "hash_config": {
+   "blake2b": {
+    "rounds": 2
+   },
+   "shake256": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {}
+ },
+ "hashes": {},
+ "encryption": {
+  "algorithm": "aes-gcm",
+  "encryption_data": "aes-gcm"
+ },
+ "aead_binding": true
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDksICJtb2RlIjogInN5bW1ldHJpYyIsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICJnVVdERU5jbk9lc2xUMkpBam4vMktRPT0iLCAiaGFzaF9jb25maWciOiB7ImJsYWtlMmIiOiB7InJvdW5kcyI6IDJ9LCAic2hha2UyNTYiOiB7InJvdW5kcyI6IDJ9fSwgImtkZl9jb25maWciOiB7fX0sICJoYXNoZXMiOiB7fSwgImVuY3J5cHRpb24iOiB7ImFsZ29yaXRobSI6ICJhZXMtZ2NtIiwgImVuY3J5cHRpb25fZGF0YSI6ICJhZXMtZ2NtIn0sICJhZWFkX2JpbmRpbmciOiB0cnVlLCAiZW5jcnlwdGVkX2F0IjogIjIwMjYtMDktMThUMTQ6MDE6NDdaIn0=
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `81458310d72739eb254f62408e7ff629` |
+| `acc0` | `b22bec9773f9b3cc49a107c20f0fae7ca1a42f0f09ec030ff39e07c9d88880ed` |
+| `acc.blake2b` | `c35da7eac0299ec82d3bbeff5bf2d2d04d77901a9bd13376cc7ada3bdfb97eeb` |
+| `acc.shake256` | `eea8fd2e0afa78ad0241adc2cb02964986153aaae05deb0ac46f76bf4cac6a23` |
+| `K` | `3e902806c5e2fdfd2aa05a8b24391df74b2e46334f3dc42b` |
+| `key` | `5a898b59fefa611531fd4227c7046ea80beeae8a84a412b0b028ef8ecdc22fd4` |
+| `aad_len` | `448` |
+
+Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
+
+### 13.50 v14, non-ASCII password café spelled NFD (e + U+0301): a different key from §13.41 (A-8)
+File: `openssl_encrypt/unittests/testfiles/format_spec/v14_utf8_password_nfd.enc`; password `café`; size 637 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 14,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "lu/S3q977UpEr24ftgT/lg==",
+  "hash_config": {
+   "sha256": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "scrypt": {
+    "enabled": true,
+    "n": 64,
+    "r": 1,
+    "p": 1,
+    "rounds": 1
+   }
+  }
+ },
+ "hashes": {},
+ "encryption": {
+  "algorithm": "aes-gcm",
+  "encryption_data": "aes-gcm"
+ },
+ "aead_binding": true,
+ "xor_mode": "independent"
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDE0LCAibW9kZSI6ICJzeW1tZXRyaWMiLCAiZGVyaXZhdGlvbl9jb25maWciOiB7InNhbHQiOiAibHUvUzNxOTc3VXBFcjI0ZnRnVC9sZz09IiwgImhhc2hfY29uZmlnIjogeyJzaGEyNTYiOiB7InJvdW5kcyI6IDJ9fSwgImtkZl9jb25maWciOiB7InNjcnlwdCI6IHsiZW5hYmxlZCI6IHRydWUsICJuIjogNjQsICJyIjogMSwgInAiOiAxLCAicm91bmRzIjogMX19fSwgImhhc2hlcyI6IHt9LCAiZW5jcnlwdGlvbiI6IHsiYWxnb3JpdGhtIjogImFlcy1nY20iLCAiZW5jcnlwdGlvbl9kYXRhIjogImFlcy1nY20ifSwgImFlYWRfYmluZGluZyI6IHRydWUsICJ4b3JfbW9kZSI6ICJpbmRlcGVuZGVudCIsICJlbmNyeXB0ZWRfYXQiOiAiMjAyNi0wOS0xOFQxNDowMTo0NloifQ==
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `96efd2deaf7bed4a44af6e1fb604ff96` |
+| `seed_tlv` | `0000000663616665cc810000001096efd2deaf7bed4a44af6e1fb604ff9600000000` |
+| `x` | `95d31d59c1ae4e7d63be23b6085d55a145c720bcc5ffbba30edea6c043440879` |
+| `cs.sha256` | `91591a90009862a5e14b83d3d7ef6e02` |
+| `cs.scrypt` | `c2c3d03745d5bbcc15dc68ac94922021` |
+| `C0` | `95d31d59c1ae4e7d63be23b6085d55a145c720bcc5ffbba30edea6c043440879` |
+| `C.sha256` | `2e8e0165ff1a92d4aeba59b11dab0026834742756f7924fae377d371d3f0ed0f` |
+| `C.scrypt` | `2db99d8b922b785703b1795d2b5c0353b62a83c0989c53760afedd796e9cc4a1` |
+| `K` | `96e481b7ac9fa4feceb5035a3eaa56d470aae109321acc2fe757a8c8fe2821d7` |
+| `key` | `7616e792544d1ac4e9b4682f717faf0b00ba005ed51ef2ea7b1e9d182caf7b0e` |
+| `aad_len` | `536` |
+
+Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
+
+### 13.51 v14, Threefish-512-CTR + Poly1305, 300-byte plaintext crossing four block boundaries (HF-3)
+File: `openssl_encrypt/unittests/testfiles/format_spec/v14_threefish512_multiblock.enc`; password `spec-vector-password`; size 1009 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 14,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "yzDzl0Cj0hmh6L/foBZ0gg==",
+  "hash_config": {
+   "sha256": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "scrypt": {
+    "enabled": true,
+    "n": 64,
+    "r": 1,
+    "p": 1,
+    "rounds": 1
+   }
+  }
+ },
+ "hashes": {},
+ "encryption": {
+  "algorithm": "threefish-512",
+  "encryption_data": "aes-gcm"
+ },
+ "aead_binding": true,
+ "xor_mode": "independent"
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDE0LCAibW9kZSI6ICJzeW1tZXRyaWMiLCAiZGVyaXZhdGlvbl9jb25maWciOiB7InNhbHQiOiAieXpEemwwQ2owaG1oNkwvZm9CWjBnZz09IiwgImhhc2hfY29uZmlnIjogeyJzaGEyNTYiOiB7InJvdW5kcyI6IDJ9fSwgImtkZl9jb25maWciOiB7InNjcnlwdCI6IHsiZW5hYmxlZCI6IHRydWUsICJuIjogNjQsICJyIjogMSwgInAiOiAxLCAicm91bmRzIjogMX19fSwgImhhc2hlcyI6IHt9LCAiZW5jcnlwdGlvbiI6IHsiYWxnb3JpdGhtIjogInRocmVlZmlzaC01MTIiLCAiZW5jcnlwdGlvbl9kYXRhIjogImFlcy1nY20ifSwgImFlYWRfYmluZGluZyI6IHRydWUsICJ4b3JfbW9kZSI6ICJpbmRlcGVuZGVudCIsICJlbmNyeXB0ZWRfYXQiOiAiMjAyNi0wOS0xOFQxNDowMTo0NloifQ==
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `cb30f39740a3d219a1e8bfdfa0167482` |
+| `seed_tlv` | `00000014737065632d766563746f722d70617373776f726400000010cb30f39740a3d219a1e8bfdfa016748200000000` |
+| `x` | `f5759fc19a8766408e6a86ae06f90104aa6c6c604190097bda5463be0c9eb5c1` |
+| `cs.sha256` | `25cf1427e46c9ee70af67fa2c2dd42f3` |
+| `cs.scrypt` | `675124978a956aa59059d39e85ca6f7e` |
+| `C0` | `a5f58504befd3852765d9c643517183bac11ff91e26801630015dacf224157e7410e442992e7ec292f4166b3e67fb15db20b7a186b3262102532e9d14207755b` |
+| `C.sha256` | `e857c7c5c18c09454c6209bb80ba794e2c5455db266ce00a97222ecab7b7d11c6c0dd2cfd190b9b60238374d7e3716059c42b01735ba4e690d52d09525bc74ac` |
+| `C.scrypt` | `5bdc6b49d51fb36d990d43936a3e14f2b560bf76a31e7cd08ba3169a30ed726f27788ab8c6165f6e2e78ad991177e00d91082fc5424ffe05a88a0ef5fa586b4f` |
+| `K` | `167e2988aa6e827aa332d64cdf9375873525153c671a9db91c94e29fa51bf4940a7b1c5e85610af10301fc67893f4755bf41e5ca1cc7d27c80ea37b19de36ab8` |
+| `key` | `b77de98aa561ae92a055620b40d7619a5dd09eaa7eeeb39241892901d620fc9d916424f2af4b3c0edee382cf0cf6d9139aa6caf122bb17c3f254c721925233db` |
+| `aad_len` | `544` |
+| `threefish.nonce` | `b24bf1ca5344fce78c3fca2c362e2190730ccf75e7b319f71b8c9f0e0d966797` |
+| `threefish.ciphertext` | `d866044bb64733aafd1779c3ae1ccb1bce60da839737d1eb3fdaef8bb1b5bfd84312bf2faf14fcbd10feae544eaccd36587e3977348fe88709b9890a73bf6f536b5244392c0471ef01ea0303ca7f9eb42dcee754dbeaa3b7d88be9a0d9e8f4c1f3d13a66c66307bd542b88b259a3ae207ab0fd1fe9c9d443b294cd458fc31b66280dfd79d5ee261555faaa7dd2b8acf46aaca1a3224a8fa9ce87eb6a2a494872b97f99b507a66da3928d50b5f157c0b7c8da93ea845af65ba34cd280051473ae58c96b1e22b79010f003ff2df007809a0ea27d20eb6ee95a32934aa0dd8c2f07ce7810d72c82b37439836493e8c134ffea87a4ae1c752df7543aeda309ea27851bcaec470d74eba20dcfa6a72bcd207ea235469dbc35d6b59e3bd06554a48b64ca2bcccda9d3bfdee23f82ab` |
+| `threefish.tag` | `84e6b4b41bdc312bc8eecff4fe4ccf75` |
+| `threefish.poly_key` | `03a2e9ed5f88582563ecfec8443fb63fa72886f439c61a4cd547109b6ded6bf6` |
+| `threefish.counter0` | `730ccf75e7b319f71b8c9f0e0d966797000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000` |
+| `threefish.keystream0` | `b7166125c5345ff598791ab1d76cbf3b882f88ced663ff865bfa82feddc1d6f5217ed04cc434a8d5629bcb3227dfa5162e1b5a035bfdc4a765d0e76f538f5f69` |
+| `threefish.counter1` | `730ccf75e7b319f71b8c9f0e0d966797010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000` |
+| `threefish.keystream1` | `4b3136565f77188166ca616fa51cf5944fa1923abf8bd1debdf8c7aab69891af80a25639a30d64cf2d5bfc921fecfc6d3be4d3728de9b936dee0a468edaf7405` |
+
+Plaintext (300 bytes): `b'openssl_encrypt FORMAT.md multi-block Threefish vector, line 00: crossing block boundaries.\nopenssl_encrypt FORMAT.md multi-block Threefish vector, line 01: crossing block boundaries.\nopenssl_encrypt FORMAT.md multi-block Threefish vector, line 02: crossing block boundaries.\nEND.....................'`; SHA-256 `1a2085c3b5fb25199f4a0bcd4a6dc1757fa73920b06a76d4e4c1d183ac4dfd97`.
+
+### 13.52 v14, Threefish-1024-CTR + Poly1305, 300-byte plaintext crossing two block boundaries (HF-3)
+File: `openssl_encrypt/unittests/testfiles/format_spec/v14_threefish1024_multiblock.enc`; password `spec-vector-password`; size 1053 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 14,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "94uX9xWqVJkm3UdLvdlUrg==",
+  "hash_config": {
+   "sha256": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "scrypt": {
+    "enabled": true,
+    "n": 64,
+    "r": 1,
+    "p": 1,
+    "rounds": 1
+   }
+  }
+ },
+ "hashes": {},
+ "encryption": {
+  "algorithm": "threefish-1024",
+  "encryption_data": "aes-gcm"
+ },
+ "aead_binding": true,
+ "xor_mode": "independent"
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDE0LCAibW9kZSI6ICJzeW1tZXRyaWMiLCAiZGVyaXZhdGlvbl9jb25maWciOiB7InNhbHQiOiAiOTR1WDl4V3FWSmttM1VkTHZkbFVyZz09IiwgImhhc2hfY29uZmlnIjogeyJzaGEyNTYiOiB7InJvdW5kcyI6IDJ9fSwgImtkZl9jb25maWciOiB7InNjcnlwdCI6IHsiZW5hYmxlZCI6IHRydWUsICJuIjogNjQsICJyIjogMSwgInAiOiAxLCAicm91bmRzIjogMX19fSwgImhhc2hlcyI6IHt9LCAiZW5jcnlwdGlvbiI6IHsiYWxnb3JpdGhtIjogInRocmVlZmlzaC0xMDI0IiwgImVuY3J5cHRpb25fZGF0YSI6ICJhZXMtZ2NtIn0sICJhZWFkX2JpbmRpbmciOiB0cnVlLCAieG9yX21vZGUiOiAiaW5kZXBlbmRlbnQiLCAiZW5jcnlwdGVkX2F0IjogIjIwMjYtMDktMThUMTQ6MDE6NDZaIn0=
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `f78b97f715aa549926dd474bbdd954ae` |
+| `seed_tlv` | `00000014737065632d766563746f722d70617373776f726400000010f78b97f715aa549926dd474bbdd954ae00000000` |
+| `x` | `762feb24d569ebe0f6458644c11529d41e3988ff4c6153b5c4df48687342bc90` |
+| `cs.sha256` | `36353aaae9aa31507478461d660c067a` |
+| `cs.scrypt` | `d7104532aa005b28a3dfc3c054bfbe09` |
+| `C0` | `ca052d2017d5726e9d3025e4c2940ab51838f2df64b1ee7c278aa41b15aad426ae0c7c4f8c2127029e5071ee19206f464bdbb2b45ef2f6192c37146bb8aae63a0c1e516d1cde570bd70db70814829f5872a3958228fa5051629d1a429b86335212655e9cff239c30b9eb533b04c767d428f147beba7c4622fc20b65319fe09e7` |
+| `C.sha256` | `f22134b934b324e9d16a3d38e8b66c7fccbd312273f06a256f94b9eb51fdc10fc4563bfaf0cf4c1960c791d80b42abf893cc7117e12eac1d86957b8183bd9d72ea2930890200181fcace954b1afc4cfe561ba2054ff7b27a462c403cc7ca73cc8642d7f2756515c61a02fc3b634294f53959ffdb62d90a4a46cfccc5e400eddb` |
+| `C.scrypt` | `d88ebe2a9d85892a7430f7a6d459615f11c2e1a5d04b13d802483beef06f2a3f542bd0462df8a6085f29a9489afc59d2ffe9ddcf34a63c290dfbbccdcf86add28d477f72a94ed8123d4f89b4a355098a7f12fa7a31e8f37dc61920354830b4144cb607ae327adc3dec88687ffa9529c20f84c98e62dda86a6f4e2a496051d15b` |
+| `K` | `e0aaa7b3bee3dfad386aef7afe7b0795c5472258c70a97814a56261eb4383f163e7197f35116cd13a1be497e889e9d6c27fe1e6c8b7a662da759d327f491d69a6b701e96b7909706208cabf7ad2bda2c5baacdfd56e51156e2a87a4b147cf48ad8918ec0b83c55cb4f61c77f9d10dae31e2c71ebba78e402d5a150df9daf3567` |
+| `key` | `257df065cd340239a0da393fda60167a2686f3c0baea1dee47789550c5c7e0e6cca5e552e26560f419bdaf600d9577ccf24ffb66f5894bc2b7f04b385f8fdd4ed3acee07526055c41f33950c619ac73101951f9331284ccdb35e8d4af177d390b3f11e19c73c60bb755db8aa09832723cb377b0a810d4bf37c8909ff810614f9` |
+| `aad_len` | `544` |
+| `threefish.nonce` | `c224317f8fd92aadfeaa123bb7abcd3d1e36a6e7e19fc352bd1c49dba6320357a8265d87862b9279dccaf22f5ed05e6144bb91ea68c2a5844964e7323061bc89` |
+| `threefish.ciphertext` | `977c4dcd0d444cf25dbab154f4a7e8843c3e2501a887360e0eb2e250e35c9b03bfa62ce837d361d56f22e1cd438e3b9ec56f8780447539cf888ac511b1c04f90c4147238d9dcec9ea16126474d2665d828d2887951a6f1925018f637dd9eef1dcc80442900596b50de90b2106163ba0b7ab679b0d4aa336760999d64d6d97ebb3256d89c19f30f9ba8859dc87060647d6ba87eb4aad6001a3255d076a4c6d8eb302611b87b106661134e3fdb96775b4b104b3f71c1e2d1d303434b05f3f4afde10938abd27d07d8d29310333ad06ede1ef72109eed4639d1e81c970e8b15c25bd855ca7eecdace395dd19fb72c6283caaeca905b77ea4be64f4d7d2030b07a5f5167c5d287382ae7fae578abfc78c815d5f3e6a7a4813ae257f24076ab77358bbf762e35bf3c5094961c4a65` |
+| `threefish.tag` | `c8e4324198f1f88db67b8fea75ba1159` |
+| `threefish.poly_key` | `3d27a8134bc00ec0e137af0bbfecb125ab763605d002fc1f5b43360382171807` |
+| `threefish.counter0` | `1e36a6e7e19fc352bd1c49dba6320357a8265d87862b9279dccaf22f5ed05e6144bb91ea68c2a5844964e7323061bc890000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000` |
+| `threefish.keystream0` | `f80c28a37e3720ad38d4d2268dd79ca47a71774ce9d318636a928f258f28f22eddca438b5cf335bd1d4784ab2afd53beb30ae4f42b0715efe4e3ab7491f07faae4770057aaaf85f0c641442b22450ef84abdfd1735c783fb356bd83db2ee8a73bff3287665370822a7e0c630272ce8463be257ddb08a5e120cedf449b4b511d8` |
+| `threefish.counter1` | `1e36a6e7e19fc352bd1c49dba6320357a8265d87862b9279dccaf22f5ed05e6144bb91ea68c2a5844964e7323061bc890100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000` |
+| `threefish.keystream1` | `59768cf46b966afdc1f6f5e80605070904da5294c6bf6e7f1265e14c84a5aa84435578d61c30040d7c2d54fbf4182e25742a4d18a491ffd96c332e6b8087c38175fde9cf5ea009ad6f7e517eec52c38c8b527deb813250fc8a70f86de0359633aa30af1885a9a6192bb4fcc34310afeac2a3fe3e57da79dc6f2e0f4f43c31331` |
+
+Plaintext (300 bytes): `b'openssl_encrypt FORMAT.md multi-block Threefish vector, line 00: crossing block boundaries.\nopenssl_encrypt FORMAT.md multi-block Threefish vector, line 01: crossing block boundaries.\nopenssl_encrypt FORMAT.md multi-block Threefish vector, line 02: crossing block boundaries.\nEND.....................'`; SHA-256 `1a2085c3b5fb25199f4a0bcd4a6dc1757fa73920b06a76d4e4c1d183ac4dfd97`.
+
+### 13.53 v9 (1.2-era tool), XChaCha20-Poly1305 construction 1-S: the first 12 of 24 stored nonce bytes; RandomX-free (HF-4)
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/v12/test_v12_xchacha20-poly1305_sha512=2_scrypt=2.txt`; password `1234`; size 1594 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 9,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "UqL1uI7vZtfTL0ePuzh7XA==",
+  "hash_config": {
+   "sha512": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "scrypt": {
+    "enabled": true,
+    "n": 16384,
+    "r": 8,
+    "p": 1,
+    "rounds": 2
+   },
+   "hkdf": {
+    "enabled": false,
+    "rounds": 1,
+    "algorithm": "sha256",
+    "info": "openssl_encrypt_hkdf"
+   }
+  }
+ },
+ "hashes": {
+  "original_hash": "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26"
+ },
+ "encryption": {
+  "algorithm": "xchacha20-poly1305",
+  "encryption_data": "chacha20-poly1305"
+ },
+ "aead_binding": true
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDksICJtb2RlIjogInN5bW1ldHJpYyIsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICJVcUwxdUk3dlp0ZlRMMGVQdXpoN1hBPT0iLCAiaGFzaF9jb25maWciOiB7InNoYTUxMiI6IHsicm91bmRzIjogMn0sICJzaGEzODQiOiB7InJvdW5kcyI6IDB9LCAic2hhMjU2IjogeyJyb3VuZHMiOiAwfSwgInNoYTIyNCI6IHsicm91bmRzIjogMH0sICJzaGEzXzUxMiI6IHsicm91bmRzIjogMH0sICJzaGEzXzM4NCI6IHsicm91bmRzIjogMH0sICJzaGEzXzI1NiI6IHsicm91bmRzIjogMH0sICJzaGEzXzIyNCI6IHsicm91bmRzIjogMH0sICJibGFrZTJiIjogeyJyb3VuZHMiOiAwfSwgImJsYWtlMyI6IHsicm91bmRzIjogMH0sICJzaGFrZTI1NiI6IHsicm91bmRzIjogMH0sICJzaGFrZTEyOCI6IHsicm91bmRzIjogMH19LCAia2RmX2NvbmZpZyI6IHsic2NyeXB0IjogeyJlbmFibGVkIjogdHJ1ZSwgIm4iOiAxNjM4NCwgInIiOiA4LCAicCI6IDEsICJyb3VuZHMiOiAyfSwgImFyZ29uMiI6IHsiZW5hYmxlZCI6IGZhbHNlLCAidGltZV9jb3N0IjogMywgIm1lbW9yeV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJoYXNoX2xlbiI6IDMyLCAidHlwZSI6IDIsICJyb3VuZHMiOiAwfSwgImJhbGxvb24iOiB7ImVuYWJsZWQiOiBmYWxzZSwgInRpbWVfY29zdCI6IDMsICJzcGFjZV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJyb3VuZHMiOiAwfSwgImhrZGYiOiB7ImVuYWJsZWQiOiBmYWxzZSwgInJvdW5kcyI6IDEsICJhbGdvcml0aG0iOiAic2hhMjU2IiwgImluZm8iOiAib3BlbnNzbF9lbmNyeXB0X2hrZGYifSwgInJhbmRvbXgiOiB7ImVuYWJsZWQiOiBmYWxzZSwgInJvdW5kcyI6IDAsICJtb2RlIjogImxpZ2h0IiwgImhlaWdodCI6IDEsICJoYXNoX2xlbiI6IDMyfX19LCAiaGFzaGVzIjogeyJvcmlnaW5hbF9oYXNoIjogImQyYTg0ZjRiOGI2NTA5MzdlYzhmNzNjZDhiZTJjNzRhZGQ1YTkxMWJhNjRkZjI3NDU4ZWQ4MjI5ZGE4MDRhMjYifSwgImVuY3J5cHRpb24iOiB7ImFsZ29yaXRobSI6ICJ4Y2hhY2hhMjAtcG9seTEzMDUiLCAiZW5jcnlwdGlvbl9kYXRhIjogImNoYWNoYTIwLXBvbHkxMzA1In0sICJhZWFkX2JpbmRpbmciOiB0cnVlfQ==
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `52a2f5b88eef66d7d32f478fbb387b5c` |
+| `acc0` | `534e7bdb6fa06ce47e1717ad818be96628d5038548ae66a996d84ea571ac6e9d` |
+| `acc.sha512` | `54f98a6c4848f9b84d37f169584e21238a9c218bac5f635d352eaf517e089509` |
+| `acc.scrypt` | `ef93b72fd5d63854073c5def8e13f06e6e8bc2ac3d7a30b3781239155d4229a3` |
+| `K` | `ef93b72fd5d63854073c5def8e13f06e6e8bc2ac3d7a30b3781239155d4229a3` |
+| `key` | `ef93b72fd5d63854073c5def8e13f06e6e8bc2ac3d7a30b3781239155d4229a3` |
+| `aad_len` | `1520` |
+| `xchacha1.rule` | `one-shot: nonce = stored[0:12] of 24, ciphertext = blob[24:]` |
+
+Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26`.
+
+### 13.54 v9 cascade with alias names aes-gcm and aes-siv and an XChaCha layer (constructions 1-C; AES-SIV layer without a stored nonce); RandomX-free (A-4, HF-6)
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/v12/test_v12_cascade~aes-gcm~aes-siv~xchacha20-poly1305_blake2b=2_argon2=2.txt`; password `1234`; size 2098 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 9,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "K2Df+ZxCZFzdfT3kmJ+Gtg==",
+  "hash_config": {
+   "blake2b": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "argon2": {
+    "enabled": true,
+    "time_cost": 3,
+    "memory_cost": 65536,
+    "parallelism": 4,
+    "hash_len": 32,
+    "type": 2,
+    "rounds": 2
+   },
+   "hkdf": {
+    "enabled": false,
+    "rounds": 1,
+    "algorithm": "sha256",
+    "info": "openssl_encrypt_hkdf"
+   }
+  }
+ },
+ "hashes": {
+  "original_hash": "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26"
+ },
+ "encryption": {
+  "cascade": true,
+  "cipher_chain": [
+   "aes-gcm",
+   "aes-siv",
+   "xchacha20-poly1305"
+  ],
+  "hkdf_hash": "sha256",
+  "cascade_salt": "0EF+seOiOugEBb5KdD1D4l75qLCeebKFQQujm7KtZ68=",
+  "layer_info": [
+   {
+    "cipher": "aes-256-gcm",
+    "key_size": 32,
+    "tag_size": 16
+   },
+   {
+    "cipher": "aes-256-siv",
+    "key_size": 64,
+    "tag_size": 16
+   },
+   {
+    "cipher": "xchacha20-poly1305",
+    "key_size": 32,
+    "tag_size": 16
+   }
+  ],
+  "total_overhead": 48,
+  "pq_security_bits": 128
+ },
+ "aead_binding": true
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDksICJtb2RlIjogInN5bW1ldHJpYyIsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICJLMkRmK1p4Q1pGemRmVDNrbUorR3RnPT0iLCAiaGFzaF9jb25maWciOiB7InNoYTUxMiI6IHsicm91bmRzIjogMH0sICJzaGEzODQiOiB7InJvdW5kcyI6IDB9LCAic2hhMjU2IjogeyJyb3VuZHMiOiAwfSwgInNoYTIyNCI6IHsicm91bmRzIjogMH0sICJzaGEzXzUxMiI6IHsicm91bmRzIjogMH0sICJzaGEzXzM4NCI6IHsicm91bmRzIjogMH0sICJzaGEzXzI1NiI6IHsicm91bmRzIjogMH0sICJzaGEzXzIyNCI6IHsicm91bmRzIjogMH0sICJibGFrZTJiIjogeyJyb3VuZHMiOiAyfSwgImJsYWtlMyI6IHsicm91bmRzIjogMH0sICJzaGFrZTI1NiI6IHsicm91bmRzIjogMH0sICJzaGFrZTEyOCI6IHsicm91bmRzIjogMH19LCAia2RmX2NvbmZpZyI6IHsic2NyeXB0IjogeyJlbmFibGVkIjogZmFsc2UsICJuIjogMTYzODQsICJyIjogOCwgInAiOiAxLCAicm91bmRzIjogMH0sICJhcmdvbjIiOiB7ImVuYWJsZWQiOiB0cnVlLCAidGltZV9jb3N0IjogMywgIm1lbW9yeV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJoYXNoX2xlbiI6IDMyLCAidHlwZSI6IDIsICJyb3VuZHMiOiAyfSwgImJhbGxvb24iOiB7ImVuYWJsZWQiOiBmYWxzZSwgInRpbWVfY29zdCI6IDMsICJzcGFjZV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJyb3VuZHMiOiAwfSwgImhrZGYiOiB7ImVuYWJsZWQiOiBmYWxzZSwgInJvdW5kcyI6IDEsICJhbGdvcml0aG0iOiAic2hhMjU2IiwgImluZm8iOiAib3BlbnNzbF9lbmNyeXB0X2hrZGYifSwgInJhbmRvbXgiOiB7ImVuYWJsZWQiOiBmYWxzZSwgInJvdW5kcyI6IDAsICJtb2RlIjogImxpZ2h0IiwgImhlaWdodCI6IDEsICJoYXNoX2xlbiI6IDMyfX19LCAiaGFzaGVzIjogeyJvcmlnaW5hbF9oYXNoIjogImQyYTg0ZjRiOGI2NTA5MzdlYzhmNzNjZDhiZTJjNzRhZGQ1YTkxMWJhNjRkZjI3NDU4ZWQ4MjI5ZGE4MDRhMjYifSwgImVuY3J5cHRpb24iOiB7ImNhc2NhZGUiOiB0cnVlLCAiY2lwaGVyX2NoYWluIjogWyJhZXMtZ2NtIiwgImFlcy1zaXYiLCAieGNoYWNoYTIwLXBvbHkxMzA1Il0sICJoa2RmX2hhc2giOiAic2hhMjU2IiwgImNhc2NhZGVfc2FsdCI6ICIwRUYrc2VPaU91Z0VCYjVLZEQxRDRsNzVxTENlZWJLRlFRdWptN0t0WjY4PSIsICJsYXllcl9pbmZvIjogW3siY2lwaGVyIjogImFlcy0yNTYtZ2NtIiwgImtleV9zaXplIjogMzIsICJ0YWdfc2l6ZSI6IDE2fSwgeyJjaXBoZXIiOiAiYWVzLTI1Ni1zaXYiLCAia2V5X3NpemUiOiA2NCwgInRhZ19zaXplIjogMTZ9LCB7ImNpcGhlciI6ICJ4Y2hhY2hhMjAtcG9seTEzMDUiLCAia2V5X3NpemUiOiAzMiwgInRhZ19zaXplIjogMTZ9XSwgInRvdGFsX292ZXJoZWFkIjogNDgsICJwcV9zZWN1cml0eV9iaXRzIjogMTI4fSwgImFlYWRfYmluZGluZyI6IHRydWV9
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `2b60dff99c42645cdd7d3de4989f86b6` |
+| `acc0` | `ba5bffd75617b34e2c8d87df5ece518359b68cbf5be3390e7166c8d14455c6a4` |
+| `acc.blake2b` | `4d52e6a1725d8d32a00e83af7c89a5ee3b5a4a425ceb53cef7e6e0b91ecbce77` |
+| `acc.argon2` | `4b3bcc5804823805dc1336214e7a23914ba3e6bd8b5f7ff82be03047e5b71805` |
+| `K` | `4b3bcc5804823805dc1336214e7a23914ba3e6bd8b5f7ff82be03047e5b71805` |
+| `key` | `4b3bcc5804823805dc1336214e7a23914ba3e6bd8b5f7ff82be03047e5b71805` |
+| `aad_len` | `1968` |
+| `cascade.layer0.key` | `5f2e5b2b1e123a289e9dd069994fa5cfdf4da25ce5b11565a0ac51cfe57277be` |
+| `cascade.layer0.salt` | `d0417eb1e3a23ae80405be4a743d43e25ef9a8b09e79b285410ba39bb2ad67af` |
+| `cascade.layer1.key` | `d6e81763cd6bcf7a61d43d48cd07909985a3ca3f71b34cee7e17e04c9113bafd9de61bf8f7884d100ef1f8a631035d49b7151ca208152732af8938746f3912b9` |
+| `cascade.layer1.salt` | `d0417eb1e3a23ae80405be4a743d43e25ef9a8b09e79b285410ba39bb2ad67af` |
+| `cascade.layer2.key` | `5deb0ac2ba98b69c8c02663ba1c4dd47b6f1fbba91218124bc00ca47c594c612` |
+| `cascade.layer2.salt` | `d0417eb1e3a23ae80405be4a743d43e25ef9a8b09e79b285410ba39bb2ad67af` |
+| `xchacha1.rule` | `cascade layer: HKDF(ikm=key, salt=nonce[0:16], info=nonce[16:24])` |
+
+Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26`.
+
+### 13.55 v9 sequential, AES-SIV with a scrypt stage: the 32-byte chain output is the AES-SIV key (HF-7)
+File: `openssl_encrypt/unittests/testfiles/format_spec/v9_seq_aessiv_scrypt.enc`; password `spec-vector-password`; size 601 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 9,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "/QE3Y6vLFzN78A90CVV7qw==",
+  "hash_config": {
+   "sha256": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "scrypt": {
+    "enabled": true,
+    "n": 64,
+    "r": 1,
+    "p": 1,
+    "rounds": 1
+   }
+  }
+ },
+ "hashes": {},
+ "encryption": {
+  "algorithm": "aes-siv",
+  "encryption_data": "aes-gcm"
+ },
+ "aead_binding": true
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDksICJtb2RlIjogInN5bW1ldHJpYyIsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICIvUUUzWTZ2TEZ6Tjc4QTkwQ1ZWN3F3PT0iLCAiaGFzaF9jb25maWciOiB7InNoYTI1NiI6IHsicm91bmRzIjogMn19LCAia2RmX2NvbmZpZyI6IHsic2NyeXB0IjogeyJlbmFibGVkIjogdHJ1ZSwgIm4iOiA2NCwgInIiOiAxLCAicCI6IDEsICJyb3VuZHMiOiAxfX19LCAiaGFzaGVzIjoge30sICJlbmNyeXB0aW9uIjogeyJhbGdvcml0aG0iOiAiYWVzLXNpdiIsICJlbmNyeXB0aW9uX2RhdGEiOiAiYWVzLWdjbSJ9LCAiYWVhZF9iaW5kaW5nIjogdHJ1ZSwgImVuY3J5cHRlZF9hdCI6ICIyMDI2LTA5LTE4VDE0OjAxOjQ2WiJ9
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `fd013763abcb17337bf00f7409557bab` |
+| `acc0` | `714043a5c41c6b990030949fed022281327fc1470a369c4882544d6aeb25987c770a30ee120282cd8f2dc3e4f7b21b291fefc158865393b0de77106d3f6446c9` |
+| `acc.sha256` | `06322883f9110c46c4995be1c54f6763ef689c73befc458d9f282f6c272067fffb422107affe775e7bf9cbc0aed030f41f9a67652d7e50d30c91a05e1506dcc1` |
+| `acc.scrypt` | `12bc8f20e9cf51fd8f5ed9f5d7c90afef78227da2b57a7b60a7c0aed18876de690b448b63410bbc30f86b6f07101e2cf3be9687f8b944c1c6a8cf2587ad98490` |
+| `K` | `ea1fddf995c746a0148d88b7cd76dbe05acc1a2dd85dab2c37c00616a92e0f9c` |
+| `key` | `ea1fddf995c746a0148d88b7cd76dbe05acc1a2dd85dab2c37c00616a92e0f9c` |
+| `aad_len` | `496` |
+
+Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
+
+### 13.56 v9 sequential, AES-SIV with a Balloon stage: 32-byte key (HF-7)
+File: `openssl_encrypt/unittests/testfiles/format_spec/v9_seq_aessiv_balloon.enc`; password `spec-vector-password`; size 661 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 9,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "2xs8rpwL73ypVW4pR1BNyQ==",
+  "hash_config": {
+   "sha256": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "balloon": {
+    "enabled": true,
+    "rounds": 1,
+    "time_cost": 1,
+    "space_cost": 16,
+    "parallelism": 1,
+    "hash_len": 64
+   }
+  }
+ },
+ "hashes": {},
+ "encryption": {
+  "algorithm": "aes-siv",
+  "encryption_data": "aes-gcm"
+ },
+ "aead_binding": true
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDksICJtb2RlIjogInN5bW1ldHJpYyIsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICIyeHM4cnB3TDczeXBWVzRwUjFCTnlRPT0iLCAiaGFzaF9jb25maWciOiB7InNoYTI1NiI6IHsicm91bmRzIjogMn19LCAia2RmX2NvbmZpZyI6IHsiYmFsbG9vbiI6IHsiZW5hYmxlZCI6IHRydWUsICJyb3VuZHMiOiAxLCAidGltZV9jb3N0IjogMSwgInNwYWNlX2Nvc3QiOiAxNiwgInBhcmFsbGVsaXNtIjogMSwgImhhc2hfbGVuIjogNjR9fX0sICJoYXNoZXMiOiB7fSwgImVuY3J5cHRpb24iOiB7ImFsZ29yaXRobSI6ICJhZXMtc2l2IiwgImVuY3J5cHRpb25fZGF0YSI6ICJhZXMtZ2NtIn0sICJhZWFkX2JpbmRpbmciOiB0cnVlLCAiZW5jcnlwdGVkX2F0IjogIjIwMjYtMDktMThUMTQ6MDE6NDZaIn0=
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `db1b3cae9c0bef7ca9556e2947504dc9` |
+| `acc0` | `dab09b1b7e262d0605d21947ceefab72505aa8473822d66b67a760d2cc03aa8a2739e627fdd19ec54e2bf99618200bb2f81bd6354f6e998a26573bcdecf40e22` |
+| `acc.sha256` | `b617dda4c71343932275124c6b97e5d4f0903e76fdc945d4cda372c37d1d49c6b6625ada6a931550446d32d39c753c3ed69c0e68a66be63d110e473e58ffbef8` |
+| `acc.balloon` | `a00f192fbb8cb7a4eaaeacfe646d2a27d02d83f4f5c89869e894f71f6c58ac6f0f3f57d59a5818b788e9a16b94ac09e727c099d8bb5f5ae2d0d039f2c75bd382` |
+| `K` | `ca6d1430c41835e0dcab3e7cd2f0a461fc0e636d033665afe7c851a5bcd18100` |
+| `key` | `ca6d1430c41835e0dcab3e7cd2f0a461fc0e636d033665afe7c851a5bcd18100` |
+| `aad_len` | `556` |
+
+Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
+
+### 13.57 v9 sequential, Threefish-512 with a scrypt stage: 32-byte chain output HKDF-expanded to 64 (HF-7)
+File: `openssl_encrypt/unittests/testfiles/format_spec/v9_seq_threefish512_scrypt.enc`; password `spec-vector-password`; size 629 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 9,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "2xO/XdhTNSgyNSv/HPS0ww==",
+  "hash_config": {
+   "sha256": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "scrypt": {
+    "enabled": true,
+    "n": 64,
+    "r": 1,
+    "p": 1,
+    "rounds": 1
+   }
+  }
+ },
+ "hashes": {},
+ "encryption": {
+  "algorithm": "threefish-512",
+  "encryption_data": "aes-gcm"
+ },
+ "aead_binding": true
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDksICJtb2RlIjogInN5bW1ldHJpYyIsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICIyeE8vWGRoVE5TZ3lOU3YvSFBTMHd3PT0iLCAiaGFzaF9jb25maWciOiB7InNoYTI1NiI6IHsicm91bmRzIjogMn19LCAia2RmX2NvbmZpZyI6IHsic2NyeXB0IjogeyJlbmFibGVkIjogdHJ1ZSwgIm4iOiA2NCwgInIiOiAxLCAicCI6IDEsICJyb3VuZHMiOiAxfX19LCAiaGFzaGVzIjoge30sICJlbmNyeXB0aW9uIjogeyJhbGdvcml0aG0iOiAidGhyZWVmaXNoLTUxMiIsICJlbmNyeXB0aW9uX2RhdGEiOiAiYWVzLWdjbSJ9LCAiYWVhZF9iaW5kaW5nIjogdHJ1ZSwgImVuY3J5cHRlZF9hdCI6ICIyMDI2LTA5LTE4VDE0OjAxOjQ3WiJ9
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `db13bf5dd853352832352bff1cf4b4c3` |
+| `acc0` | `f77ffa082f108a3d85e2699e17148370b2bdc2cca6a75b660b8897df3a0b1d65c3d51ea2cfb7df4d746a69dbb0a898f03773b7d2c88e801d25b3662c618fd523` |
+| `acc.sha256` | `18a600917e84b8cf14d5ddd095d523fbfb5a1a1e422eedd516aa9e865d6cb8ef59e3af855860f08b0b581a4d6b712558267a0478c3fb284a83fe234f30874251` |
+| `acc.scrypt` | `c192a583c724b102a6c2c4b21d78fcc8cfc4a56c8e7be9169adf393b4674defa1be3cab9d089119edfbbfbfee6b8dfd007faeb8e3824248679266bcea65e880a` |
+| `K` | `53017d4b8fbc0067068cde346256ca76d69bc46af87977bad3cf7902d8efd675` |
+| `key` | `065c752c742b16a0ae283ba2d69e0b3f30e13d2a858c6943db3934861085f338cf09783e482acb2a98d00b66b9ea21f40d60bf06e2273ca8a7aff3256bcca7fe` |
+| `aad_len` | `504` |
+| `threefish.nonce` | `ed2d4604ec9f1870de0812a8980a68a3f97f419f0dd8bf8b942172e635b0d416` |
+| `threefish.ciphertext` | `0cea6d0d71381e2e065a7b74566839272ecb4b83351c3ac759da4ae0a861062d17df7f9834e5b2276440a9534b` |
+| `threefish.tag` | `88087ed822cd1aa559ab6a5b03dd8bf8` |
+| `threefish.poly_key` | `4ef9c168e3d48894162a68df21c19ec596a8fe30c484f4dc7af2abc0f9d8aca7` |
+| `threefish.counter0` | `f97f419f0dd8bf8b942172e635b0d416000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000` |
+| `threefish.keystream0` | `5882082d004d774d6d7a1906391f570748a433a35f6957b72afa2596cd1326597fba5ff4559fcb07002fce7d41befca4601e52c94f3819a177aa31ed15fa50f3` |
+| `threefish.counter1` | `f97f419f0dd8bf8b942172e635b0d416010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000` |
+| `threefish.keystream1` | `96934c9fc0be663bdb6199e5264e43afbefdfb1927575cb6ffc5772f64c944c470cc3945e0040bfb7abc65d447d8aaad940465f26c771a5761276f808dcb1651` |
+
+Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
+
+### 13.58 v9 sequential, Threefish-1024 with a scrypt stage: 32-byte chain output HKDF-expanded to 128 (HF-7)
+File: `openssl_encrypt/unittests/testfiles/format_spec/v9_seq_threefish1024_scrypt.enc`; password `spec-vector-password`; size 677 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 9,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "yvu1DFqUp7E257wTeoL9TA==",
+  "hash_config": {
+   "sha256": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "scrypt": {
+    "enabled": true,
+    "n": 64,
+    "r": 1,
+    "p": 1,
+    "rounds": 1
+   }
+  }
+ },
+ "hashes": {},
+ "encryption": {
+  "algorithm": "threefish-1024",
+  "encryption_data": "aes-gcm"
+ },
+ "aead_binding": true
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDksICJtb2RlIjogInN5bW1ldHJpYyIsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICJ5dnUxREZxVXA3RTI1N3dUZW9MOVRBPT0iLCAiaGFzaF9jb25maWciOiB7InNoYTI1NiI6IHsicm91bmRzIjogMn19LCAia2RmX2NvbmZpZyI6IHsic2NyeXB0IjogeyJlbmFibGVkIjogdHJ1ZSwgIm4iOiA2NCwgInIiOiAxLCAicCI6IDEsICJyb3VuZHMiOiAxfX19LCAiaGFzaGVzIjoge30sICJlbmNyeXB0aW9uIjogeyJhbGdvcml0aG0iOiAidGhyZWVmaXNoLTEwMjQiLCAiZW5jcnlwdGlvbl9kYXRhIjogImFlcy1nY20ifSwgImFlYWRfYmluZGluZyI6IHRydWUsICJlbmNyeXB0ZWRfYXQiOiAiMjAyNi0wOS0xOFQxNDowMTo0N1oifQ==
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `cafbb50c5a94a7b136e7bc137a82fd4c` |
+| `acc0` | `660ebae6a9d027b9854c0afe5b24f2435ff3733ae41ffe5995bf2535992ec162416a7613e5fb3f5561aea2d08065bca763572cb87dc9fe7c946358028ba1f31d61a0fd222c2b89b51162ac9f68e6226fa332c783303a6117763f9adbfed584d3d7520041a9c9d8769a41e4751d66ddb02c02c6436c4412c6ae99f9059f348753` |
+| `acc.sha256` | `56e03acf54da1f1009f5eaf44d3309e3f2717a8dd7b82e560d49ebdf5724dc17848feda61ff2ed1c852f505d69c002ca535af031ee32aeeb3030922cd779078c0bd2d1d89102dea73ca566a845ba51b2cd56357e8e5c39a62553ecc2cc0290abaf54a4b4342ba17352394709a24cb793f939b9d538ace4629420f374718ed3b9` |
+| `acc.scrypt` | `d676928f29cfae43612f5ae70e2314990f176c7165c693222e05f877552c98eee0a9faa8a6a42b6fb784ca94712562b90c36958a88b277d2c17b5eae8a11958693c9b7f5ee30cfc0a4f54c47ae04b90c0a9d19d3ae2bb6155dd6b0aaada50a39108991503b4c7a4c3fb2409f8df766dbc40f4adad70ba144ec216744550ca15a` |
+| `K` | `be19f7d3cd71a2ecbe5ec8258e26eb18d48e28a4fac8d6bf9bd9756ecaa35e44` |
+| `key` | `d8595f054f079bd2ebf5881a996784f3de96c32b82717d3f0680b7e5f536174fbb660bb89d206b9af94c2291a156582e9066c73c1e45fa60d83ea42dc69cfe3424b6c476cfbce12c1abcf0628fe9845880dd785132af6af82d05fc002430ebad5a0796e2d7fa5336b9ed8a34dbe48e21c6cf01c32594353d1e044a59eecffc8e` |
+| `aad_len` | `508` |
+| `threefish.nonce` | `396a78bb76636bd82521898db743ac483666b435249f19b03f9088a86527a535987e6be8dd5799c833bd5a2ce3c389049d2c6a6001f58478dd0e3c59aa767cb7` |
+| `threefish.ciphertext` | `e0e5cb509fa32e1b0c1450ff26bd985043fac6110fcd6c4c59ac394a0691865e6e31300d735cd0a5299ffe627e` |
+| `threefish.tag` | `3004838e93da74e375c338db95ea2825` |
+| `threefish.poly_key` | `f7395cb488aecf647a09e4ec439364929e301af9d97c46444892cc8e20729cd8` |
+| `threefish.counter0` | `3666b435249f19b03f9088a86527a535987e6be8dd5799c833bd5a2ce3c389049d2c6a6001f58478dd0e3c59aa767cb70000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000` |
+| `threefish.keystream0` | `b48dae70eed647786734328d49caf6702595be3165b8013c2a8c563c63e3a62a065410611226a9854df0994c7486425810114d541e6ea0c46886e4844c355d5bfb5156a49cb3f14379c25713579d3a181cdcf01e0d8effffa751cfebb619bd1de5cf15a1dde08ea348589344d97068f783688f1b2dfbd528b338b77f68a2e766` |
+| `threefish.counter1` | `3666b435249f19b03f9088a86527a535987e6be8dd5799c833bd5a2ce3c389049d2c6a6001f58478dd0e3c59aa767cb70100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000` |
+| `threefish.keystream1` | `adb09fd6fb93f7591266f661fed65c6576870d8c9093c2b2640865efa9be3628ee2eef0d7e548a067b8c775b02be40a55e66459500060e4b892d938f359122e38f492237cb9638bfc77773b55fef6f6fb2a783b401afd9aed6be149f1d19efd73695586500f4452a6e583199c815fd14661e520277d6e59125b8445528db1a15` |
+
+Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
+
+### 13.59 v5, signature-key hybrid mayo-1-hybrid (Appendix A.9; historical, fv 5–6 only)
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/v5/test1_mayo-1-hybrid-xchacha20-poly1305.txt`; password `1234`; size 3542 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 5,
+ "derivation_config": {
+  "salt": "f+wggtSGGJBxEsfA14wCEA==",
+  "hash_config": {
+   "blake2b": {
+    "rounds": 100
+   },
+   "shake256": {
+    "rounds": 100
+   }
+  },
+  "kdf_config": {
+   "argon2": {
+    "enabled": true,
+    "time_cost": 3,
+    "memory_cost": 65536,
+    "parallelism": 4,
+    "hash_len": 32,
+    "type": 2,
+    "rounds": 1
+   }
+  }
+ },
+ "hashes": {
+  "original_hash": "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26",
+  "encrypted_hash": "57f91559a5a4ba547b30545f7d14788dacac65c6b2a85f02d2bb0ab8a56749e4"
+ },
+ "encryption": {
+  "algorithm": "mayo-1-hybrid",
+  "encryption_data": "xchacha20-poly1305",
+  "pqc_public_key": "<b64, 1168 bytes>",
+  "pqc_private_key": "+Q8HFzlRz3otGP4VYTsFf2Tnfex+jyo2ioaP/O6DNN8Sj7iQbR+NuBZiukaUYU6kkKB4Yg==",
+  "pqc_key_salt": "8V6TrpFM/9+pNAYqzOFkaA==",
+  "pqc_key_encrypted": true
+ }
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDUsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICJmK3dnZ3RTR0dKQnhFc2ZBMTR3Q0VBPT0iLCAiaGFzaF9jb25maWciOiB7InNoYTUxMiI6IHsicm91bmRzIjogMH0sICJzaGEyNTYiOiB7InJvdW5kcyI6IDB9LCAic2hhM18yNTYiOiB7InJvdW5kcyI6IDB9LCAic2hhM181MTIiOiB7InJvdW5kcyI6IDB9LCAiYmxha2UyYiI6IHsicm91bmRzIjogMTAwfSwgInNoYWtlMjU2IjogeyJyb3VuZHMiOiAxMDB9LCAid2hpcmxwb29sIjogeyJyb3VuZHMiOiAwfX0sICJrZGZfY29uZmlnIjogeyJzY3J5cHQiOiB7ImVuYWJsZWQiOiBmYWxzZSwgIm4iOiAxMjgsICJyIjogOCwgInAiOiAxLCAicm91bmRzIjogMH0sICJhcmdvbjIiOiB7ImVuYWJsZWQiOiB0cnVlLCAidGltZV9jb3N0IjogMywgIm1lbW9yeV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJoYXNoX2xlbiI6IDMyLCAidHlwZSI6IDIsICJyb3VuZHMiOiAxfSwgImJhbGxvb24iOiB7ImVuYWJsZWQiOiBmYWxzZSwgInRpbWVfY29zdCI6IDMsICJzcGFjZV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJyb3VuZHMiOiAwfX19LCAiaGFzaGVzIjogeyJvcmlnaW5hbF9oYXNoIjogImQyYTg0ZjRiOGI2NTA5MzdlYzhmNzNjZDhiZTJjNzRhZGQ1YTkxMWJhNjRkZjI3NDU4ZWQ4MjI5ZGE4MDRhMjYiLCAiZW5jcnlwdGVkX2hhc2giOiAiNTdmOTE1NTlhNWE0YmE1NDdiMzA1NDVmN2QxNDc4OGRhY2FjNjVjNmIyYTg1ZjAyZDJiYjBhYjhhNTY3NDllNCJ9LCAiZW5jcnlwdGlvbiI6IHsiYWxnb3JpdGhtIjogIm1heW8tMS1oeWJyaWQiLCAiZW5jcnlwdGlvbl9kYXRhIjogInhjaGFjaGEyMC1wb2x5MTMwNSIsICJwcWNfcHVibGljX2tleSI6ICJlTFNXYzJDVVlkbUFkc0FTMDh0OVZLdXZqYmgyTHdoQkJDclVxYzNTVHhjczB0TGR2aXk0RWhYRVNnMHVnR0xyQ3RCRUVaemRDMjA0ZnFiUEw4dHVSTlV4YXRQbXQ4bzVza25mOUl4YUk5NE82aGFVbnBJejYxSGZHTFg3dkVGaEFVM0VBb0Q1NHUvTDlvUUYvVWJITGorckVWQVYyN0x1ZkIrY3NCaVdwVzl0UkxxYlZkV3BNRzl2NXR5WkdJOVdrUGVOWGFza1VxNGRWTUtmWDlUNEhxaGFhNzkxZ202TXN3d3FqNG1LK3VPZ2V1MENtVFRjNVNSUUtJd0FsV0w1S2dJWk1CVHhWbU4wc3pDQlJBU3lEWXlMVjllNCtFRFJaTUdMaG0rc1R4OGp6MjNtbElRWklnUnpWSEpjZHRKVTRjSDFuVFRqbEQ4RjBGblk2Y0NDVyt0NmEzZG4xblc1dStPeXdRUUpjaGJ1czgwdStsamRqSXlROWRXVlNkVllPL0tOMlg2YUtGajNxSElCdjRXd1dGRHJGN3NhamtNK1FEdEpqM2ZVRkFOYkltcjdjY3J0ZWQrN0FqYTFKL2pIY0hTMEsxYzhPdmNQNjg3VFFkVVAxTVU0NFUwSkUzS1NlSDNaTm1uL0duWVhwTkhpS2RSaDJtVld3RUt5dFdrUXhnZjlwUFRvWEErRTBFMUJHRjFBbDBjWGEzbzZRVHBpOWViaWhET0pERjZlQ3R5Qmdqak5NMGtOQ0tZbzhNSE1SWHVmOHp1NWZyZHdCS0dYSklvbGZ4TTJwSnRvQkdYR2FidUJMZ3YzOG1HNVVyWGxIc2pDREZtcVM1WGJ2TlZaVEJQak44SUIrZ1M5U29aT3pibWdqV2ViUkpRVXJPOUFqa0Zka1VnRngyVS9ycm42UVlidlZ6bmZUbWxZdjhVNnc3YVI4QWJkWHB4V3htRm5PT1JJNG1xMHcxeHY4eEZWanU4dm1TYlMyN2dWS281MVMwZzdML1RPTDdTSC9zM0doYnMzazhJbGZtTmlpNjJRUGhUaU02T1pQWnFVdTRtTkNjZ3dWak1zMFZ1UStWdHNZQ1ZYMGN5NVI3VmZKcHVZUXloV3d5K1gzU3NMSEM0ZzJBaHg0dHZ2akhLK0M0S3pqNVlnYVozTkhBS1FvWlEvWlUxdXA5L2RPR3hhK1RyZkg4RmExUlpxMzJYTU5peTg0TUJacFFEeVRDbHdkTHdyVGJJZXZFM0cwcUxxd2hoZ2xEcTR2eW9DNzNUVmlBbXNiZm96dStCdWRmeURQdHQ3bDlwY1loZ1FPc2xPMGZhb2FXZ1RMWk1SOWNFUUZ3YmRybllwb093MEx6T1hrNlAwZUhXRkVtLzFHeXRFcGp6ZlFKOHZ1QTgrSXFTYlRpNFJ4L0VJUlpsS21JMW95aCtCQllvcnNOU0tFeFpsZklWaUZyMUlRczNJRWdnNkJyTFZOU0dNdGgrT0FsajA3dzR1ZlJBSUd4Rk5HYURrT01UaGt5aWE5ZVM3bWZhbit2bGZCZk9NUXFXM2REUHk5WCtUbzBtNnBiYlRtMzl5YXo1djNTM29rSEZ2dllvRHMyb25Qd2xScncvcmRiWk4wMDNxSDduQ2hhcnVKaUVpQlpMZmtyRTcyVjRmMjJaaytlOGNNQ1BzYXg3WG5VNkVrVHNCR1Q3alpxekhmazhjWlZlbWNpMHd3eHVSQkRoa25Ia0pwK3ZNbE1vZmcyUE9PQWk3QWx2S0xNNDMvMVYzZUNUUEZaVlRsYkgyUG5vVSt2NGo3Zm1adVc3TWVCZkZaTDBOc0J1R3BNS3U4aDd2WVlFaVVhbGJoVkpBRXhpYVUvVS9KSG04dDJPL2hFUW5GeUZzOFJiU1ZvTzFoTFIxdkJpWUlMQWVSYUVGbStGa1pkdlFpV3ErekY3Ui8xdTlDVHJxdk1GVWdGbnBGSk9BendsZmxmelYvekVvdDJQemhWQmFDa2FYZzRPcUEzVzZyem04Z01jWEJaQS9qNlMvMUJoelJMVE5BV1ZIZlNTY05yV0RQRHZORm4ycWtsY1FEaklrS3NpN1F3PT0iLCAicHFjX3ByaXZhdGVfa2V5IjogIitROEhGemxSejNvdEdQNFZZVHNGZjJUbmZleCtqeW8yaW9hUC9PNkROTjhTajdpUWJSK051QlppdWthVVlVNmtrS0I0WWc9PSIsICJwcWNfa2V5X3NhbHQiOiAiOFY2VHJwRk0vOStwTkFZcXpPRmthQT09IiwgInBxY19rZXlfZW5jcnlwdGVkIjogdHJ1ZX19
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `7fec2082d48618907112c7c0d78c0210` |
+| `acc0` | `f35e2c570cc042b55924386d1c62648a4f49c9bd61dfb35f8072c2021d28377f` |
+| `acc.blake2b` | `e3099379c677a92d233b7186773246dfe738954e434f5a5d624dd19948c6ebc5` |
+| `acc.shake256` | `f26ca19770f9e78a21870746764e7179614dcb25aa5a4c9db63793b5203f39ba` |
+| `acc.argon2` | `bd6e51ee629884cf56ba7fb2ce1752def973f04d31000747904d13030c793ca4` |
+| `K` | `bd6e51ee629884cf56ba7fb2ce1752def973f04d31000747904d13030c793ca4` |
+| `key` | `bd6e51ee629884cf56ba7fb2ce1752def973f04d31000747904d13030c793ca4` |
+| `pqc.private_key_len` | `24` |
+| `pqc.sig_data_key` | `e4770496061491616c68e6f492d4c068a87269fe8ac9f1040386b7601c8994e9` |
+
+Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26`.
+
+### 13.60 v5, signature-key hybrid cross-128-hybrid (Appendix A.9; historical)
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/v5/test1_cross-128-hybrid-xchacha20-poly1305.txt`; password `1234`; size 1618 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 5,
+ "derivation_config": {
+  "salt": "ZWLe5bnhnb0U1oMglzjbkQ==",
+  "hash_config": {
+   "blake2b": {
+    "rounds": 100
+   },
+   "shake256": {
+    "rounds": 100
+   }
+  },
+  "kdf_config": {
+   "argon2": {
+    "enabled": true,
+    "time_cost": 3,
+    "memory_cost": 65536,
+    "parallelism": 4,
+    "hash_len": 32,
+    "type": 2,
+    "rounds": 1
+   }
+  }
+ },
+ "hashes": {
+  "original_hash": "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26",
+  "encrypted_hash": "eaf40282be801930905f0dd958a16c29d14d159e04a3e411308276dbd8f553cf"
+ },
+ "encryption": {
+  "algorithm": "cross-128-hybrid",
+  "encryption_data": "xchacha20-poly1305",
+  "pqc_public_key": "JyAv2jVy3GWB51mU9sq2OApU+7KQRCW8PzLaQpQIv+oFLUxvTSFqH6aNM4eGubH0xsd0s3QqoUxQINTe1Jyc9Sxpj9oxsxo0XhkhvTA=",
+  "pqc_private_key": "HL+N4atiZ1aTAvpZZ0UBEDTb0PEmkSRWEY8l/+oL8DkLXByytj0/iL4r2oyVlU0BovQqJUFLLGRQiafh",
+  "pqc_key_salt": "EyrG2GKmIJ+Ysa+3B6fLZg==",
+  "pqc_key_encrypted": true
+ }
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDUsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICJaV0xlNWJuaG5iMFUxb01nbHpqYmtRPT0iLCAiaGFzaF9jb25maWciOiB7InNoYTUxMiI6IHsicm91bmRzIjogMH0sICJzaGEyNTYiOiB7InJvdW5kcyI6IDB9LCAic2hhM18yNTYiOiB7InJvdW5kcyI6IDB9LCAic2hhM181MTIiOiB7InJvdW5kcyI6IDB9LCAiYmxha2UyYiI6IHsicm91bmRzIjogMTAwfSwgInNoYWtlMjU2IjogeyJyb3VuZHMiOiAxMDB9LCAid2hpcmxwb29sIjogeyJyb3VuZHMiOiAwfX0sICJrZGZfY29uZmlnIjogeyJzY3J5cHQiOiB7ImVuYWJsZWQiOiBmYWxzZSwgIm4iOiAxMjgsICJyIjogOCwgInAiOiAxLCAicm91bmRzIjogMH0sICJhcmdvbjIiOiB7ImVuYWJsZWQiOiB0cnVlLCAidGltZV9jb3N0IjogMywgIm1lbW9yeV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJoYXNoX2xlbiI6IDMyLCAidHlwZSI6IDIsICJyb3VuZHMiOiAxfSwgImJhbGxvb24iOiB7ImVuYWJsZWQiOiBmYWxzZSwgInRpbWVfY29zdCI6IDMsICJzcGFjZV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJyb3VuZHMiOiAwfX19LCAiaGFzaGVzIjogeyJvcmlnaW5hbF9oYXNoIjogImQyYTg0ZjRiOGI2NTA5MzdlYzhmNzNjZDhiZTJjNzRhZGQ1YTkxMWJhNjRkZjI3NDU4ZWQ4MjI5ZGE4MDRhMjYiLCAiZW5jcnlwdGVkX2hhc2giOiAiZWFmNDAyODJiZTgwMTkzMDkwNWYwZGQ5NThhMTZjMjlkMTRkMTU5ZTA0YTNlNDExMzA4Mjc2ZGJkOGY1NTNjZiJ9LCAiZW5jcnlwdGlvbiI6IHsiYWxnb3JpdGhtIjogImNyb3NzLTEyOC1oeWJyaWQiLCAiZW5jcnlwdGlvbl9kYXRhIjogInhjaGFjaGEyMC1wb2x5MTMwNSIsICJwcWNfcHVibGljX2tleSI6ICJKeUF2MmpWeTNHV0I1MW1VOXNxMk9BcFUrN0tRUkNXOFB6TGFRcFFJditvRkxVeHZUU0ZxSDZhTk00ZUd1YkgweHNkMHMzUXFvVXhRSU5UZTFKeWM5U3hwajlveHN4bzBYaGtodlRBPSIsICJwcWNfcHJpdmF0ZV9rZXkiOiAiSEwrTjRhdGlaMWFUQXZwWlowVUJFRFRiMFBFbWtTUldFWThsLytvTDhEa0xYQnl5dGowL2lMNHIyb3lWbFUwQm92UXFKVUZMTEdSUWlhZmgiLCAicHFjX2tleV9zYWx0IjogIkV5ckcyR0ttSUorWXNhKzNCNmZMWmc9PSIsICJwcWNfa2V5X2VuY3J5cHRlZCI6IHRydWV9fQ==
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `6562dee5b9e19dbd14d683209738db91` |
+| `acc0` | `5a2279d0d5b48649f8a2177b79392ecc8d5e0b1428616755bd93013f3654884d` |
+| `acc.blake2b` | `f9d16c12f8cfeb097586da4513fa0fb5a888fce68f50f625985346ab0c5d3587` |
+| `acc.shake256` | `c8fad4228d45449de4d24a412230aaa638c6c25377d209821cabfe15755db697` |
+| `acc.argon2` | `33710eed71e26563d6a5b53c4dc377c534917860df2779fe182611596d1fdcc4` |
+| `K` | `33710eed71e26563d6a5b53c4dc377c534917860df2779fe182611596d1fdcc4` |
+| `key` | `33710eed71e26563d6a5b53c4dc377c534917860df2779fe182611596d1fdcc4` |
+| `pqc.private_key_len` | `32` |
+| `pqc.sig_data_key` | `69c3b6cc161b35513f3fe83ce3eeab9740e1daf5bb84a824c9554032d416a049` |
+
+Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26`.
+
+### 13.61 v3 (flat metadata), aes-gcm-siv with pbkdf2 10 000 (nested count) and sha3_512×100: loud variant only (A.1, A-2, HF-11)
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/v3/test1_aes-gcm-siv.txt`; password `1234`; size 1046 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 3,
+ "salt": "3SGfLDCu3GSvktx9IX4IaA==",
+ "hash_config": {
+  "sha512": 0,
+  "sha256": 0,
+  "sha3_256": 0,
+  "sha3_512": 100,
+  "blake2b": 0,
+  "shake256": 0,
+  "whirlpool": 0,
+  "scrypt": {
+   "enabled": false,
+   "n": 128,
+   "r": 8,
+   "p": 1,
+   "rounds": 1
+  },
+  "argon2": {
+   "enabled": false,
+   "time_cost": 3,
+   "memory_cost": 65536,
+   "parallelism": 4,
+   "hash_len": 32,
+   "type": 2,
+   "rounds": 1
+  },
+  "balloon": {
+   "enabled": false,
+   "time_cost": 3,
+   "space_cost": 65536,
+   "parallelism": 4,
+   "rounds": 2
+  },
+  "pbkdf2_iterations": 10000,
+  "type": "id"
+ },
+ "pbkdf2_iterations": 100000,
+ "original_hash": "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26",
+ "encrypted_hash": "fb30d4b115bb1d1772992cde21b8e2a9e52988d187057360199b2e90aa8ae9bc",
+ "algorithm": "aes-gcm-siv"
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDMsICJzYWx0IjogIjNTR2ZMREN1M0dTdmt0eDlJWDRJYUE9PSIsICJoYXNoX2NvbmZpZyI6IHsic2hhNTEyIjogMCwgInNoYTI1NiI6IDAsICJzaGEzXzI1NiI6IDAsICJzaGEzXzUxMiI6IDEwMCwgImJsYWtlMmIiOiAwLCAic2hha2UyNTYiOiAwLCAid2hpcmxwb29sIjogMCwgInNjcnlwdCI6IHsiZW5hYmxlZCI6IGZhbHNlLCAibiI6IDEyOCwgInIiOiA4LCAicCI6IDEsICJyb3VuZHMiOiAxfSwgImFyZ29uMiI6IHsiZW5hYmxlZCI6IGZhbHNlLCAidGltZV9jb3N0IjogMywgIm1lbW9yeV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJoYXNoX2xlbiI6IDMyLCAidHlwZSI6IDIsICJyb3VuZHMiOiAxfSwgImJhbGxvb24iOiB7ImVuYWJsZWQiOiBmYWxzZSwgInRpbWVfY29zdCI6IDMsICJzcGFjZV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJyb3VuZHMiOiAyfSwgInBia2RmMl9pdGVyYXRpb25zIjogMTAwMDAsICJ0eXBlIjogImlkIn0sICJwYmtkZjJfaXRlcmF0aW9ucyI6IDEwMDAwMCwgIm9yaWdpbmFsX2hhc2giOiAiZDJhODRmNGI4YjY1MDkzN2VjOGY3M2NkOGJlMmM3NGFkZDVhOTExYmE2NGRmMjc0NThlZDgyMjlkYTgwNGEyNiIsICJlbmNyeXB0ZWRfaGFzaCI6ICJmYjMwZDRiMTE1YmIxZDE3NzI5OTJjZGUyMWI4ZTJhOWU1Mjk4OGQxODcwNTczNjAxOTliMmU5MGFhOGFlOWJjIiwgImFsZ29yaXRobSI6ICJhZXMtZ2NtLXNpdiJ9
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `acc0` | `c31572ec1421f3a0cc34d09677be1ea187dc65c22fa52440093320507d1dd6b5` |
+| `acc.sha3_512` | `f7fd5713c2fb8996b139c6f00a21915bd772ae9287c6b9679e17c0676599be4c` |
+| `acc.pbkdf2` | `0a9a4ca3520dec6a7606597a0455c1291ecd870c04d6f1cc81a2411a40dff377` |
+| `K` | `0a9a4ca3520dec6a7606597a0455c1291ecd870c04d6f1cc81a2411a40dff377` |
+| `pbkdf2_variant_tried` | `loud` |
+| `key` | `0a9a4ca3520dec6a7606597a0455c1291ecd870c04d6f1cc81a2411a40dff377` |
+| `aad_len` | `None` |
+
+Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26`.
+
+### 13.62 v3 (flat metadata), aes-gcm with argon2×1 (A.1)
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/v3/test1_aes-gcm.txt`; password `1234`; size 1026 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 3,
+ "salt": "D5RSmZNLVTaYLm47lcH5ug==",
+ "hash_config": {
+  "sha512": 0,
+  "sha256": 0,
+  "sha3_256": 0,
+  "sha3_512": 0,
+  "blake2b": 0,
+  "shake256": 0,
+  "whirlpool": 0,
+  "scrypt": {
+   "enabled": false,
+   "n": 128,
+   "r": 8,
+   "p": 1,
+   "rounds": 1
+  },
+  "argon2": {
+   "enabled": true,
+   "time_cost": 3,
+   "memory_cost": 65536,
+   "parallelism": 4,
+   "hash_len": 32,
+   "type": 2,
+   "rounds": 1
+  },
+  "balloon": {
+   "enabled": false,
+   "time_cost": 3,
+   "space_cost": 65536,
+   "parallelism": 4,
+   "rounds": 2
+  },
+  "pbkdf2_iterations": 0,
+  "type": "id"
+ },
+ "pbkdf2_iterations": 0,
+ "original_hash": "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26",
+ "encrypted_hash": "ad4107a3dae801f5c874d917c15c54e351662f77e3b6f45fae922c94f6c08c42",
+ "algorithm": "aes-gcm"
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDMsICJzYWx0IjogIkQ1UlNtWk5MVlRhWUxtNDdsY0g1dWc9PSIsICJoYXNoX2NvbmZpZyI6IHsic2hhNTEyIjogMCwgInNoYTI1NiI6IDAsICJzaGEzXzI1NiI6IDAsICJzaGEzXzUxMiI6IDAsICJibGFrZTJiIjogMCwgInNoYWtlMjU2IjogMCwgIndoaXJscG9vbCI6IDAsICJzY3J5cHQiOiB7ImVuYWJsZWQiOiBmYWxzZSwgIm4iOiAxMjgsICJyIjogOCwgInAiOiAxLCAicm91bmRzIjogMX0sICJhcmdvbjIiOiB7ImVuYWJsZWQiOiB0cnVlLCAidGltZV9jb3N0IjogMywgIm1lbW9yeV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJoYXNoX2xlbiI6IDMyLCAidHlwZSI6IDIsICJyb3VuZHMiOiAxfSwgImJhbGxvb24iOiB7ImVuYWJsZWQiOiBmYWxzZSwgInRpbWVfY29zdCI6IDMsICJzcGFjZV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJyb3VuZHMiOiAyfSwgInBia2RmMl9pdGVyYXRpb25zIjogMCwgInR5cGUiOiAiaWQifSwgInBia2RmMl9pdGVyYXRpb25zIjogMCwgIm9yaWdpbmFsX2hhc2giOiAiZDJhODRmNGI4YjY1MDkzN2VjOGY3M2NkOGJlMmM3NGFkZDVhOTExYmE2NGRmMjc0NThlZDgyMjlkYTgwNGEyNiIsICJlbmNyeXB0ZWRfaGFzaCI6ICJhZDQxMDdhM2RhZTgwMWY1Yzg3NGQ5MTdjMTVjNTRlMzUxNjYyZjc3ZTNiNmY0NWZhZTkyMmM5NGY2YzA4YzQyIiwgImFsZ29yaXRobSI6ICJhZXMtZ2NtIn0=
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `0f945299934b5536982e6e3b95c1f9ba` |
+| `acc0` | `b69d85b6771467ecbf8a5f5d807472dc3ecfae3f3d1c5f776c11109e622ab2fb` |
+| `acc.argon2` | `af1b6533d603776c92f5e6a4b7f6e644387168ddeac5881f98a5a3b8626d8fba` |
+| `K` | `af1b6533d603776c92f5e6a4b7f6e644387168ddeac5881f98a5a3b8626d8fba` |
+| `key` | `af1b6533d603776c92f5e6a4b7f6e644387168ddeac5881f98a5a3b8626d8fba` |
+| `aad_len` | `None` |
+
+Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26`.
+
+### 13.63 v5, XChaCha 1-S with pre-v7 round salts (A.3), RandomX-free
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/v5/test1_fp100_xchacha_sha256_sha3512_scrypt.txt`; password `1234`; size 1218 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 5,
+ "derivation_config": {
+  "salt": "NP+ldyfwfxsK4UJTvRYn/g==",
+  "hash_config": {
+   "sha256": {
+    "rounds": 2
+   },
+   "sha3_512": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "scrypt": {
+    "enabled": true,
+    "n": 128,
+    "r": 8,
+    "p": 1,
+    "rounds": 10
+   }
+  }
+ },
+ "hashes": {
+  "original_hash": "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26",
+  "encrypted_hash": "264279488c02cf0d9a7b5befee3287204885c0a8b270015b3f325895a24ad06c"
+ },
+ "encryption": {
+  "algorithm": "xchacha20-poly1305",
+  "encryption_data": "aes-gcm"
+ }
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDUsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICJOUCtsZHlmd2Z4c0s0VUpUdlJZbi9nPT0iLCAiaGFzaF9jb25maWciOiB7InNoYTUxMiI6IHsicm91bmRzIjogMH0sICJzaGEyNTYiOiB7InJvdW5kcyI6IDJ9LCAic2hhM18yNTYiOiB7InJvdW5kcyI6IDB9LCAic2hhM181MTIiOiB7InJvdW5kcyI6IDJ9LCAiYmxha2UyYiI6IHsicm91bmRzIjogMH0sICJzaGFrZTI1NiI6IHsicm91bmRzIjogMH0sICJ3aGlybHBvb2wiOiB7InJvdW5kcyI6IDB9fSwgImtkZl9jb25maWciOiB7InNjcnlwdCI6IHsiZW5hYmxlZCI6IHRydWUsICJuIjogMTI4LCAiciI6IDgsICJwIjogMSwgInJvdW5kcyI6IDEwfSwgImFyZ29uMiI6IHsiZW5hYmxlZCI6IGZhbHNlLCAidGltZV9jb3N0IjogMywgIm1lbW9yeV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJoYXNoX2xlbiI6IDMyLCAidHlwZSI6IDIsICJyb3VuZHMiOiAwfSwgImJhbGxvb24iOiB7ImVuYWJsZWQiOiBmYWxzZSwgInRpbWVfY29zdCI6IDMsICJzcGFjZV9jb3N0IjogNjU1MzYsICJwYXJhbGxlbGlzbSI6IDQsICJyb3VuZHMiOiAwfX19LCAiaGFzaGVzIjogeyJvcmlnaW5hbF9oYXNoIjogImQyYTg0ZjRiOGI2NTA5MzdlYzhmNzNjZDhiZTJjNzRhZGQ1YTkxMWJhNjRkZjI3NDU4ZWQ4MjI5ZGE4MDRhMjYiLCAiZW5jcnlwdGVkX2hhc2giOiAiMjY0Mjc5NDg4YzAyY2YwZDlhN2I1YmVmZWUzMjg3MjA0ODg1YzBhOGIyNzAwMTViM2YzMjU4OTVhMjRhZDA2YyJ9LCAiZW5jcnlwdGlvbiI6IHsiYWxnb3JpdGhtIjogInhjaGFjaGEyMC1wb2x5MTMwNSIsICJlbmNyeXB0aW9uX2RhdGEiOiAiYWVzLWdjbSJ9fQ==
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `34ffa57727f07f1b0ae14253bd1627fe` |
+| `acc0` | `3b361f9f9c65b894d48fd1817905ee12428b9228bd912ee59b3168050cbe5d07` |
+| `acc.sha256` | `b59747540e28a1b2a7450fd6a52fbbb70f0165071897f09bb426696f28bef224` |
+| `acc.sha3_512` | `1aaab67dc5fabeb63f7cc2b7a6315e5a134270dc211188ef53e25fde0d008e87` |
+| `acc.scrypt` | `f134b9993888588ace7f0b9cf41986f14e568225938f86541b2f80c71a947e3a` |
+| `K` | `f134b9993888588ace7f0b9cf41986f14e568225938f86541b2f80c71a947e3a` |
+| `key` | `f134b9993888588ace7f0b9cf41986f14e568225938f86541b2f80c71a947e3a` |
+| `aad_len` | `None` |
+| `xchacha1.rule` | `one-shot: nonce = stored[0:12] of 24, ciphertext = blob[24:]` |
+
+Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26`.
+
+### 13.64 v7, dropped scrypt stage (n = 0) with argon2, hkdf and randomx (HF-14)
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/v7/test1_fp136_chacha_sha256_sha3512_kdf1_scrypt.txt`; password `1234`; size 1574 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 7,
+ "derivation_config": {
+  "salt": "8acuavuCwYIAxsBIJWiH9w==",
+  "hash_config": {
+   "sha256": {
+    "rounds": 2
+   },
+   "sha3_512": {
+    "rounds": 2
+   }
+  },
+  "kdf_config": {
+   "scrypt": {
+    "enabled": true,
+    "n": 0,
+    "r": 8,
+    "p": 1,
+    "rounds": 1
+   },
+   "argon2": {
+    "enabled": true,
+    "time_cost": 3,
+    "memory_cost": 65536,
+    "parallelism": 1,
+    "hash_len": 32,
+    "type": 2,
+    "rounds": 1
+   },
+   "hkdf": {
+    "enabled": false,
+    "rounds": 1,
+    "algorithm": "sha256",
+    "info": "openssl_encrypt_hkdf"
+   },
+   "randomx": {
+    "enabled": true,
+    "rounds": 1,
+    "mode": "light",
+    "height": 1,
+    "hash_len": 32
+   }
+  }
+ },
+ "hashes": {
+  "original_hash": "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26"
+ },
+ "encryption": {
+  "algorithm": "chacha20-poly1305",
+  "encryption_data": "chacha20-poly1305"
+ },
+ "aead_binding": true
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDcsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICI4YWN1YXZ1Q3dZSUF4c0JJSldpSDl3PT0iLCAiaGFzaF9jb25maWciOiB7InNoYTUxMiI6IHsicm91bmRzIjogMH0sICJzaGEzODQiOiB7InJvdW5kcyI6IDB9LCAic2hhMjU2IjogeyJyb3VuZHMiOiAyfSwgInNoYTIyNCI6IHsicm91bmRzIjogMH0sICJzaGEzXzUxMiI6IHsicm91bmRzIjogMn0sICJzaGEzXzM4NCI6IHsicm91bmRzIjogMH0sICJzaGEzXzI1NiI6IHsicm91bmRzIjogMH0sICJzaGEzXzIyNCI6IHsicm91bmRzIjogMH0sICJibGFrZTJiIjogeyJyb3VuZHMiOiAwfSwgImJsYWtlMyI6IHsicm91bmRzIjogMH0sICJzaGFrZTI1NiI6IHsicm91bmRzIjogMH0sICJzaGFrZTEyOCI6IHsicm91bmRzIjogMH0sICJ3aGlybHBvb2wiOiB7InJvdW5kcyI6IDB9fSwgImtkZl9jb25maWciOiB7InNjcnlwdCI6IHsiZW5hYmxlZCI6IHRydWUsICJuIjogMCwgInIiOiA4LCAicCI6IDEsICJyb3VuZHMiOiAxfSwgImFyZ29uMiI6IHsiZW5hYmxlZCI6IHRydWUsICJ0aW1lX2Nvc3QiOiAzLCAibWVtb3J5X2Nvc3QiOiA2NTUzNiwgInBhcmFsbGVsaXNtIjogMSwgImhhc2hfbGVuIjogMzIsICJ0eXBlIjogMiwgInJvdW5kcyI6IDF9LCAiYmFsbG9vbiI6IHsiZW5hYmxlZCI6IGZhbHNlLCAidGltZV9jb3N0IjogMSwgInNwYWNlX2Nvc3QiOiAxMDI0LCAicGFyYWxsZWxpc20iOiAxLCAicm91bmRzIjogMH0sICJoa2RmIjogeyJlbmFibGVkIjogZmFsc2UsICJyb3VuZHMiOiAxLCAiYWxnb3JpdGhtIjogInNoYTI1NiIsICJpbmZvIjogIm9wZW5zc2xfZW5jcnlwdF9oa2RmIn0sICJyYW5kb214IjogeyJlbmFibGVkIjogdHJ1ZSwgInJvdW5kcyI6IDEsICJtb2RlIjogImxpZ2h0IiwgImhlaWdodCI6IDEsICJoYXNoX2xlbiI6IDMyfX19LCAiaGFzaGVzIjogeyJvcmlnaW5hbF9oYXNoIjogImQyYTg0ZjRiOGI2NTA5MzdlYzhmNzNjZDhiZTJjNzRhZGQ1YTkxMWJhNjRkZjI3NDU4ZWQ4MjI5ZGE4MDRhMjYifSwgImVuY3J5cHRpb24iOiB7ImFsZ29yaXRobSI6ICJjaGFjaGEyMC1wb2x5MTMwNSIsICJlbmNyeXB0aW9uX2RhdGEiOiAiY2hhY2hhMjAtcG9seTEzMDUifSwgImFlYWRfYmluZGluZyI6IHRydWV9
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `f1a72e6afb82c18200c6c048256887f7` |
+| `acc0` | `2adaee8dd958518c9de5225d71c69efb5bf1fe9de9e8e9fa39ecce37b7385eed` |
+| `acc.sha256` | `6d0472697b229c4606455ecd37e13532ae52c8e42ee10f328a565cfe244114d0` |
+| `acc.sha3_512` | `19af246c83e5245ecfef9118be2293374bb44bf43f25275704a16293a0a38695` |
+| `acc.argon2` | `35a26152b71b9c662fa16b47f45548fb196b485f0cc88d57ebcdbe9ff4d06da4` |
+| `kdf.dropped` | `scrypt (invalid parameters n=0 r=8 p=1)` |
+| `acc.randomx` | `7af4151d389d5b04fa5eee1bd8e08b6a0478d76f4ffaa846cf8ecd6f089a6307` |
+| `K` | `7af4151d389d5b04fa5eee1bd8e08b6a0478d76f4ffaa846cf8ecd6f089a6307` |
+| `key` | `7af4151d389d5b04fa5eee1bd8e08b6a0478d76f4ffaa846cf8ecd6f089a6307` |
+| `aad_len` | `1516` |
+
+Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26`.
+
+### 13.65 v5, AES-OCB3 [1.4.x only] with pbkdf2 (10 000) and argon2×10: both flag variants give the same key because argon2 already stretches (HF-11)
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/v5/test1_aes-ocb3.txt`; password `1234`; size 1226 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 5,
+ "derivation_config": {
+  "salt": "e0cTnQVXvjeJYRsdpkfl/A==",
+  "hash_config": {},
+  "kdf_config": {
+   "pbkdf2": {
+    "rounds": 10000
+   },
+   "scrypt": {
+    "enabled": false,
+    "n": 128,
+    "r": 8,
+    "p": 1,
+    "rounds": 1
+   },
+   "argon2": {
+    "enabled": true,
+    "time_cost": 3,
+    "memory_cost": 65536,
+    "parallelism": 4,
+    "hash_len": 32,
+    "type": 2,
+    "rounds": 10
+   },
+   "balloon": {
+    "enabled": false,
+    "time_cost": 3,
+    "space_cost": 65536,
+    "parallelism": 4,
+    "rounds": 2
+   }
+  }
+ },
+ "hashes": {
+  "original_hash": "d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26",
+  "encrypted_hash": "51b7be9049ecac3cbf5af8c9bc3d106485627ddc12094fdbae6f6df04e6cb306"
+ },
+ "encryption": {
+  "algorithm": "aes-ocb3",
+  "encryption_data": "aes-gcm"
+ }
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDUsICJkZXJpdmF0aW9uX2NvbmZpZyI6IHsic2FsdCI6ICJlMGNUblFWWHZqZUpZUnNkcGtmbC9BPT0iLCAiaGFzaF9jb25maWciOiB7InNoYTUxMiI6IHsicm91bmRzIjogMH0sICJzaGEyNTYiOiB7InJvdW5kcyI6IDB9LCAic2hhM18yNTYiOiB7InJvdW5kcyI6IDB9LCAic2hhM181MTIiOiB7InJvdW5kcyI6IDB9LCAiYmxha2UyYiI6IHsicm91bmRzIjogMH0sICJzaGFrZTI1NiI6IHsicm91bmRzIjogMH0sICJ3aGlybHBvb2wiOiB7InJvdW5kcyI6IDB9fSwgImtkZl9jb25maWciOiB7InBia2RmMiI6IHsicm91bmRzIjogMTAwMDB9LCAic2NyeXB0IjogeyJlbmFibGVkIjogZmFsc2UsICJuIjogMTI4LCAiciI6IDgsICJwIjogMSwgInJvdW5kcyI6IDF9LCAiYXJnb24yIjogeyJlbmFibGVkIjogdHJ1ZSwgInRpbWVfY29zdCI6IDMsICJtZW1vcnlfY29zdCI6IDY1NTM2LCAicGFyYWxsZWxpc20iOiA0LCAiaGFzaF9sZW4iOiAzMiwgInR5cGUiOiAyLCAicm91bmRzIjogMTB9LCAiYmFsbG9vbiI6IHsiZW5hYmxlZCI6IGZhbHNlLCAidGltZV9jb3N0IjogMywgInNwYWNlX2Nvc3QiOiA2NTUzNiwgInBhcmFsbGVsaXNtIjogNCwgInJvdW5kcyI6IDJ9fX0sICJoYXNoZXMiOiB7Im9yaWdpbmFsX2hhc2giOiAiZDJhODRmNGI4YjY1MDkzN2VjOGY3M2NkOGJlMmM3NGFkZDVhOTExYmE2NGRmMjc0NThlZDgyMjlkYTgwNGEyNiIsICJlbmNyeXB0ZWRfaGFzaCI6ICI1MWI3YmU5MDQ5ZWNhYzNjYmY1YWY4YzliYzNkMTA2NDg1NjI3ZGRjMTIwOTRmZGJhZTZmNmRmMDRlNmNiMzA2In0sICJlbmNyeXB0aW9uIjogeyJhbGdvcml0aG0iOiAiYWVzLW9jYjMiLCAiZW5jcnlwdGlvbl9kYXRhIjogImFlcy1nY20ifX0=
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `acc0` | `98d29ac3184dcad6c1cf682200558d4e60d33f93c803e64597ff8f21903aa3a5` |
+| `acc.argon2` | `45a784523c410f4fef6a3cde50b1493a15eb781a1ffb6ecd9083469497bd7641` |
+| `acc.pbkdf2` | `988341cd4e3fc57261c04d55d93e2838bf39d0e00943b7c974561245d7656176` |
+| `K` | `988341cd4e3fc57261c04d55d93e2838bf39d0e00943b7c974561245d7656176` |
+| `pbkdf2_variant_tried` | `quiet` |
+| `key` | `988341cd4e3fc57261c04d55d93e2838bf39d0e00943b7c974561245d7656176` |
+| `aad_len` | `None` |
+
+Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c74add5a911ba64df27458ed8229da804a26`.
+
 ---
 
 ## Appendix A. Legacy format versions 3–11
@@ -3964,9 +5145,14 @@ Everything here is read-only compatibility. A prototype MAY skip it.
   `original_hash`, `encrypted_hash`, `pbkdf2_iterations` (int), flat
   `scrypt` / `argon2` / `balloon` objects, `pqc_*` fields at top level. Read it
   by mapping into the v4 shape: `derivation_config = {salt, hash_config:
-  {name: {rounds}}, kdf_config: {pbkdf2: {rounds: pbkdf2_iterations}, scrypt,
-  argon2, balloon}}`, `hashes = {original_hash, encrypted_hash}`,
-  `encryption = {algorithm, pqc_*}`. `aead_binding` is always false for v1–v3.
+  {name: {rounds}}, kdf_config: {pbkdf2: {rounds: hash_config.pbkdf2_iterations},
+  scrypt, argon2, balloon}}`, `hashes = {original_hash, encrypted_hash}`,
+  `encryption = {algorithm, pqc_*}`. **The PBKDF2 count of a v2/v3 file is the
+  `pbkdf2_iterations` member nested INSIDE the flat `hash_config`** (10 000 in
+  the tool's fixtures); the top-level `pbkdf2_iterations` (100 000 there) is
+  NOT read for v2/v3 **[corrected in 1.3, HF-11]**. The flat `hash_config`
+  also carries a `type` member (argon2 type as text) that is ignored.
+  `aead_binding` is always false for v1–v3. §13.61, §13.62.
 - **v4:** the nested shape of §4 without `encryption_data`. **v5:** adds
   `encryption.encryption_data`. **v6:** adds `encryption.hsm_plugin`,
   `hsm_config.slot`, `pepper_plugin`, `pepper_name`, `derivation_config.keystore_id`.
@@ -3992,10 +5178,13 @@ chained value `p` (no accumulator). The finalisation rules of §5.5
 
 ### A.3 Round salts and keyed-hash keys below version 7
 
-For argon2, balloon, scrypt, hkdf and pbkdf2 rounds `i ≥ 1`:
-`s_i = SHA256(salt || ascii(i))[0:16]` instead of `p[0:16]`. For blake2b and
-blake3 rounds `i ≥ 1`: `k = SHA256(salt || ascii(i))` instead of `buf[0:32]`.
-RandomX always uses the chained rule of §5.3. Round 0 is unchanged.
+For argon2, balloon, scrypt and hkdf rounds `i ≥ 1`:
+`s_i = SHA256(salt || ascii(i))[0:16]` instead of `p[0:16]`; round 0 is
+unchanged (`s_0 = salt`). **pbkdf2 differs [corrected in 1.3]:** EVERY round
+including round 0 uses the FULL 32-byte digest, `s_i = SHA256(salt ||
+ascii(i))` (no truncation); §13.61 and §13.65. For blake2b and blake3 rounds
+`i ≥ 1`: `k = SHA256(salt || ascii(i))` instead of `buf[0:32]`. RandomX
+always uses the chained rule of §5.3.
 
 ### A.4 The sequential-XOR cancellation (versions 8 and 10)
 
@@ -4053,9 +5242,34 @@ is an error. 1.5.x cannot read Whirlpool files.
 
 Kyber ids map to ML-KEM of the same size. KEM key derivation below v12 is
 `SHA256(ss)`; v12/v13 files may need the bare-SHA256 retry (§9.1 step 6).
-The simulation payload forms are not decryptable in normal operation.
+The payload layout of a real hybrid file is the §9.1 layout at every version
+(HF-9 observed simulation payloads, below, not a different layout).
 Recipient-mode signatures of every version are CRYSTALS-Dilithium round 3
 under the `ML-DSA-*` names (§9.2).
+
+**Signature-key hybrids (fv 5–6 only; HF-8).** `mayo-*-hybrid` and
+`cross-*-hybrid` name NIST additional-signature schemes, not KEMs. The writer
+of that era generated a signature keypair, wrapped the private key exactly as
+§9.1 step 2 (`kk = SHA3-256(key)`, `pqc_key_encrypted: true`), stored the
+public key, and encrypted the payload with **AES-256-GCM under a key derived
+from the private key** — no encapsulation happens:
+
+```
+dk      = HKDF-SHA256(ikm = private_key_bytes, salt = base64_decode(encryption.pqc_sig_hkdf_salt) if present
+                      else the 35 ASCII bytes b"OpenSSL-Encrypt-PQ-Signature-Hybrid",
+                      info = b"encryption-key-" || the on-disk algorithm string (e.g. b"encryption-key-mayo-1-hybrid"), len = 32)
+payload = nonce(12) || AES-256-GCM(dk)(plaintext, aad per §6)
+```
+
+Readable only at fv 5–6 (the schemas of fv ≥ 7 reject the ids); the 1.4.x
+writer's ability to emit them at fv 14 is a bug, not a format. §13.59, §13.60.
+
+**Simulation payloads (test artefacts, INTENTIONALLY UNSUPPORTED).** The
+tool's own v3–v5 Kyber fixtures were produced without a KEM: the KEM
+ciphertext slot begins with the 8 ASCII bytes `TESTDATA`, followed by a
+4-byte big-endian length and the plaintext itself (or `FF FF FF FF` and a
+`TESTNONCE123`-delimited tail). Such a payload carries no encryption at all
+and MUST be rejected; the reference decrypts it only with an explicit opt-in.
 
 ---
 
@@ -4114,10 +5328,14 @@ numbers drift; anchor on the symbol.
 | §5.1 routing | `crypt_core.py`: `decrypt_file` (`xor_mode` predicate), `APPLIED_HASH_STAGES` / `UNAPPLIED_HASH_STAGES` |
 | §5.2 independent | `crypt_core.py`: `generate_key_independent_xor`, `_v14_seed_encode`, `_indep_xor_component_salt`, `compute_hash_independent`, `compute_kdf_independent`, `normalize_to_key_length_secure` |
 | §5.3 sequential | `crypt_core.py`: `generate_key`, `multi_hash_password` (buffer sizing: `uses_blake3`, `buffer_size`), `xor_bytes_secure`; `secure_memory.py`: `secure_memcpy` (copies `min(len)` bytes — the truncation rule of step 2) |
+| §5.3 dropped stages | `crypt_core.py`: `_kdf_stage_failure` (deterministic ValueError/TypeError with `_is_from_decryption_metadata`) |
+| A.1 / A.3 | `crypt_core.py`: `decrypt_file` v1–v3 branch (flat `hash_config` passed through; top-level `pbkdf2_iterations` unused for v2/v3), PBKDF2 loop (`iteration_specific_salt` full digest below v7) |
+| A.9 signature-key hybrids | `crypt_core.py`: `_derive_pqc_sig_key`, `decrypt_file` `is_signature_algorithm` branch; `pqc_adapter.HYBRID_ALGORITHM_MAP`; `pqc.py` `TESTDATA` opt-in |
 | §5.5 finalisation | `crypt_core.py`: `generate_key` tail (`KeyStretch.key_stretch` / `hash_stretch` branches), `generate_key_independent_xor` step 5; `XChaCha20Poly1305.__init__` (32-byte check that makes the A-2 rows unreachable) |
 | §5.6 peppers | `crypt_core.py`: `_combine_peppers`, `_resolve_hsm_slot`, `_unwrap_remote_pepper`; `plugins/hsm/*` |
 | §5.7 / App. B | `randomx.py`: `randomx_kdf`, `_generate_seed_hash`; `balloon.py`: `_balloon`, `balloon_m`, `hash_func` |
 | §6 AAD | `crypt_core.py`: `decrypt_file` (`aad_for_decrypt`), `is_aead_algorithm`; `envelope.py`: `envelope_aad` |
+| §7.1.3 Threefish | `threefish_native/src/threefish_aead.rs`: `ctr_encrypt` (counter block = nonce tail ‖ u64le(i) ‖ zeros), `derive_poly_key` |
 | §7.1 ciphers | `crypt_core.py`: `decrypt_file` dispatch, `get_nonce_size` (`(24, 12)` for XChaCha format 1), `XChaCha20Poly1305._process_nonce` (reached only with 12 bytes on this path), `CamelliaCipher`; `xchacha.py` (format 2); `registry/cipher_registry.py` (`XChaCha20Poly1305._process_nonce`: the cascade-layer HKDF funnel; alias table); `threefish_native/src/threefish_aead.rs` |
 | §7.2 cascade | `cascade.py`: `CascadeKeyDerivation.derive_layer_keys`, `CascadeEncryption.decrypt` |
 | §7.3 streaming | `streaming.py`: `StreamingDecryptor.decrypt_file`, `derive_chunk_nonce`, `build_chunk_aad`, `_derive_hmac_key`; 1.5.x: `derive_chunk_cascade_salt` |
