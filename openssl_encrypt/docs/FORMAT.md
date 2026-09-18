@@ -370,6 +370,15 @@ Every file written by 1.4.x and 1.5.x is v14 (independent) or v13; a v13 file
 carries an explicit `xor_mode`. v12 files are always independent, whatever the
 field says.
 
+**Shape of `hash_config` / `kdf_config` (Go conformance finding F-8).** The
+set of entries written varies by *writer*, not by `format_version`: 1.4.x
+writes every hash stage (zero rounds included) and every KDF with its full
+parameter set even when `enabled: false`; 1.5.x writes only a subset and a
+disabled entry as `{"enabled": false}` with no parameters (§13.21). A reader
+MUST therefore treat an absent stage as `rounds 0`, an absent KDF as
+disabled, and MUST NOT require parameters on a disabled entry, while
+preserving the literal header bytes for the AAD (§6.1).
+
 Only these hash stages exist. Rounds recorded under any other key
 (`sha384`, `sha224`, `sha3_384`, `sha3_224`, `blake2s`, `shake128`) never
 affected any key on any release and MUST be ignored:
