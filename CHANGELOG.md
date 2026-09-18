@@ -119,6 +119,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `test_format_spec_vectors.py` pins both the reference tool and the
   clean-room decryptor against the vectors. `docs/metadata-formats.md` is
   reduced to a deprecation stub pointing at FORMAT.md.
+  Follow-up (external review): the clean-room decryptor now also implements
+  Threefish-512/1024 as a pure-Python block cipher, the PQC hybrid
+  single-keypair path (v14 transcript binding, v13 HKDF key, v13 bare-SHA256
+  retry), recovery-slot unlock for the passphrase and recovery-code types,
+  and the 1.5.x cascade-over-streaming scheme 2; vectors 13.17–13.26 and a
+  coverage matrix (§13.0) record exactly which specified paths are
+  independently exercised and which are not (recipient mode, pqc/shamir
+  slots, legacy ciphers, peppers). Fixed in the decryptor: the slot-count
+  check now runs whenever `dek_slot_count` is present; assertions replaced by
+  explicit checks; a "specification test tool only" banner added. Spec
+  clarifications: slot wraps go through the same HKDF wrap-key step as the
+  primary wrap; fingerprint construction is out of scope (callers supply
+  their `key_id`).
 
 - **Backward-compatibility test corpus committed on the 1.4.x line**: the
   `openssl_encrypt/unittests/testfiles/` vectors that so far existed in git

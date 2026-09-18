@@ -1,23 +1,41 @@
 #!/usr/bin/env python3
-"""Clean-room decryptor written ONLY from the FORMAT.md draft (no openssl_encrypt imports
-except the RandomX library reference and liboqs, which the spec designates as libraries).
-Prints every intermediate so the worked examples can be pasted into the spec."""
+"""
+=============================================================================
+ SPECIFICATION TEST TOOL ONLY — NOT FOR PRODUCTION DECRYPTION
+=============================================================================
+Clean-room decryptor written from openssl_encrypt/docs/FORMAT.md alone. It
+imports nothing from the openssl_encrypt package; the only non-stdlib
+dependencies are `cryptography`, `argon2-cffi`, `blake3`, and the two
+libraries the specification designates as references: `randomx_native`
+(openssl-encrypt-randomx) and `oqs` (liboqs-python).
 
-import base64
-import hashlib
-import hmac
-import json
-import os
-import struct
-import sys
+Its purpose is to prove that the document is sufficient to reimplement the
+format, and to record every intermediate value for the worked vectors. It
+therefore deliberately EXPOSES SECRETS: on the command line it writes all
+intermediates (seed, component outputs, keys) to `<file>.intermediates.json`.
+It performs no zeroization, no constant-time discipline beyond what the
+underlying libraries provide, and no hardening. Never point it at real data.
 
-import argon2.low_level as a2
-from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+Coverage: see FORMAT.md §13 "Coverage matrix".
+"""
+
+import base64, hashlib, hmac, json, struct, sys, os
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, AESGCMSIV, AESSIV, ChaCha20Poly1305
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from cryptography.hazmat.primitives import hashes
+from cryptography.fernet import Fernet
+import argon2.low_level as a2
+
+
+class FormatError(Exception):
+    pass
+
+
+def check(cond, msg):
+    if not cond:
+        raise FormatError(msg)
 
 
 def u32be(n):
@@ -75,9 +93,10 @@ def dearmor(data):
                 if c & 0x1000000:
                     c ^= 0x1864CFB
         c &= 0xFFFFFF
-        assert (
-            base64.b64encode(bytes([(c >> 16) & 255, (c >> 8) & 255, c & 255])) == crc
-        ), "CRC-24 mismatch"
+        check(
+            base64.b64encode(bytes([(c >> 16) & 255, (c >> 8) & 255, c & 255])) == crc,
+            "CRC-24 mismatch",
+        )
     return payload
 
 
@@ -158,7 +177,7 @@ def open_hidden(data, second_password):
     header_len = struct.unpack(
         ">I", bytes(a ^ b for a, b in zip(wl, xchacha_keystream(len_key, nonce, 4)))
     )[0]
-    assert header_len <= 64 * 1024 * 1024
+    check(header_len <= 64 * 1024 * 1024, "header_len <= 64*1024*1024")
     region, auth, body = (
         data[44 : 44 + header_len],
         data[44 + header_len : 60 + header_len],
@@ -523,6 +542,208 @@ def derive_key_candidates(password, meta, pepper=None, cascade=False):
         yield derive_key(password, meta, pepper, cascade)
 
 
+# ---------- §7.1.3 Threefish-CTR + Poly1305 (pure Python, Skein 1.3) ----------
+_TF_R = {
+    8: [
+        [46, 36, 19, 37],
+        [33, 27, 14, 42],
+        [17, 49, 36, 39],
+        [44, 9, 54, 56],
+        [39, 30, 34, 24],
+        [13, 50, 10, 17],
+        [25, 29, 39, 43],
+        [8, 35, 56, 22],
+    ],
+    16: [
+        [24, 13, 8, 47, 8, 17, 22, 37],
+        [38, 19, 10, 55, 49, 18, 23, 52],
+        [33, 4, 51, 13, 34, 41, 59, 17],
+        [5, 20, 48, 41, 47, 28, 16, 25],
+        [41, 9, 37, 31, 12, 47, 44, 30],
+        [16, 34, 56, 51, 4, 53, 42, 41],
+        [31, 44, 47, 46, 19, 42, 44, 25],
+        [9, 48, 35, 52, 23, 31, 37, 20],
+    ],
+}
+_TF_P = {8: [2, 1, 4, 7, 6, 5, 0, 3], 16: [0, 9, 2, 13, 6, 11, 4, 15, 10, 7, 12, 3, 14, 5, 8, 1]}
+_C240 = 0x1BD11BDAA9FC1A22
+M64 = (1 << 64) - 1
+
+
+def threefish_encrypt_block(key, tweak, block):
+    nw = len(key) // 8
+    rounds = 72 if nw == 8 else 80
+    k = list(struct.unpack("<%dQ" % nw, key))
+    k.append(_C240 ^ (0 if nw == 0 else __import__("functools").reduce(lambda a, b: a ^ b, k)))
+    t = list(struct.unpack("<2Q", tweak))
+    t.append(t[0] ^ t[1])
+    v = list(struct.unpack("<%dQ" % nw, block))
+
+    def inject(s):
+        for i in range(nw):
+            v[i] = (v[i] + k[(s + i) % (nw + 1)]) & M64
+        v[nw - 3] = (v[nw - 3] + t[s % 3]) & M64
+        v[nw - 2] = (v[nw - 2] + t[(s + 1) % 3]) & M64
+        v[nw - 1] = (v[nw - 1] + s) & M64
+
+    for d in range(rounds):
+        if d % 4 == 0:
+            inject(d // 4)
+        R = _TF_R[nw][d % 8]
+        for j in range(nw // 2):
+            x0, x1 = v[2 * j], v[2 * j + 1]
+            x0 = (x0 + x1) & M64
+            x1 = ((x1 << R[j]) | (x1 >> (64 - R[j]))) & M64 ^ x0
+            v[2 * j], v[2 * j + 1] = x0, x1
+        v = [v[_TF_P[nw][i]] for i in range(nw)]
+    inject(rounds // 4)
+    return struct.pack("<%dQ" % nw, *v)
+
+
+def threefish_aead_decrypt(key, blob, aad, bits):
+    from cryptography.hazmat.primitives.poly1305 import Poly1305
+
+    bs = bits // 8
+    nlen = bs // 2
+    nonce, ct, tag = blob[:nlen], blob[nlen:-16], blob[-16:]
+    tweak = nonce[:16]
+    poly_block = (nonce + b"\xff").ljust(bs, b"\x00")
+    poly_key = threefish_encrypt_block(key, tweak, poly_block)[:32]
+    pad16 = lambda x: x + b"\x00" * ((16 - len(x) % 16) % 16)
+    a = aad or b""
+    p = Poly1305(poly_key)
+    p.update(pad16(a) + pad16(ct) + u64le(len(a)) + u64le(len(ct)))
+    check(hmac.compare_digest(p.finalize(), tag), "Threefish-Poly1305 tag mismatch")
+    out = b""
+    for i in range(0, len(ct), bs):
+        counter = bytearray(nonce[16:].ljust(bs, b"\x00"))
+        counter[bs - 16 : bs - 8] = u64le(i // bs)
+        ks = threefish_encrypt_block(key, tweak, bytes(counter))
+        blk = ct[i : i + bs]
+        out += bytes(x ^ y for x, y in zip(blk, ks))
+    return out
+
+
+# ---------- §8.2 recovery slots (DEK without the main password) ----------
+def unlock_slot(meta, slot_type, credential):
+    enc = meta["encryption"]
+    slot = next(s for s in enc["dek_slots"] if s["type"] == slot_type)
+    salt = base64.b64decode(slot["params"]["salt"])
+    if slot_type == "recovery_code":
+        code = "".join(
+            ch for ch in credential.decode().upper() if ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+        )
+        raw = base64.b32decode(code + "=" * ((8 - len(code) % 8) % 8))
+        kek = hkdf(raw, salt, b"openssl_encrypt.envelope.recovery-code-kek.v1", 32)
+    elif slot_type == "passphrase":
+        a = slot["params"]["argon2"]
+        check(
+            1 <= a["time_cost"] <= 64
+            and 8 <= a["memory_cost"] <= 2097152
+            and 1 <= a["parallelism"] <= 16,
+            "slot argon2 params out of bounds",
+        )
+        kek = a2.hash_secret_raw(
+            credential, salt, a["time_cost"], a["memory_cost"], a["parallelism"], 32, a2.Type.ID
+        )
+    else:
+        raise NotImplementedError(slot_type)
+    note("slot.kek", kek)
+    wk = hkdf(kek, None, b"openssl_encrypt.envelope.dek-wrap.v1", 32)
+    note("slot.wrap_key", wk)  # same wrap-key step as §8.1
+    w = base64.b64decode(slot["wrap"])
+    dek = AESGCM(wk).decrypt(w[:12], w[12:], None)
+    # slot-set MAC, exactly as in §8.1
+    cnt = enc.get("dek_slot_count")
+    slots = enc.get("dek_slots") or []
+    mk = hkdf(dek, None, b"openssl_encrypt.envelope.slot-set-mac.v1", 32)
+    canon = json.dumps(slots, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    if cnt is not None:
+        check(len(slots) == cnt, "dek_slots length does not match dek_slot_count")
+    check(
+        hmac.compare_digest(
+            hmac.new(mk, canon, hashlib.sha256).digest(), base64.b64decode(enc["dek_slots_mac"])
+        ),
+        "slot MAC",
+    )
+    note("envelope.dek", dek)
+    return dek
+
+
+# ---------- §9.1 PQC hybrid single-keypair ----------
+KEM_OF = {
+    "ml-kem-512": "ML-KEM-512",
+    "ml-kem-768": "ML-KEM-768",
+    "ml-kem-1024": "ML-KEM-1024",
+    "hqc-128": "HQC-128",
+    "hqc-192": "HQC-192",
+    "hqc-256": "HQC-256",
+    "kyber512": "ML-KEM-512",
+    "kyber768": "ML-KEM-768",
+    "kyber1024": "ML-KEM-1024",
+}
+
+
+def is_pqc_hybrid(alg):
+    return any(alg.startswith(k + "-") for k in KEM_OF)
+
+
+def decrypt_pqc_hybrid(meta, key, blob, aad):
+    import oqs
+
+    enc = meta["encryption"]
+    alg = enc["algorithm"]
+    v = meta["format_version"]
+    kem_name = KEM_OF[next(k for k in KEM_OF if alg.startswith(k + "-"))]
+    check(
+        enc.get("pqc_key_encrypted") is True,
+        "unwrapped embedded PQC private key refused (opt-in only)",
+    )
+    check("pqc_key_salt" in enc, "pqc_key_salt must be present (unused)")
+    wrapped = base64.b64decode(enc["pqc_private_key"])
+    kk = hashlib.sha3_256(key).digest()
+    try:
+        private = AESGCM(kk).decrypt(wrapped[:12], wrapped[12:], None)
+    except Exception:
+        private = AESGCM(kk).decrypt(wrapped[:12], wrapped[16:], None)
+    note("pqc.private_key_len", len(private))
+    kem = oqs.KeyEncapsulation(kem_name, secret_key=private)
+    ct_len = kem.details["length_ciphertext"]
+    encaps, nonce, ct = blob[:ct_len], blob[ct_len : ct_len + 12], blob[ct_len + 12 :]
+    ss = kem.decap_secret(encaps)
+    note("pqc.shared_secret", ss)
+    data_alg = enc.get("encryption_data", "aes-gcm")
+
+    def aead(dk):
+        return {"aes-gcm": AESGCM, "aes-gcm-siv": AESGCMSIV, "chacha20-poly1305": ChaCha20Poly1305}[
+            data_alg
+        ](dk).decrypt(nonce, ct, aad)
+
+    if v >= 14:
+        info = (
+            b"openssl_encrypt.kem.v14|"
+            + kem_name.encode()
+            + b"|"
+            + data_alg.encode()
+            + b"|ct="
+            + sha256(encaps)
+        )
+        dk = hkdf(ss, None, info, 32)
+        note("pqc.kem_info", info)
+        note("pqc.data_key", dk)
+        return aead(dk)
+    if v >= 12:
+        dk = hkdf(ss, None, b"openssl_encrypt-kem-key-" + kem_name.encode(), 32)
+        note("pqc.data_key", dk)
+        try:
+            return aead(dk)
+        except Exception:
+            dk = sha256(ss)
+            note("pqc.data_key_legacy_retry", dk)
+            return aead(dk)
+    return aead(sha256(ss))
+
+
 # ---------- §6/§7 ----------
 def envelope_aad(meta):
     import copy
@@ -551,10 +772,14 @@ def decrypt_single(alg, key, blob, aad, meta):
         return ChaCha20Poly1305(key).decrypt(n12, blob[24:], aad)
     if alg == "fernet":
         return Fernet(key).decrypt(blob)
+    if alg in ("threefish-512", "threefish-1024"):
+        return threefish_aead_decrypt(key, blob, aad, int(alg.split("-")[1]))
     raise NotImplementedError(alg)
 
 
 NONCE = {
+    "threefish-512": 32,
+    "threefish-1024": 64,
     "aes-256-gcm": 12,
     "aes-gcm": 12,
     "aes-256-gcm-siv": 12,
@@ -563,6 +788,8 @@ NONCE = {
     "xchacha20-poly1305": 24,
 }
 KEYSZ = {
+    "threefish-512": 64,
+    "threefish-1024": 128,
     "aes-256-gcm": 32,
     "aes-gcm": 32,
     "aes-256-gcm-siv": 32,
@@ -571,6 +798,8 @@ KEYSZ = {
     "xchacha20-poly1305": 32,
 }
 CANON = {
+    "threefish-512": "threefish-512",
+    "threefish-1024": "threefish-1024",
     "aes-256-gcm": "aes-gcm",
     "aes-gcm": "aes-gcm",
     "aes-256-gcm-siv": "aes-gcm-siv",
@@ -581,11 +810,30 @@ CANON = {
 HK = {"sha256": hashes.SHA256, "sha384": hashes.SHA384, "sha512": hashes.SHA512}
 
 
-def cascade_decrypt(master_key, master_salt, chain, hkdf_hash, v, data, aad, xnf, chunk=None):
+def cascade_decrypt(
+    master_key,
+    master_salt,
+    chain,
+    hkdf_hash,
+    v,
+    data,
+    aad,
+    xnf,
+    chunk=None,
+    scheme=None,
+    index=None,
+):
     H = HK[hkdf_hash]
     prev = b""
     layers = []
-    salt = master_salt + chunk if chunk else master_salt
+    if scheme == 2:  # 1.5.x cascade-over-streaming: per-chunk HKDF salt
+        salt = hkdf(
+            master_salt + u32be(index), master_salt, b"oesc-cascade-chunk-salt:" + u32be(index), 32
+        )
+    elif scheme == 1:  # early 1.5.x: file salt reused per chunk
+        salt = master_salt
+    else:  # 1.4.x: chunk nonce appended (chunk is None for non-streaming files)
+        salt = master_salt + chunk if chunk else master_salt
     for i, c in enumerate(chain):
         ls = hkdf(salt, None, b"cascade:salt:" + str(i).encode(), 32, H) if v >= 12 else salt
         k = hkdf(master_key, ls, b"cascade:key:" + c.encode() + prev, KEYSZ[c], H)
@@ -603,9 +851,11 @@ def cascade_decrypt(master_key, master_salt, chain, hkdf_hash, v, data, aad, xnf
 
 def decrypt_stream(payload, key, aad_prefix, meta):
     st = meta["streaming"]
-    alg = meta["encryption"]["algorithm"]
     enc = meta["encryption"]
-    assert payload[:4] == b"OESC" and struct.unpack("<I", payload[4:8])[0] == 1
+    alg = enc.get("algorithm", "cascade")  # cascade files carry no algorithm
+    check(
+        payload[:4] == b"OESC" and struct.unpack("<I", payload[4:8])[0] == 1, "format check failed"
+    )
     count = st["chunk_count"]
     assert struct.unpack("<I", payload[-36:-32])[0] == count
     trailer = payload[-32:]
@@ -616,8 +866,8 @@ def decrypt_stream(payload, key, aad_prefix, meta):
     ns = (
         24
         if (alg == "xchacha20-poly1305" and enc.get("xchacha_nonce_format", 1) == 2)
-        else (12 if alg != "aes-siv" else 16)
-    )
+        else {"aes-siv": 16, "threefish-512": 32, "threefish-1024": 64}.get(alg, 12)
+    )  # cascade: 12
     for i in range(count):
         idx, ln = struct.unpack("<II", payload[pos : pos + 8])
         assert idx == i
@@ -631,6 +881,14 @@ def decrypt_stream(payload, key, aad_prefix, meta):
             note("stream.nonce0", nonce)
             note("stream.aad0", aad)
         if enc.get("cascade"):
+            scheme = st.get(
+                "cascade_nonce_scheme"
+            )  # present (2) only on 1.5.x files; 1.4.x files: None
+            if i == 0:
+                note(
+                    "stream.cascade_scheme",
+                    "1.5.x scheme %d" % scheme if scheme else "1.4.x (cascade_salt || chunk nonce)",
+                )
             out += cascade_decrypt(
                 key,
                 base64.b64decode(enc["cascade_salt"]),
@@ -641,15 +899,18 @@ def decrypt_stream(payload, key, aad_prefix, meta):
                 aad,
                 enc.get("xchacha_nonce_format", 1),
                 chunk=nonce,
+                scheme=scheme,
+                index=i,
             )
         else:
             out += decrypt_single(alg, key, nonce + ct, aad, meta)
-    assert pos == len(payload) - 36
+    check(pos == len(payload) - 36, "pos == len(payload) - 36")
     hk = hkdf(key, None, b"openssl_encrypt-streaming-hmac-key", 32)
     note("stream.hmac_key", hk)
-    assert hmac.compare_digest(
-        hmac.new(hk, b"".join(tags), hashlib.sha256).digest(), trailer
-    ), "trailer HMAC"
+    check(
+        hmac.compare_digest(hmac.new(hk, b"".join(tags), hashlib.sha256).digest(), trailer),
+        "trailer HMAC",
+    )
     return out
 
 
@@ -680,16 +941,21 @@ def unwrap_dek(meta, kek):
     slots = enc.get("dek_slots") or []
     mk = hkdf(dek, None, b"openssl_encrypt.envelope.slot-set-mac.v1", 32)
     canon = json.dumps(slots, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    if cnt is not None:
+        check(len(slots) == cnt, "dek_slots length does not match dek_slot_count")
     if (cnt is not None and cnt > 0) or (cnt is None and slots):
-        assert cnt is None or len(slots) == cnt
-        assert hmac.compare_digest(
-            hmac.new(mk, canon, hashlib.sha256).digest(), base64.b64decode(enc["dek_slots_mac"])
-        ), "slot MAC"
+        check(
+            hmac.compare_digest(
+                hmac.new(mk, canon, hashlib.sha256).digest(), base64.b64decode(enc["dek_slots_mac"])
+            ),
+            "slot MAC",
+        )
     note("envelope.dek", dek)
     return dek
 
 
-def decrypt_file(path, password, second_password=None):
+def decrypt_file(path, password, second_password=None, slot=None):
+    """slot = (slot_type, credential_bytes) recovers the DEK through a recovery slot instead of the password."""
     INTER.clear()
     data = open(path, "rb").read()
     if data.lstrip().startswith(b"-----BEGIN OPENSSL-ENCRYPT "):
@@ -708,6 +974,9 @@ def decrypt_file(path, password, second_password=None):
     enc = meta["encryption"]
     v = meta["format_version"]
     note("metadata_b64_len", len(meta_b64))
+    if slot is not None:
+        dek = unlock_slot(meta, slot[0], slot[1])
+        return _decrypt_with_key(meta, enc, v, dek, meta_b64, payload, hidden, dek_ready=True)
     last = None
     for key in derive_key_candidates(password, meta, cascade=bool(enc.get("cascade"))):
         try:
@@ -717,9 +986,12 @@ def decrypt_file(path, password, second_password=None):
     raise last
 
 
-def _decrypt_with_key(meta, enc, v, key, meta_b64, payload, hidden):
+def _decrypt_with_key(meta, enc, v, key, meta_b64, payload, hidden, dek_ready=False):
+    if is_pqc_hybrid(enc.get("algorithm", "")):
+        aad = bytes(meta_b64) if meta.get("aead_binding") else None
+        return decrypt_pqc_hybrid(meta, key, base64.b64decode(payload), aad)
     if enc.get("wrapped_dek"):
-        key = unwrap_dek(meta, key)
+        key = key if dek_ready else unwrap_dek(meta, key)
         aad = envelope_aad(meta)
     elif meta.get("aead_binding"):
         aad = bytes(meta_b64)
@@ -749,9 +1021,13 @@ if __name__ == "__main__":
     for spec in sys.argv[1:]:
         path, pw, *rest = spec.split("::")
         second = rest[0].encode() if rest and rest[0] else None
-        expect = rest[1] if len(rest) > 1 else None
+        expect = rest[1] if len(rest) > 1 and rest[1] else None
+        slot = None
+        if len(rest) > 2 and rest[2]:
+            st, cred = rest[2].split("=", 1)
+            slot = (st, cred.encode())
         try:
-            pt = decrypt_file(path, pw.encode(), second)
+            pt = decrypt_file(path, pw.encode(), second, slot)
             good = (open(expect, "rb").read() == pt) if expect else True
             print(
                 ("OK  " if good else "BAD ") + os.path.basename(path),

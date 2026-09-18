@@ -1,44 +1,77 @@
 {
- "_comment": "Worked vectors for openssl_encrypt/docs/FORMAT.md \u00a713. Produced by openssl_encrypt 1.4.x on 2026-09-18. DO NOT regenerate to make a failing test pass.",
+ "_comment": "Worked vectors for openssl_encrypt/docs/FORMAT.md \u00a713. Produced by openssl_encrypt 1.4.x (one by 1.5.x, see written_by) on 2026-09-18. DO NOT regenerate to make a failing test pass.",
  "password": "spec-vector-password",
  "plaintext_file": "plain.txt",
  "plaintext_sha256": "b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380",
  "vectors": {
   "v13_seq_multi": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
   },
   "v14_aesgcm_min": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
   },
   "v14_aessiv": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
   },
   "v14_armor": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
   },
   "v14_balloon": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
   },
   "v14_cascade": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
   },
   "v14_fernet": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
   },
   "v14_hidden_keyed": {
-   "second_password": "spec-second-password"
+   "second_password": "spec-second-password",
+   "written_by": "1.4.x"
   },
   "v14_hidden_keyless": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
   },
   "v14_indep_multi": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
   },
   "v14_randomx": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
   },
   "v14_xchacha": {
-   "second_password": null
+   "second_password": null,
+   "written_by": "1.4.x"
+  },
+  "v14_aesgcmsiv": {
+   "second_password": null,
+   "written_by": "1.4.x"
+  },
+  "v14_cascade_stream_15x": {
+   "second_password": null,
+   "written_by": "1.5.x",
+   "note": "cascade over streaming with cascade_nonce_scheme 2; not readable by 1.4.x"
+  },
+  "v14_chacha": {
+   "second_password": null,
+   "written_by": "1.4.x"
+  },
+  "v14_threefish1024": {
+   "second_password": null,
+   "written_by": "1.4.x"
+  },
+  "v14_threefish512": {
+   "second_password": null,
+   "written_by": "1.4.x"
   }
  }
 }
