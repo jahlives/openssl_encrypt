@@ -59,7 +59,8 @@
   "v14_cascade_stream_15x": {
    "second_password": null,
    "written_by": "1.5.x",
-   "note": "cascade over streaming with cascade_nonce_scheme 2; not readable by 1.4.x"
+   "note": "cascade over streaming with cascade_nonce_scheme 2; not readable by 1.4.x",
+   "readable_by": "1.5.x"
   },
   "v14_chacha": {
    "second_password": null,
@@ -116,7 +117,8 @@
   "v14_indep_whirlpool": {
    "second_password": null,
    "written_by": "1.4.x",
-   "note": "1.4.x only"
+   "note": "1.4.x only",
+   "readable_by": "1.4.x"
   },
   "v14_cascade_alias": {
    "second_password": null,
@@ -132,7 +134,8 @@
    "second_password": null,
    "written_by": "1.4.x",
    "note": "1.4.x cascade-over-streaming rule, two chunks (chunk_size 1024)",
-   "plaintext_file": "plain_2chunks.txt"
+   "plaintext_file": "plain_2chunks.txt",
+   "readable_by": "1.4.x"
   },
   "v14_standard_norandomx": {
    "second_password": null,

@@ -1,0 +1,1 @@
+Line-independent snapshots (taken from the 1.4.x tree on 2026-09-18) of the fixture-corpus and recovery-slot files that FORMAT.md §13 cites by path. The per-line corpora under ../../format_versions and ../../recovery_slots differ between the 1.4.x and 1.5.x trees; the published intermediate values belong to THESE copies. DO NOT regenerate.

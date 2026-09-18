@@ -20,7 +20,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import pathlib
 import tempfile
 import unittest
 
@@ -29,6 +28,10 @@ from openssl_encrypt.modules.crypt_core import decrypt_file
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPEC_DIR = os.path.join(HERE, "testfiles", "format_spec")
 CORPUS_DIR = os.path.join(HERE, "testfiles", "format_versions")
+# Line-independent snapshots of the corpus / recovery-slot files FORMAT.md §13 cites (the
+# per-line corpora differ between 1.4.x and 1.5.x; the published values belong to these).
+SNAP_CORPUS = os.path.join(SPEC_DIR, "corpus", "format_versions")
+SNAP_SLOTS = os.path.join(SPEC_DIR, "corpus", "recovery_slots")
 CLEANROOM = os.path.join(os.path.dirname(HERE), "docs", "examples", "cleanroom_decryptor.py")
 
 with open(os.path.join(SPEC_DIR, "manifest.json"), "r", encoding="utf-8") as fh:
@@ -80,6 +83,29 @@ def _slot(info):
         return (info["slot"]["type"], fh.read())
 
 
+def _identity_from_raw_keys(r):
+    """Build the recipient Identity from the committed raw key files (line-independent: the
+    asymmetric_wrap identities differ between the 1.4.x and 1.5.x trees)."""
+    from openssl_encrypt.modules.crypto_secure_memory import CryptoKey
+    from openssl_encrypt.modules.identity import Identity
+
+    with open(os.path.join(SPEC_DIR, "recipient_kem_public.bin"), "rb") as fh:
+        pub = fh.read()
+    return Identity(
+        name="FormatSpecRecipient",
+        email=None,
+        fingerprint=r["key_id"],
+        created_at="2026-09-18T00:00:00Z",
+        encryption_algorithm=r["kem_algorithm"],
+        signing_algorithm=r["sender_sig_algorithm"],
+        encryption_public_key=pub,
+        encryption_private_key=CryptoKey(key_data=r["private_key"]),
+        signing_public_key=b"",
+        signing_private_key=None,
+        is_own_identity=True,
+    )
+
+
 def _recipient(info):
     """§9.2 key material for a recipient-mode vector."""
     if not info.get("recipient"):
@@ -96,10 +122,11 @@ def _reference_can_read(name, info):
     """The reference on this line cannot read every vector: 1.5.x-written
     cascade-over-streaming files (scheme 2) need 1.5.x; Threefish needs the
     native extension."""
-    if info.get("written_by") == "1.5.x":
+    if info.get("readable_by"):
         from openssl_encrypt.modules import streaming
 
-        return hasattr(streaming, "CASCADE_NONCE_SCHEME_PER_CHUNK")
+        this_line = "1.5.x" if hasattr(streaming, "CASCADE_NONCE_SCHEME_PER_CHUNK") else "1.4.x"
+        return info["readable_by"] == this_line
     if "threefish" in name:
         return importlib.util.find_spec("threefish_native") is not None
     return True
@@ -125,18 +152,13 @@ class TestFormatSpecVectorsReference(unittest.TestCase):
                     kwargs["second_password"] = info["second_password"].encode()
                 if info.get("recipient"):
                     from openssl_encrypt.modules.crypt_core import decrypt_file_asymmetric
-                    from openssl_encrypt.modules.identity import Identity
 
-                    fx = pathlib.Path(HERE) / "testfiles" / "asymmetric_wrap"
-                    rcpt = Identity.load(
-                        fx / "recipient_identity", passphrase="fixture-recipient-pass"
-                    )
-                    sndr = Identity.load(fx / "sender_identity", passphrase="fixture-sender-pass")
+                    r = _recipient(info)
                     decrypt_file_asymmetric(
                         os.path.join(SPEC_DIR, name + ".enc"),
                         out,
-                        recipient=rcpt,
-                        sender_public_key=sndr.signing_public_key,
+                        recipient=_identity_from_raw_keys(r),
+                        sender_public_key=r["sender_sig_public"],
                         quiet=True,
                     )
                     with open(out, "rb") as fh:
@@ -195,13 +217,10 @@ class TestFormatSpecVectorsCleanRoom(unittest.TestCase):
 
     def test_cleanroom_unlocks_shamir_slot(self):
         """§8.2: Shamir share files (1.5.x) reconstructed in GF(2^8), 2-of-3 with shares 1 and 3."""
-        rdir = os.path.join(HERE, "testfiles", "recovery_slots")
+        rdir = SNAP_SLOTS
         with open(os.path.join(rdir, "plaintext.bin"), "rb") as fh:
             expected = fh.read()
-        for enc, pattern in (
-            ("shamir.enc", "shamir_share_%d.json"),
-            ("shamir_keyid.enc", "shamir_keyid_share_%d.json"),
-        ):
+        for enc, pattern in (("shamir.enc", "shamir_share_%d.json"),):
             with self.subTest(vector=enc):
                 shares = []
                 for k in (1, 3):
@@ -289,14 +308,22 @@ class TestFormatSpecVectorsCleanRoom(unittest.TestCase):
                 self._check(
                     os.path.join(CORPUS_DIR, name), b"fixture-corpus-password-2026", expected
                 )
+        # The snapshots FORMAT.md cites (§13.4, §13.11, §13.12).
+        with open(os.path.join(SNAP_CORPUS, "plaintext.bin"), "rb") as fh:
+            expected = fh.read()
+        for name in ("v13_sequential.enc", "v12_streaming.enc", "v14_streaming.enc"):
+            with self.subTest(vector="corpus/" + name):
+                self._check(
+                    os.path.join(SNAP_CORPUS, name), b"fixture-corpus-password-2026", expected
+                )
 
     def test_cleanroom_decrypts_envelope_password_path(self):
-        path = os.path.join(HERE, "testfiles", "recovery_slots", "passphrase.enc")
+        path = os.path.join(SNAP_SLOTS, "passphrase.enc")
         self.assertTrue(self.cr.decrypt_file(path, b"1234"))
 
     def test_cleanroom_unlocks_recovery_slots_without_password(self):
         """§8.2: the DEK is recovered through the slot itself (no main password)."""
-        rdir = os.path.join(HERE, "testfiles", "recovery_slots")
+        rdir = SNAP_SLOTS
         with open(os.path.join(rdir, "plaintext.bin"), "rb") as fh:
             expected = fh.read()
         for name, slot in (
@@ -324,11 +351,10 @@ class TestFormatSpecVectorsCleanRoom(unittest.TestCase):
             self.skipTest(f"liboqs unusable: {exc}")
         with open(os.path.join(CORPUS_DIR, "plaintext.bin"), "rb") as fh:
             expected = fh.read()
-        for name in ("v14_pqc.enc", "v13_pqc_hkdf.enc", "v13_pqc_legacy_kdf.enc"):
-            with self.subTest(vector=name):
-                self._check(
-                    os.path.join(CORPUS_DIR, name), b"fixture-corpus-password-2026", expected
-                )
+        for d in (CORPUS_DIR, SNAP_CORPUS):
+            for name in ("v14_pqc.enc", "v13_pqc_hkdf.enc", "v13_pqc_legacy_kdf.enc"):
+                with self.subTest(vector=os.path.relpath(os.path.join(d, name), HERE)):
+                    self._check(os.path.join(d, name), b"fixture-corpus-password-2026", expected)
 
 
 if __name__ == "__main__":

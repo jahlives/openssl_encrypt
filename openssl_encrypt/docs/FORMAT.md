@@ -1274,7 +1274,7 @@ Three levels of evidence are distinguished: a path may be **normatively specifie
 | PQC recipient mode, wrap_version 3 (Dilithium3 signature, raw-ciphertext digest, B-55) | yes | yes | yes (13.45) |
 | PQC recipient mode, wrap_version 2 / absent | yes | no | yes (`testfiles/asymmetric_wrap/`) |
 | Canonical JSON with non-integer numbers (A-5) | prohibited; MUST reject | n/a | none can exist |
-Every file below is committed under `openssl_encrypt/unittests/testfiles/format_spec/` (this section's own vectors, 45-byte plaintext `plain.txt`; §13.39 uses the 2160-byte `plain_2chunks.txt`), `…/testfiles/format_versions/` (the tool's fixture corpus, 57-byte `plaintext.bin`), `…/testfiles/recovery_slots/`, `…/testfiles/xchacha_legacy/` or `…/testfiles/asymmetric_wrap/`. All were produced by openssl_encrypt 1.4.x (13.21 and 13.46 by 1.5.x) and decrypted by an implementation written from this document alone (`openssl_encrypt/docs/examples/cleanroom_decryptor.py`), which also recorded the intermediate values; `scripts/format_spec_section.py` renders a section from a fixture. Every standard-container vector also publishes its literal header (`metadata_b64`), which is the §6.1 AAD and lets the bulk layer be reproduced without the repository. Byte values are hex; `C.*` are the XOR components of §5.2, `acc.*` the accumulator snapshots of §5.3, `K` the combined value and `key` the final cipher key (for Fernet, the 44-byte Base64 text shown as hex).
+Every file below is committed under `openssl_encrypt/unittests/testfiles/format_spec/` — this section's own vectors (45-byte plaintext `plain.txt`; §13.39 uses the 2160-byte `plain_2chunks.txt`), and under `format_spec/corpus/` line-independent snapshots of the cited fixture-corpus files (57-byte `plaintext.bin`) and recovery-slot files, taken from the 1.4.x tree; the per-line corpora `…/testfiles/format_versions/` and `…/testfiles/recovery_slots/` differ between 1.4.x and 1.5.x and are NOT the files whose values are published here. §13.47 cites `…/testfiles/xchacha_legacy/`, identical on both lines. All were produced by openssl_encrypt 1.4.x (13.21 and 13.46 by 1.5.x) and decrypted by an implementation written from this document alone (`openssl_encrypt/docs/examples/cleanroom_decryptor.py`), which also recorded the intermediate values; `scripts/format_spec_section.py` renders a section from a fixture. Every standard-container vector also publishes its literal header (`metadata_b64`), which is the §6.1 AAD and lets the bulk layer be reproduced without the repository. Byte values are hex; `C.*` are the XOR components of §5.2, `acc.*` the accumulator snapshots of §5.3, `K` the combined value and `key` the final cipher key (for Fernet, the 44-byte Base64 text shown as hex).
 
 ### 13.1 v14, independent-XOR, AES-256-GCM, sha256×2 + scrypt(64,1,1)
 File: `openssl_encrypt/unittests/testfiles/format_spec/v14_aesgcm_min.enc`; password `spec-vector-password`; size 1605 bytes.
@@ -1489,7 +1489,7 @@ Intermediate values (hex):
 Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
 
 ### 13.4 v13 sequential with a PBKDF2 stage and Fernet (fixture corpus; quiet flag variant)
-File: `openssl_encrypt/unittests/testfiles/format_versions/v13_sequential.enc`; password `fixture-corpus-password-2026`; size 898 bytes.
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/format_versions/v13_sequential.enc`; password `fixture-corpus-password-2026`; size 898 bytes.
 Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
 
 ```json
@@ -1906,7 +1906,7 @@ Intermediate values (hex):
 Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
 
 ### 13.11 v14 streaming, AES-GCM, one chunk (fixture corpus)
-File: `openssl_encrypt/unittests/testfiles/format_versions/v14_streaming.enc`; password `fixture-corpus-password-2026`; size 930 bytes.
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/format_versions/v14_streaming.enc`; password `fixture-corpus-password-2026`; size 930 bytes.
 Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
 
 ```json
@@ -1970,7 +1970,7 @@ Intermediate values (hex):
 Plaintext (57 bytes): `b'openssl_encrypt format-version fixture corpus 2026-07-10\n'`; SHA-256 `eea74adbd2d3bae16de2c35ff48c714c303dd0dcc5095beadb450cd6b8805fa4`.
 
 ### 13.12 v12 streaming (shared component salt)
-File: `openssl_encrypt/unittests/testfiles/format_versions/v12_streaming.enc`; password `fixture-corpus-password-2026`; size 894 bytes.
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/format_versions/v12_streaming.enc`; password `fixture-corpus-password-2026`; size 894 bytes.
 Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
 
 ```json
@@ -2096,7 +2096,7 @@ Intermediate values (hex):
 Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
 
 ### 13.16 envelope file with a passphrase recovery slot (password path; password `1234`)
-File: `openssl_encrypt/unittests/testfiles/recovery_slots/passphrase.enc`; password `1234`; size 1421 bytes.
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/recovery_slots/passphrase.enc`; password `1234`; size 1421 bytes.
 Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
 
 ```json
@@ -2515,7 +2515,7 @@ Intermediate values (hex):
 Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
 
 ### 13.22 envelope file unlocked through its passphrase recovery slot (passphrase `golden fixture recovery passphrase`)
-File: `openssl_encrypt/unittests/testfiles/recovery_slots/passphrase.enc`; password `(not used)`; size 1421 bytes.
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/recovery_slots/passphrase.enc`; password `(not used)`; size 1421 bytes.
 Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
 
 ```json
@@ -2575,7 +2575,7 @@ Intermediate values (hex):
 | `aad_len` | `296` |
 
 ### 13.23 envelope file unlocked through its recovery-code slot (code `AAAAABBBBBCCCCCDDDDDEEEEEFFFFFGGGGGHHHHHIIIIIJJJJJKK`)
-File: `openssl_encrypt/unittests/testfiles/recovery_slots/recovery_code.enc`; password `(not used)`; size 1337 bytes.
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/recovery_slots/recovery_code.enc`; password `(not used)`; size 1337 bytes.
 Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
 
 ```json
@@ -2630,7 +2630,7 @@ Intermediate values (hex):
 | `aad_len` | `296` |
 
 ### 13.24 v14 PQC hybrid (ml-kem-768-hybrid, aes-gcm): KEM transcript binding
-File: `openssl_encrypt/unittests/testfiles/format_versions/v14_pqc.enc`; password `fixture-corpus-password-2026`; size 8754 bytes.
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/format_versions/v14_pqc.enc`; password `fixture-corpus-password-2026`; size 8754 bytes.
 Intermediate values (hex):
 
 | value | bytes |
@@ -2649,7 +2649,7 @@ Intermediate values (hex):
 Plaintext (57 bytes): `b'openssl_encrypt format-version fixture corpus 2026-07-10\n'`; SHA-256 `eea74adbd2d3bae16de2c35ff48c714c303dd0dcc5095beadb450cd6b8805fa4`.
 
 ### 13.25 v13 PQC hybrid: HKDF KEM key (no retry needed)
-File: `openssl_encrypt/unittests/testfiles/format_versions/v13_pqc_hkdf.enc`; password `fixture-corpus-password-2026`; size 8754 bytes.
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/format_versions/v13_pqc_hkdf.enc`; password `fixture-corpus-password-2026`; size 8754 bytes.
 Intermediate values (hex):
 
 | value | bytes |
@@ -2666,7 +2666,7 @@ Intermediate values (hex):
 Plaintext (57 bytes): `b'openssl_encrypt format-version fixture corpus 2026-07-10\n'`; SHA-256 `eea74adbd2d3bae16de2c35ff48c714c303dd0dcc5095beadb450cd6b8805fa4`.
 
 ### 13.26 v13 PQC hybrid written before 1.4.8: bare-SHA256 retry
-File: `openssl_encrypt/unittests/testfiles/format_versions/v13_pqc_legacy_kdf.enc`; password `fixture-corpus-password-2026`; size 8754 bytes.
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/format_versions/v13_pqc_legacy_kdf.enc`; password `fixture-corpus-password-2026`; size 8754 bytes.
 Intermediate values (hex):
 
 | value | bytes |
@@ -3782,7 +3782,7 @@ Intermediate values (hex):
 Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
 
 ### 13.46 envelope file unlocked through its shamir recovery slot (2-of-3, shares 1 and 3; written by 1.5.x)
-File: `openssl_encrypt/unittests/testfiles/recovery_slots/shamir.enc`; password `wrong-password`; size 1381 bytes. Recovery slot `shamir`.
+File: `openssl_encrypt/unittests/testfiles/format_spec/corpus/recovery_slots/shamir.enc`; password `wrong-password`; size 1381 bytes. Recovery slot `shamir`.
 Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
 
 ```json
