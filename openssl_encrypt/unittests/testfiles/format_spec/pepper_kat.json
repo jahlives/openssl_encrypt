@@ -1,0 +1,26 @@
+{
+ "_comment": "Pepper-mixing known answers (FORMAT.md 5.6). Deterministic fake pepper bytes injected at the derivation layer of openssl_encrypt 1.4.x; no device involved.",
+ "password": "spec-vector-password",
+ "salt_hex": "000102030405060708090a0b0c0d0e0f",
+ "pepper_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+ "algorithm": "aes-gcm",
+ "hash_config": {
+  "sha256": {
+   "rounds": 2
+  }
+ },
+ "kdf_config": {
+  "scrypt": {
+   "enabled": true,
+   "n": 64,
+   "r": 1,
+   "p": 1,
+   "rounds": 1
+  }
+ },
+ "vectors": {
+  "v14_independent": "68e5684f6390e8f1b6c2cdab063622cf9b2927874008ae49ab98e36ac8f90a81",
+  "v13_independent": "f50a28b9dce442b0e9c621f03f4dc3d75b3577b01fe2b7256384fb1f1d62f599",
+  "v13_sequential": "21612cfd32817d5d9676e037dac18a817f24d6e1356d87830f02c52e680e86cc"
+ }
+}

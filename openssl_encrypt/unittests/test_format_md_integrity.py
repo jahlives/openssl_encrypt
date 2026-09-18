@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""
+Structural lint for docs/FORMAT.md (gitlab#305).
+
+FORMAT.md is a normative interoperability document that has been edited by
+scripts; one regex-based edit once truncated 60% of it and the truncation
+shipped. This test pins the document's skeleton so an automated edit that
+drops a section, an appendix, a vector the coverage matrix cites, or a large
+part of the text fails CI instead of the next clean-room reviewer.
+
+The checks are deliberately cheap and structural: headings, cross-references,
+duplicate numbering, the coverage matrix's vector citations, the literal
+headers against the fixtures, and a line-count floor. They say nothing about
+the correctness of the normative text — that is what
+test_format_spec_vectors.py and the clean-room decryptor are for.
+"""
+
+import base64
+import json
+import os
+import re
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+FORMAT_MD = os.path.join(HERE, "..", "docs", "FORMAT.md")
+SPEC_DIR = os.path.join(HERE, "testfiles", "format_spec")
+
+# Every top-level section and appendix the document must keep (spec 1.2).
+REQUIRED_H2 = [
+    "## 1. The decryptor in one page",
+    "## 2. Notation",
+    "## 3. Containers and transport encoding",
+    "## 4. The metadata object",
+    "## 5. Key derivation from the password",
+    "## 6. Associated data (AAD) for the bulk cipher",
+    "## 7. Bulk decryption",
+    "## 8. Envelope files (DEK/KEK) and recovery slots",
+    "## 9. Post-quantum modes",
+    "## 10. After decryption: hashes and plaintext",
+    "## 11. Identifier registry (as written on disk)",
+    "## 12. Format-version history and line differences",
+    "## 13. Worked vectors",
+    "## Appendix A. Legacy format versions 3–11",
+    "## Appendix B. Balloon hashing as implemented",
+    "## Appendix C. Where this lives in the reference implementation (maintainers)",
+    "## References",
+]
+# Subsections that carry normative rules other sections point at.
+REQUIRED_H3 = [
+    "### 3.1 ",
+    "### 3.2 ",
+    "### 3.4 ",
+    "### 5.1 ",
+    "### 5.2 ",
+    "### 5.3 ",
+    "### 5.4 ",
+    "### 5.5 ",
+    "### 5.6 ",
+    "### 5.7 ",
+    "### 6.1 ",
+    "### 6.2 ",
+    "### 7.1 ",
+    "#### 7.1.1 ",
+    "#### 7.1.2 ",
+    "#### 7.1.3 ",
+    "### 7.2 ",
+    "### 7.3 ",
+    "### 8.1 ",
+    "### 8.2 ",
+    "### 9.1 ",
+    "### 9.2 ",
+    "### 13.0 ",
+    "### A.1 ",
+    "### A.4 ",
+    "### A.5 ",
+    "### A.6 ",
+]
+# Phrases that carry the normative resolutions of the clean-room reviews.
+REQUIRED_PHRASES = [
+    "buf never grows or shrinks",  # §5.3 step 2 (A-1)
+    "UNREACHABLE",  # §5.5 (A-2)
+    "AES-SIV chunks (A-3)",  # §7.3
+    "exactly as written in the file",  # §7.2 (A-4)
+    "numbers are integers only",  # §2 (A-5)
+    "UTF-8 encoding with no Unicode",  # §2 (A-8)
+    "active(pbkdf2)",  # §5.1 (B-54)
+    "the FIRST 12 STORED BYTES",  # §7.1.1 format 1 (corrected in 1.2)
+    "Dilithium3",  # §9.2
+    "ossl_encrypt_share",  # §8.2 share format
+    "Threefish-512-encrypt (key = 64 zero bytes",  # §7.1.3 KAT
+    "SPEC_REVIEW_HANDOFF.md",  # review record
+]
+MIN_LINES = 3900
+
+
+def _read():
+    with open(FORMAT_MD, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+class TestFormatMdIntegrity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = _read()
+        cls.lines = cls.text.split("\n")
+        cls.headings = [ln for ln in cls.lines if ln.startswith("#")]
+
+    def test_line_count_floor(self):
+        self.assertGreaterEqual(
+            len(self.lines),
+            MIN_LINES,
+            "FORMAT.md shrank below its floor — an automated edit probably truncated it",
+        )
+
+    def test_required_top_level_sections_in_order(self):
+        h2 = [ln for ln in self.headings if ln.startswith("## ")]
+        positions = []
+        for wanted in REQUIRED_H2:
+            self.assertIn(wanted, h2, f"missing top-level section: {wanted}")
+            positions.append(h2.index(wanted))
+        self.assertEqual(positions, sorted(positions), "top-level sections are out of order")
+
+    def test_required_subsections_present(self):
+        for prefix in REQUIRED_H3:
+            self.assertTrue(
+                any(ln.startswith(prefix) for ln in self.headings),
+                f"missing subsection: {prefix}",
+            )
+
+    def test_no_duplicate_section_numbers(self):
+        seen = {}
+        for ln in self.headings:
+            m = re.match(r"#{2,4} ((?:\d+|[A-C])(?:\.\d+)*)[ .]", ln)
+            if not m:
+                continue
+            num = m.group(1)
+            self.assertNotIn(
+                num, seen, f"duplicate section number {num}: {ln!r} and {seen.get(num)!r}"
+            )
+            seen[num] = ln
+
+    def test_vector_sections_are_contiguous(self):
+        nums = []
+        for ln in self.headings:
+            m = re.match(r"### 13\.(\d+) ", ln)
+            if m:
+                nums.append(int(m.group(1)))
+        self.assertEqual(
+            nums, list(range(len(nums))), "§13.N headings are not 13.0 … 13.N contiguous"
+        )
+
+    def test_required_phrases_present(self):
+        for phrase in REQUIRED_PHRASES:
+            self.assertIn(phrase, self.text, f"normative phrase missing: {phrase!r}")
+
+    def test_coverage_matrix_cites_existing_vectors(self):
+        start = self.text.index("### 13.0 ")
+        end = self.text.index("### 13.1 ")
+        matrix = self.text[start:end]
+        cited = set(re.findall(r"\b13\.(\d+)\b", matrix)) - {"0"}
+        existing = {m.group(1) for m in re.finditer(r"^### 13\.(\d+) ", self.text, re.M)}
+        missing = sorted(int(n) for n in cited - existing)
+        self.assertEqual(
+            missing, [], f"coverage matrix cites vectors that do not exist: 13.{missing}"
+        )
+
+    def test_cross_references_point_at_existing_sections(self):
+        existing = set()
+        for ln in self.headings:
+            m = re.match(r"#{2,4} ((?:\d+|[A-C])(?:\.\d+)*)[ .]", ln)
+            if m:
+                existing.add(m.group(1))
+        # Drop references into external documents (e.g. "draft-irtf-cfrg-xchacha-03 §2.2.1").
+        internal = re.sub(r"(?:draft-[a-z0-9-]+|RFC \d+) §[\d.]+", "", self.text)
+        refs = set(re.findall(r"§((?:\d+|[A-C])(?:\.\d+)*)", internal))
+        # "§13" alone and "§A" alone are fine (whole section / appendix).
+        dangling = sorted(r for r in refs if r not in existing and r not in {"13", "A", "B", "C"})
+        self.assertEqual(dangling, [], f"cross-references to missing sections: {dangling}")
+
+    def test_vector_file_paths_exist(self):
+        for m in re.finditer(r"^File: `([^`]+)`", self.text, re.M):
+            self.assertTrue(
+                os.path.exists(os.path.join(ROOT, m.group(1))),
+                f"vector file missing from the repository: {m.group(1)}",
+            )
+
+    def test_literal_headers_match_fixtures(self):
+        """The published metadata_b64 must be the fixture's own header bytes."""
+        section_re = re.compile(
+            r"^### (13\.\d+) [^\n]*\nFile: `([^`]+)`.*?(?=^### |\Z)", re.M | re.S
+        )
+        checked = 0
+        for m in section_re.finditer(self.text):
+            body = m.group(0)
+            lh = re.search(
+                r"Literal header \(`metadata_b64`, the §6\.1 AAD bytes\):\n\n```\n([^\n]+)\n```",
+                body,
+            )
+            if not lh:
+                continue
+            path = os.path.join(ROOT, m.group(2))
+            with open(path, "rb") as fh:
+                head = fh.read().split(b":", 1)[0]
+            self.assertEqual(
+                lh.group(1),
+                head.decode("ascii"),
+                f"literal header of {m.group(1)} drifted from its fixture",
+            )
+            json.loads(base64.b64decode(head))
+            checked += 1
+        self.assertGreaterEqual(checked, 30, "too few literal headers verified")
+
+    def test_manifest_vectors_have_sections(self):
+        with open(os.path.join(SPEC_DIR, "manifest.json"), "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        for name in manifest["vectors"]:
+            self.assertIn(
+                f"testfiles/format_spec/{name}.enc`",
+                self.text,
+                f"manifest vector {name} has no §13 section",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

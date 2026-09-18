@@ -96,6 +96,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **FORMAT.md 1.2: the Go clean-room review resolved with verified normative
+  rules and fixtures** (gitlab#306, github#188; follow-up of gitlab#305). An
+  independent Go decryptor written from spec 1.1 alone (`SPEC_REVIEW_HANDOFF.md`,
+  kept unchanged at the repository root as the review record) found nine
+  BLOCKING ambiguities and two evidence gaps. Each was verified against the
+  reference implementation and the fixture corpus before the rule was written:
+  §5.3 sequential hash buffer (fixed length, truncating copy, unchanged tail —
+  A-1); §5.5 no-KDF finalisation (the 44-byte standard-Base64 text is the key
+  for fernet / Threefish / cascade / PQC hybrids; xchacha, aes-gcm-siv and
+  aes-ocb3 are unreachable on that branch and MUST be rejected — A-2); §7.3
+  streaming AES-SIV discards the derived chunk nonce (A-3); §7.2 cascade HKDF
+  info carries the literal `cipher_chain` string, aliases included (A-4);
+  §2 canonical JSON is integers-only and readers MUST reject floats (A-5);
+  §8.1 `dek_slot_count` 0 carries no slot MAC (A-6); §3.1 armor header-line
+  rule (A-7); §2 passwords are UTF-8 with no normalisation (A-8); §5.2 Balloon
+  `rounds` ignored (A-9); B-29 / B-40 / B-54 / B-55 / B-56 / B-57. Two defects
+  the review could not see were found during verification and corrected:
+  §7.1.1 XChaCha nonce-format-1 one-shot files use the first 12 stored bytes
+  directly (spec 1.1 described the HKDF funnel, which applies only to cascade
+  layers), and §9.2 recipient-mode signatures are liboqs `Dilithium3` under
+  the `ML-DSA-65` name. §8.2 now specifies the 1.5.x Shamir share file format
+  and reconstruction. Evidence: 18 new 1.4.x-written fixtures (§13.28–13.45:
+  sequential no-KDF variants, mixed hash stages, Whirlpool, alias cascade,
+  streaming AES-SIV, three-chunk 1.4.x cascade streaming, STANDARD template
+  without RandomX, UTF-8 password, envelope aes-siv / no-slots / PQC slot,
+  recipient wrap_version 3), Shamir and XChaCha-format-1 sections from existing
+  fixtures (§13.46, §13.47), a derivation-layer pepper KAT (§13.48,
+  `pepper_kat.json`), Threefish block-cipher known answers (§7.1.3), the
+  literal `metadata_b64` of every standard-container vector, and a rebuilt
+  coverage matrix (§13.0). `docs/examples/cleanroom_decryptor.py` implements
+  every new rule (Shamir and PQC slots, recipient mode, format-1 contexts,
+  Threefish checkpoints); `unittests/test_format_md_integrity.py` is a
+  structural lint that fails when headings, appendices, cited vectors or the
+  line-count floor disappear; `scripts/format_spec_section.py` renders a §13
+  section from a fixture. Test-only key files (`recipient_kem_private.bin`,
+  `sender_sig_public.bin`) are exported from the pre-existing fixture
+  identities.
+
 - **FORMAT.md rewritten as a self-contained decryptor specification**
   (gitlab#305, github#187): `openssl_encrypt/docs/FORMAT.md` 1.0 lets a third
   party implement a decryptor without reading the source. format_version 14

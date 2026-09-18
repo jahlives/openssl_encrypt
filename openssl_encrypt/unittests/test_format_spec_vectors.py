@@ -20,6 +20,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import pathlib
 import tempfile
 import unittest
 
@@ -46,11 +47,49 @@ def _load_cleanroom():
 
 def _needs(name):
     """Optional dependencies a vector needs beyond the stdlib + cryptography."""
-    if "randomx" in name or "cascade_stream_15x" in name:
+    if ("randomx" in name and "norandomx" not in name) or "cascade_stream_15x" in name:
         return "randomx_native"
-    if "blake3" in name or "indep_multi" in name or "seq_multi" in name:
+    if "blake3" in name or "indep_multi" in name or "seq_multi" in name or "norandomx" in name:
         return "blake3"
+    if "whirlpool" in name:
+        return "whirlpool"
+    if "pqc" in name or "recipient" in name:
+        return "oqs"
     return None
+
+
+def _password(info):
+    """Per-vector password override; None means the file has no password (recipient mode)."""
+    if "password" in info:
+        return None if info["password"] is None else info["password"].encode("utf-8")
+    return PASSWORD
+
+
+def _plaintext(info):
+    with open(
+        os.path.join(SPEC_DIR, info.get("plaintext_file", MANIFEST["plaintext_file"])), "rb"
+    ) as fh:
+        return fh.read()
+
+
+def _slot(info):
+    """(slot_type, credential) for a vector unlocked through a recovery slot."""
+    if not info.get("slot"):
+        return None
+    with open(os.path.join(SPEC_DIR, info["slot"]["private_key_file"]), "rb") as fh:
+        return (info["slot"]["type"], fh.read())
+
+
+def _recipient(info):
+    """§9.2 key material for a recipient-mode vector."""
+    if not info.get("recipient"):
+        return None
+    r = dict(info["recipient"])
+    with open(os.path.join(SPEC_DIR, r.pop("private_key_file")), "rb") as fh:
+        r["private_key"] = fh.read()
+    with open(os.path.join(SPEC_DIR, r.pop("sender_sig_public_file")), "rb") as fh:
+        r["sender_sig_public"] = fh.read()
+    return r
 
 
 def _reference_can_read(name, info):
@@ -84,6 +123,25 @@ class TestFormatSpecVectorsReference(unittest.TestCase):
                 kwargs = {"quiet": True}
                 if info.get("second_password"):
                     kwargs["second_password"] = info["second_password"].encode()
+                if info.get("recipient"):
+                    from openssl_encrypt.modules.crypt_core import decrypt_file_asymmetric
+                    from openssl_encrypt.modules.identity import Identity
+
+                    fx = pathlib.Path(HERE) / "testfiles" / "asymmetric_wrap"
+                    rcpt = Identity.load(
+                        fx / "recipient_identity", passphrase="fixture-recipient-pass"
+                    )
+                    sndr = Identity.load(fx / "sender_identity", passphrase="fixture-sender-pass")
+                    decrypt_file_asymmetric(
+                        os.path.join(SPEC_DIR, name + ".enc"),
+                        out,
+                        recipient=rcpt,
+                        sender_public_key=sndr.signing_public_key,
+                        quiet=True,
+                    )
+                    with open(out, "rb") as fh:
+                        self.assertEqual(fh.read(), _plaintext(info))
+                    continue
                 if "armor" in name:
                     from openssl_encrypt.modules.armor import dearmor
 
@@ -94,9 +152,9 @@ class TestFormatSpecVectorsReference(unittest.TestCase):
                         fh.write(raw)
                 else:
                     src = os.path.join(SPEC_DIR, name + ".enc")
-                decrypt_file(src, out, PASSWORD, **kwargs)
+                decrypt_file(src, out, _password(info), **kwargs)
                 with open(out, "rb") as fh:
-                    self.assertEqual(fh.read(), PLAINTEXT)
+                    self.assertEqual(fh.read(), _plaintext(info))
 
 
 class TestFormatSpecVectorsCleanRoom(unittest.TestCase):
@@ -106,8 +164,8 @@ class TestFormatSpecVectorsCleanRoom(unittest.TestCase):
     def setUpClass(cls):
         cls.cr = _load_cleanroom()
 
-    def _check(self, path, password, expected, second=None):
-        self.assertEqual(self.cr.decrypt_file(path, password, second), expected)
+    def _check(self, path, password, expected, second=None, slot=None, recipient=None):
+        self.assertEqual(self.cr.decrypt_file(path, password, second, slot, recipient), expected)
 
     def test_cleanroom_decrypts_spec_vectors(self):
         for name, info in MANIFEST["vectors"].items():
@@ -116,7 +174,104 @@ class TestFormatSpecVectorsCleanRoom(unittest.TestCase):
                 if dep and importlib.util.find_spec(dep) is None:
                     self.skipTest(f"{dep} not installed")
                 second = info["second_password"].encode() if info.get("second_password") else None
-                self._check(os.path.join(SPEC_DIR, name + ".enc"), PASSWORD, PLAINTEXT, second)
+                pw = _password(info)
+                self._check(
+                    os.path.join(SPEC_DIR, name + ".enc"),
+                    b"wrong-password" if info.get("slot") else (pw or b""),
+                    _plaintext(info),
+                    second,
+                    _slot(info),
+                    _recipient(info),
+                )
+
+    def test_cleanroom_literal_header_is_the_file_header(self):
+        """§6.1: the recorded metadata_b64 is the header bytes before the first ':'."""
+        name = "v14_aesgcm_min"
+        path = os.path.join(SPEC_DIR, name + ".enc")
+        self.cr.decrypt_file(path, PASSWORD)
+        with open(path, "rb") as fh:
+            head = fh.read().split(b":", 1)[0]
+        self.assertEqual(self.cr.INTER["metadata_b64"], head.decode("ascii"))
+
+    def test_cleanroom_unlocks_shamir_slot(self):
+        """§8.2: Shamir share files (1.5.x) reconstructed in GF(2^8), 2-of-3 with shares 1 and 3."""
+        rdir = os.path.join(HERE, "testfiles", "recovery_slots")
+        with open(os.path.join(rdir, "plaintext.bin"), "rb") as fh:
+            expected = fh.read()
+        for enc, pattern in (
+            ("shamir.enc", "shamir_share_%d.json"),
+            ("shamir_keyid.enc", "shamir_keyid_share_%d.json"),
+        ):
+            with self.subTest(vector=enc):
+                shares = []
+                for k in (1, 3):
+                    with open(os.path.join(rdir, pattern % k), "r", encoding="utf-8") as fh:
+                        shares.append(json.load(fh))
+                self._check(
+                    os.path.join(rdir, enc), b"wrong-password", expected, None, ("shamir", shares)
+                )
+
+    def test_cleanroom_decrypts_xchacha_nonce_format_1(self):
+        """§7.1.1 format 1: one-shot (first 12 stored bytes), cascade layer (HKDF funnel), streaming (derived)."""
+        if (
+            importlib.util.find_spec("randomx_native") is None
+            or importlib.util.find_spec("blake3") is None
+        ):
+            self.skipTest("randomx_native / blake3 not installed")
+        ldir = os.path.join(HERE, "testfiles", "xchacha_legacy")
+        one = b"Legacy XChaCha fixture: pre-1.5 nonce format\n"
+        for name, expected, rule in (
+            ("oneshot_xchacha_legacy.bin", one, "one-shot: nonce = stored[0:12] of 24"),
+            ("cascade_xchacha_legacy.bin", one, "cascade layer: HKDF"),
+            ("streaming_xchacha_legacy.bin", one * 4000, "streaming: derived 12-byte nonce"),
+        ):
+            with self.subTest(vector=name):
+                self._check(os.path.join(ldir, name), b"1234", expected)
+                self.assertTrue(self.cr.INTER["xchacha1.rule"].startswith(rule))
+
+    def test_cleanroom_pepper_known_answers(self):
+        """§5.6 / §13.48: pepper mixing with deterministic fake pepper bytes (no device)."""
+        with open(os.path.join(SPEC_DIR, "pepper_kat.json"), "r", encoding="utf-8") as fh:
+            kat = json.load(fh)
+        pw = kat["password"].encode()
+        salt = bytes.fromhex(kat["salt_hex"])
+        pepper = bytes.fromhex(kat["pepper_hex"])
+        hc, kc = kat["hash_config"], kat["kdf_config"]
+        cr = self.cr
+        got = {}
+        got["v14_independent"] = cr.finalize(
+            cr.derive_independent(pw, salt, hc, kc, 14, 32, pepper), "aes-gcm", salt, True
+        )
+        got["v13_independent"] = cr.finalize(
+            cr.derive_independent(pw, salt, hc, kc, 13, 32, pepper), "aes-gcm", salt, True
+        )
+        K, ks = cr.derive_sequential(pw, salt, hc, kc, 13, 32, pepper)
+        got["v13_sequential"] = cr.finalize(K, "aes-gcm", salt, False, ks)
+        for name, expected in kat["vectors"].items():
+            with self.subTest(vector=name):
+                self.assertEqual(got[name].hex(), expected)
+
+    def test_cleanroom_rejects_unreachable_sequential_no_kdf_ciphers(self):
+        """§5.5 (A-2): xchacha / aes-gcm-siv / aes-ocb3 on the unstretched sequential branch never existed."""
+        for alg in ("xchacha20-poly1305", "aes-gcm-siv", "aes-ocb3"):
+            with self.subTest(algorithm=alg), self.assertRaises(self.cr.FormatError):
+                self.cr.finalize(b"\x00" * 32, alg, b"\x00" * 16, False, False)
+
+    def test_cleanroom_threefish_block_known_answers(self):
+        """§7.1.3: the zero-vector block known answers produced by the native extension."""
+        tf = self.cr.threefish_encrypt_block
+        self.assertEqual(
+            tf(bytes(64), bytes(16), bytes(64)).hex(),
+            "b1a2bbc6ef6025bc40eb3822161f36e375d1bb0aee3186fbd19e47c5d479947b"
+            "7bc2f8586e35f0cff7e7f03084b0b7b1f1ab3961a580a3e97eb41ea14a6d7bbe",
+        )
+        self.assertEqual(
+            tf(bytes(128), bytes(16), bytes(128)).hex(),
+            "f05c3d0a3d05b304f785ddc7d1e036015c8aa76e2f217b06c6e1544c0bc1a90d"
+            "f0accb9473c24e0fd54fea68057f43329cb454761d6df5cf7b2e9b3614fbd5a2"
+            "0b2e4760b40603540d82eabc5482c171c832afbe68406bc39500367a592943fa"
+            "9a5b4a43286ca3c4cf46104b443143d560a4b230488311df4feef7e1dfe8391e",
+        )
 
     def test_cleanroom_decrypts_fixture_corpus(self):
         with open(os.path.join(CORPUS_DIR, "plaintext.bin"), "rb") as fh:

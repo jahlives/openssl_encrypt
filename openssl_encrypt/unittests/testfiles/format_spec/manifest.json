@@ -1,5 +1,5 @@
 {
- "_comment": "Worked vectors for openssl_encrypt/docs/FORMAT.md \u00a713. Produced by openssl_encrypt 1.4.x (one by 1.5.x, see written_by) on 2026-09-18. DO NOT regenerate to make a failing test pass.",
+ "_comment": "Worked vectors for openssl_encrypt/docs/FORMAT.md \u00a713. Produced by openssl_encrypt 1.4.x (one by 1.5.x, see written_by) on 2026-09-18 (spec 1.1) and 2026-09-18 (spec 1.2 additions: see note). DO NOT regenerate to make a failing test pass. A vector without 'password' uses the top-level password; 'password': null means the file has no password (recipient mode).",
  "password": "spec-vector-password",
  "plaintext_file": "plain.txt",
  "plaintext_sha256": "b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380",
@@ -72,6 +72,110 @@
   "v14_threefish512": {
    "second_password": null,
    "written_by": "1.4.x"
+  },
+  "v13_seq_sha512_nokdf": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "A-1: 64-byte digest into a 36-byte buffer"
+  },
+  "v13_seq_allhash_nokdf": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "A-1 + blake2b/shake256 round keys"
+  },
+  "v13_seq_nokdf_fernet": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "A-2: standard-Base64 text is the Fernet key"
+  },
+  "v13_seq_nokdf_threefish512": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "A-2: 44-byte text is the HKDF ikm"
+  },
+  "v13_seq_nokdf_cascade": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "A-2: 44-byte text is the cascade master key"
+  },
+  "v13_seq_nokdf_pqc": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "A-2: 44-byte text feeds SHA3-256 for the private-key wrap"
+  },
+  "v10_seq_sha512_nokdf": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "A-1 under the Appendix A.4 cancellation"
+  },
+  "v14_indep_allhash": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "four unkeyed stages, independent path"
+  },
+  "v14_indep_whirlpool": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "1.4.x only"
+  },
+  "v14_cascade_alias": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "A-4: aliases in cipher_chain"
+  },
+  "v14_stream_aessiv": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "A-3"
+  },
+  "v14_cascade_stream_14x": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "1.4.x cascade-over-streaming rule, two chunks (chunk_size 1024)",
+   "plaintext_file": "plain_2chunks.txt"
+  },
+  "v14_standard_norandomx": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "B-56: STANDARD template without RandomX"
+  },
+  "v14_utf8_password": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "password": "caf\u00e9",
+   "note": "A-8: NFC UTF-8 password"
+  },
+  "v14_envelope_aessiv": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "B-40: 32-byte DEK with aes-siv"
+  },
+  "v14_envelope_noslots": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "note": "A-6: dek_slot_count 0, no MAC"
+  },
+  "v14_envelope_pqc_slot": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "slot": {
+    "type": "pqc",
+    "private_key_file": "recipient_kem_private.bin"
+   },
+   "note": "PQC recovery slot"
+  },
+  "v7_recipient_wrap3": {
+   "second_password": null,
+   "written_by": "1.4.x",
+   "password": null,
+   "recipient": {
+    "key_id": "c3:88:78:60:54:df:ee:97:07:c3:3a:4f:ae:ce:e0:95:dd:3b:ba:d6:0d:4c:43:84:2e:68:d0:8d:99:1d:9b:00",
+    "kem_algorithm": "ML-KEM-768",
+    "private_key_file": "recipient_kem_private.bin",
+    "sender_sig_algorithm": "ML-DSA-65",
+    "sender_sig_public_file": "sender_sig_public.bin"
+   },
+   "note": "\u00a79.2 wrap_version 3"
   }
  }
 }
