@@ -2094,6 +2094,7 @@ If any verification step fails, assume the USB has been compromised!
         ".pem",
         ".key",
         ".pqc",
+        "_private.bin",  # raw test keys next to the FORMAT.md vectors (gitlab#306)
         ".pyc",
         ".pyo",
     )

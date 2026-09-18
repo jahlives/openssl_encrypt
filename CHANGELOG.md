@@ -354,6 +354,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Independent-path KDF entries with `rounds: 0` are rejected cleanly; USB
+  copy filter covers raw test keys** (gitlab#307, security review of the
+  FORMAT.md 1.2 change set). A crafted v14 header with an argon2 or randomx
+  entry that is `enabled` with `rounds: 0` passed the schema and crashed
+  `compute_kdf_independent` with an internal `UnboundLocalError`; both
+  branches now raise `ValidationError` for non-integer or `< 1` rounds (the
+  writer never produced such files — it failed the same way on encrypt), and
+  FORMAT.md §5.1/§5.2 state that a reader MUST reject the entry. The USB
+  project-copy filter's name-based second layer gains the `_private.bin`
+  suffix so the raw test key shipped with the FORMAT.md 1.2 vectors is
+  excluded at every depth, not only by the `unittests` directory rule. The
+  clean-room decryptor example is pruned from the distribution and its
+  intermediates dump is opt-in and mode 0600.
+
 - **PQC decrypt no longer logs raw ciphertext-payload bytes at DEBUG level**
   (gitlab#304 security review, finding 4; hardening, no advisory):
   `PQCipher._decrypt_impl` logged the first 50 bytes of the encrypted payload

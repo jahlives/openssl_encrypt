@@ -1,4 +1,6 @@
 recursive-include openssl_encrypt/docs *
+# The clean-room decryptor is a specification conformance tool, not a user-facing decryptor (its banner says so)
+prune openssl_encrypt/docs/examples
 recursive-include openssl_encrypt/schemas *.json
 recursive-include openssl_encrypt/templates *.json
 recursive-include openssl_encrypt/smart_recommendations_data *.json

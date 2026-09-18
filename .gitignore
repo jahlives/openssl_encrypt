@@ -270,3 +270,6 @@ venv/
 
 # Node tooling (never commit; not a project dependency)
 node_modules/
+
+# clean-room decryptor --dump-intermediates output (key material in the clear)
+*.intermediates.json

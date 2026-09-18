@@ -2711,6 +2711,11 @@ def compute_kdf_independent(
         parallelism = kdf_config.get("parallelism", 8)
         argon2_type_str = kdf_config.get("type", "id")
         rounds = kdf_config.get("rounds", 1)
+        # gitlab#306 review: rounds < 1 used to fall off the loop below and
+        # surface as an UnboundLocalError from crafted metadata; the writer
+        # never produces it, so refuse it cleanly (FORMAT.md 5.1).
+        if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1:
+            raise ValidationError("argon2 rounds must be an integer >= 1 on the independent path")
 
         # Map type string to Argon2 Type enum
         if argon2_type_str == "i":
@@ -2900,6 +2905,8 @@ def compute_kdf_independent(
         from .randomx import randomx_kdf
 
         rounds = kdf_config.get("rounds", 1)
+        if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1:
+            raise ValidationError("randomx rounds must be an integer >= 1 on the independent path")
         mode = kdf_config.get("mode", "light")
         height = kdf_config.get("height", 1)
         hash_len = kdf_config.get("hash_len", key_length)
