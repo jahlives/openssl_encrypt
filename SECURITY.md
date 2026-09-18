@@ -1406,7 +1406,7 @@ unified and equivalent.
 > derivation** — only v3–v6 use the legacy predictable rule. v8 was deliberately
 > aligned with v10 (commit `22059bab`, v1.4.0); see
 > [openssl_encrypt/docs/FORMAT.md](openssl_encrypt/docs/FORMAT.md) §7.2 and
-> [metadata-formats.md](openssl_encrypt/docs/metadata-formats.md). A hypothetical
+> [FORMAT.md](openssl_encrypt/docs/FORMAT.md). A hypothetical
 > predictable-salt v8 file (only producible on a pre-beta.10 build) would not
 > decrypt under current code; this is accepted as out of scope.
 
@@ -1446,8 +1446,7 @@ per password guess.
 **Disclosure:** discovered during an internal security audit; fixed before any
 third-party disclosure. **Credit:** internal security review.
 
-References: [Format Version 9 Specification](metadata-formats.md#version-9-specification),
-[Migration Guide](metadata-formats.md#migration-guide).
+References: [FORMAT.md §5 (key derivation) and Appendix A (legacy versions)](openssl_encrypt/docs/FORMAT.md).
 
 ## Security Hall of Fame
 

@@ -96,6 +96,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **FORMAT.md rewritten as a self-contained decryptor specification**
+  (gitlab#305, github#187): `openssl_encrypt/docs/FORMAT.md` 1.0 lets a third
+  party implement a decryptor without reading the source. format_version 14
+  and 13 are specified completely (TLV seed, independent- and sequential-XOR
+  derivation with every hash/KDF component byte-exact, per-cipher final key
+  transform, the PBKDF2 `kdf_flag_variant` rule), v12 streaming, cascade,
+  ASCII armor, the hidden container (keyed and keyless outer keys), envelope
+  files with the password path and the four slot types, both PQC modes
+  (including `wrap_version` 3 and the v14 KEM transcript binding), pepper
+  mixing, the on-disk identifier registry, a version table with the 1.5.x
+  read-side removals and the cascade-over-streaming line divergence, a legacy
+  appendix for v3–v11, a full Balloon definition, and a maintainer code map
+  instead of inline source citations. Stale claims corrected: `original_hash`
+  is optional/advisory and no longer written, `encrypted_hash` is only
+  presence-checked, only eight hash stages exist (six inert keys documented),
+  the streaming nonce prefix is 16 bytes, the DEK wrap is AAD-bound to the slot
+  count. §13 embeds 16 worked vectors with every intermediate value; the
+  vector files live under `unittests/testfiles/format_spec/` (manifest +
+  password) and `docs/examples/cleanroom_decryptor.py` is an implementation
+  written from the document alone that decrypts all of them —
+  `test_format_spec_vectors.py` pins both the reference tool and the
+  clean-room decryptor against the vectors. `docs/metadata-formats.md` is
+  reduced to a deprecation stub pointing at FORMAT.md.
+
 - **Backward-compatibility test corpus committed on the 1.4.x line**: the
   `openssl_encrypt/unittests/testfiles/` vectors that so far existed in git
   only on the 1.5.x line (`v5/test1_fp1xx_*` Flatpak-era format vectors,

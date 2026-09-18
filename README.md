@@ -944,7 +944,7 @@ openssl_encrypt/
 |[Keystore Guide](openssl_encrypt/docs/keystore-guide.md)          |PQC key management, dual encryption           |
 |[Security Policy](SECURITY.md)                                    |Threat model, standards, disclosure process   |
 |[Algorithm Reference](openssl_encrypt/docs/algorithm-reference.md)|Cipher and KDF specifications                 |
-|[Metadata Formats](openssl_encrypt/docs/metadata-formats.md)      |File format specs (v3, v4, v5)                |
+|[On-Disk Format Specification](openssl_encrypt/docs/FORMAT.md)     |Self-contained decryptor spec (v14/v13, streaming, cascade, PQC, legacy)                |
 |[Development Setup](openssl_encrypt/docs/development-setup.md)    |Contributing, CI/CD, testing                  |
 ---
 ## Testing
