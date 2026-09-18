@@ -2,6 +2,7 @@
 """
 =============================================================================
  SPECIFICATION TEST TOOL ONLY — NOT FOR PRODUCTION DECRYPTION
+ DO NOT INSTALL OR SHIP THIS AS A USER-FACING DECRYPTION TOOL.
 =============================================================================
 Clean-room decryptor written from openssl_encrypt/docs/FORMAT.md alone. It
 imports nothing from the openssl_encrypt package; the only non-stdlib
