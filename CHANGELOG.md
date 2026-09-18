@@ -131,7 +131,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   explicit checks; a "specification test tool only" banner added. Spec
   clarifications: slot wraps go through the same HKDF wrap-key step as the
   primary wrap; fingerprint construction is out of scope (callers supply
-  their `key_id`).
+  their `key_id`). The coverage matrix distinguishes three evidence levels
+  (normatively specified, clean-room tested, golden vector available).
 
 - **Backward-compatibility test corpus committed on the 1.4.x line**: the
   `openssl_encrypt/unittests/testfiles/` vectors that so far existed in git
