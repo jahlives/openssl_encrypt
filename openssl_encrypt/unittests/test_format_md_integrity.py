@@ -99,10 +99,14 @@ REQUIRED_PHRASES = [
     "shake256: the appended suffix m = r_i",  # A.3 pre-v7 shake256 (1.3.1)
     "those of chunk index 2, the final chunk",  # §13.39 (1.3.1)
     "`randomx.hash_len`, when present, is consumed",  # §4 (1.3.1)
+    "Payload decoding (`payload_decode`, RF-1",  # §3.3 (1.3.2)
+    "MUST therefore accept exactly one trailing",  # §3.3 (1.3.2)
+    "rejects the file on a mismatch (constant-time compare)",  # §10 (1.3.2)
 ]
 # Statements that must NOT reappear (documentation errors corrected in 1.3.1).
 FORBIDDEN_PHRASES = [
     "`hash_len` in `argon2`/`randomx` is informational",
+    "the reference reader does **not** compare it against the ciphertext",  # §10 before 1.3.2
 ]
 MIN_LINES = 5200
 

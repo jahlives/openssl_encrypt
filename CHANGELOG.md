@@ -96,6 +96,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **FORMAT.md 1.3.2: RF-1, the standard-container payload decoder**
+  (gitlab#306; `FORMAT_1_3_2_RF1.md`). The Rust external-conformance run
+  rejected 15 of 63 production files because each ends with a `0x0A` after
+  the Base64 payload, which the specification never allowed. §3.3 now states
+  the reference rule (non-validating decode: non-alphabet bytes discarded
+  anywhere, bytes after the padded final quantum ignored, missing pad
+  rejected; readers MUST accept one trailing LF, which every file of the
+  older fixture corpora carries), §3.2 that the metadata region stays strict, and §10 that the
+  reference verifies `encrypted_hash` over the decoded blob (earlier text said
+  it does not). `test_format_rf1_payload_decoding.py` pins the contract on
+  temporary copies of committed fixtures. Documentation and tests only.
+
 - **FORMAT.md 1.3.1: three targeted corrections from the Rust clean-room
   review** (gitlab#306; `FORMAT_1_3_FOLLOWUP.md`). Appendix A.3 now states
   that below v7 every keyed-stage round, `shake256` included, derives its

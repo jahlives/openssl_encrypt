@@ -1,6 +1,10 @@
 # openssl_encrypt — On-Disk Format Specification
 
-> **Spec version:** 1.3.1 (2026-09-18) — 1.3 plus three targeted corrections from the Rust clean-room review
+> **Spec version:** 1.3.2 (2026-09-18) — 1.3.1 plus one compatibility rule the Rust external-conformance run
+> found missing (RF-1, `FORMAT_1_3_2_RF1.md`): the standard-container payload after the `:` is decoded leniently
+> (a trailing LF ends every file of the older corpora; §3.3), the metadata region stays strict (§3.2), and §10 now
+> states what the reference really does with `encrypted_hash`. No format change.
+> **Spec version 1.3.1** (2026-09-18) — 1.3 plus three targeted corrections from the Rust clean-room review
 > (`FORMAT_1_3_FOLLOWUP.md`): Appendix A.3 states the pre-v7 rule for `shake256` (and restates blake2b/blake3);
 > §13.39 labels its cascade-layer values by chunk index; §4/§5.2/§5.3/§5.4 no longer contradict each other about
 > `randomx.hash_len` (consumed) versus `argon2.hash_len` (ignored). No format change.
@@ -57,8 +61,8 @@ step is specified in the section named.
    elif metadata.aead_binding == true:     aad = metadata_b64 bytes                      (§6.1)
    else:                                   aad = none
 9  if metadata.streaming.enabled:          plaintext = decrypt_stream(payload, key, aad, metadata)   (§7.3)
-   elif metadata.encryption.cascade:       plaintext = decrypt_cascade(base64_decode(payload), key, aad, metadata)  (§7.2)
-   else:                                   plaintext = decrypt_single(base64_decode(payload), key, aad, metadata)   (§7.1)
+   elif metadata.encryption.cascade:       plaintext = decrypt_cascade(payload_decode(payload), key, aad, metadata)  (§7.2, §3.3)
+   else:                                   plaintext = decrypt_single(payload_decode(payload), key, aad, metadata)   (§7.1, §3.3)
 10 optional plaintext-hash check                                                         (§10)
 ```
 
@@ -73,8 +77,12 @@ without output. Metadata is attacker-controlled until the bulk AEAD has verified
 - `uint32_be(n)` — 4-byte big-endian unsigned integer; `uint32_le(n)` little-endian.
 - `ascii(n)` — the decimal digits of `n` as ASCII bytes.
 - `b64(x)` / `base64_decode(y)` — standard Base64, RFC 4648 §4 (`+`/`/`, `=`
-  padding). Every binary metadata field uses this alphabet. Fernet keys use
-  the URL-safe alphabet (§5.5); that is the only exception.
+  padding), decoded STRICTLY: only alphabet characters and correct padding,
+  no whitespace. Every binary metadata field and the metadata region of a
+  standard container use this. The one lenient decoder in this document is
+  `payload_decode()` of §3.3 (the non-streaming payload after the `:`).
+  Fernet keys use the URL-safe alphabet (§5.5); that is the only other
+  exception.
 - `SHA256(x)` etc. — the standard hash of `x`, raw digest bytes unless `hex` is
   stated. `SHA3-512`, `BLAKE2b-512`, `BLAKE3` (32-byte default output unless a
   length is given), `SHAKE256(x, n)` — `n` output bytes.
@@ -184,6 +192,10 @@ is_hidden(data) = len(data) >= 60 and not looks_standard(data)
 ```
 
 Files shorter than 60 bytes are never hidden. A caller MAY force either parser.
+The metadata region is therefore STRICT by construction: a whitespace byte,
+a stray character or a missing pad before the first `:` makes the file fail
+detection (it is then parsed as a hidden container and rejected). The
+leniency of §3.3 never applies before the `:`.
 
 ### 3.3 Standard container
 
@@ -205,6 +217,38 @@ Files shorter than 60 bytes are never hidden. A caller MAY force either parser.
     standard Base64 of the ciphertext blob; decode it first (§7.1, §7.2);
   - **streaming** (`metadata.streaming.enabled == true`): the payload is raw
     binary starting with the magic `OESC` (§7.3).
+
+**Payload decoding (`payload_decode`, RF-1, [added in 1.3.2]).** The payload
+region is every byte after the first `:` up to end of file. For a
+non-streaming file it is Base64 text, and the reference decodes it with a
+NON-validating standard-Base64 decoder (Python `base64.b64decode` without
+`validate`), identically on 1.4.x and 1.5.x:
+
+```
+payload_decode(region):
+    1. every byte that is not one of the 64 alphabet characters A–Z a–z 0–9 + / and not '=' is DISCARDED,
+       wherever it occurs (leading, embedded or trailing: LF, CR, space, TAB, NUL, punctuation …)
+    2. the remaining characters are decoded in 4-character quanta; the final quantum MUST be correctly
+       padded with '=' (a missing pad is rejected: "Incorrect padding")
+    3. decoding stops at the first complete padded quantum; any characters after it (further '=' or
+       alphabet characters) are ignored. A payload whose length is a multiple of 3 has no pad, so every
+       alphabet character it contains is decoded.
+```
+
+What writers produce: the current 1.4.x and 1.5.x library and command-line
+writers emit canonical Base64 and nothing else. Files written by earlier
+tool chains end with exactly ONE `0x0A` after the payload: every fixture
+corpus of this repository produced up to 2026-07 does (1,030 historical
+files; 15 of the 60 standard containers under `format_spec/`, spanning
+format versions 3, 5, 7, 9, 13 and 14, listed in `FORMAT_1_3_2_RF1.md`).
+Such files are valid. A reader MUST therefore accept exactly one trailing
+LF after the payload; a reader SHOULD accept any trailing ASCII whitespace
+(the reference accepts far more, per the rule above, but no writer relies on
+it) and MUST reject a missing pad. The tolerance is a property of the Base64
+payload only: the metadata region is strict (§3.2), the streaming payload of
+§7.3 is raw bytes read from the end of the file (a trailing LF corrupts its
+trailer and the file is rejected), and the hidden-container body of §3.4 is
+raw bytes.
 
 ### 3.4 Hidden ("whitened") container, profile 1
 
@@ -1237,7 +1281,7 @@ integrity mechanism.
 | Field            | When present                          | Reader behaviour |
 |------------------|---------------------------------------|------------------|
 | `original_hash`  | files written before 2026-08 (symmetric); never on asymmetric files | if present, `SHA256(plaintext)` hex MUST equal it (the reference compares in constant time, except on the streaming path). If absent, no check. Writers stopped emitting it because it is an unkeyed plaintext-confirmation oracle. |
-| `encrypted_hash` | only when `aead_binding` is false/absent (Fernet, Camellia, pre-binding files) | presence is validated against `aead_binding` (§6); the reference reader does **not** compare it against the ciphertext. A decryptor MAY verify `SHA256(payload blob)` against it. |
+| `encrypted_hash` | only when `aead_binding` is false/absent (Fernet, Camellia, pre-binding files) | presence is validated against `aead_binding` (§6). When present, the reference computes `SHA256` (hex) of the DECODED payload blob — the bytes `payload_decode()` returns (§3.3), i.e. the nonce/token/ciphertext bytes, never the Base64 text and never any tolerated whitespace — and rejects the file on a mismatch (constant-time compare) **[corrected in 1.3.2: spec 1.1–1.3.1 said the reference does not compare it]**. A decryptor SHOULD do the same. |
 
 The plaintext is written verbatim. There is no compression layer and no
 archive container in the format: a directory encrypted by the tool is
