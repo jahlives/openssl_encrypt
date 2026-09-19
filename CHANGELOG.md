@@ -96,6 +96,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **FORMAT.md 1.4.2: clarifications from the independent Rust writer
+  clean-room run** (gitlab#312, github#190;
+  `FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md`). The Rust writer reproduced 25 of 25
+  deterministic §14.17 vectors byte for byte on its frozen pre-exposure
+  implementation with 0 blocking ambiguities, 0 contradictions and 0 missing
+  rules; its one implementation bug (a generic crate whose `dilithium3`
+  module produced the FIPS 204 form) motivates §9.2 / §14.11 now pinning the
+  recipient signature primitive by wire sizes as well as by name and
+  generation: CRYSTALS-Dilithium round 3 `Dilithium3` under `ML-DSA-65`,
+  public key 1952 bytes, signature 3293 bytes; the 3309-byte FIPS 204 ML-DSA-65
+  signature MUST NOT be substituted. §8.2 / §14.9 declare the Shamir share
+  `created_at` text informational and non-canonical (`+00:00` and `Z` both
+  conforming); §14.17 states the deterministic vector count as 24 canonical +
+  wk30 compatibility = 25 and keeps the Python rehearsal's 23 / 24 historically
+  correct. Integrity lint and writer-KAT tests pin the sizes and wording. No
+  production behaviour, fixture or writer KAT changed; on-disk `format_version`
+  stays 14. Documentation and tests only.
+
 - **FORMAT.md 1.4.1: corrections from the source-blind Python writer
   rehearsal** (gitlab#312, github#190; `FORMAT_1_4_WRITER_FOLLOWUP.md`). An
   independent writer implemented from FORMAT.md 1.4 alone and frozen before

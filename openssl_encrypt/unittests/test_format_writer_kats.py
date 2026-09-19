@@ -334,6 +334,36 @@ class TestWriterFollowup141(unittest.TestCase):
             dc["kdf_config"], {"scrypt": {"enabled": True, "n": 64, "r": 1, "p": 1, "rounds": 10}}
         )
 
+    def test_recipient_vectors_carry_round3_dilithium3_sizes(self):
+        """§9.2 / §14.11 [1.4.2]: ML-DSA-65 on disk = CRYSTALS-Dilithium round 3 (pk 1952, sig 3293)."""
+        for name in ("wk25_v7_recipient_14x", "wk31_v7_recipient_15x"):
+            with open(os.path.join(KAT_DIR, name + ".enc"), "rb") as fh:
+                meta = _meta(fh.read())
+            sig = base64.b64decode(meta["signature"]["value"])
+            self.assertEqual(len(sig), 3293, name)
+            self.assertNotEqual(len(sig), 3309, "FIPS 204 ML-DSA-65 form must not appear")
+            self.assertEqual(meta["signature"]["algorithm"], "ML-DSA-65")
+            self.assertEqual(
+                os.path.getsize(os.path.join(KAT_DIR, name + "_sender_sig_public.bin")), 1952
+            )
+
+    def test_shamir_created_at_text_is_not_normative(self):
+        """§8.2 [1.4.2]: 'Z' and '+00:00' renderings of the same instant both parse on 1.5.x."""
+        entry = MANIFEST["vectors"].get("wk20_v14_envelope_shamir_slot")
+        if entry is None or _this_line() != "1.5.x":
+            self.skipTest("Shamir shares are parsed by 1.5.x only")
+        from openssl_encrypt.modules.secret_sharing import Share, combine_shares
+
+        a, b = [], []
+        for fname in entry["options"]["slot"]["share_files"][:2]:
+            with open(os.path.join(KAT_DIR, fname), "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+            self.assertEqual(doc["metadata"]["created_at"], "2026-09-19T12:00:00+00:00")
+            a.append(Share.from_json(json.dumps(doc)))
+            doc["metadata"]["created_at"] = "2026-09-19T12:00:00Z"
+            b.append(Share.from_json(json.dumps(doc)))
+        self.assertEqual(bytes(combine_shares(a)), bytes(combine_shares(b)))
+
     def test_shamir_share_document_whitespace_is_not_normative(self):
         """§8.2: a compact re-serialisation of a share companion parses and reconstructs identically."""
         entry = MANIFEST["vectors"].get("wk20_v14_envelope_shamir_slot")

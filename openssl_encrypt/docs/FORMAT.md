@@ -1,6 +1,15 @@
 # openssl_encrypt — On-Disk Format Specification
 
-> **Spec version:** 1.4.1 (2026-09-19) — 1.4 plus three corrections and one clarification exposed by the
+> **Spec version:** 1.4.2 (2026-09-19) — 1.4.1 plus three clarifications from the independent Rust writer
+> clean-room run (`FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md`; 25 of 25 deterministic §14.17 vectors byte-exact on its
+> frozen pre-exposure implementation, 0 blocking ambiguities, 0 contradictions, 0 missing rules): §9.2 / §14.11
+> pin the recipient signature primitive by generation AND wire sizes — CRYSTALS-Dilithium round 3 `Dilithium3`
+> under the on-disk name `ML-DSA-65`, public key 1952 bytes, signature 3293 bytes; the 3309-byte FIPS 204 ML-DSA-65
+> signature is excluded by size as well as by name; §8.2 / §14.9 declare the Shamir share `created_at` text
+> informational and non-canonical (`Z` and `+00:00` are both conforming); §14.17 states the deterministic
+> writer-vector count as 24 canonical-profile vectors + wk30 (compatibility profile) = 25. No format change:
+> on-disk `format_version` remains 14.
+> **Spec version 1.4.1** (2026-09-19) — 1.4 plus three corrections and one clarification exposed by the
 > source-blind Python writer rehearsal (`FORMAT_1_4_WRITER_FOLLOWUP.md`; the rehearsal reproduced 23 of 24
 > computable §14.17 vectors byte for byte on its frozen first attempt with zero implementation bugs): §14.6
 > `layer_info[].cipher` carries the CANONICAL registry name while `cipher_chain` and the HKDF `info` keep the
@@ -1201,6 +1210,16 @@ MAY emit compact or pretty-printed JSON. The pretty-printed form of the
 §14.17 share companions (`wk20_…_share1..3.json`) is fixture-specific, and a
 compact serialisation of the same members is equally conforming.
 
+`created_at` **[clarified in 1.4.2]** is informational: the reference stores
+it and never consumes it (it is neither an input to the reconstruction nor
+compared between shares). A writer MUST emit a valid ISO 8601 timestamp; its
+textual representation is NOT canonical — equivalent UTC renderings such as
+`2026-09-19T12:00:00+00:00` (the §14.17 companions) and `2026-09-19T12:00:00Z`
+are both conforming, and fractional seconds or another valid ISO 8601 offset
+form are equally acceptable to a reader, which MUST treat the member as an
+opaque informational string. Byte-for-byte equality of Shamir share files
+therefore does not depend on the textual rendering of `created_at`.
+
 Reconstruction, per secret byte position `b`, over any `k` shares with
 distinct `share_index` (all shares MUST agree on `threshold`, `total_shares`,
 `key_id` and `len(data)`): the field is GF(2^8) with the AES polynomial
@@ -1303,6 +1322,13 @@ recipient with ML-KEM.
      — the on-disk names `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` (in `signature.algorithm` and `sender.sig_algorithm`) denote the
        liboqs algorithms `Dilithium2` / `Dilithium3` / `Dilithium5`, i.e. CRYSTALS-Dilithium round 3 — NOT FIPS 204 ML-DSA, whose
        signatures are not interchangeable. The KEM names are genuine FIPS 203 ML-KEM. Pinned by §13.45 (**[corrected in 1.2]**).
+     — wire sizes **[pinned in 1.4.2]**: `ML-DSA-65` = CRYSTALS-Dilithium round 3 `Dilithium3`, public key length = 1952 bytes,
+       signature length = 3293 bytes (the sizes of `sender_sig_public.bin` and of `signature.value` in §13.45 and the §14.17
+       recipient vectors). A 3309-byte FIPS 204 ML-DSA-65 signature is NOT this format's signature primitive and MUST NOT be
+       substituted; a reader MUST reject it (the 3293-byte length is a necessary, not sufficient, check). For completeness the
+       round-3 sizes of the two other names are `ML-DSA-44` = `Dilithium2` (public key 1312, signature 2420) and `ML-DSA-87` =
+       `Dilithium5` (public key 2592, signature 4595); FIPS 204 ML-DSA-44 / -87 signatures (2420 / 4627 bytes) are likewise
+       not interchangeable even where a length coincides (ML-DSA-44), because the two generations are different algorithms.
 3. ss = ML-KEM-decapsulate(entry.kem_algorithm, own private key, base64_decode(entry.encapsulated_key))
    ep = base64_decode(entry.encrypted_password);  nonce = ep[0:12];  ct = ep[12:]
    if wrap_version present:  require wrap_version == 3 (integer), then
@@ -5902,7 +5928,7 @@ file.
 | `passphrase` | salt 16 | `Argon2id(secret = passphrase UTF-8, salt, time_cost, memory_cost, parallelism, hash_len = 32)`; writer defaults **time 3, memory 65 536 KiB, parallelism 4** (library-configurable within the reader bounds of §8.2; the CLI always uses the defaults) | `{salt: b64, argon2: {time_cost, memory_cost, parallelism}}` |
 | `recovery_code` | raw code 32 (once, shown to the user), salt 16 | `HKDF-SHA256(ikm = raw code bytes, salt, info = b"openssl_encrypt.envelope.recovery-code-kek.v1", 32)` | `{salt: b64}` — the code is never stored |
 | `pqc` | salt 16 | `(encapsulated_key, shared) = ML-KEM-encapsulate(kem_algorithm, recipient public key)`; `HKDF-SHA256(shared, salt, b"openssl_encrypt.envelope.pqc-recipient-kek.v1", 32)` | `{salt, kem_algorithm, encapsulated_key: b64, [key_id]}` — `key_id` is a caller-supplied opaque string, omitted when none |
-| `shamir` (1.5.x only) | secret 32, coefficients | `HKDF-SHA256(secret, salt, b"openssl_encrypt.envelope.shamir-secret-kek.v1", 32)`; the secret is split into `num_shares` share files with `threshold` (§8.2 share format; x = 1 … n; coefficients random in GF(2^8); the share documents' JSON whitespace is non-normative, §8.2) | `{salt, shamir: {threshold, num_shares, [key_id]}}`; 1.4.x cannot create or unlock the slot |
+| `shamir` (1.5.x only) | secret 32, coefficients | `HKDF-SHA256(secret, salt, b"openssl_encrypt.envelope.shamir-secret-kek.v1", 32)`; the secret is split into `num_shares` share files with `threshold` (§8.2 share format; x = 1 … n; coefficients random in GF(2^8); the share documents' JSON whitespace and the textual rendering of `created_at` are non-normative, §8.2) | `{salt, shamir: {threshold, num_shares, [key_id]}}`; 1.4.x cannot create or unlock the slot |
 
 **Recovery-code text form (normative for interoperability of the user
 credential).** `text = Base32(raw 32 bytes)` per RFC 4648 §6 (uppercase
@@ -5991,14 +6017,22 @@ The forward operation of §9.2 (`encrypt_file_asymmetric`), `format_version`
 6. metadata_unsigned = {format_version: 7, mode: "asymmetric", derivation_config, asymmetric: {recipients: [entries], sender:
                         {key_id: sender fingerprint, sig_algorithm: "ML-DSA-65"}}, hashes: {encrypted_hash}, encryption: {algorithm: "aes-gcm", encryption_data: "aes-gcm"}}
 7. canon = JSON(metadata_unsigned, sort_keys, separators (",", ":"), ensure_ascii = false)
-   signature = Dilithium3-sign(sender signing private key, canon)              (liboqs "Dilithium3" under the on-disk name "ML-DSA-65", §9.2)
+   signature = Dilithium3-sign(sender signing private key, canon)              (liboqs "Dilithium3" under the on-disk name "ML-DSA-65", §9.2:
+                                                                                CRYSTALS-Dilithium round 3, public key 1952 bytes, signature 3293
+                                                                                bytes — a 3309-byte FIPS 204 ML-DSA-65 signature MUST NOT be substituted)
    metadata = metadata_unsigned + {signature: {algorithm: "ML-DSA-65", value: b64(signature)}}   (appended last)
 8. file = serialise(metadata) per §14.2 (default separators, insertion order) as Base64 || ":" || standard_b64(payload)
 ```
 
 The signature therefore covers `hashes.encrypted_hash` and every recipient
 entry, and is computed AFTER the payload; signing is mandatory (the writer
-refuses a sender without a signing key). `aead_binding` and `xor_mode` are
+refuses a sender without a signing key). Implementers MUST select the
+historical CRYSTALS-Dilithium round-3 primitive by generation and wire sizes
+(public key 1952, signature 3293 for `Dilithium3`), not merely by a
+library or module name such as `dilithium3`: the Rust clean-room run
+(`FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md`) first picked a crate whose
+`dilithium3` module produced the 3309-byte FIPS 204 form, which no reader of
+this format accepts **[added in 1.4.2]**. `aead_binding` and `xor_mode` are
 never written on recipient files; the payload AEAD has no AAD. Only wrap
 version 3 is written by either line (versions 1 and 2 are read-only, §9.2).
 
@@ -6178,6 +6212,19 @@ A production writer draws its random values (§14.3), so exact-byte tests of
 an independent encryptor require **injected** values. The methodology is
 test-only: nothing in it changes the format, and a production writer MUST
 NOT derive its random values from any seed.
+
+**Count [clarified in 1.4.2].** The writer KAT corpus contains **25
+deterministic vectors**: twenty-four (wk01–wk20, wk26–wk29) exercise the
+canonical writer profile of §14.1, and wk30 exercises the optional
+`format_version` 13 sequential compatibility-writer profile. The six
+remaining files (wk21–wk25, wk31) are frozen production ciphertexts, not
+deterministic vectors. Clean-room results are evidence, not requirements: the
+earlier Python canonical-profile rehearsal evaluated the 24 canonical-profile
+vectors and matched 23 / 24 before the 1.4.1 wk10 correction
+(`FORMAT_1_4_WRITER_FOLLOWUP.md`); the independent Rust writer additionally
+implemented the optional wk30 compatibility profile and reproduced all 25
+deterministic vectors byte for byte on its frozen pre-exposure implementation
+(`FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md`).
 
 **Method.** `scripts/format_spec_writer_kat.py` runs the production writer
 of one line with every random source replaced by a labelled deterministic

@@ -142,6 +142,16 @@ REQUIRED_PHRASES = [
     'kdf_config  = {"scrypt": {"enabled": true, "n": 64, "r": 1, "p": 1, "rounds": 10}}',  # §14.17
     "JSON whitespace, indentation, member order and the presence of a\nterminal newline are NOT",  # §8.2 shares
     "FORMAT_1_4_WRITER_FOLLOWUP.md",  # maintainer record
+    # --- 1.4.2: Rust writer clean-room follow-up (FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md) ---
+    "`ML-DSA-65` = CRYSTALS-Dilithium round 3 `Dilithium3`, public key length = 1952 bytes,",  # §9.2
+    "signature length = 3293 bytes",  # §9.2
+    "A 3309-byte FIPS 204 ML-DSA-65 signature is NOT this format's signature primitive and MUST NOT be",  # §9.2
+    "not merely by a\nlibrary or module name such as `dilithium3`",  # §14.11 primitive-selection note
+    "textual representation is NOT canonical",  # §8.2 created_at
+    "`2026-09-19T12:00:00+00:00` (the §14.17 companions) and `2026-09-19T12:00:00Z`\nare both conforming",  # §8.2
+    "The writer KAT corpus contains **25\ndeterministic vectors**",  # §14.17 count
+    "wk30 exercises the optional\n`format_version` 13 sequential compatibility-writer profile",  # §14.17
+    "FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md",  # maintainer record
 ]
 # Statements that must NOT reappear (documentation errors corrected in 1.3.1).
 FORBIDDEN_PHRASES = [
