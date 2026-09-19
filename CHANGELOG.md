@@ -96,6 +96,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **FORMAT.md 1.4.1: corrections from the source-blind Python writer
+  rehearsal** (gitlab#312, github#190; `FORMAT_1_4_WRITER_FOLLOWUP.md`). An
+  independent writer implemented from FORMAT.md 1.4 alone and frozen before
+  seeing the writer KATs reproduced 23 of 24 computable vectors byte for byte
+  with zero implementation bugs; its records are kept unchanged under
+  `_independent_python_writer/`. The single miss and the wording it exposed
+  are corrected: §14.6 `layer_info[].cipher` carries the canonical registry
+  name while `cipher_chain` and the HKDF info keep the literal alias; §14.4
+  states that the envelope KEK is the §5.5-finalised key (raw `K` keys only a
+  cascade master); §14.17 spells out the deterministic-vector scrypt entry
+  (`rounds: 10` is metadata-visible); §8.2 / §14.9 declare Shamir share-file
+  JSON whitespace non-normative; §9.2 / §14.11 restate that `key_id` values
+  come from the identity layer. Integrity lint and writer-KAT tests pin the
+  corrected rules. No production behaviour, fixture or writer KAT changed;
+  on-disk `format_version` stays 14. Documentation and tests only.
+
 - **FORMAT.md 1.4: the normative encryption / writer contract**
   (gitlab#312, github#190; `WRITER_SPEC_RESOLUTION.md`). The on-disk
   specification described only the decryptor; a new §14 specifies what a

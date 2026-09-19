@@ -1,6 +1,14 @@
 # openssl_encrypt — On-Disk Format Specification
 
-> **Spec version:** 1.4 (2026-09-19) — 1.3.2 plus the normative **writer / encryption contract** (§14: writer
+> **Spec version:** 1.4.1 (2026-09-19) — 1.4 plus three corrections and one clarification exposed by the
+> source-blind Python writer rehearsal (`FORMAT_1_4_WRITER_FOLLOWUP.md`; the rehearsal reproduced 23 of 24
+> computable §14.17 vectors byte for byte on its frozen first attempt with zero implementation bugs): §14.6
+> `layer_info[].cipher` carries the CANONICAL registry name while `cipher_chain` and the HKDF `info` keep the
+> literal string; §14.4 the envelope KEK is the §5.5-finalised `key`, not raw `K`; §14.17 states the full
+> deterministic-vector scrypt entry (`rounds: 10` is metadata-visible); §8.2 / §14.9 declare Shamir share-file
+> JSON whitespace non-normative; §9.2 / §14.11 restate that `key_id` values come from the identity layer. No
+> format change: on-disk `format_version` remains 14.
+> **Spec version 1.4** (2026-09-19) — 1.3.2 plus the normative **writer / encryption contract** (§14: writer
 > profiles and version selection, exact metadata serialisation, every random value, key-derivation policy, the
 > forward operations of every mode, the allowed / prohibited combination matrix, refusal rules and the
 > deterministic writer-vector method of §14.17 with 31 vectors under `testfiles/format_spec/writer_kat/`), the
@@ -1185,6 +1193,14 @@ Only the slot KEK differs by type:
   "data": [ y_0, y_1, …, y_{L-1} ] }                                        // JSON integers 0..255, one per secret byte (L = 32)
 ```
 
+Share documents are JSON documents: member names, values and types are
+normative; JSON whitespace, indentation, member order and the presence of a
+terminal newline are NOT **[added in 1.4.1]**. A reader parses the document
+and MUST accept any serialisation of the same object; a conforming writer
+MAY emit compact or pretty-printed JSON. The pretty-printed form of the
+§14.17 share companions (`wk20_…_share1..3.json`) is fixture-specific, and a
+compact serialisation of the same members is equally conforming.
+
 Reconstruction, per secret byte position `b`, over any `k` shares with
 distinct `share_index` (all shares MUST agree on `threshold`, `total_shares`,
 `key_id` and `len(data)`): the field is GF(2^8) with the AES polynomial
@@ -1303,7 +1319,10 @@ recipient with ML-KEM.
    (the AES key is the first 32 bytes of the Base64 TEXT, a historical quirk that is normative)
 ```
 
-**Fingerprint construction is outside this file-format specification.** The
+**Fingerprint construction is outside this file-format specification.** A
+writer receives recipient and sender `key_id` values from the identity
+layer; generation or validation of those identifiers is outside the on-disk
+format contract **[restated in 1.4.1]**. The
 `key_id` strings are opaque identifiers produced by the identity store
 (colon-separated lowercase hex digests of the public key material); a
 decryptor selects its recipient entry by exact string comparison with the
@@ -5578,10 +5597,28 @@ inputs of §5.1 and record them:
 Then `K` = the XOR of the §5.2 components over the stages and KDFs recorded,
 and `key` = the §5.5 independent-path transform for the algorithm (SHA-256
 for the 32-byte AEADs and PQC hybrids, SHA-512 for aes-siv, HKDF expansion
-for Threefish, `urlsafe_b64(K)` for Fernet, `K` raw for a cascade master key
-or an envelope KEK — for an envelope the KEK is derived with the *bulk*
-cipher's `key_length`, i.e. 64 bytes for an aes-siv envelope, and the wrap
-key of §8.1 is derived from that).
+for Threefish, `urlsafe_b64(K)` for Fernet, `K` raw ONLY for a cascade master
+key).
+
+**Envelope KEK versus cascade master key [corrected in 1.4.1].** These are the
+two cases in which the derived value keys something other than the bulk
+cipher directly, and they differ:
+
+```
+cascade file (§14.6):   master_key = K                       (raw; no §5.5 transform)
+envelope file (§14.8):  KEK        = key = FINAL(K)          (the §5.5 transform of the BULK cipher's algorithm,
+                                                             computed with the bulk cipher's key_length: SHA-256(K) for
+                                                             aes-gcm / aes-gcm-siv / chacha20-poly1305 / xchacha20-poly1305,
+                                                             SHA-512(K) for aes-siv (K is 64 bytes), K raw for a cascade bulk cipher)
+                        wrap_key   = HKDF-SHA256(ikm = KEK, salt = none, info = b"openssl_encrypt.envelope.dek-wrap.v1", len = 32)   (§8.1)
+```
+
+This is exactly §8.1 ("KEK = §5 key derived from the password"); spec 1.4's
+wording "`K` raw for … an envelope KEK" was wrong and is withdrawn. The
+published vectors pin it: §13.43 (`key` `18beca25…`, `envelope.wrap_key`
+`9892f767…`) and §13.42 (aes-siv, the 64-byte `key` `92002127…`,
+`envelope.wrap_key` `498602ba…`) are reproduced only from `key`, not from
+`K`.
 
 **Writer refusals on the derivation (both lines, verified):**
 
@@ -5703,11 +5740,28 @@ SHOULD emit `sha256`.
 
 **Metadata.** `encryption` = `{cascade: true, cipher_chain: [literal
 strings], hkdf_hash, cascade_salt: b64(32 bytes), layer_info: [{cipher:
-<literal string>, key_size: 32|64|128, tag_size: 16} per layer, in order],
+<canonical registry name>, key_size: 32|64|128, tag_size: 16} per layer, in order],
 total_overhead: 16 × n, pq_security_bits: 128}` followed by
-`xchacha_nonce_format: 2` when a layer is XChaCha (§14.2). `layer_info` and
-`total_overhead` are informational for the reader (§7.2); the writer
-computes them from the registry sizes, never the other way round. The cascade
+`xchacha_nonce_format: 2` when a layer is XChaCha (§14.2).
+
+**Three strings per layer [corrected in 1.4.1].** For a chain entry the writer
+received as `c` (an alias is allowed, §11):
+
+| Where | String | Example for the entry `aessiv` |
+|---|---|---|
+| `cipher_chain[i]` | the LITERAL string `c`, exactly as given | `"aessiv"` |
+| HKDF `info` of §7.2 (`cascade:key:`, `cascade:nonce:`) | the LITERAL string `c` (the reader derives with the on-disk string, A-4) | `b"cascade:key:aessiv"` |
+| primitive, key / nonce / tag sizes | resolved through the alias table of §11 | AES-256-SIV, 64 / 0 / 16 |
+| `layer_info[i].cipher` | the CANONICAL registry name after alias resolution (§11) | `"aes-256-siv"` |
+
+Spec 1.4 wrote `<literal string>` for `layer_info[i].cipher`; the
+deterministic vector wk10 (`cipher_chain` `["aes-gcm", "aes-siv",
+"xchacha20-poly1305"]`, `layer_info` ciphers `aes-256-gcm`, `aes-256-siv`,
+`xchacha20-poly1305`) and both production writers carry the canonical name.
+`layer_info` and `total_overhead` remain informational for the reader
+(§7.2: a reader MUST NOT trust them for parsing or key derivation); the
+writer computes them from the registry sizes, never the other way round,
+and the cascade key / nonce derivation of §7.2 is unchanged. The cascade
 file carries no `algorithm` member. The reference library requires the
 caller to request the cascade key derivation (`algorithm = "cascade"`); a
 cascade flag together with a single-cipher algorithm derives a single-cipher
@@ -5848,7 +5902,7 @@ file.
 | `passphrase` | salt 16 | `Argon2id(secret = passphrase UTF-8, salt, time_cost, memory_cost, parallelism, hash_len = 32)`; writer defaults **time 3, memory 65 536 KiB, parallelism 4** (library-configurable within the reader bounds of §8.2; the CLI always uses the defaults) | `{salt: b64, argon2: {time_cost, memory_cost, parallelism}}` |
 | `recovery_code` | raw code 32 (once, shown to the user), salt 16 | `HKDF-SHA256(ikm = raw code bytes, salt, info = b"openssl_encrypt.envelope.recovery-code-kek.v1", 32)` | `{salt: b64}` — the code is never stored |
 | `pqc` | salt 16 | `(encapsulated_key, shared) = ML-KEM-encapsulate(kem_algorithm, recipient public key)`; `HKDF-SHA256(shared, salt, b"openssl_encrypt.envelope.pqc-recipient-kek.v1", 32)` | `{salt, kem_algorithm, encapsulated_key: b64, [key_id]}` — `key_id` is a caller-supplied opaque string, omitted when none |
-| `shamir` (1.5.x only) | secret 32, coefficients | `HKDF-SHA256(secret, salt, b"openssl_encrypt.envelope.shamir-secret-kek.v1", 32)`; the secret is split into `num_shares` share files with `threshold` (§8.2 share format; x = 1 … n; coefficients random in GF(2^8)) | `{salt, shamir: {threshold, num_shares, [key_id]}}`; 1.4.x cannot create or unlock the slot |
+| `shamir` (1.5.x only) | secret 32, coefficients | `HKDF-SHA256(secret, salt, b"openssl_encrypt.envelope.shamir-secret-kek.v1", 32)`; the secret is split into `num_shares` share files with `threshold` (§8.2 share format; x = 1 … n; coefficients random in GF(2^8); the share documents' JSON whitespace is non-normative, §8.2) | `{salt, shamir: {threshold, num_shares, [key_id]}}`; 1.4.x cannot create or unlock the slot |
 
 **Recovery-code text form (normative for interoperability of the user
 credential).** `text = Base32(raw 32 bytes)` per RFC 4648 §6 (uppercase
@@ -5932,7 +5986,7 @@ The forward operation of §9.2 (`encrypt_file_asymmetric`), `format_version`
                                                                                  a recipient identity with another KEM cannot be addressed)
        wk = HKDF-SHA256(ikm = ss, salt = none, len = 32, info = b"openssl_encrypt.password_wrap.v3|" || b"ML-KEM-768" || b"|ct=" || SHA256(encaps))
        encrypted_password = nonce_r(12 random) || AES-256-GCM.encrypt(wk, nonce_r, bulk_password, aad = none)
-       entry = {key_id: recipient fingerprint, kem_algorithm: "ML-KEM-768", encapsulated_key: b64(encaps),
+       entry = {key_id: recipient fingerprint (an opaque string received from the identity layer, §9.2), kem_algorithm: "ML-KEM-768", encapsulated_key: b64(encaps),
                 encrypted_password: b64(...), wrap_version: 3}
 6. metadata_unsigned = {format_version: 7, mode: "asymmetric", derivation_config, asymmetric: {recipients: [entries], sender:
                         {key_id: sender fingerprint, sig_algorithm: "ML-DSA-65"}}, hashes: {encrypted_hash}, encryption: {algorithm: "aes-gcm", encryption_data: "aes-gcm"}}
@@ -6134,7 +6188,18 @@ in the order the reference draws them — the order is informative; an
 independent writer injects the named values wherever its own code draws
 them). Password `spec-vector-password`; second password
 `spec-second-password`; passphrase `golden fixture recovery passphrase`;
-derivation `sha256 × 2` + `scrypt (n 64, r 1, p 1)` unless stated;
+derivation, unless a vector states otherwise, exactly this `derivation_config`
+content **[clarified in 1.4.1]**:
+
+```
+hash_config = {"sha256": {"rounds": 2}}
+kdf_config  = {"scrypt": {"enabled": true, "n": 64, "r": 1, "p": 1, "rounds": 10}}
+```
+
+(`rounds: 10` is part of the metadata bytes and therefore of every
+byte-exact vector, although the independent-path scrypt derivation ignores
+it — §5.2, one scrypt call; the canonical writer policy of §14.2, which
+recommends `rounds: 1`, is not changed by the vectors' value);
 plaintexts as §13 (`plain.txt` 45 bytes, `plain_2chunks.txt` 2160 bytes,
 `plain_multiblock.txt` 300 bytes). Vectors marked **deterministic** are
 reproduced byte for byte by the production writer of the line named (both

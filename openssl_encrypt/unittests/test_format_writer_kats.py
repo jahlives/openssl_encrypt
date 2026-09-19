@@ -279,6 +279,77 @@ class TestWriterKatVectors(unittest.TestCase):
         self.assertEqual(struct.unpack("<I", payload[-36:-32])[0], 3)
 
 
+class TestWriterFollowup141(unittest.TestCase):
+    """FORMAT.md 1.4.1 (FORMAT_1_4_WRITER_FOLLOWUP.md): the three writer rules the source-blind
+    rehearsal exposed, pinned against the committed vectors (no fixture regenerated)."""
+
+    def test_alias_cascade_vector_layer_info_is_canonical(self):
+        """§14.6: cipher_chain keeps the literal aliases, layer_info carries canonical names."""
+        with open(os.path.join(KAT_DIR, "wk10_v14_cascade_alias_siv_xchacha.enc"), "rb") as fh:
+            enc = _meta(fh.read())["encryption"]
+        self.assertEqual(enc["cipher_chain"], ["aes-gcm", "aes-siv", "xchacha20-poly1305"])
+        self.assertEqual(
+            [li["cipher"] for li in enc["layer_info"]],
+            ["aes-256-gcm", "aes-256-siv", "xchacha20-poly1305"],
+        )
+        self.assertEqual([li["key_size"] for li in enc["layer_info"]], [32, 64, 32])
+
+    def test_envelope_kek_is_the_finalised_key(self):
+        """§14.4 / §8.1: wrap_key derives from FINAL(K), not raw K (§13.43 and §13.42 values)."""
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+        def wrap_key(kek):
+            return HKDF(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=None,
+                info=b"openssl_encrypt.envelope.dek-wrap.v1",
+            ).derive(kek)
+
+        K = bytes.fromhex("cd0b1a16492848f7de79991a5a5f63dbf245a7ad8e688f75cb1838d90e39905b")
+        key = bytes.fromhex("18beca2561e7d196912a41823f9e66a3833db473178bda0f7d084a324400ff14")
+        expected = "9892f7670d35bd130d6c0787ed783716e2e122bad8e3350abe8289d2a5b070dc"
+        self.assertEqual(wrap_key(key).hex(), expected)
+        self.assertNotEqual(wrap_key(K).hex(), expected)
+        key64 = bytes.fromhex(
+            "9200212750b91648e311baa1cd80467e53d9689807b2a75d3e0f0d4c7bb81fbe"
+            "e2758f7f0ffa0c3b898495b8599c5a2fe39489291a7a6233f2496ba13029342c"
+        )
+        self.assertEqual(
+            wrap_key(key64).hex(),
+            "498602ba1cfa7b6d566671bae0049b120228f231ff233cb179e8458c4a41eb04",
+        )
+
+    def test_deterministic_vector_scrypt_entry_shape(self):
+        """§14.17: the default vector derivation carries scrypt rounds 10 in the metadata bytes."""
+        self.assertEqual(
+            MANIFEST["kdf_config"],
+            {"sha256": 2, "scrypt": {"enabled": True, "n": 64, "r": 1, "p": 1, "rounds": 10}},
+        )
+        with open(os.path.join(KAT_DIR, "wk01_v14_aesgcm.enc"), "rb") as fh:
+            dc = _meta(fh.read())["derivation_config"]
+        self.assertEqual(dc["hash_config"], {"sha256": {"rounds": 2}})
+        self.assertEqual(
+            dc["kdf_config"], {"scrypt": {"enabled": True, "n": 64, "r": 1, "p": 1, "rounds": 10}}
+        )
+
+    def test_shamir_share_document_whitespace_is_not_normative(self):
+        """§8.2: a compact re-serialisation of a share companion parses and reconstructs identically."""
+        entry = MANIFEST["vectors"].get("wk20_v14_envelope_shamir_slot")
+        if entry is None or _this_line() != "1.5.x":
+            self.skipTest("Shamir shares are parsed by 1.5.x only")
+        from openssl_encrypt.modules.secret_sharing import Share, combine_shares
+
+        pretty, compact = [], []
+        for fname in entry["options"]["slot"]["share_files"][:2]:
+            with open(os.path.join(KAT_DIR, fname), "r", encoding="utf-8") as fh:
+                text = fh.read()
+            pretty.append(Share.from_json(text))
+            compact.append(Share.from_json(json.dumps(json.loads(text), separators=(",", ":"))))
+        self.assertEqual(bytes(combine_shares(pretty)), bytes(combine_shares(compact)))
+
+
 class TestCleanRoomReadsWriterOutput(unittest.TestCase):
     """Pin 2: the spec-only reader accepts the production writer's bytes."""
 

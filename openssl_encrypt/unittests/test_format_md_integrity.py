@@ -135,6 +135,13 @@ REQUIRED_PHRASES = [
     "`wk01_v14_aesgcm`",  # §14.17 vector table
     "so a reader MUST accept `scrypt` / `balloon` entries with `rounds:",  # §5.1 corrected in 1.4
     "the fv-12–14 schema\nenum",  # §11 hkdf_hash reader set
+    # --- 1.4.1: writer-rehearsal corrections (FORMAT_1_4_WRITER_FOLLOWUP.md) ---
+    "Three strings per layer [corrected in 1.4.1]",  # §14.6 literal vs canonical
+    "the CANONICAL registry name after alias resolution",  # §14.6 layer_info[].cipher
+    "Envelope KEK versus cascade master key [corrected in 1.4.1]",  # §14.4
+    'kdf_config  = {"scrypt": {"enabled": true, "n": 64, "r": 1, "p": 1, "rounds": 10}}',  # §14.17
+    "JSON whitespace, indentation, member order and the presence of a\nterminal newline are NOT",  # §8.2 shares
+    "FORMAT_1_4_WRITER_FOLLOWUP.md",  # maintainer record
 ]
 # Statements that must NOT reappear (documentation errors corrected in 1.3.1).
 FORBIDDEN_PHRASES = [
@@ -143,6 +150,8 @@ FORBIDDEN_PHRASES = [
     "base64_decode(payload",  # §9.1/§9.2 must use payload_decode() like §3.3 (1.3.2 consistency)
     "No independent-\npath file with `rounds: 0` exists",  # §5.1 before 1.4 (W-14)
     "`sha384`, `sha512`, `sha3-256`, `sha3-384`, `sha3-512`, `blake2b`, `blake2s`.",  # §11 before 1.4 (W-15)
+    "`K` raw for a cascade master key\nor an envelope KEK",  # §14.4 before 1.4.1 (withdrawn)
+    "layer_info: [{cipher:\n<literal string>",  # §14.6 before 1.4.1
 ]
 MIN_LINES = 6400
 
