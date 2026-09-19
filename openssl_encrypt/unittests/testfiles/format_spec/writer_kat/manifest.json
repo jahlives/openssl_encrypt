@@ -1,0 +1,1543 @@
+{
+ "vectors": {
+  "wk01_v14_aesgcm": {
+   "section": "14.5",
+   "description": "v14 AES-256-GCM, sha256\u00d72 + scrypt(64,1,1)",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "aes-gcm"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "ce4db0790aaaacbf0134f794df097dc0",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "b7626c1dfc9f75496ee310dc",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 637,
+   "sha256": "270c219db532352e46013d015a5e813cb9b833cd7f81b6b2fa569b959a64933f"
+  },
+  "wk02_v14_aessiv": {
+   "section": "14.5",
+   "description": "v14 AES-SIV (64-byte key, 16 stored unused nonce bytes)",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "aes-siv"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "6a89552ddb6b8be32e7614914f87ef6e",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 16,
+     "hex": "37c0594e9136a3f9238366bef60cef27",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 641,
+   "sha256": "89d31015dea154522fabaf9595fe75de0f542dc640e6a28f94a3043f9dbbde19"
+  },
+  "wk03_v14_xchacha2": {
+   "section": "14.5",
+   "description": "v14 XChaCha20-Poly1305 nonce format 2",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "xchacha20-poly1305"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "025fe2b5092ed6ccb00f63740b87e057",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 24,
+     "hex": "ab758a2e8c881a9f1319577e99ff658228748a8e74f68533",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 705,
+   "sha256": "b97b8c35fc6e8210690e4cfcf19c9bff6d4d98c393cc02daaebadc5916bc929e"
+  },
+  "wk04_v14_threefish512_multiblock": {
+   "section": "14.5",
+   "description": "v14 Threefish-512 five-block CTR",
+   "plaintext_file": "plain_multiblock.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "threefish-512"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "938bf1f7c476bd4500e38ec02ab83aef",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 32,
+     "hex": "d11d1a097bcd6f5ed06d397a2027956f0deb0d3eced3ae2bbb2e4908f49434fd",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 1009,
+   "sha256": "2624f3b7fd3b43a8f425e98836487c1d28594e64ee7eafa58ebd4e4717aa353e"
+  },
+  "wk05_v14_threefish1024_multiblock": {
+   "section": "14.5",
+   "description": "v14 Threefish-1024 three-block CTR",
+   "plaintext_file": "plain_multiblock.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "threefish-1024"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "6b9719a600f5ccc36546ee46b1b053f8",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 64,
+     "hex": "87590f6e9d5dd5eba5969c5044b6f9a7811c79b7bf32610ed4815eba15806356587bc994d73c2e46ea17a44a267b3525227746e55c95bfd4f5b14ae99b00d53e",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 1053,
+   "sha256": "96905535d4f2550ea9a08cdcf62de4d3c9b9c47a426e2d22a74d0fb790f12712"
+  },
+  "wk06_v14_chacha": {
+   "section": "14.5",
+   "description": "v14 ChaCha20-Poly1305",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "chacha20-poly1305"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "403d9d66e88764d32852dfecd28282b7",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "7541f2c68b9dbdffd1788bdd",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 649,
+   "sha256": "aefce0ab001b63e12dd785fe7529c6d485b44b70ecdfcd9e9a39a9d530e0c279"
+  },
+  "wk07_v14_aesgcmsiv": {
+   "section": "14.5",
+   "description": "v14 AES-256-GCM-SIV",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "aes-gcm-siv"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "c237be89839fa99101b77f92efe4b8df",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "0324fb8490eaf141e5d8eddd",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 641,
+   "sha256": "7242b144b9996d99f356378d385f44ab005046f1434b70b2eb0cc22aa5307c2d"
+  },
+  "wk08_v14_fernet": {
+   "section": "14.5",
+   "description": "v14 Fernet (non-AEAD: encrypted_hash, no aead_binding)",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "fernet"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "7c1d6a33397d14a39c704dafcf491f9b",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "fernet_iv",
+     "len": 16,
+     "hex": "bf9890a9e0d2ea29fdade597ba624f4a",
+     "source": "os.urandom:encrypt_at_time"
+    }
+   ],
+   "size": 805,
+   "sha256": "b2e578fca8cdec082a07be819c45ce6c4d11740c50ec848a3348f0e256379b2c"
+  },
+  "wk09_v14_cascade": {
+   "section": "14.6",
+   "description": "v14 cascade aes-256-gcm \u2192 chacha20-poly1305",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "cascade": true,
+    "cipher_names": [
+     "aes-256-gcm",
+     "chacha20-poly1305"
+    ],
+    "algorithm": "cascade"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "6a0e27af389be59ee109a61474310299",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cascade_salt",
+     "len": 32,
+     "hex": "fa2d8052667f32a40821176bab95bf83dfc5319f5ccb6d70c1a3a3b8bf773af0",
+     "source": "secrets.token_bytes:encrypt_file"
+    }
+   ],
+   "size": 1061,
+   "sha256": "44a0e9aefd16fcb0dd1c8a1028f3b177a7c0f8658654f05bcc0349875d453770"
+  },
+  "wk10_v14_cascade_alias_siv_xchacha": {
+   "section": "14.6",
+   "description": "v14 cascade aes-gcm (alias) \u2192 aes-siv (no layer nonce) \u2192 xchacha20-poly1305",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "cascade": true,
+    "cipher_names": [
+     "aes-gcm",
+     "aes-siv",
+     "xchacha20-poly1305"
+    ],
+    "algorithm": "cascade"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "12a37a65ac3f48a17534cdb236cd38f7",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cascade_salt",
+     "len": 32,
+     "hex": "76d57799245038db4da5bbadd0ee61dfd514463015fee6d10044ce56c3b001f6",
+     "source": "secrets.token_bytes:encrypt_file"
+    }
+   ],
+   "size": 1225,
+   "sha256": "4e95ff34024ddc377ea2437dbf4c7efd98bd6679cabe53eacd9867f6082a6cbf"
+  },
+  "wk11_v14_stream_aesgcm": {
+   "section": "14.7",
+   "description": "v14 streaming AES-GCM, chunk_size 1024, three chunks (1024, 1024, 112)",
+   "plaintext_file": "plain_2chunks.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "streaming_threshold": 1,
+    "chunk_size": 1024,
+    "algorithm": "aes-gcm"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "7ca43909e47570f4c34d8a4efcfb5ebf",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "d87ee744b7b899e12a1985149b83c1ff",
+     "source": "secrets.token_bytes:__init__"
+    }
+   ],
+   "size": 3021,
+   "sha256": "3f7ee1f85323e8d1745e88f5d382db64df9050c8a5c6d7ec9c33297067f90385"
+  },
+  "wk12_v14_stream_aessiv": {
+   "section": "14.7",
+   "description": "v14 streaming AES-SIV, three chunks",
+   "plaintext_file": "plain_2chunks.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "streaming_threshold": 1,
+    "chunk_size": 1024,
+    "algorithm": "aes-siv"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "3e47eb69c19de619e65c40c47e242f96",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "6def26fc356ca31eaecd0922909c4aa4",
+     "source": "secrets.token_bytes:__init__"
+    }
+   ],
+   "size": 3021,
+   "sha256": "9a8db1f03688efa694f2f8252cc833995aacb95a204c105267377f58c85f4d9b"
+  },
+  "wk13_v14_stream_cascade_14x": {
+   "section": "14.7",
+   "description": "v14 cascade over streaming, 1.4.x rule (cascade_nonce_scheme absent)",
+   "plaintext_file": "plain_2chunks.txt",
+   "written_by": "1.4.x",
+   "deterministic": true,
+   "options": {
+    "cascade": true,
+    "cipher_names": [
+     "aes-256-gcm",
+     "chacha20-poly1305"
+    ],
+    "streaming_threshold": 1,
+    "chunk_size": 1024,
+    "algorithm": "cascade"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "89e24dd857ee39a79cb15df320d8bb90",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cascade_salt",
+     "len": 32,
+     "hex": "6433b24f41236c0d11969e8059ada3e4bd5ce4be09663e7377117411b185aa64",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "32df3d3ba11dfbd39ea60c0374023845",
+     "source": "secrets.token_bytes:__init__"
+    }
+   ],
+   "size": 3473,
+   "sha256": "aa3346d6da18af9318cddb8fa762d2bed1ceb577fa7fb3e6e0d30441186b815c",
+   "readable_by": "1.4.x"
+  },
+  "wk14_v14_stream_cascade_15x": {
+   "section": "14.7",
+   "description": "v14 cascade over streaming, 1.5.x scheme 2",
+   "plaintext_file": "plain_2chunks.txt",
+   "written_by": "1.5.x",
+   "deterministic": true,
+   "options": {
+    "cascade": true,
+    "cipher_names": [
+     "aes-256-gcm",
+     "chacha20-poly1305"
+    ],
+    "streaming_threshold": 1,
+    "chunk_size": 1024,
+    "algorithm": "cascade"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "80b818061e40f05412a8d13598abf0cc",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cascade_salt",
+     "len": 32,
+     "hex": "b9288b20dfa3a9857a285eb931c8afba83872ebd401ee09f7b1b0e73393bd1f4",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "a6f66453b5ee084b53006802415675f6",
+     "source": "secrets.token_bytes:__init__"
+    }
+   ],
+   "size": 3509,
+   "sha256": "acbd47ebf4d3b99e6f8b759afb5297fca470cee3c04d046336804f7f5058d2ea",
+   "readable_by": "1.5.x"
+  },
+  "wk15_v14_envelope_noslots": {
+   "section": "14.8",
+   "description": "envelope AES-GCM, dek_slot_count 0",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "envelope": true,
+    "algorithm": "aes-gcm"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "9ca583742753f67cd119e7ce56bf36b8",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "dek",
+     "len": 32,
+     "hex": "f923ad6666953b8da3b7f34069fa504685bbe3ed5e3c2e17ba67d32175b79303",
+     "source": "secrets.token_bytes:generate_dek"
+    },
+    {
+     "name": "dek_wrap_nonce",
+     "len": 12,
+     "hex": "67aa15ea8c5bdd8338207366",
+     "source": "secrets.token_bytes:wrap_dek"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "237d0642035156889038d14d",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 797,
+   "sha256": "617f2ec3466a83a210e12f182128e90685545a51c465a94339dcee6413aa1fcf"
+  },
+  "wk16_v14_envelope_cascade": {
+   "section": "14.8",
+   "description": "envelope with cascade bulk cipher (cascade DEK wrap, fixed salt, format 12)",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "cascade": true,
+    "cipher_names": [
+     "aes-256-gcm",
+     "chacha20-poly1305"
+    ],
+    "envelope": true,
+    "algorithm": "cascade"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "313d5c352b037ffc1d4176e7a237e820",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "dek",
+     "len": 32,
+     "hex": "e732b76dff0847bddb5d7c0ca0edc3548bd8b4d8e1918f7594b4600cc0acfaca",
+     "source": "secrets.token_bytes:generate_dek"
+    },
+    {
+     "name": "cascade_salt",
+     "len": 32,
+     "hex": "83f20744f356f22797772776b62919fa89d4d8dc6e02fef47bdc61e8f594c5dc",
+     "source": "secrets.token_bytes:encrypt_file"
+    }
+   ],
+   "size": 1273,
+   "sha256": "1b3790e6976d08f18385f9165df389f37279e2418f705f298e61b918abae6305"
+  },
+  "wk17_v14_envelope_stream": {
+   "section": "14.8",
+   "description": "envelope over streaming AES-GCM (aad_prefix = envelope_aad)",
+   "plaintext_file": "plain_2chunks.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "envelope": true,
+    "streaming_threshold": 1,
+    "chunk_size": 1024,
+    "algorithm": "aes-gcm"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "eb23f6d37e53f2787c6c8dba12970bca",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "dek",
+     "len": 32,
+     "hex": "339cb7531c3e8ad3f136634e5fe047338715dd86d5fd3e4a64f08cec7fbf1d52",
+     "source": "secrets.token_bytes:generate_dek"
+    },
+    {
+     "name": "dek_wrap_nonce",
+     "len": 12,
+     "hex": "589f2ffb7bbb6e7817edfce6",
+     "source": "secrets.token_bytes:wrap_dek"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "473109aa0b67ba9f595bd9b26b4c5d44",
+     "source": "secrets.token_bytes:__init__"
+    }
+   ],
+   "size": 3181,
+   "sha256": "461ed59ecb047da3f2ea33213eed84611b4375d75c192d26731ec4e5629aaef4"
+  },
+  "wk18_v14_envelope_passphrase_slot": {
+   "section": "14.9",
+   "description": "envelope with one passphrase slot (Argon2id writer defaults)",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "aes-gcm",
+    "envelope": true,
+    "slot": {
+     "type": "passphrase",
+     "passphrase": "golden fixture recovery passphrase",
+     "argon2": "writer defaults (\u00a714.9)"
+    }
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "676d09f3eacbf5c77d3cd3e68351b1fa",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "dek",
+     "len": 32,
+     "hex": "deba95f494f65433a3c7691d1c298073031774e2ae4121d7f92b5ca2191550d3",
+     "source": "secrets.token_bytes:generate_dek"
+    },
+    {
+     "name": "slot_salt[0]",
+     "len": 16,
+     "hex": "e2dca33943130632601ecda1511a68bc",
+     "source": "secrets.token_bytes:build_passphrase_slot"
+    },
+    {
+     "name": "slot_wrap_nonce[0]",
+     "len": 12,
+     "hex": "cbdd7344f4f1e7992837405a",
+     "source": "secrets.token_bytes:wrap_dek"
+    },
+    {
+     "name": "dek_wrap_nonce",
+     "len": 12,
+     "hex": "01a3aac7129d0945fd5146b3",
+     "source": "secrets.token_bytes:wrap_dek"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "a243cdae035785805a3d1cd1",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 1241,
+   "sha256": "67aee15e63c7403a0a24c2c81bef50401654d3f0896a5122875e7654758e6908"
+  },
+  "wk19_v14_envelope_code_slot": {
+   "section": "14.9",
+   "description": "envelope with one recovery-code slot (Base32 text form)",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "aes-gcm",
+    "envelope": true,
+    "slot": {
+     "type": "recovery_code",
+     "code": "HS3AK-MCLGA-I5IQE-EYD4D-KVFBA-JKO75-N4CYO-GAPUX-5ESNX-UYZOH-OA"
+    }
+   },
+   "random_values": [
+    {
+     "name": "recovery_code_raw",
+     "len": 32,
+     "hex": "3cb605304b3011d44084c0f83554a10254eff5bc161c603e97e924dbd31971dc",
+     "source": "secrets.token_bytes:generate_recovery_code"
+    },
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "a7420483e401a915f7a849eacac64e4a",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "dek",
+     "len": 32,
+     "hex": "a31520b28bc7c5c9c696dbd3514bf179f41d2f7526eba44a820552051ed3e0a9",
+     "source": "secrets.token_bytes:generate_dek"
+    },
+    {
+     "name": "slot_salt[0]",
+     "len": 16,
+     "hex": "03b0639f7a7ff208943e80c1fb07e01d",
+     "source": "secrets.token_bytes:build_recovery_code_slot"
+    },
+    {
+     "name": "slot_wrap_nonce[0]",
+     "len": 12,
+     "hex": "0b435fdc54241561f677ce3b",
+     "source": "secrets.token_bytes:wrap_dek"
+    },
+    {
+     "name": "dek_wrap_nonce",
+     "len": 12,
+     "hex": "f1e67d27eae741fcb384b1e4",
+     "source": "secrets.token_bytes:wrap_dek"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "59074f923c7d27b3c5e40cb6",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 1161,
+   "sha256": "53e66c676247a94d606e154e1ae4e85a837a3a01aa1f25dca4080e52469d22d1"
+  },
+  "wk20_v14_envelope_shamir_slot": {
+   "section": "14.9",
+   "description": "envelope with one Shamir 2-of-3 slot and its share files",
+   "plaintext_file": "plain.txt",
+   "written_by": "1.5.x",
+   "deterministic": true,
+   "options": {
+    "algorithm": "aes-gcm",
+    "envelope": true,
+    "slot": {
+     "type": "shamir",
+     "threshold": 2,
+     "num_shares": 3,
+     "key_id": "writer-kat-shamir-key",
+     "share_files": [
+      "wk20_v14_envelope_shamir_slot_share1.json",
+      "wk20_v14_envelope_shamir_slot_share2.json",
+      "wk20_v14_envelope_shamir_slot_share3.json"
+     ]
+    }
+   },
+   "random_values": [
+    {
+     "name": "shamir_secret",
+     "len": 32,
+     "hex": "72a78c9ecb2e4e2bb7bc0a3573f66c7b6ccda396af81a8ee34d13c071f7332c5",
+     "source": "secrets.token_bytes:_shamir"
+    },
+    {
+     "name": "shamir_coefficient[0]",
+     "len": 1,
+     "hex": "b7",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[1]",
+     "len": 1,
+     "hex": "ca",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[2]",
+     "len": 1,
+     "hex": "fb",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[3]",
+     "len": 1,
+     "hex": "ef",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[4]",
+     "len": 1,
+     "hex": "61",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[5]",
+     "len": 1,
+     "hex": "5b",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[6]",
+     "len": 1,
+     "hex": "95",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[7]",
+     "len": 1,
+     "hex": "90",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[8]",
+     "len": 1,
+     "hex": "39",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[9]",
+     "len": 1,
+     "hex": "b3",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[10]",
+     "len": 1,
+     "hex": "d5",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[11]",
+     "len": 1,
+     "hex": "0a",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[12]",
+     "len": 1,
+     "hex": "17",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[13]",
+     "len": 1,
+     "hex": "5e",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[14]",
+     "len": 1,
+     "hex": "85",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[15]",
+     "len": 1,
+     "hex": "d2",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[16]",
+     "len": 1,
+     "hex": "b9",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[17]",
+     "len": 1,
+     "hex": "46",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[18]",
+     "len": 1,
+     "hex": "ce",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[19]",
+     "len": 1,
+     "hex": "3f",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[20]",
+     "len": 1,
+     "hex": "31",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[21]",
+     "len": 1,
+     "hex": "5d",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[22]",
+     "len": 1,
+     "hex": "73",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[23]",
+     "len": 1,
+     "hex": "34",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[24]",
+     "len": 1,
+     "hex": "df",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[25]",
+     "len": 1,
+     "hex": "8d",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[26]",
+     "len": 1,
+     "hex": "c4",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[27]",
+     "len": 1,
+     "hex": "cd",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[28]",
+     "len": 1,
+     "hex": "65",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[29]",
+     "len": 1,
+     "hex": "36",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[30]",
+     "len": 1,
+     "hex": "c9",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "shamir_coefficient[31]",
+     "len": 1,
+     "hex": "a4",
+     "source": "secrets.randbelow:<listcomp>"
+    },
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "2acd0ccd2d2ae05f2f095cf59fa43ea3",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "dek",
+     "len": 32,
+     "hex": "94d0a8b636c0ac0e539ce12ad469f9f9a85576d56751dd090e2f1f4b82629178",
+     "source": "secrets.token_bytes:generate_dek"
+    },
+    {
+     "name": "slot_salt[0]",
+     "len": 16,
+     "hex": "6c050cb778594faaf549f96c52d223e1",
+     "source": "secrets.token_bytes:build_shamir_slot"
+    },
+    {
+     "name": "slot_wrap_nonce[0]",
+     "len": 12,
+     "hex": "69478875c6492edba7d49a34",
+     "source": "secrets.token_bytes:wrap_dek"
+    },
+    {
+     "name": "dek_wrap_nonce",
+     "len": 12,
+     "hex": "0d509a67b3e52b67763f2ab3",
+     "source": "secrets.token_bytes:wrap_dek"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "77f6800e86a6709577f5752e",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 1249,
+   "sha256": "0af275f87cd64ccf52d90094573db253d68244e61b98424c48f29da50d1f37c3"
+  },
+  "wk21_v14_pqc_aesgcm": {
+   "section": "14.10",
+   "description": "PQC hybrid ML-KEM-768 + aes-gcm (FROZEN: liboqs keypair/encapsulation)",
+   "plaintext_file": "plain.txt",
+   "written_by": "1.4.x",
+   "deterministic": false,
+   "options": {
+    "algorithm": "ml-kem-768-hybrid",
+    "encryption_data": "aes-gcm",
+    "kem": "ML-KEM-768"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "ff50e5a29a37f4ba08286d35fcd3aa41",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_key_salt",
+     "len": 16,
+     "hex": "21559beee918fb95b73afe000a09c87d",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_key_wrap_nonce",
+     "len": 12,
+     "hex": "a1adb8c6c7f2c2544b2be282",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_data_nonce",
+     "len": 12,
+     "hex": "37b2a175973d092c3f3fc9eb",
+     "source": "secrets.token_bytes:encrypt"
+    }
+   ],
+   "size": 8681,
+   "sha256": "530e818075ff32c14b159b10cd36e42d6af52401182280cdff241ebe153286ea"
+  },
+  "wk22_v14_pqc_aessiv": {
+   "section": "14.10",
+   "description": "PQC hybrid ML-KEM-768 + aes-siv: S2V([nonce, aad]) (FROZEN)",
+   "plaintext_file": "plain.txt",
+   "written_by": "1.4.x",
+   "deterministic": false,
+   "options": {
+    "algorithm": "ml-kem-768-hybrid",
+    "encryption_data": "aes-siv",
+    "kem": "ML-KEM-768"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "bb2cf16ac839b87bfdec18bc908fbca5",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_key_salt",
+     "len": 16,
+     "hex": "cf714f5ebcf828ef1c9b78041ec6459e",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_key_wrap_nonce",
+     "len": 12,
+     "hex": "39022ebd975639f797fe5d52",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_data_nonce",
+     "len": 12,
+     "hex": "fe564a20393d6013ff9d4555",
+     "source": "secrets.token_bytes:encrypt"
+    }
+   ],
+   "size": 8681,
+   "sha256": "29002c3e56b4648a60e6efe1bd1023fbebd3f40bf44baea9cb91e360d5d2769e"
+  },
+  "wk23_v14_pqc_xchacha": {
+   "section": "14.10",
+   "description": "PQC hybrid ML-KEM-768 + xchacha20-poly1305: 12-byte nonce, plain ChaCha20-Poly1305 (FROZEN)",
+   "plaintext_file": "plain.txt",
+   "written_by": "1.4.x",
+   "deterministic": false,
+   "options": {
+    "algorithm": "ml-kem-768-hybrid",
+    "encryption_data": "xchacha20-poly1305",
+    "kem": "ML-KEM-768"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "66232eb64a3076eed6f5b71b674d66ad",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_key_salt",
+     "len": 16,
+     "hex": "044c69926b10c2c1e960bb4303eac1ca",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_key_wrap_nonce",
+     "len": 12,
+     "hex": "f060b7d51b330aea27dd92c3",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_data_nonce",
+     "len": 12,
+     "hex": "65b6ca758d95df450ec013cf",
+     "source": "secrets.token_bytes:encrypt"
+    }
+   ],
+   "size": 8693,
+   "sha256": "9800db56df5cde81a1a4fe380cec5d49326f8d126052b1ec42b1f0571ed11f99"
+  },
+  "wk24_v14_pqc_threefish512_15x": {
+   "section": "14.10",
+   "description": "PQC hybrid ML-KEM-768 + threefish-512 as 1.5.x writes it (FROZEN; not readable by 1.4.x)",
+   "plaintext_file": "plain.txt",
+   "written_by": "1.5.x",
+   "deterministic": false,
+   "options": {
+    "algorithm": "ml-kem-768-hybrid",
+    "encryption_data": "threefish-512",
+    "kem": "ML-KEM-768"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "37f13a63e70e45d249e70c1d8750294f",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_key_salt",
+     "len": 16,
+     "hex": "2ae64bfc18246be942e82ec541d20210",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_key_wrap_nonce",
+     "len": 12,
+     "hex": "51727337379079446cfc65c8",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "pqc_data_nonce",
+     "len": 12,
+     "hex": "a2b8ddc695e32eed8560d966",
+     "source": "secrets.token_bytes:encrypt"
+    },
+    {
+     "name": "pqc_threefish_nonce",
+     "len": 32,
+     "hex": "c0aac135a2902e3e9df588842aa73936fbc4dd079f2e34e7b6bcb123fd226b40",
+     "source": "secrets.token_bytes:encrypt"
+    }
+   ],
+   "size": 8717,
+   "sha256": "5fe2c8d68dfef9a908672ec70ea45db5526ca7d6fcc3c75f52835ebb2eef8f85",
+   "readable_by": "1.5.x"
+  },
+  "wk25_v7_recipient_14x": {
+   "section": "14.11",
+   "description": "recipient mode as 1.4.x writes it: pbkdf2 100000 loud (FROZEN: KEM + Dilithium3; not readable by 1.5.x)",
+   "plaintext_file": "plain.txt",
+   "written_by": "1.4.x",
+   "deterministic": false,
+   "options": {
+    "recipient": {
+     "key_id": "a9:c5:e6:a0:80:be:85:53:c3:e1:70:1c:c6:cc:01:71:14:f3:95:0d:22:06:ea:72:9e:0d:26:43:4a:79:f7:04",
+     "kem_algorithm": "ML-KEM-768",
+     "private_key_file": "wk25_v7_recipient_14x_recipient_kem_private.bin",
+     "sender_sig_algorithm": "ML-DSA-65",
+     "sender_sig_public_file": "wk25_v7_recipient_14x_sender_sig_public.bin"
+    },
+    "sender_key_id": "d3:fd:5a:c8:c9:a9:96:05:01:67:b2:d2:f5:21:f5:a5:78:e4:97:db:7d:8c:31:0a:69:36:3c:b3:a7:ed:1f:5e"
+   },
+   "random_values": [
+    {
+     "name": "__init___8",
+     "len": 8,
+     "hex": "d75758c436dd44ba",
+     "source": "secrets.token_hex:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "d0d7e0d6ab5607b0de10ace67732b0f6",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "1312417dea525049b528184607e6f1d3",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "ec5536f80b07ce63da0ad9fb9d1b1489",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "__init___8",
+     "len": 8,
+     "hex": "1a0bfc518253655c",
+     "source": "secrets.token_hex:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "cdda63472e838bd839689553d8f1d0b5",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "ad4ec56f8f2c037c44bf68a973ff18de",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "96f27182903852d10893e52aca4f9fa0",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "__init___8",
+     "len": 8,
+     "hex": "629b035c9d633166",
+     "source": "secrets.token_hex:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "2dc4df9a3e7afdb63f1dbeb6ba9970f5",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "0af47888fc5d1b8fed4166bcb5fb5ab6",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "ac0cbbc18d67409606fa82d39ff3d0c1",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "__init___8",
+     "len": 8,
+     "hex": "d0e47bafeeb2055a",
+     "source": "secrets.token_hex:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "ff99e97316c6d92f516c9589455b1f46",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "ccdba8bfae6cdbbcca52229dec5bbab1",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "abfa6c77342b55f8594bd6a874c3743d",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "bulk_password",
+     "len": 32,
+     "hex": "cbeab4dbe48efd0eba4c25b077176b823dacf6ae109d808ff4f09cbcca1b0ab2",
+     "source": "secrets.token_bytes:encrypt_file_asymmetric"
+    },
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "947a1a8c87b8e7b28f68d8b1d951b42a",
+     "source": "secrets.token_bytes:encrypt_file_asymmetric"
+    },
+    {
+     "name": "payload_nonce",
+     "len": 12,
+     "hex": "20057926ec425d3e3bc94a97",
+     "source": "secrets.token_bytes:encrypt_file_asymmetric"
+    },
+    {
+     "name": "recipient_wrap_nonce[0]",
+     "len": 12,
+     "hex": "8c560aad74e6fc10f6dab188",
+     "source": "secrets.token_bytes:wrap_password"
+    }
+   ],
+   "size": 9149,
+   "sha256": "5177bedf47806a7af2ffd7e0bef0098810580076d8ed589d66091be5a8615102",
+   "password": null,
+   "readable_by": "1.4.x"
+  },
+  "wk26_v14_hidden_keyless": {
+   "section": "14.12",
+   "description": "keyless hidden container around wk01",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "hidden_header": true,
+    "algorithm": "aes-gcm"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "7e90d761ab320e06ab42df8df2fe22d0",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "a2ac5fb3f359050b9682ac55",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    },
+    {
+     "name": "hidden_nonce",
+     "len": 24,
+     "hex": "5106b0b1a84dfbac4f1268500382b3701692e7c7caede98a",
+     "source": "secrets.token_bytes:wrap_hidden"
+    },
+    {
+     "name": "hidden_decoy_auth",
+     "len": 16,
+     "hex": "280ca6095143c4ef19cf10591eb2d0c6",
+     "source": "secrets.token_bytes:wrap_hidden"
+    }
+   ],
+   "size": 534,
+   "sha256": "834306bd281155d3794b059dd2b82b7d2fe8b8c13f9b05da30e7645ea8eecf4f"
+  },
+  "wk27_v14_hidden_keyed": {
+   "section": "14.12",
+   "description": "keyed hidden container (second password)",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "hidden_header": true,
+    "second_password": "spec-second-password",
+    "algorithm": "aes-gcm"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "fb12ca32e102104291a4ca663bb130b0",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "2e586ab24734e1f55c7e7f09",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    },
+    {
+     "name": "hidden_nonce",
+     "len": 24,
+     "hex": "bea55ad22530131fd1925a460080c09898c3cc3666cc6ea2",
+     "source": "secrets.token_bytes:wrap_hidden"
+    }
+   ],
+   "size": 534,
+   "sha256": "63d4b5e227eeaf1589057b536f8c354a2925861916f9e60cda7518c6261a8f63",
+   "second_password": "spec-second-password"
+  },
+  "wk28_v14_hidden_stream": {
+   "section": "14.12",
+   "description": "keyless hidden container around a streaming file (empty wrap body, OESC stream appended)",
+   "plaintext_file": "plain_2chunks.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "hidden_header": true,
+    "streaming_threshold": 1,
+    "chunk_size": 1024,
+    "algorithm": "aes-gcm"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "4b79aac0d00e7fac4e5042be4f6ffb03",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "d8d2a059a9fd4fd2361e6dd06189adb2",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "hidden_nonce",
+     "len": 24,
+     "hex": "7fa1bc6fe7b9baf61c5f9fb46a55181608dd67a2831afe30",
+     "source": "secrets.token_bytes:wrap_hidden"
+    },
+    {
+     "name": "hidden_decoy_auth",
+     "len": 16,
+     "hex": "3475bfd41ff65ca3a3a52e1498db113d",
+     "source": "secrets.token_bytes:wrap_hidden"
+    }
+   ],
+   "size": 2894,
+   "sha256": "58d93e90abb1a4ae6e835738c392e1f103a6bd8ab3cf94afa3f7d0a64554258a"
+  },
+  "wk29_v14_armor": {
+   "section": "14.13",
+   "description": "ASCII armor of the wk01 bytes (64-column body, CRC-24 line, trailing LF)",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "algorithm": "aes-gcm",
+    "armor": true,
+    "inner": "wk01_v14_aesgcm bytes"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "364347549262d81ba75de3afedd4dd27",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "f26b689ce3375811efc08afa",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 950,
+   "sha256": "dca7d0eded70f81f2bcadbfbd7b8f63fb3947f56cc780a9625a19c54c198213c"
+  },
+  "wk30_v13_sequential": {
+   "section": "14.1",
+   "description": "format_version 13, xor_mode sequential (compatibility writer profile)",
+   "plaintext_file": "plain.txt",
+   "written_by": "both (byte-identical)",
+   "deterministic": true,
+   "options": {
+    "format_version": 13,
+    "xor_mode": "sequential",
+    "algorithm": "aes-gcm"
+   },
+   "random_values": [
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "2c8388e1a877cd359a90bdbfa911bad4",
+     "source": "secrets.token_bytes:encrypt_file"
+    },
+    {
+     "name": "cipher_nonce",
+     "len": 12,
+     "hex": "c471de9f5b65c7caebf04abf",
+     "source": "secrets.token_bytes:get_algorithm_nonce"
+    }
+   ],
+   "size": 637,
+   "sha256": "ab84ff6b00de096dbc18747ac8bb1b7319bd631e425998ad20af57d3fd1062b0"
+  },
+  "wk31_v7_recipient_15x": {
+   "section": "14.11",
+   "description": "recipient mode as 1.5.x writes it: no KDF stage, the canonical form (FROZEN: KEM + Dilithium3)",
+   "plaintext_file": "plain.txt",
+   "written_by": "1.5.x",
+   "deterministic": false,
+   "options": {
+    "recipient": {
+     "key_id": "d9:2a:84:66:33:08:c6:1b:d8:df:8e:5e:8e:df:a5:c6:39:df:15:39:6d:ec:3b:c1:85:eb:53:dd:34:35:1d:f8",
+     "kem_algorithm": "ML-KEM-768",
+     "private_key_file": "wk31_v7_recipient_15x_recipient_kem_private.bin",
+     "sender_sig_algorithm": "ML-DSA-65",
+     "sender_sig_public_file": "wk31_v7_recipient_15x_sender_sig_public.bin"
+    },
+    "sender_key_id": "f5:6a:1f:36:18:22:e2:f9:7e:99:6d:24:92:6a:7a:c0:4d:aa:e3:88:21:77:9b:95:00:8d:61:9d:a1:22:a0:5e"
+   },
+   "random_values": [
+    {
+     "name": "__init___8",
+     "len": 8,
+     "hex": "e68299d8db0a0a9c",
+     "source": "secrets.token_hex:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "d69520486248c8e49071340c538bb6e1",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "2c623c60381d66e8ed2aeef78fa1c97d",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "774d270deb23612cad0dfd61df217a06",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "__init___8",
+     "len": 8,
+     "hex": "7d6188bdd392274f",
+     "source": "secrets.token_hex:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "4e3f026de16a7f225887b5deb9524af7",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "2dfe1eeb5b3bdcefd11360eefe4fe40f",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "549f4e38709a0539a5b66f7a5375b425",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "__init___8",
+     "len": 8,
+     "hex": "8703280ecf8875aa",
+     "source": "secrets.token_hex:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "9484098426ce0722a44b0f41d805e3bf",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "818d35342d05017238359a3c1c9b4647",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "46ef5417b57f74acf39cc402177f1c06",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "__init___8",
+     "len": 8,
+     "hex": "c12b9869f25df46e",
+     "source": "secrets.token_hex:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "14913e0a8efedabd53a5572e46c58cb9",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "eb225ebb3e1cd23fd52991192191ed7d",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "stream_nonce_prefix",
+     "len": 16,
+     "hex": "7c272718018f10172c3dc258de3dd64c",
+     "source": "secrets.token_bytes:__init__"
+    },
+    {
+     "name": "bulk_password",
+     "len": 32,
+     "hex": "7ca03e6bf3531dab836559676568a4ae89da84d4fb6cf1d38c3396030675e868",
+     "source": "secrets.token_bytes:encrypt_file_asymmetric"
+    },
+    {
+     "name": "derivation_salt",
+     "len": 16,
+     "hex": "e9f219129bd7b5e3f6a75a3355b96de8",
+     "source": "secrets.token_bytes:encrypt_file_asymmetric"
+    },
+    {
+     "name": "payload_nonce",
+     "len": 12,
+     "hex": "df597040228a505d7bdfecf5",
+     "source": "secrets.token_bytes:encrypt_file_asymmetric"
+    },
+    {
+     "name": "recipient_wrap_nonce[0]",
+     "len": 12,
+     "hex": "c5d1141d19cfc342af8ba764",
+     "source": "secrets.token_bytes:wrap_password"
+    }
+   ],
+   "size": 9073,
+   "sha256": "110a5428f8b6794b92d8c8aa32314e398e742f404d8dda7f15c7d1bbd7e60851",
+   "password": null
+  }
+ },
+ "_comment": "Deterministic writer KATs for FORMAT.md \u00a714.17. Random values were INJECTED (test-only); a production writer draws them from a CSPRNG. DO NOT regenerate to make a failing test pass.",
+ "password": "spec-vector-password",
+ "frozen_encrypted_at": "2026-09-19T12:00:00Z",
+ "frozen_fernet_time": 1789819200,
+ "kdf_config": {
+  "sha256": 2,
+  "scrypt": {
+   "enabled": true,
+   "n": 64,
+   "r": 1,
+   "p": 1,
+   "rounds": 10
+  }
+ }
+}

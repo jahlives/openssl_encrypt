@@ -891,12 +891,31 @@ def decrypt_pqc_hybrid(meta, key, blob, aad):
         return AESGCM(dk).decrypt(blob[:12], blob[12:], aad)
     kem = oqs.KeyEncapsulation(kem_name, secret_key=private)
     ct_len = kem.details["length_ciphertext"]
-    encaps, nonce, ct = blob[:ct_len], blob[ct_len : ct_len + 12], blob[ct_len + 12 :]
+    data_alg = enc.get("encryption_data", "aes-gcm")
+    # §9.1 step 4: the stored nonce is 12 bytes for every data cipher except the
+    # 1.5.x Threefish forms, which store their own 32 / 64-byte nonce instead.
+    tf_bits = {"threefish-512": 512, "threefish-1024": 1024}.get(data_alg)
+    if tf_bits:
+        encaps, rest = blob[:ct_len], blob[ct_len:]
+        nonce, ct = rest[: tf_bits // 16], rest[tf_bits // 16 :]
+    else:
+        encaps, nonce, ct = blob[:ct_len], blob[ct_len : ct_len + 12], blob[ct_len + 12 :]
     ss = kem.decap_secret(encaps)
     note("pqc.shared_secret", ss)
-    data_alg = enc.get("encryption_data", "aes-gcm")
 
     def aead(dk):
+        if data_alg == "aes-siv":
+            # §9.1 step 7: the 12 stored bytes are the FIRST S2V component, the
+            # AAD (when bound) the second; nothing is passed as an IV.
+            return AESSIV(dk).decrypt(ct, [nonce] + ([aad] if aad is not None else []))
+        if data_alg == "xchacha20-poly1305":
+            # §9.1 step 7: 12-byte nonce, plain IETF ChaCha20-Poly1305 (no HChaCha20).
+            return ChaCha20Poly1305(dk).decrypt(nonce, ct, aad)
+        if tf_bits:
+            # 1.5.x only: dk is expanded to the Threefish key length with a second HKDF.
+            tf_key = hkdf(dk, None, data_alg.encode() + b"-pqc-key-expansion", tf_bits // 8)
+            note("pqc.threefish_key", tf_key)
+            return threefish_aead_decrypt(tf_key, nonce + ct, aad, tf_bits)
         return {"aes-gcm": AESGCM, "aes-gcm-siv": AESGCMSIV, "chacha20-poly1305": ChaCha20Poly1305}[
             data_alg
         ](dk).decrypt(nonce, ct, aad)

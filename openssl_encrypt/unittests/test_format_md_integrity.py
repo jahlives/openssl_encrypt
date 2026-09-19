@@ -41,6 +41,7 @@ REQUIRED_H2 = [
     "## 11. Identifier registry (as written on disk)",
     "## 12. Format-version history and line differences",
     "## 13. Worked vectors",
+    "## 14. Writing / encryption",
     "## Appendix A. Legacy format versions 3–11",
     "## Appendix B. Balloon hashing as implemented",
     "## Appendix C. Where this lives in the reference implementation (maintainers)",
@@ -71,6 +72,24 @@ REQUIRED_H3 = [
     "### 9.1 ",
     "### 9.2 ",
     "### 13.0 ",
+    "### 14.1 ",
+    "### 14.2 ",
+    "### 14.3 ",
+    "### 14.4 ",
+    "### 14.5 ",
+    "### 14.6 ",
+    "### 14.7 ",
+    "### 14.8 ",
+    "### 14.9 ",
+    "### 14.10 ",
+    "### 14.11 ",
+    "### 14.12 ",
+    "### 14.13 ",
+    "### 14.14 ",
+    "### 14.15 ",
+    "### 14.16 ",
+    "### 14.17 ",
+    "### 14.18 ",
     "### A.1 ",
     "### A.4 ",
     "### A.5 ",
@@ -104,14 +123,28 @@ REQUIRED_PHRASES = [
     "rejects the file on a mismatch (constant-time compare)",  # §10 (1.3.2)
     "4. payload  = payload_decode(payload text)",  # §9.1 (1.3.2 consistency)
     "5. payload = payload_decode(payload text)",  # §9.2 (1.3.2 consistency)
+    # --- 1.4: writer contract ---
+    "the FIRST S2V component",  # §9.1 / §14.10 aes-siv PQC data cipher
+    'b"-pqc-key-expansion"',  # §9.1 / §14.10 1.5.x Threefish data cipher
+    "WRITER_SPEC_RESOLUTION.md",  # maintainer record
+    'member separator   ", "',  # §14.2 exact serialisation
+    "MUST NOT write 12 for a non-streaming file",  # §14.1 (W-4)
+    "MUST emit one of the five schema values",  # §14.6 (W-15)
+    "Production defects recorded by this specification",  # §14.15
+    "### 14.17 Deterministic writer vectors",  # §14.17
+    "`wk01_v14_aesgcm`",  # §14.17 vector table
+    "so a reader MUST accept `scrypt` / `balloon` entries with `rounds:",  # §5.1 corrected in 1.4
+    "the fv-12–14 schema\nenum",  # §11 hkdf_hash reader set
 ]
 # Statements that must NOT reappear (documentation errors corrected in 1.3.1).
 FORBIDDEN_PHRASES = [
     "`hash_len` in `argon2`/`randomx` is informational",
     "the reference reader does **not** compare it against the ciphertext",  # §10 before 1.3.2
     "base64_decode(payload",  # §9.1/§9.2 must use payload_decode() like §3.3 (1.3.2 consistency)
+    "No independent-\npath file with `rounds: 0` exists",  # §5.1 before 1.4 (W-14)
+    "`sha384`, `sha512`, `sha3-256`, `sha3-384`, `sha3-512`, `blake2b`, `blake2s`.",  # §11 before 1.4 (W-15)
 ]
-MIN_LINES = 5200
+MIN_LINES = 6400
 
 
 def _read():
@@ -234,6 +267,18 @@ class TestFormatMdIntegrity(unittest.TestCase):
             json.loads(base64.b64decode(head))
             checked += 1
         self.assertGreaterEqual(checked, 45, "too few literal headers verified")
+
+    def test_writer_kat_manifest_vectors_are_listed_in_14_17(self):
+        """Every §14.17 writer vector in the KAT manifest is named in the document."""
+        with open(
+            os.path.join(SPEC_DIR, "writer_kat", "manifest.json"), "r", encoding="utf-8"
+        ) as fh:
+            manifest = json.load(fh)
+        start = self.text.index("### 14.17 ")
+        end = self.text.index("### 14.18 ")
+        table = self.text[start:end]
+        for name in manifest["vectors"]:
+            self.assertIn(f"`{name}`", table, f"writer vector {name} has no §14.17 row")
 
     def test_manifest_vectors_have_sections(self):
         with open(os.path.join(SPEC_DIR, "manifest.json"), "r", encoding="utf-8") as fh:

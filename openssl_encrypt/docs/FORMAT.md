@@ -1,6 +1,15 @@
 # openssl_encrypt — On-Disk Format Specification
 
-> **Spec version:** 1.3.2 (2026-09-18) — 1.3.1 plus one compatibility rule the Rust external-conformance run
+> **Spec version:** 1.4 (2026-09-19) — 1.3.2 plus the normative **writer / encryption contract** (§14: writer
+> profiles and version selection, exact metadata serialisation, every random value, key-derivation policy, the
+> forward operations of every mode, the allowed / prohibited combination matrix, refusal rules and the
+> deterministic writer-vector method of §14.17 with 31 vectors under `testfiles/format_spec/writer_kat/`), the
+> writer coverage matrix (§14.18) and four reader corrections proven by the production writers while
+> establishing it (§5.1 zero-round KDF entries; §9.1 PQC data ciphers `aes-siv` / `xchacha20-poly1305` /
+> the 1.5.x Threefish form and the HQC status; §11 `hkdf_hash` reader set; §12 line differences). Resolution
+> record: `WRITER_SPEC_RESOLUTION.md` (repository root, findings W-*). No format change: on-disk
+> `format_version` remains 14.
+> **Spec version 1.3.2** (2026-09-18) — 1.3.1 plus one compatibility rule the Rust external-conformance run
 > found missing (RF-1, `FORMAT_1_3_2_RF1.md`): the standard-container payload after the `:` is decoded leniently
 > (a trailing LF ends every file of the older corpora; §3.3), the metadata region stays strict (§3.2), and §10 now
 > states what the reference really does with `encrypted_hash`. No format change.
@@ -27,14 +36,16 @@
 > **Describes:** files written by openssl_encrypt 1.4.x (format_version 14 default) and
 > read by 1.4.x and 1.5.x. Where 1.5.x no longer reads something, it is marked
 > **[1.4.x only]**.
-> **Audience:** anyone implementing an independent **decryptor**. This document is
+> **Audience:** anyone implementing an independent **decryptor** (§1–§13) or, since 1.4, an independent
+> **encryptor** (§14). This document is
 > self-contained: it names every byte, every hash and KDF input, and every default.
 > Nothing in it requires reading the openssl_encrypt source. A maintainer-oriented map
 > from sections to source files is in Appendix C.
 > **Normative range:** format_version **14** and **13** are specified completely.
 > **12** (streaming) is specified. Versions 3–11 are described in Appendix A so
 > that old files can be read; they are not the main path.
-> **Out of scope:** encryption-side behaviour that is not needed to decrypt,
+> **Out of scope:** encryption-side behaviour that is neither needed to decrypt nor part of the §14 writer
+> contract (command-line defaults, work-factor policy, directory archives, output-file atomicity),
 > `rekey`, keystores, plugins, the GUI, detached signatures, and the foreign
 > formats (age, OpenPGP) the tool can read.
 
@@ -467,9 +478,16 @@ An entry with `enabled: true` and `rounds: 0` is writable on the sequential
 path: the stage runs zero rounds, still appends its accumulator snapshot
 (§5.3 step 3) and does **not** count as key stretching (§5.5) — EXCEPT
 `randomx`, which counts as stretching even with zero rounds (the reference
-sets the flag after its loop). No independent-
-path file with `rounds: 0` exists (the writer fails); a reader MUST reject such
-an entry on the independent path (the reference raises a validation error).
+sets the flag after its loop). On the independent path **[corrected in 1.4]**:
+an `argon2` or `randomx` entry with `rounds` < 1 MUST be rejected (the
+reference raises "rounds must be an integer >= 1 on the independent path"
+on both lines, and its writers refuse to produce one); the `rounds` member
+of `scrypt`, `balloon` and `hkdf` is NOT consulted on the independent path
+(one scrypt call, one Balloon call — A-9 — one HKDF derive, whatever the
+value), so a reader MUST accept `scrypt` / `balloon` entries with `rounds:
+0` — the reference writers emit them when asked and the reference reads
+them (verified by round trip on both lines; spec 1.1–1.3.2 wrongly said the
+reference rejects them). §14.4 states what a writer emits.
 
 ### 5.2 Independent-XOR derivation (format_version 14, 13 with `xor_mode: "independent"`, 12, 11)
 
@@ -1199,7 +1217,7 @@ Fields under `encryption` (top level for v3):
 | `pqc_key_encrypted` | bool; a decryptor MUST refuse an unwrapped embedded private key unless the caller explicitly opts in |
 | `pqc_key_salt` | b64, 16 bytes; MUST be present when `pqc_key_encrypted` is true but is **not used** by the derivation (historical quirk) |
 | `pqc_sig_hkdf_salt` | b64, 32 bytes; only for MAYO/CROSS signature keys, unused for KEM decryption |
-| `encryption_data` | data cipher id: `aes-gcm` (default), `aes-gcm-siv`, `aes-siv`, `chacha20-poly1305`, `xchacha20-poly1305` (nonce-format-1 construction), `aes-ocb3` [1.4.x only]; 1.5.x also `threefish-512/1024` |
+| `encryption_data` | data cipher id: `aes-gcm` (default), `aes-gcm-siv`, `aes-siv` (step 7: S2V over the stored nonce), `chacha20-poly1305`, `xchacha20-poly1305` (step 7: the 12 stored bytes used DIRECTLY by IETF ChaCha20-Poly1305 — no HChaCha20, no `xchacha_nonce_format`), `aes-ocb3` [1.4.x only]; `threefish-512` / `threefish-1024` **[corrected in 1.4]**: on a file written by 1.5.x the construction of step 7 below (own 32 / 64-byte nonce, second HKDF); on a file written by 1.4.x the label is a defect — the bytes are AES-GCM with a 12-byte nonce (§14.10, W-24) and 1.5.x rejects such a file. Any other id (fernet, camellia, …) on a 1.4.x-written file likewise means AES-GCM bytes; 1.5.x refuses to write or read them |
 | `pqc_keystore_key_id` | keystore lookup alternative (out of scope) |
 
 ```
@@ -1211,7 +1229,9 @@ Fields under `encryption` (top level for v3):
               ml-kem-1024-* → ML-KEM-1024, hqc-*-hybrid → HQC-128/192/256, kyber*-hybrid → the ML-KEM of the same size
 4. payload  = payload_decode(payload text)                                   (§3.3: the lenient standard-container payload decoder)
    ct_len   = KEM ciphertext length of the mechanism (fixed per algorithm, no length prefix on disk)
-   encaps   = payload[0:ct_len];  nonce = payload[ct_len : ct_len+12];  ct = payload[ct_len+12:]      (nonce is always 12 bytes here)
+   encaps   = payload[0:ct_len];  nonce = payload[ct_len : ct_len+12];  ct = payload[ct_len+12:]      (nonce is 12 bytes for every data cipher
+             EXCEPT the 1.5.x Threefish forms: encryption_data threefish-512 → nonce = payload[ct_len : ct_len+32], threefish-1024 → 64 bytes,
+             ct = the rest; there is NO 12-byte nonce on those files)                                        **[corrected in 1.4]**
 5. ss       = KEM-decapsulate(kem, private, encaps)
 6. v >= 14:      dk = HKDF-SHA256(ikm = ss, salt = none, len = 32,
                                   info = b"openssl_encrypt.kem.v14|" || kem_name || b"|" || encryption_data || b"|ct=" || SHA256(encaps))
@@ -1220,7 +1240,23 @@ Fields under `encryption` (top level for v3):
    v < 12:       dk = SHA256(ss)
    (kem_name is the liboqs string, e.g. "ML-KEM-768"; encryption_data the id string, e.g. "aes-gcm"; the SHA-256 digest is raw bytes)
 7. plaintext = AEAD(encryption_data)-decrypt(dk, nonce, ct, aad)           aad per §6 (metadata_b64 when aead_binding)
+   aes-gcm / aes-gcm-siv / chacha20-poly1305 / aes-ocb3:  the standard AEAD with the 12-byte nonce
+   xchacha20-poly1305:   plaintext = ChaCha20-Poly1305-decrypt(dk, nonce, ct, aad) — the 12 stored bytes are the IETF nonce, no HChaCha20
+                         (this is the "nonce-format-1 construction" of earlier spec versions, now stated exactly; §13.x vector wk23)   **[corrected in 1.4]**
+   aes-siv:              plaintext = AES-SIV(dk).decrypt(ct, [nonce, aad])  — the 12 stored bytes are the FIRST S2V component and the
+                         AAD the second (component list [nonce] when there is no AAD); nothing is passed as an IV (wk22)   **[corrected in 1.4]**
+   threefish-512 / -1024 (1.5.x-written files only):
+                         tf_key = HKDF-SHA256(ikm = dk, salt = none, info = encryption_data || b"-pqc-key-expansion", len = 64 / 128)
+                         plaintext = Threefish-AEAD-decrypt(tf_key, blob = nonce(32 / 64) || ct, aad) per §7.1.3   (wk24; 1.4.x cannot read it)
 ```
+
+**HQC hybrids [corrected in 1.4].** `hqc-128-hybrid` / `hqc-192-hybrid` /
+`hqc-256-hybrid` use the construction above with HQC-128/192/256, but only
+the fv-5 and fv-6 metadata schemas list the ids: the reference reader of
+both lines rejects an HQC file at fv ≥ 7 at the schema, while the writers
+still emit them at fv 14 (W-25, gitlab#313). A reader following this
+document MAY accept them at any version; the reference does not, and a
+writer MUST NOT emit them (§14.10).
 
 The legacy simulation payload forms (`PQC_TEST_DATA:`, `TESTDATA` markers)
 are not real ciphertexts; they decrypt only with an explicit opt-in on 1.4.x
@@ -1301,9 +1337,11 @@ specification (the decryptor returns the archive bytes).
 `threefish-1024`, `aes-ocb3` [1.4.x only], `camellia` [1.4.x only]; PQC hybrids
 `ml-kem-512-hybrid`, `ml-kem-768-hybrid`, `ml-kem-1024-hybrid`,
 `ml-kem-512-chacha20`, `ml-kem-768-chacha20`, `ml-kem-1024-chacha20`,
-`hqc-128-hybrid`, `hqc-192-hybrid`, `hqc-256-hybrid`; legacy
+`hqc-128-hybrid`, `hqc-192-hybrid`, `hqc-256-hybrid` (readable by the
+reference at fv 5–6 only — its schemas of fv ≥ 7 omit them, §9.1; the
+writers still emit them at fv 14, W-25); legacy
 `kyber512-hybrid`, `kyber768-hybrid`, `kyber1024-hybrid` (read as the ML-KEM
-equivalents on both lines). **Historical, fv 5–6 only:** the signature-key
+equivalents on both lines; 1.5.x refuses to write them). **Historical, fv 5–6 only:** the signature-key
 hybrids `mayo-1-hybrid`, `mayo-3-hybrid`, `mayo-5-hybrid`, `cross-128-hybrid`,
 `cross-192-hybrid`, `cross-256-hybrid` (Appendix A.9); the metadata schemas of
 fv ≥ 7 reject them, so a reader MUST reject them at fv ≥ 7 and a current
@@ -1323,8 +1361,14 @@ literal entry in the cascade HKDF info strings (§7.2, A-4).
 `ML-KEM-768` and signs metadata under the name `ML-DSA-65`, which is liboqs
 `Dilithium3` (§9.2).
 
-**Hash stages:** §5.1. **KDFs:** §5.1. **`hkdf_hash` (cascade):** `sha256`,
-`sha384`, `sha512`, `sha3-256`, `sha3-384`, `sha3-512`, `blake2b`, `blake2s`.
+**Hash stages:** §5.1. **KDFs:** §5.1. **`hkdf_hash` (cascade)
+[corrected in 1.4]:** the reference reader of both lines accepts exactly
+`sha256`, `sha384`, `sha512`, `sha3-256`, `blake2b` (the fv-12–14 schema
+enum). The writers of both lines also accept `sha3-384`, `sha3-512` and
+`blake2s` and derive with those hashes (§7.2), but the resulting file fails
+schema validation on read (W-15): a reader following this document MAY
+accept the three extra names with the obvious hash; a writer MUST NOT emit
+them (§14.6).
 
 ---
 
@@ -1357,6 +1401,19 @@ rounds are fine); the legacy PQC simulation payloads. Kyber-named files still
 decrypt (resolved to ML-KEM). 1.5.x additionally writes cascade-over-streaming
 files with `cascade_nonce_scheme: 2`, which 1.4.x cannot read (§7.3), and 1.5.x
 cannot read 1.4.x cascade-over-streaming files.
+
+**Writer-side line differences [added in 1.4]** (byte-level; the full
+list with evidence is `WRITER_SPEC_RESOLUTION.md`): 1.5.x writes PQC hybrid
+files with a real Threefish data cipher (§9.1) that 1.4.x cannot read, while
+1.4.x mislabels the same request (W-24); 1.4.x writes recipient-mode files
+with a `pbkdf2` stage (`kdf_flag_variant: "loud"`) that 1.5.x cannot read,
+1.5.x writes them without a KDF (§14.11); 1.5.x never writes `pbkdf2`,
+`kdf_flag_variant` or `whirlpool` members and refuses whirlpool rounds; the
+`xchacha_nonce_format` member sits before the envelope members on 1.5.x and
+after them on 1.4.x (§14.2); 1.5.x may add a top-level `archive` member;
+1.5.x's command line hides every new file by default (§14.12). Everything
+else a current writer emits is byte-identical on the two lines (§14.17: 22
+of the 31 writer vectors were generated on both lines and compared).
 
 ---
 
@@ -1406,8 +1463,15 @@ Five levels of evidence are distinguished per row: **normatively specified** by 
 | PQC hybrid single-keypair: v14 transcript, v13 HKDF, v13 retry, sequential path | yes | yes | yes | 13.24–13.26, 13.34 | yes |
 | PQC recipient mode, wrap_version 3 (Dilithium3 signature, raw-ciphertext digest) | yes | yes | yes | 13.45 | yes |
 | PQC recipient mode, wrap_version 2 / absent | yes | yes | no | `testfiles/asymmetric_wrap/` | no |
+| PQC hybrid data ciphers aes-siv (S2V over the nonce), xchacha20-poly1305 (plain 12-byte) [1.4] | yes | yes | yes | §14.17 wk22, wk23 (frozen production ciphertext) | yes |
+| PQC hybrid Threefish data cipher, 1.5.x form [1.4] | yes | 1.5.x | yes | §14.17 wk24 | yes |
+| Independent-path `scrypt` / `balloon` entry with `rounds: 0` [1.4] | yes | yes | no | none (writer KATs use rounds 10) | no |
 | 1.5.x sparse `hash_config` / `kdf_config` shape (F-8) | yes | 1.5.x | yes | 13.21 | yes |
 | Canonical JSON with non-integer numbers (A-5) | prohibited; MUST reject | never written (schemas fv ≥ 3 declare integers; fv 1–2 are not schema-checked and were never written) | rejects | none exist | n/a |
+
+The writer-side companion of this matrix (what a writer may emit, which
+vectors are byte-exact, and whether an independent writer has been
+exercised) is §14.18.
 
 **Historical and read-only paths**
 
@@ -5205,6 +5269,976 @@ Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c
 
 ---
 
+## 14. Writing / encryption
+
+Sections 1–13 describe the language of files a reader MUST accept. This
+section describes the **subset a conforming writer is allowed to create**.
+The two are deliberately different: the reader tolerates every form that
+ever existed on disk, the writer emits one canonical modern form. Reader
+tolerance (for example the lenient `payload_decode()` of §3.3, the legacy
+nonce lengths of §7.1, the three XChaCha nonce-format-1 constructions of
+§7.1.1, the sequential derivation of §5.3) is NOT writer syntax.
+
+Every rule below was verified against the production writers of both
+maintenance lines (1.4.x and 1.5.x) or is marked **[canonical choice]**: a
+forward-looking rule the specification fixes where the two lines differ or
+where production behaviour is a defect. The evidence for each rule (file,
+symbol, probe, fixture) is recorded per finding `W-*` in
+`WRITER_SPEC_RESOLUTION.md` (repository root); production defects found on
+the way are listed in §14.15 and tracked in the issue tracker.
+
+Three vocabularies are used throughout:
+
+- **reader validity** — what §1–§13 say a reader MUST accept;
+- **current writer conformance** — what a new writer MUST / SHOULD emit today
+  (this section);
+- **historical / compatibility writer behaviour** — forms that exist on disk
+  because an older writer (or one of the two lines) produced them and that a
+  modern writer MUST NOT normally create (§14.1 "compatibility writer").
+
+Where a forward operation is the exact inverse of a reader rule, this section
+says so and does not restate it ("derive the key exactly as §5.2 specifies");
+where writer behaviour is not implied by the reader rule (what to choose,
+what to draw, what to serialise, what to refuse) it is specified in full.
+
+### 14.1 Writer profiles and version selection
+
+**Current canonical writer.** A new implementation writing ordinary new
+files MUST emit:
+
+| Property | Value |
+|---|---|
+| `format_version` | **14** for every symmetric file (single cipher, cascade, streaming, envelope, PQC hybrid, hidden); **7** for recipient mode (§9.2, §14.11) |
+| `mode` | `"symmetric"` (`"asymmetric"` only for §14.11) |
+| derivation | the independent-XOR derivation of §5.2 with the v14 TLV seed; `xor_mode: "independent"` stamped on every symmetric file |
+| metadata shape | §14.2 (insertion order, Python-default JSON separators, canonical sparse `hash_config` / `kdf_config`) |
+| ciphers | the AEAD set of §14.5 plus Fernet; Camellia and AES-OCB3 MUST NOT be written |
+| XChaCha | nonce format 2 only (`xchacha_nonce_format: 2`, 24 stored bytes, HChaCha20) |
+| binding | `aead_binding: true` on every AEAD/cascade file; `hashes: {}`; `encrypted_hash` only on Fernet files; `original_hash` never |
+| container | standard container of §3.3 with canonical padded Base64 and no trailing byte, or the hidden container of §3.4; armor per §14.13 |
+
+The reference writers of both lines produce exactly this profile for
+ordinary files (`encrypt_file` with no `format_version` / `xor_mode`
+override), with the line differences listed in §14.2 and §14.15.
+
+**Compatibility writer (optional).** Production exposes an explicit
+`format_version` override (library parameter, CLI flag) and a sequential
+derivation switch (`xor_mode: "sequential"`, CLI `--use-xor-composition`).
+A compatibility writer MAY reproduce these historical forms only when
+explicitly asked to; it MUST NOT be selected implicitly. What the
+production override accepts (both lines identical, `encrypt_file` version
+gate):
+
+| Requested `format_version` | Production behaviour | Compatibility writer |
+|:--:|---|---|
+| none | 14, or **13** when `xor_mode == "sequential"` | canonical |
+| 14 with `xor_mode: "sequential"` | refused ("format_version 14 supports only independent-XOR") | MUST refuse |
+| 13 | written; `xor_mode` chooses independent (default) or sequential; seed `SHA256(password ‖ salt)` (§4.2) | MAY |
+| 12 | written for streaming files (readable); for a NON-streaming file the writer also emits it, but every reader rejects it: the fv-12 schema requires the `streaming` block (**production defect W-4**) | MUST NOT write 12 for a non-streaming file; MAY for streaming |
+| 11, 9, 7 | written with a warning; independent shared-salt (11), plain sequential chain (9), chained round salts (7) per Appendix A | MAY |
+| 8, 10 | refused unless `allow_insecure_legacy_xor` (sequential-XOR cancellation, Appendix A.4) | MUST NOT |
+| < 7 | refused ("read-only") | MUST NOT |
+| > 14 | refused ("unknown future format_version") | MUST NOT |
+
+Writer version and on-disk `format_version` are the same value: the
+writer has no separate "writer version" and no feature raises the version
+above 14. Features that constrain the version: streaming forces 12 or 14
+(any other override is replaced by 14); recipient mode is always 7; the
+sequential derivation is only reachable at 13 (and 9/7 without an
+accumulator, 8/10 refused). Cascade, envelope, hidden containers, PQC
+hybrids and recovery slots do not change the version.
+
+**Writer decision table** (what each line writes today for a new file, and
+the canonical choice):
+
+| Requested feature | Minimum readable `format_version` | 1.4.x writes | 1.5.x writes | Canonical independent writer |
+|---|:--:|:--:|:--:|:--:|
+| ordinary one-shot (single cipher) | 3 (Appendix A) … 14 | 14 | 14 | 14 |
+| cascade | 8 | 14 | 14 | 14 |
+| streaming | 12 | 14 | 14 | 14 |
+| cascade over streaming | 12 | 14, 1.4.x salt rule | 14, `cascade_nonce_scheme: 2` | see §14.7 — no form is readable by both lines |
+| envelope / recovery slots | any (additive fields); readers of 1.4.8+ | 14 | 14 | 14 |
+| hidden container | any (container, not metadata) | 14 | 14 | 14 |
+| PQC hybrid | 12 (HKDF key), 14 (transcript binding) | 14 | 14 | 14 |
+| recipient mode | 7 (only value) | 7 | 7 | 7 |
+| sequential derivation | 13 | 13 (explicit) | 13 (explicit) | MUST NOT (compatibility only) |
+
+### 14.2 Metadata construction and field ordering
+
+The reader authenticates the **literal** `metadata_b64` bytes (§6.1), so
+the writer's serialisation is cryptographically observable. A writer MUST
+serialise its metadata object exactly once, use those bytes both as the AEAD
+associated data and as the bytes written to the file, and MUST NOT mutate
+the object between the two uses (§14.8 states the one place where the
+reference computes a different AAD, the canonical reduced form of §6.2, and
+it too is computed from the final object).
+
+**Serialisation (both lines, every path).** The reference serialises with
+Python's `json.dumps(metadata)` using every default:
+
+```
+serialise(metadata) = JSON text with
+    member separator   ", "   (comma, space)          — NOT the compact "," of §2's canonical form
+    key/value separator ": "  (colon, space)
+    key order          = insertion order below (no sorting)
+    ensure_ascii       = true  (every code point above U+007E written as \uXXXX)
+    numbers            = integers only (§2); booleans true/false; no null on current files
+    encoded as UTF-8; no trailing newline
+metadata_b64 = standard Base64 of that text, RFC 4648 §4 alphabet, '=' padding, no line breaks
+file         = metadata_b64 || ":" || payload                     (§3.3; §14.5 / §14.7 say what payload is)
+```
+
+Nothing is written before the Base64 text; exactly one `:` separates it
+from the payload (the metadata text contains no `:` because Base64 has
+none). A writer MUST NOT emit any byte after the payload (RF-1, §3.3: the
+trailing LF of older corpora is reader tolerance only). A writer that
+serialises differently (compact separators, sorted keys, a different key
+order) still produces a valid file — the reader uses the literal bytes — but
+it then does not reproduce the §14.17 vectors byte for byte. The
+insertion orders below are therefore normative for the deterministic
+vectors and SHOULD be followed by a canonical writer; any other order is
+reader-valid.
+
+**Top-level members and insertion order.** The reference builds the object
+in one of two builders; which one is used decides the order of the tail
+members:
+
+```
+single cipher, PQC hybrid (metadata builder "v6"):
+    format_version, mode, derivation_config, hashes, encryption, [aead_binding], xor_mode, encrypted_at
+cascade, streaming (metadata builder "v8"; streaming single-cipher files also use it):
+    format_version, mode, derivation_config, hashes, encryption, [aead_binding], encrypted_at, [streaming], xor_mode
+recipient mode (§14.11):
+    format_version, mode, derivation_config, asymmetric, hashes, encryption, signature
+```
+
+`derivation_config` members in order: `salt`, `hash_config`, `kdf_config`.
+`aead_binding` is present (and `true`) exactly when the bulk cipher is an
+AEAD or a cascade — i.e. on every current symmetric file except Fernet; it is
+never written as `false` (§14.14). `xor_mode` is stamped on every file with
+`format_version ≥ 11` as `"independent"` and on 13-sequential files as
+`"sequential"`; files at 9 or 7 carry none. `encrypted_at` is always
+written, as `strftime("%Y-%m-%dT%H:%M:%SZ")` of the UTC wall clock (seconds
+precision, literal `Z`); it is informational and MUST NOT be interpreted by a
+reader. `mode` is always `"symmetric"` outside §14.11.
+
+1.5.x additionally writes a top-level `archive` object (`type`, `manifest`,
+`original_path`) when it encrypts a directory; it is informational, readers
+ignore unknown top-level members (the fv-14 schema allows them), and an
+independent writer MUST NOT emit it (the directory-archive contract is out
+of scope of this document).
+
+**`encryption` members and insertion order.**
+
+```
+single cipher:      algorithm, encryption_data, [xchacha_nonce_format = 2]
+PQC hybrid (§14.10): algorithm, encryption_data, pqc_public_key, pqc_private_key, pqc_key_salt, pqc_key_encrypted
+cascade (§14.6):    cascade = true, cipher_chain, hkdf_hash, cascade_salt, layer_info, total_overhead, pq_security_bits = 128, [xchacha_nonce_format = 2]
+streaming, single:  cascade = false, algorithm, encryption_data, pq_security_bits = 128, [xchacha_nonce_format = 2]
+envelope additions (§14.8), appended after the members above:
+                    wrapped_dek, dek_slot_count, [dek_slots, dek_slots_mac]
+pepper additions (§5.6), appended before the envelope members: pepper_wrap_version (and hsm_plugin / hsm_config / pepper_plugin / pepper_name inside the builder)
+```
+
+- `algorithm` is the on-disk identifier of §11 exactly (the enum value; a
+  cascade file has NO `algorithm` member).
+- `encryption_data`: on a PQC hybrid file it is the data cipher and is
+  normative (§14.10). On a classical file the reference still writes it —
+  its data-cipher option, `"aes-gcm"` unless the caller changed it (the CLI
+  writes `"chacha20-poly1305"` for `xchacha20-poly1305` files) — and no
+  reader consults it. **[canonical choice]** a writer MAY omit it on
+  classical files; if present it MUST be one of the data-cipher identifiers
+  of §14.10. The §14.17 vectors carry the reference's `"aes-gcm"`.
+- `xchacha_nonce_format` MUST be present with the integer `2` whenever the
+  data cipher is `xchacha20-poly1305` or a cascade layer is (§14.5, §14.6),
+  and MUST be absent otherwise. Position: 1.5.x places it immediately after
+  the cipher members (before any envelope member); 1.4.x appends it after
+  the envelope members. The two orders differ only on envelope files with an
+  XChaCha bulk cipher or layer (W-7); **[canonical choice]** the 1.5.x
+  position.
+- `pq_security_bits` is written as the integer `128` by the "v8" builder
+  (cascade and streaming files) and not at all by the "v6" builder. It is
+  informational; a writer MAY omit it and MUST NOT write a non-integer.
+- `layer_info` / `total_overhead`: §14.6.
+
+**`hash_config` and `kdf_config`: canonical sparse shape [canonical choice].**
+The reference library writes exactly the entries its caller supplies (the
+1.4.x CLI supplies every stage and every KDF, disabled ones included, when
+called with explicit per-stage options — the shape of §13.1 — and a smaller
+template-defined set otherwise; 1.5.x omits `whirlpool` and `pbkdf2`
+entirely). Every such shape is reader-valid (§5.1, F-8). A conforming writer
+MUST emit the sparse form:
+
+```
+hash_config = { <stage>: {"rounds": n} for every stage with n >= 1 }        stage ∈ {sha256, sha512, sha3_256, sha3_512, blake2b, blake3, shake256}
+kdf_config  = { <kdf>: {"enabled": true, ...parameters, "rounds": r} for every KDF that is applied }
+```
+
+- stage entries use the object form `{"rounds": n}` (the bare-integer form
+  is reader-only); a stage with zero rounds is omitted; the names
+  `sha384`, `sha224`, `sha3_384`, `sha3_224`, `blake2s`, `shake128` MUST
+  NOT appear (both writers refuse rounds > 0 for them: "no key-derivation
+  path executes the stage"; the 1.4.x CLI still records them at 0 — reader
+  tolerance); `whirlpool` MUST NOT appear (1.5.x refuses to write and to
+  read it);
+- KDF entries carry `enabled: true` and their parameters exactly as §5.2
+  consumes them, in this member order (the order the reference CLI uses):
+
+  | KDF | members in order | notes |
+  |---|---|---|
+  | `argon2` | `enabled, time_cost, memory_cost, parallelism, hash_len, type, rounds` | `hash_len` and `type` are informational (§4); `rounds ≥ 1` — the writer refuses 0 |
+  | `scrypt` | `enabled, n, r, p, rounds` | `rounds` is ignored by the derivation (one scrypt call); the writer accepts any integer, canonical writers emit `1` … the reference fixtures carry `10` |
+  | `balloon` | `enabled, time_cost, space_cost, parallelism, rounds` | `space_cost` MUST be present at v14 (the reader refuses its absence); `rounds` and `parallelism` ignored by the independent derivation (A-9); `delta` is never written (reader default 4) |
+  | `hkdf` | `enabled, rounds, algorithm, info` | `algorithm` is informational (the derivation always uses SHA-256, §5.2); `info` is the derivation input; HKDF alone is refused (§14.4) |
+  | `randomx` | `enabled, rounds, mode, height, hash_len` | `rounds ≥ 1` (writer refuses 0); `hash_len` is consumed (§4) |
+  | `pbkdf2` | — | MUST NOT be written (§14.4) |
+
+- a disabled KDF is omitted. The reference writers emit `{"enabled": false,
+  …stale parameters}` entries when their caller passes them; readers ignore
+  them (§4) and a canonical writer MUST NOT rely on them.
+- `kdf_flag_variant` MUST NOT be written (it only describes sequential files
+  with a `pbkdf2` stage; 1.4.x records `"loud"` on such files, 1.5.x never
+  writes the member).
+- No other member is written under `derivation_config` except
+  `keystore_id` (keystore-wrapped PQC keys, out of scope).
+
+**Schema validation.** Neither line validates the metadata against the JSON
+schemas before writing (`validate_metadata` has no caller on the write path);
+every §14.15 "broken production combination" is a consequence. A conforming
+writer SHOULD validate its finished object against the schema of the
+`format_version` it writes (`openssl_encrypt/schemas/metadata_v14_schema.json`)
+before emitting bytes, and MUST apply the refusal rules of §14.16.
+
+### 14.3 Random-value generation
+
+Every value below MUST come from a cryptographically secure random
+generator (the reference draws all of them from Python's `secrets` module,
+i.e. the operating-system CSPRNG; the Fernet token IV comes from the same
+source inside the Fernet library). Lengths are exact. "Unique" means never
+repeated for the same key; "unpredictable" means an attacker who sees the
+file must not be able to guess the next value. Deterministic values are
+permitted ONLY in the test-vector mode of §14.17 and MUST NOT exist in a
+production writer.
+
+| Value | Length (bytes) | Where it lands | Requirement |
+|---|:--:|---|---|
+| derivation salt (`derivation_config.salt`) | 16 | metadata; also the hidden-container salt (§14.12) | unique per file |
+| single-cipher nonce (§14.5) | 12 aes-gcm / aes-gcm-siv / chacha20-poly1305; 16 aes-siv (stored, unused); 24 xchacha20-poly1305; 32 threefish-512; 64 threefish-1024; none for fernet | payload prefix | unique per key (the key is per file, so per file) |
+| Fernet token IV | 16 | inside the Fernet token | unique per key |
+| cascade salt (`encryption.cascade_salt`) | 32 | metadata | unique per file; the layer nonces are DERIVED from it and the master key (§14.6), never drawn |
+| streaming nonce prefix (`streaming.nonce_prefix`) | 16 | metadata | unique per key; chunk nonces are derived (§7.3) |
+| DEK (envelope, §14.8) | 32 | wrapped in metadata; never stored in clear | unpredictable, unique |
+| DEK wrap nonce | 12 | `wrapped_dek` prefix | unique per wrap key; a re-wrap (slot add/remove) draws a fresh one |
+| recovery-slot salt (every slot type) | 16 | `slot.params.salt` | unique per slot |
+| recovery-slot wrap nonce | 12 | `slot.wrap` prefix | unique per slot |
+| recovery code (raw) | 32 | never stored; shown to the user as Base32 text (§14.9) | unpredictable |
+| Shamir secret (1.5.x) | 32 | never stored; split into share files | unpredictable |
+| Shamir polynomial coefficients (1.5.x) | one byte in 0..255 per byte of secret and per degree 1..k-1 | share files | unpredictable |
+| PQC key salt (`pqc_key_salt`) | 16 | metadata; consumed by nothing (§9.1) | drawn anyway; MUST be present |
+| PQC private-key wrap nonce | 12 | `pqc_private_key` prefix | unique |
+| PQC data-cipher nonce | 12 (all data ciphers) — plus 32 / 64 for the 1.5.x Threefish data ciphers (§14.10) | payload after the KEM ciphertext | unique per data key |
+| KEM encapsulation randomness, KEM key pair, signature randomness | inside liboqs | — | the library's CSPRNG; not injectable |
+| recipient bulk password (§14.11) | 32 (raw bytes, used as the password) | never stored | unpredictable |
+| recipient payload nonce | 12 | payload prefix | unique |
+| recipient per-recipient wrap nonce | 12 | `encrypted_password` prefix | unique per recipient entry |
+| hidden-container nonce | 24 | offset 16 | unique per hidden salt |
+| hidden keyless decoy `auth` | 16 | offset 44 + L | unpredictable (indistinguishability), never verified |
+| hidden keyed `auth` | 16 | offset 44 + L | the Poly1305 tag, not random |
+
+There are no padding, whitening or filler bytes anywhere else in the format
+(the hidden header is not padded, §14.12), so the table is complete: a
+writer that draws exactly these values and nothing else is a complete
+writer. The reference additionally draws values that never reach the file
+(timing jitter, a 16-byte IV that the independent derivation computes and
+discards); they are irrelevant to conformance.
+
+### 14.4 Key derivation inputs
+
+A writer derives the bulk key (or the envelope KEK) with **exactly** the
+reader's derivation: the reference calls the same
+`generate_key_independent_xor` / `generate_key` functions on both sides with
+the same arguments (the only reader-side difference is a provenance flag on
+the parsed configuration). The writer's job is therefore to *choose* the
+inputs of §5.1 and record them:
+
+1. `salt` — 16 fresh random bytes (§14.3).
+2. `password` — the UTF-8 bytes the application received, unnormalised (§2).
+3. `hash_config` / `kdf_config` — the canonical sparse shape of §14.2. The
+   reference's default (library and CLI, both lines: the STANDARD template)
+   is `sha3_512 × 10 000`, `blake3 × 10 000`, `argon2 (time 3, memory 65 536
+   KiB, parallelism 4, rounds 10)`, `randomx (light, height 1, rounds 10)`;
+   its `--quick` template is `sha256 × 1000`, `sha3_512 × 10 000`, `argon2
+   (time 2, memory 32 768, parallelism 2, rounds 1)`. This document fixes no
+   work factor: a writer chooses parameters under its own policy, subject to
+   the refusals below.
+4. `pepper` — only with a hardware/remote pepper plugin (§5.6, out of scope
+   for an independent writer).
+5. `format_version` — 14 (§14.1); `xor_mode` — independent.
+
+Then `K` = the XOR of the §5.2 components over the stages and KDFs recorded,
+and `key` = the §5.5 independent-path transform for the algorithm (SHA-256
+for the 32-byte AEADs and PQC hybrids, SHA-512 for aes-siv, HKDF expansion
+for Threefish, `urlsafe_b64(K)` for Fernet, `K` raw for a cascade master key
+or an envelope KEK — for an envelope the KEK is derived with the *bulk*
+cipher's `key_length`, i.e. 64 bytes for an aes-siv envelope, and the wrap
+key of §8.1 is derived from that).
+
+**Writer refusals on the derivation (both lines, verified):**
+
+- `argon2` or `randomx` with `rounds < 1` on the independent path
+  ("rounds must be an integer ≥ 1"). `scrypt` and `balloon` accept any
+  `rounds` because the independent derivation ignores it — the reader too
+  (§5.1, corrected in 1.4) — and `hkdf` has no round loop;
+- an unapplied stage with rounds > 0 (`sha384`, `sha224`, `sha3_384`,
+  `sha3_224`, `blake2s`, `shake128`; on 1.5.x also `whirlpool`);
+- HKDF as the only KDF ("HKDF does not stretch passwords"): at least one of
+  argon2, scrypt, balloon, randomx or a hash-round stage MUST be active;
+- Balloon without `space_cost` at v14 (the reader refuses the legacy
+  fallback);
+- `format_version ≥ 14` with the sequential derivation.
+
+**Combinations a writer MUST NOT emit although a reader accepts them:**
+
+- `pbkdf2` (any form): 1.5.x neither writes nor reads a sequential file with
+  `pbkdf2` rounds > 0 (§12); on the independent path the member is inert.
+  1.4.x still records `{"pbkdf2": {"rounds": n}}` on v14 files when asked
+  (inert) and applies it on 13-sequential files (`kdf_flag_variant: "loud"`
+  recorded); a canonical writer emits neither;
+- an empty derivation (`hash_config: {}`, `kdf_config: {}`): the reference
+  writes and reads it (`key = SHA256(SHA256(seed))`-class derivations with no
+  stretching); a conforming writer MUST refuse it and SHOULD refuse any
+  configuration without a memory-hard or iterated component;
+- `whirlpool` rounds (1.4.x-only stage);
+- the sequential derivation at `format_version` 13, and explicit 11 / 9 / 7:
+  compatibility writer only (§14.1). A sequential no-KDF file with
+  `xchacha20-poly1305`, `aes-gcm-siv` or `aes-ocb3` cannot be produced at
+  all (§5.5 A-2, the writer fails);
+- `format_version` 9 with `aes-siv` and a scrypt / Balloon stage: 1.4.x
+  writes an AES-128-SIV file (gitlab#311); prohibited.
+
+### 14.5 Single-cipher encryption
+
+The forward operation of §7.1. Inputs: `key` (§14.4), the plaintext, the
+AAD (`metadata_b64` of §14.2 for every AEAD; none for Fernet). Output: the
+blob that becomes the payload — `standard_b64(blob)` in a standard container,
+`blob` itself as the body of a hidden container.
+
+| `algorithm` | draw | library operation (the reference's exact call) | blob |
+|---|:--:|---|---|
+| `aes-gcm` | nonce 12 | `AES-256-GCM.encrypt(nonce, plaintext, aad)` (16-byte tag appended by the primitive) | `nonce ‖ ct ‖ tag` |
+| `aes-gcm-siv` | nonce 12 | `AES-256-GCM-SIV.encrypt(nonce, plaintext, aad)` (RFC 8452) | `nonce ‖ ct ‖ tag` |
+| `aes-siv` | filler 16 | `AES-SIV(key64).encrypt(plaintext, [aad])` — the 16 random bytes are NOT passed to the primitive; with no AAD the component list is `None`, never `[]` or `[b""]` | `filler(16) ‖ SIV(16) ‖ ct` |
+| `chacha20-poly1305` | nonce 12 | IETF `ChaCha20-Poly1305.encrypt(nonce, plaintext, aad)` | `nonce ‖ ct ‖ tag` |
+| `xchacha20-poly1305` | nonce 24 | `subkey = HChaCha20(key, nonce[0:16])`; `ChaCha20-Poly1305(subkey).encrypt(4 zero bytes ‖ nonce[16:24], plaintext, aad)` — nonce format 2, the inverse of §7.1.1 "format 2" | `nonce(24) ‖ ct ‖ tag` |
+| `fernet` | (IV 16 inside the token) | `Fernet(urlsafe_b64(key)).encrypt(plaintext)` — version 0x80, 64-bit big-endian timestamp = current Unix time, IV, AES-128-CBC/PKCS7, HMAC-SHA256; no AAD | the Fernet token (URL-safe Base64 text) — it is Base64-encoded AGAIN by the container |
+| `threefish-512` | nonce 32 | Threefish-512-CTR + Poly1305 of §7.1.3 in the forward direction: `ct_i = pt_i XOR keystream_i` with the corrected counter placement, `tag` over `pad16(aad) ‖ pad16(ct) ‖ len` | `nonce(32) ‖ ct ‖ tag(16)` |
+| `threefish-1024` | nonce 64 | same, 128-byte block | `nonce(64) ‖ ct ‖ tag(16)` |
+| `aes-ocb3`, `camellia` | — | MUST NOT be written: 1.4.x blocks them for new encryption (deprecation gate), 1.5.x has removed them; read-only (§7.1) | — |
+
+Every AEAD receives the AAD as the literal `metadata_b64` bytes (§6.1) —
+never re-serialised, never the hidden-container header bytes themselves
+(for a hidden file the AAD is `b64(header_bytes)`, §3.4, which is the same
+text). The reference writes the 12-byte nonces of `aes-gcm` and
+`chacha20-poly1305` exactly; the 16-byte stored form the reader tolerates is
+produced only by a legacy test hook of the reference (a 16-byte draw of
+which the first 12 are used when it detects a test runner) and a conforming
+writer MUST NOT emit it. The AES-SIV filler is random and unauthenticated
+(the reader discards it; §14.17 vector wk02 is decryptable with the filler
+altered); a writer MUST still draw it, because the reader's 16-byte layout
+is fixed for current files.
+
+Key lengths as §5.4: 32 bytes for the 12-byte-nonce AEADs, XChaCha and
+Fernet (before the URL-safe text), 64 for aes-siv and threefish-512, 128
+for threefish-1024. The XChaCha subkey and ChaCha nonce are computed from
+the stored 24 bytes exactly as §7.1.1 states; a writer MUST NOT produce
+either nonce-format-1 construction (1-S, 1-C, 1-T) — no current writer does.
+
+### 14.6 Cascade encryption
+
+The forward operation of §7.2, verified in `cascade.CascadeEncryption.encrypt`
+(identical on both lines):
+
+```
+inputs:  master_key = K (raw 32 bytes, §14.4);  chain = cipher_chain (2 … n entries, §11 registry names or aliases)
+         hkdf_hash (default "sha256");  cascade_salt = 32 random bytes;  aad = metadata_b64;  v = 14
+1. (key_i, nonce_i) for i in 0 .. n-1  = derive_layer_keys(master_key, cascade_salt) exactly as §7.2
+   (layer_salt_i = HKDF(cascade_salt, info "cascade:salt:i"); key_i and nonce_i from master_key and the
+    LITERAL chain string; nonce_size(aes-256-siv) = 0)
+2. data = plaintext
+3. for i from 0 to n-1:                                  (index 0 is the innermost layer, applied first)
+       data = layer_encrypt(chain[i], key_i, nonce_i, data, aad)
+          AEAD layers:      nonce_i ‖ AEAD.encrypt(key_i, nonce_i, data, aad)     — the DERIVED nonce is the stored prefix
+          aes-256-siv layer: AES-SIV(key_i).encrypt(data, [aad])                  — no prefix (nonce_size 0), blob = SIV ‖ ct
+          xchacha layer:    24-byte derived nonce_i, HChaCha20 construction (format 2)
+          threefish layer:  32 / 64-byte derived nonce_i, §7.1.3 forward
+   every layer receives the same aad (v >= 12); the whole previous blob, nonce prefix included, is the next plaintext
+4. payload blob = data                                    (the outermost layer's blob)
+```
+
+No random value is drawn per layer: the per-layer nonces are the HKDF
+outputs of §7.2, unique because `cascade_salt` is unique per file and the
+master key is per file. The layer AAD is the file's `metadata_b64`
+(including for the innermost layer).
+
+**Chain policy.** The chain MUST have at least two entries (the writer
+refuses one). Members MUST be registry ciphers of §11 (`aes-256-gcm`,
+`aes-256-gcm-siv`, `aes-256-siv`, `chacha20-poly1305`, `xchacha20-poly1305`,
+`threefish-512`, `threefish-1024` or their aliases); `fernet`, `camellia`
+and `aes-ocb3` are refused (never registered / removed). Duplicate members
+are accepted by both writers (the diversity check only warns) — a writer
+SHOULD NOT emit them. The strings are stored **as given**: the reference
+stores the user's literal names (§13.37 uses aliases), and the HKDF `info`
+strings contain those literal bytes, so a writer MUST derive with the same
+strings it stores. **[canonical choice]** a new writer SHOULD store the
+canonical registry names of §11.
+
+**`hkdf_hash`.** Both writers accept `sha256`, `sha384`, `sha512`,
+`sha3-256`, `sha3-384`, `sha3-512`, `blake2b`, `blake2s` and derive with the
+named hash, but the reader's fv-14 schema enumerates only `sha256`,
+`sha384`, `sha512`, `sha3-256`, `blake2b` (identical on both lines; §11
+corrected in 1.4): a file with `sha3-384`, `sha3-512` or `blake2s` is
+written and then rejected by every current reader (**production defect
+W-15**). A conforming writer MUST emit one of the five schema values and
+SHOULD emit `sha256`.
+
+**Metadata.** `encryption` = `{cascade: true, cipher_chain: [literal
+strings], hkdf_hash, cascade_salt: b64(32 bytes), layer_info: [{cipher:
+<literal string>, key_size: 32|64|128, tag_size: 16} per layer, in order],
+total_overhead: 16 × n, pq_security_bits: 128}` followed by
+`xchacha_nonce_format: 2` when a layer is XChaCha (§14.2). `layer_info` and
+`total_overhead` are informational for the reader (§7.2); the writer
+computes them from the registry sizes, never the other way round. The cascade
+file carries no `algorithm` member. The reference library requires the
+caller to request the cascade key derivation (`algorithm = "cascade"`); a
+cascade flag together with a single-cipher algorithm derives a single-cipher
+key for a file the reader keys as a cascade (**W-16**, unreadable) — an
+independent writer keys a cascade file with the raw 32-byte `K`.
+
+### 14.7 Streaming encryption
+
+The forward operation of §7.3 (`streaming.StreamingEncryptor.encrypt_file`,
+identical framing on both lines).
+
+**When.** The reference streams when the input is larger than a threshold
+(default 10 MiB, caller-selectable) and the algorithm is streamable; a
+zero-length input is never streamed (`chunk_count` would be 0, and the
+reference falls back to the one-shot form). A writer MAY stream any input of
+at least one byte. Streamable algorithms: `aes-gcm`, `aes-gcm-siv`,
+`aes-siv`, `chacha20-poly1305`, `xchacha20-poly1305`, `threefish-512`,
+`threefish-1024` and cascade; `fernet` (and Camellia) never; PQC hybrids
+never; `aes-ocb3` streaming files exist from 1.4.x (read-only on 1.5.x)
+and MUST NOT be written.
+
+**Parameters.** `chunk_size` is the plaintext bytes per chunk; the reference
+default is 1 048 576. The reader's schema bounds it to **1024 … 67 108 864**
+and the reference writer does not validate it (a smaller value is written
+and every reader then rejects the file, **W-19**): a writer MUST refuse a
+`chunk_size` outside the bounds. `chunk_count = ceil(len(plaintext) /
+chunk_size)` is computed from the input size BEFORE any chunk is encrypted
+and written into the metadata; the metadata is therefore final before the
+first chunk, and its `metadata_b64` (or, for an envelope, `envelope_aad`) is
+the `aad_prefix` of every chunk.
+
+```
+nonce_prefix = 16 random bytes;  key = §14.4 key (or the DEK, §14.8)
+header = metadata_b64 || ":"                           (standard container; hidden container: §14.12)
+body   = "OESC" || uint32_le(1)
+for i in 0 .. chunk_count-1:
+    pt_i    = the next chunk_size plaintext bytes (the last chunk is shorter unless the size is a multiple)
+    nonce_i = HKDF-SHA256(ikm = nonce_prefix || uint32_be(i), salt = nonce_prefix,
+                          info = b"oesc-chunk-nonce:" || uint32_be(i), len = nonce_size)      (§7.3; xchacha: 24, aes-siv: 16 then discarded, cascade: 12)
+    aad_i   = aad_prefix || b":" || uint32_be(i) || b":" || uint32_be(chunk_count)
+    ct_i    = AEAD.encrypt(key, nonce_i, pt_i, aad_i)              (chunk stores NO nonce; xchacha uses the format-2 construction)
+              aes-siv: AES-SIV(key).encrypt(pt_i, [aad_i])          (nonce_i computed and discarded; ct_i = SIV || ct)
+              cascade: see below
+    body   += uint32_le(i) || uint32_le(len(ct_i)) || ct_i
+    tags   += ct_i[-16:]
+hmac_key = HKDF-SHA256(ikm = key, salt = none, info = b"openssl_encrypt-streaming-hmac-key", len = 32)
+body   += uint32_le(chunk_count) || HMAC-SHA256(hmac_key, tags)
+file    = header || body                                (raw bytes after the ':', no Base64)
+```
+
+Metadata: `streaming = {enabled: true, chunk_size, chunk_count, nonce_prefix:
+b64(16 bytes)}` — the fv-14 schema allows no other member on 1.4.x — plus,
+on 1.5.x cascade files only, `cascade_nonce_scheme: 2`. The reference writes
+the header, then every chunk in order, then the trailer, directly to the
+output file (it does not stage the stream in a temporary file; the reader's
+temp-file-and-rename is a reader safety rule, §7.3).
+
+**Cascade over streaming.** Each chunk is one §14.6 cascade under
+`master_key = key` and the chunk AAD; the per-chunk cascade salt differs by
+line and the two forms are mutually unreadable (§7.3):
+
+| Writer | metadata | cascade salt for chunk i |
+|---|---|---|
+| 1.4.x (only form it writes) | `cascade_nonce_scheme` absent | `cascade_salt ‖ nonce_i` with `nonce_i` the 12-byte derived chunk nonce (nonce_size 12 for cascade) — the 44-byte string is the `derive_layer_keys` salt input |
+| 1.5.x (only form it writes) | `cascade_nonce_scheme: 2` | `HKDF-SHA256(ikm = cascade_salt ‖ uint32_be(i), salt = cascade_salt, info = b"oesc-cascade-chunk-salt:" ‖ uint32_be(i), len = 32)`; the 12-byte `nonce_i` is derived and unused |
+
+Neither line can write the other's form, and the 1.4.x reader rejects the
+1.5.x member at the schema. **[canonical choice]** an independent writer
+MUST NOT emit a cascade-over-streaming file unless it targets one known
+reader line, in which case it MUST use that line's rule and discriminator
+exactly (vectors wk13 / wk14). A single-cipher streaming file is readable by
+both lines and is the portable choice.
+
+### 14.8 Envelope construction
+
+The forward operation of §8.1, in the order the reference performs it
+(`encrypt_file`, envelope block; identical on both lines):
+
+```
+1. DEK = 32 random bytes                                                     (always 32, every bulk cipher)
+2. KEK = §14.4 derivation of the password with the file's derivation_config, key_length of the BULK cipher
+3. slots = §14.9 slot list for the requested credentials (each slot draws its salt and wrap nonce and wraps DEK)
+4. count = len(slots)
+   wrap_key = HKDF-SHA256(ikm = KEK, salt = none, info = b"openssl_encrypt.envelope.dek-wrap.v1", len = 32)
+   wrap_aad = b"openssl_encrypt.envelope.wrapped-dek.slot-count.v1|" || ascii(count)          (ALWAYS present: count 0 is written)
+   plain bulk cipher:   wrapped_dek = nonce(12 random) || AES-256-GCM.encrypt(wrap_key, nonce, DEK, wrap_aad)
+   cascade bulk cipher: wrapped_dek = CascadeEncrypt(DEK, master_key = wrap_key, master_salt = b"oesc.envelope.cascade-wrap.salt1",
+                                       chain = cipher_chain, hkdf_hash, format_version = 12, xchacha_nonce_format = 2, aad = wrap_aad)   (§14.6 forward)
+5. dek_slots_mac = HMAC-SHA256(HKDF-SHA256(DEK, none, b"openssl_encrypt.envelope.slot-set-mac.v1", 32),
+                               JSON(slots, sort_keys, separators (",", ":"), ensure_ascii))          only when count > 0
+6. metadata = §14.2 object; under encryption append wrapped_dek = b64, dek_slot_count = count,
+              then (count > 0) dek_slots = slots, dek_slots_mac = b64; aead_binding = true; hashes = {}
+7. bulk_aad = envelope_aad(metadata)                (§6.2: computed from the FINAL object of step 6 — after every envelope
+                                                     member, xor_mode and xchacha_nonce_format are in place; the reduced
+                                                     form drops derivation_config and the four envelope members, keeps
+                                                     everything else including streaming and encrypted_at)
+8. payload = bulk encryption of the plaintext with key = DEK (32 bytes, used as-is: no §5.5 transform) and aad = bulk_aad:
+              §14.5 (single), §14.6 (cascade master_key = DEK), §14.7 (streaming, aad_prefix = bulk_aad)
+9. file = metadata_b64 || ":" || payload                (metadata_b64 is the serialisation of the same object)
+```
+
+There is no circularity: `wrapped_dek` and the slots are inserted before
+the AAD is computed, and the AAD excludes exactly those members and the
+derivation config, so a later slot add/remove (which re-wraps the DEK under
+the same KEK with a fresh nonce and the new count, and recomputes the MAC)
+leaves the bulk AAD — and the bulk ciphertext — unchanged.
+
+**Bulk ciphers.** `aes-gcm`, `aes-gcm-siv`, `chacha20-poly1305`,
+`xchacha20-poly1305`, `aes-siv` (the 32-byte DEK is the AES-SIV key,
+AES-128-SIV halves — §13.42, wk15/wk02-class vectors) and cascade
+(`wrapped_dek` is a cascade blob; vector wk16). `fernet`, `threefish-512`
+and `threefish-1024` are refused by both writers (the DEK cannot key them:
+"Fernet key must be 32 url-safe base64-encoded bytes"; the Threefish
+extension rejects a 32-byte key) — a writer MUST refuse them. Envelope over
+streaming is written by both lines (vector wk17): `streaming.aad_prefix =
+bulk_aad`. Envelope with a PQC hybrid bulk cipher is not a supported
+combination (the PQC path derives its own data key from the KEM) and MUST
+NOT be attempted.
+
+### 14.9 Recovery-slot creation
+
+Every slot is `{id, type, wrap, params}` in that member order, appended to
+`dek_slots` in creation order (the list order is authenticated by the MAC).
+The wrap is the §8.2 wrap: `slot_wrap_key = HKDF-SHA256(slot_KEK, none,
+b"openssl_encrypt.envelope.dek-wrap.v1", 32)`; `wrap = b64(nonce(12 random)
+‖ AES-256-GCM.encrypt(slot_wrap_key, nonce, DEK, aad = none))` — no
+associated data, unlike the primary wrap.
+
+**`id`.** At creation together with the file: `"<type>-<index>"` with the
+zero-based position of the credential in the request (`passphrase-0`,
+`recovery_code-1`, `pqc-2`, `shamir-0`). Slots added later to an existing
+file get `"<type>-<8 lowercase hex digits>"` (random). Readers never
+interpret the id beyond uniqueness; a writer MUST keep ids unique within the
+file.
+
+| `type` | draws | slot KEK | `params` (member order) |
+|---|---|---|---|
+| `passphrase` | salt 16 | `Argon2id(secret = passphrase UTF-8, salt, time_cost, memory_cost, parallelism, hash_len = 32)`; writer defaults **time 3, memory 65 536 KiB, parallelism 4** (library-configurable within the reader bounds of §8.2; the CLI always uses the defaults) | `{salt: b64, argon2: {time_cost, memory_cost, parallelism}}` |
+| `recovery_code` | raw code 32 (once, shown to the user), salt 16 | `HKDF-SHA256(ikm = raw code bytes, salt, info = b"openssl_encrypt.envelope.recovery-code-kek.v1", 32)` | `{salt: b64}` — the code is never stored |
+| `pqc` | salt 16 | `(encapsulated_key, shared) = ML-KEM-encapsulate(kem_algorithm, recipient public key)`; `HKDF-SHA256(shared, salt, b"openssl_encrypt.envelope.pqc-recipient-kek.v1", 32)` | `{salt, kem_algorithm, encapsulated_key: b64, [key_id]}` — `key_id` is a caller-supplied opaque string, omitted when none |
+| `shamir` (1.5.x only) | secret 32, coefficients | `HKDF-SHA256(secret, salt, b"openssl_encrypt.envelope.shamir-secret-kek.v1", 32)`; the secret is split into `num_shares` share files with `threshold` (§8.2 share format; x = 1 … n; coefficients random in GF(2^8)) | `{salt, shamir: {threshold, num_shares, [key_id]}}`; 1.4.x cannot create or unlock the slot |
+
+**Recovery-code text form (normative for interoperability of the user
+credential).** `text = Base32(raw 32 bytes)` per RFC 4648 §6 (uppercase
+alphabet `A–Z2–7`), with the trailing `=` padding REMOVED (52 characters),
+then split into groups of 5 characters joined by `-`:
+`XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XX` (11 groups,
+the last of 2). The reader normalises case, strips every non-alphabet
+character and re-pads (§8.2), so the grouping is presentation only, but a
+writer that shows a code MUST show this form (vector wk19 carries the exact
+code for its slot).
+
+**Slot-set MAC** — computed once over the complete list after every slot of
+the operation has been appended (§14.8 step 5); emitted only when the list
+is non-empty; `dek_slot_count` is always emitted (0 included).
+
+### 14.10 PQC hybrid encryption
+
+The forward operation of §9.1 (`pqc.PQCipher.encrypt`; the private-key wrap
+in the `DO NOT CHANGE` block of `encrypt_file`). `algorithm` is one of the
+current hybrid ids of §11: `ml-kem-512-hybrid`, `ml-kem-768-hybrid`,
+`ml-kem-1024-hybrid`, `ml-kem-512-chacha20`, `ml-kem-768-chacha20`,
+`ml-kem-1024-chacha20`. The `-chacha20` suffix has NO effect on the bytes:
+the data cipher is always `encryption_data` (the reference CLI sets
+`chacha20-poly1305` for those ids; the library default is `aes-gcm`).
+
+```
+1. (pk, sk) = ML-KEM key pair of the mechanism (§9.1 step 3), from liboqs (a writer MAY reuse a caller-supplied pair)
+2. key      = §14.4 key for the algorithm id (key_length 32, SHA-256 transform)
+3. private-key wrap (MUST — the writer never stores an unwrapped key):
+       pqc_key_salt = 16 random bytes                (stored, consumed by nothing)
+       kk           = SHA3-256(key)
+       pqc_private_key = nonce(12 random) || AES-256-GCM.encrypt(kk, nonce, sk, aad = none)
+       pqc_public_key  = pk;   pqc_key_encrypted = true
+4. (encaps, ss) = ML-KEM-encapsulate(pk)
+5. dk = HKDF-SHA256(ikm = ss, salt = none, len = 32,
+                    info = b"openssl_encrypt.kem.v14|" || kem_name || b"|" || encryption_data || b"|ct=" || SHA256(encaps))   (v14; §9.1 step 6)
+6. nonce = 12 random bytes;   aad = metadata_b64 (§14.2)
+   aes-gcm / aes-gcm-siv / chacha20-poly1305:  ct = AEAD.encrypt(dk, nonce, plaintext, aad)
+   xchacha20-poly1305:                          ct = ChaCha20-Poly1305.encrypt(dk, nonce, plaintext, aad)   — the 12-byte nonce is used
+                                                DIRECTLY (no HChaCha20): the "xchacha" label of a PQC file is the plain IETF
+                                                construction (§9.1 corrected in 1.4); xchacha_nonce_format is NOT written
+   aes-siv:                                     ct = AES-SIV(dk).encrypt(plaintext, [nonce, aad])  (aad omitted when none) — the
+                                                12 bytes are the FIRST S2V component, never an IV (§9.1 corrected in 1.4)
+   payload = encaps || nonce || ct                          (KEM ciphertext length fixed by the mechanism: 768 / 1088 / 1568)
+7. file = metadata_b64 || ":" || standard_b64(payload)
+```
+
+`encryption` members: `algorithm, encryption_data, pqc_public_key,
+pqc_private_key, pqc_key_salt, pqc_key_encrypted` (§14.2), all Base64
+except the boolean. The data key is 32 bytes for every data cipher; the
+ciphertext of the 12-byte-nonce AEADs and of aes-siv is 16 + len(plaintext)
+bytes long.
+
+**`encryption_data` policy (the Rust review gap, resolved):**
+
+| `encryption_data` | 1.4.x writer | 1.5.x writer | Canonical writer |
+|---|---|---|---|
+| `aes-gcm` (default), `aes-gcm-siv`, `chacha20-poly1305`, `aes-siv`, `xchacha20-poly1305` | as above | as above | MAY (vectors wk21–wk23) |
+| `threefish-512`, `threefish-1024` | **mislabelled**: the dispatch has no Threefish branch and silently falls back to AES-GCM while recording the Threefish name; 1.4.x reads its own files back the same way, 1.5.x cannot (**W-24**) | real construction: `tf_key = HKDF-SHA256(ikm = dk, salt = none, info = encryption_data ‖ b"-pqc-key-expansion", len = 64 / 128)`; `tf_nonce = 32 / 64 random bytes`; `payload = encaps ‖ tf_nonce ‖ Threefish-AEAD(tf_key, tf_nonce, plaintext, aad)`; the 12-byte nonce of step 6 is drawn and NOT stored; 1.4.x cannot read it (vector wk24) | **MUST NOT** emit (no form is readable by both lines; the 1.4.x form is a defect). §9.1 specifies the 1.5.x construction for readers. |
+| `aes-ocb3`, `camellia`, `fernet`, any other string | mislabelled as above (silent AES-GCM) | refused ("Unsupported encryption_data cipher", gitlab#295) | MUST NOT |
+
+Other ids: `kyber*-hybrid` (1.5.x refuses; read-only alias), `hqc-*-hybrid`
+(both writers emit them at fv 14 and every reader of fv ≥ 7 rejects them at
+the schema — **W-25**, gitlab#313), `mayo-*` / `cross-*` (gitlab#309,
+Appendix A.9): a conforming writer MUST NOT emit any of them.
+
+### 14.11 Recipient-mode encryption
+
+The forward operation of §9.2 (`encrypt_file_asymmetric`), `format_version`
+7, `mode: "asymmetric"`:
+
+```
+1. bulk_password = 32 random bytes (raw, used as the password bytes)
+2. salt = 16 random bytes;  derivation_config = {salt, hash_config, kdf_config} — see the profile note below
+3. K  = SEQUENTIAL derivation (§5.3) of bulk_password at format_version 7 (no accumulator, K = chain output), key_length 32
+   dk = finalise as for "fernet" (§5.5): urlsafe_b64(K) with a KDF stage, standard_b64(SHA256(K)) without;  aes_key = dk[0:32] (the TEXT's first 32 bytes)
+4. nonce = 12 random bytes;  payload = nonce || AES-256-GCM.encrypt(aes_key, nonce, plaintext, aad = none)
+   encrypted_hash = SHA256(payload) hex                                                     (over the raw blob, before Base64)
+5. for each recipient, in the order given (duplicates are NOT removed — a writer SHOULD reject a duplicate key_id):
+       (encaps, ss) = ML-KEM-768-encapsulate(recipient KEM public key)          (the wrapper is fixed to ML-KEM-768 on both lines:
+                                                                                 a recipient identity with another KEM cannot be addressed)
+       wk = HKDF-SHA256(ikm = ss, salt = none, len = 32, info = b"openssl_encrypt.password_wrap.v3|" || b"ML-KEM-768" || b"|ct=" || SHA256(encaps))
+       encrypted_password = nonce_r(12 random) || AES-256-GCM.encrypt(wk, nonce_r, bulk_password, aad = none)
+       entry = {key_id: recipient fingerprint, kem_algorithm: "ML-KEM-768", encapsulated_key: b64(encaps),
+                encrypted_password: b64(...), wrap_version: 3}
+6. metadata_unsigned = {format_version: 7, mode: "asymmetric", derivation_config, asymmetric: {recipients: [entries], sender:
+                        {key_id: sender fingerprint, sig_algorithm: "ML-DSA-65"}}, hashes: {encrypted_hash}, encryption: {algorithm: "aes-gcm", encryption_data: "aes-gcm"}}
+7. canon = JSON(metadata_unsigned, sort_keys, separators (",", ":"), ensure_ascii = false)
+   signature = Dilithium3-sign(sender signing private key, canon)              (liboqs "Dilithium3" under the on-disk name "ML-DSA-65", §9.2)
+   metadata = metadata_unsigned + {signature: {algorithm: "ML-DSA-65", value: b64(signature)}}   (appended last)
+8. file = serialise(metadata) per §14.2 (default separators, insertion order) as Base64 || ":" || standard_b64(payload)
+```
+
+The signature therefore covers `hashes.encrypted_hash` and every recipient
+entry, and is computed AFTER the payload; signing is mandatory (the writer
+refuses a sender without a signing key). `aead_binding` and `xor_mode` are
+never written on recipient files; the payload AEAD has no AAD. Only wrap
+version 3 is written by either line (versions 1 and 2 are read-only, §9.2).
+
+**Derivation profile [canonical choice].** The two lines write different
+default derivation configs for the bulk password: 1.4.x
+`hash_config {sha512: 5, blake2b: 3}`, `kdf_config {pbkdf2: {rounds: 100000},
+kdf_flag_variant: "loud"}` (vector wk25, which 1.5.x cannot read because it
+refuses sequential PBKDF2 files); 1.5.x the same hash stages and
+`kdf_config: {}` (vector wk31, readable by both lines). Because the bulk
+password is 32 random bytes, stretching adds nothing; the canonical writer
+MUST emit the 1.5.x form (`kdf_config: {}` → `dk = standard_b64(SHA256(K))`,
+the A-2 row of §5.5).
+
+### 14.12 Hidden-container writing
+
+The inverse of §3.4 (`hidden_header.wrap_hidden`, identical on both lines),
+applied to a file that is otherwise built exactly as §14.5–§14.11:
+
+```
+inputs:  header_bytes = the metadata JSON text bytes of §14.2 (the SAME bytes whose Base64 is metadata_b64 and the bulk AAD —
+                        no re-serialisation, no padding, no length rounding, header_len = len(header_bytes))
+         body         = the raw payload blob (§14.5 / §14.6 blob WITHOUT the container Base64; §14.10 payload; §14.11 payload)
+                        or, for streaming, the OESC stream (§14.7 body)
+         salt         = the derivation salt (the SAME 16 bytes as derivation_config.salt — the writer reuses them; a writer MUST
+                        use its derivation salt here, the reader derives the outer key from these bytes)
+         second_password (keyed mode iff non-empty)
+1. nonce = 24 random bytes
+2. okey  = derive_outer_key(salt, second_password) exactly as §3.4 (keyless HKDF-SHA512 / keyed SHA3-512 × 100 000 → Argon2id × 5 → scrypt → HKDF);
+   stream_key = okey[0:32];  len_key = okey[32:64]
+3. whitened_len = uint32_be(header_len) XOR keystream(len_key, nonce, 4)                     (§3.4 XChaCha20 keystream)
+4. keyless:  header_region = header_bytes XOR keystream(stream_key, nonce, header_len);  auth = 16 random decoy bytes
+   keyed:    aad = salt || nonce || whitened_len
+             header_region || auth = XChaCha20-Poly1305.encrypt(stream_key, nonce, header_bytes, aad)   (auth = the 16-byte tag)
+5. file = salt || nonce || whitened_len || header_region || auth || body
+   streaming: the reference calls the wrap with an EMPTY body and appends the OESC stream to the same output afterwards — the bytes are identical
+```
+
+There is no header-size randomisation and no upper bound enforced on write
+(the reader's 64 MiB bound of §3.4 applies; a writer MUST NOT exceed it). A
+hidden file is 60 bytes plus `header_len` plus the body; the reader's
+container detection (§3.2) relies on the first 60 bytes not decoding as a
+standard-container prefix, which random bytes satisfy. Every mode can be
+hidden: single, cascade, streaming (vector wk28), envelope, PQC hybrid and
+recipient files. Keyed mode is selected by a non-empty second password;
+1.5.x's CLI produces the keyless hidden container BY DEFAULT for every new
+file (`--legacy-format` opts out) while 1.4.x's CLI writes the standard
+container unless `--hidden-header` or a second password is given — a
+command-line default, not a format difference; the library default on both
+lines is the standard container.
+
+### 14.13 ASCII armor
+
+`armor.armor(container_bytes)` — identical on both lines, applied to the
+complete finished container (standard or hidden, streaming included):
+
+```
+-----BEGIN OPENSSL-ENCRYPT MESSAGE-----\n
+<standard Base64 of the whole file, in lines of exactly 64 characters, the last line shorter (never empty)>\n
+=<4 Base64 characters of the 3-byte big-endian CRC-24 of the raw bytes, OpenPGP parameters (§3.1)>\n
+-----END OPENSSL-ENCRYPT MESSAGE-----\n
+```
+
+Line ending `\n`; the CRC line is ALWAYS emitted; no header lines are ever
+emitted (reader-only tolerance, §3.1); the label is `MESSAGE`; the output
+ends with exactly one `\n` after the END line. Armoring a hidden container is
+allowed and removes its indistinguishability (§3.1). Vector wk29 is the
+armor of the wk01 bytes.
+
+### 14.14 Hash fields
+
+| Field | Current writer rule |
+|---|---|
+| `aead_binding` | written as `true` on every file whose bulk cipher is an AEAD or a cascade (single, streaming, envelope, PQC hybrid); ABSENT on Fernet and recipient-mode files; NEVER written as `false` by any current writer. A writer MUST NOT write `false`; it MUST bind (the unbound form exists only in pre-binding files). |
+| `hashes.encrypted_hash` | written ONLY when `aead_binding` is absent, i.e. Fernet (§14.5) and recipient mode (§14.11): SHA-256 hex of the raw payload blob before Base64 (the Fernet token bytes; `nonce ‖ ct ‖ tag` for recipient mode). MUST be absent on bound files (§6 consistency rule). |
+| `hashes.original_hash` | NEVER written by either line (removed as a plaintext-confirmation oracle, gitlab#245). A writer MUST NOT write it. |
+| `hashes` on bound files | the empty object `{}` — always present. |
+
+### 14.15 Allowed and prohibited combinations
+
+Legend: **MUST** = the canonical writer emits this form; **MAY** = permitted,
+reader-valid on both lines; **line** = writable, but only one line reads it;
+**RO** = historical / read-only (a reader accepts it, a current writer MUST
+NOT create it); **NO** = a writer MUST NOT emit it (refused by the reference
+writer, or unreadable); **BROKEN** = the reference writer emits it and the
+reference reader rejects it (production defect, tracked).
+
+| Feature | AES-GCM | AES-GCM-SIV | AES-SIV | ChaCha20 | XChaCha (fmt 2) | Threefish-512/1024 | Fernet | AES-OCB3 | Camellia | Cascade |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| ordinary one-shot, v14 | MUST | MAY | MAY | MAY | MAY | MAY | MAY (non-AEAD) | NO (RO) | NO (RO) | MAY |
+| streaming | MAY | MAY | MAY | MAY | MAY | MAY | NO | NO (RO, 1.4.x files exist) | NO | line (§14.7) |
+| envelope (DEK/KEK) | MAY | MAY | MAY (32-byte DEK) | MAY | MAY | NO (refused) | NO (refused) | NO | NO | MAY |
+| PQC hybrid data cipher | MAY | MAY | MAY (S2V) | MAY | MAY (12-byte, plain) | NO (1.4.x BROKEN / 1.5.x line) | NO (1.4.x BROKEN, 1.5.x refused) | NO (same) | NO (same) | n/a |
+| hidden container | MAY | MAY | MAY | MAY | MAY | MAY | MAY | NO | NO | MAY |
+| cascade layer | MAY | MAY | MAY (no layer nonce) | MAY | MAY | MAY | NO | NO (RO on 1.4.x) | NO | — |
+| recipient mode | MUST (only) | NO | NO | NO | NO | NO | NO | NO | NO | NO |
+| XChaCha nonce format 1 (1-S, 1-C, 1-T) | — | — | — | — | RO | — | — | — | — | RO |
+
+KDF / version restrictions (§14.1, §14.4): `format_version` 14 MUST; 13
+(independent or sequential), 11, 9, 7 compatibility only; 12 streaming only
+(non-streaming 12 BROKEN, W-4); 8, 10, < 7, > 14 NO. `pbkdf2` NO;
+`whirlpool` NO; unapplied stages NO; HKDF-only NO; empty derivation NO
+(canonical); Balloon without `space_cost` NO; `argon2`/`randomx` rounds 0
+NO (scrypt / Balloon rounds are inert). Cascade `hkdf_hash` MUST be one of
+`sha256`, `sha384`, `sha512`, `sha3-256`, `blake2b` (`sha3-384`, `sha3-512`,
+`blake2s` BROKEN, W-15). Chain length ≥ 2; duplicate members MAY (SHOULD
+NOT). Streaming `chunk_size` 1024 … 67 108 864 (else BROKEN, W-19).
+PQC ids: `ml-kem-*-hybrid` / `ml-kem-*-chacha20` MAY; `kyber*` NO (RO);
+`hqc-*` BROKEN (W-25); `mayo-*` / `cross-*` BROKEN at fv 14 (gitlab#309),
+RO at fv 5–6. Recovery slots: `passphrase`, `recovery_code`, `pqc` MAY
+(both lines); `shamir` line (1.5.x creates and unlocks; 1.4.x opens the file
+through the password only). Hash fields: §14.14.
+
+**Production defects recorded by this specification** (all tracked; a
+conforming writer treats each as NO):
+
+| ID | Combination | What production does |
+|---|---|---|
+| W-4 | explicit `format_version` 12, non-streaming | both writers emit; every reader rejects (schema requires `streaming`) |
+| W-15 | cascade `hkdf_hash` ∈ {sha3-384, sha3-512, blake2s} | both writers emit; every reader rejects (schema enum) |
+| W-16 | library cascade flag with a single-cipher algorithm | 1.4.x/1.5.x library derives a single-cipher key for a cascade file; unreadable |
+| W-19 | streaming `chunk_size` < 1024 | both writers emit; every reader rejects (schema minimum) |
+| W-24 | PQC hybrid + `threefish-*` / `fernet` / `aes-ocb3` / `camellia` on 1.4.x | AES-GCM bytes under the wrong label; 1.5.x cannot read the file |
+| W-25 | `hqc-*-hybrid` at fv ≥ 7 | both writers emit; every reader rejects (schema enum; gitlab#313) |
+| gitlab#309 | `mayo-*` / `cross-*` at fv 14 | both writers emit; readers reject (Appendix A.9) |
+| gitlab#311 | fv 9 + `aes-siv` + scrypt/Balloon | 1.4.x writes an AES-128-SIV file |
+
+### 14.16 Validation and refusal rules
+
+A conforming writer MUST NOT knowingly produce a file that a conforming
+reader (§1–§13) cannot parse and decrypt. Before emitting any byte it MUST
+reject:
+
+1. a `format_version` other than 14 (canonical) — or, for a compatibility
+   writer, anything outside {14, 13, 12 (streaming only), 11, 9, 7};
+   `xor_mode: "sequential"` with `format_version` 14; streaming with the
+   sequential derivation;
+2. an unknown or removed `algorithm` (`camellia`, `aes-ocb3`, `kyber*`,
+   `hqc-*`, `mayo-*`, `cross-*`) and an unknown cascade member;
+3. a derivation configuration that violates §14.4 (unapplied stages,
+   `pbkdf2`, `whirlpool`, `argon2`/`randomx` rounds < 1, HKDF only, empty,
+   Balloon without `space_cost`, scrypt parameters the primitive rejects — n
+   a power of two ≥ 2, r ≥ 1, p ≥ 1, memory within the platform limit);
+4. a sequential no-KDF configuration with `xchacha20-poly1305`,
+   `aes-gcm-siv` or `aes-ocb3` (§5.5 A-2, unreachable);
+5. a cascade with fewer than two members, a non-AEAD member, or an
+   `hkdf_hash` outside the five schema values; a cascade file whose key is
+   not the raw 32-byte `K`;
+6. a streaming `chunk_size` outside 1024 … 67 108 864; streaming with
+   Fernet or a PQC hybrid; a cascade-over-streaming file without a target
+   reader line;
+7. an envelope with `fernet` or Threefish as the bulk cipher; a `dek_slots`
+   list without `dek_slots_mac` when non-empty; a passphrase slot whose
+   Argon2 parameters lie outside the reader bounds of §8.2;
+8. a PQC hybrid whose `encryption_data` is outside {aes-gcm, aes-gcm-siv,
+   chacha20-poly1305, xchacha20-poly1305, aes-siv}; a PQC file without a
+   wrapped private key when the file is meant to be password-decryptable
+   (the reference always wraps); a KEM or signature mechanism the local
+   library does not provide;
+9. a recipient set with an unknown or non-ML-KEM-768 recipient key, or
+   without a sender signing key;
+10. a hidden header longer than 64 MiB; an armor body that is not the
+    complete container;
+11. any metadata object that fails the JSON schema of the version written
+    (§14.2 "Schema validation").
+
+**Failure atomicity** is an operational property, not part of the on-disk
+contract, and is deliberately out of scope here: the reference writes the
+output directly (no temporary file, no fsync, no removal of partial output on
+failure; permissions are tightened to owner-only after the write) except for
+an in-place rewrite of the input, which is staged and renamed. A
+recommendation is recorded in `WRITER_SPEC_RESOLUTION.md` (W-30) for a future
+operational specification.
+
+### 14.17 Deterministic writer vectors (test harness)
+
+A production writer draws its random values (§14.3), so exact-byte tests of
+an independent encryptor require **injected** values. The methodology is
+test-only: nothing in it changes the format, and a production writer MUST
+NOT derive its random values from any seed.
+
+**Method.** `scripts/format_spec_writer_kat.py` runs the production writer
+of one line with every random source replaced by a labelled deterministic
+stream, the wall clock frozen at `2026-09-19T12:00:00Z` (`encrypted_at`;
+the Fernet timestamp `1789819200`), and records every injected value by
+name in `testfiles/format_spec/writer_kat/manifest.json` (`random_values`,
+in the order the reference draws them — the order is informative; an
+independent writer injects the named values wherever its own code draws
+them). Password `spec-vector-password`; second password
+`spec-second-password`; passphrase `golden fixture recovery passphrase`;
+derivation `sha256 × 2` + `scrypt (n 64, r 1, p 1)` unless stated;
+plaintexts as §13 (`plain.txt` 45 bytes, `plain_2chunks.txt` 2160 bytes,
+`plain_multiblock.txt` 300 bytes). Vectors marked **deterministic** are
+reproduced byte for byte by the production writer of the line named (both
+lines for "both"), checked by `unittests/test_format_writer_kats.py` on
+every run; vectors marked **frozen** contain liboqs randomness (key pair,
+encapsulation, signature) that cannot be injected — for them the manifest
+publishes every deterministic pre-PQC input and the committed file is the
+production ciphertext (evidence limitation stated per vector). The reference
+of the reading line and the clean-room decryptor decrypt every vector.
+
+| Vector | §14 | Written by | Deterministic | What it pins |
+|---|:--:|:--:|:--:|---|
+| `wk01_v14_aesgcm` | 14.5 | both | yes | canonical v14 single cipher; the exact §14.2 JSON bytes |
+| `wk02_v14_aessiv` | 14.5 | both | yes | 64-byte key, 16 random filler bytes (ignored by the reader) |
+| `wk03_v14_xchacha2` | 14.5 | both | yes | nonce format 2, 24 stored bytes, `xchacha_nonce_format: 2` |
+| `wk04_v14_threefish512_multiblock`, `wk05_v14_threefish1024_multiblock` | 14.5 | both | yes | five / three CTR blocks, corrected counter placement |
+| `wk06_v14_chacha`, `wk07_v14_aesgcmsiv` | 14.5 | both | yes | 12-byte nonces |
+| `wk08_v14_fernet` | 14.5 | both | yes | non-AEAD: `encrypted_hash`, no `aead_binding`, frozen token timestamp and IV |
+| `wk09_v14_cascade` | 14.6 | both | yes | derived layer nonces, all-layer AAD, `layer_info` / `total_overhead` |
+| `wk10_v14_cascade_alias_siv_xchacha` | 14.6 | both | yes | literal alias strings, AES-SIV layer without prefix, XChaCha layer |
+| `wk11_v14_stream_aesgcm`, `wk12_v14_stream_aessiv` | 14.7 | both | yes | three chunks (1024, 1024, 112), trailer HMAC, AES-SIV `[aad_i]` |
+| `wk13_v14_stream_cascade_14x` | 14.7 | 1.4.x | yes | 1.4.x per-chunk salt rule; readable by 1.4.x only |
+| `wk14_v14_stream_cascade_15x` | 14.7 | 1.5.x | yes | `cascade_nonce_scheme: 2`; readable by 1.5.x only |
+| `wk15_v14_envelope_noslots` | 14.8 | both | yes | `dek_slot_count: 0`, no MAC, canonical reduced AAD |
+| `wk16_v14_envelope_cascade` | 14.8 | both | yes | cascade DEK wrap (fixed salt, format 12) |
+| `wk17_v14_envelope_stream` | 14.8 | both | yes | streaming `aad_prefix = envelope_aad` |
+| `wk18_v14_envelope_passphrase_slot` | 14.9 | both | yes | passphrase slot with the writer's Argon2 defaults, slot MAC |
+| `wk19_v14_envelope_code_slot` | 14.9 | both | yes | recovery-code slot; the manifest carries the Base32 text form |
+| `wk20_v14_envelope_shamir_slot` (+ `_share1..3.json`) | 14.9 | 1.5.x | yes | 2-of-3 Shamir slot, share files, injected coefficients |
+| `wk21_v14_pqc_aesgcm`, `wk22_v14_pqc_aessiv`, `wk23_v14_pqc_xchacha` | 14.10 | 1.4.x | frozen | v14 transcript binding; aes-siv `S2V([nonce, aad])`; xchacha = plain 12-byte ChaCha20-Poly1305 |
+| `wk24_v14_pqc_threefish512_15x` | 14.10 | 1.5.x | frozen | the 1.5.x Threefish data cipher (second HKDF, 32-byte nonce); readable by 1.5.x only |
+| `wk25_v7_recipient_14x` | 14.11 | 1.4.x | frozen | 1.4.x derivation profile (pbkdf2 loud); readable by 1.4.x only |
+| `wk31_v7_recipient_15x` | 14.11 | 1.5.x | frozen | canonical derivation profile (no KDF); readable by both |
+| `wk26_v14_hidden_keyless`, `wk27_v14_hidden_keyed` | 14.12 | both | yes | keyless (decoy auth) / keyed (tag) around wk01's bytes |
+| `wk28_v14_hidden_stream` | 14.12 | both | yes | hidden container around an OESC stream |
+| `wk29_v14_armor` | 14.13 | both | yes | armor of the wk01 bytes |
+| `wk30_v13_sequential` | 14.1 | both | yes | compatibility writer: format_version 13, `xor_mode: "sequential"` |
+
+Every "both" vector is byte-identical on the two lines (verified by
+generating on each and comparing); the manifest stores the SHA-256 of every
+file. An independent writer test therefore reads: inject the manifest's
+values, write, compare bytes (deterministic vectors) — and, for every
+vector, decrypt the independent writer's output with the reference of the
+target line and with the clean-room decryptor.
+
+### 14.18 Writer coverage matrix
+
+Companion of §13.0 for the writer side. Levels: **reader specified** (§1–§13);
+**writer specified** (§14); **production writer observed** (the reference
+writes it today; the line if only one); **deterministic writer vector** (a
+byte-exact §14.17 vector exists); **independent writer exercised** (an
+implementation written from §14 alone produced the form); **production
+reader accepted independent output**. The last two columns are the target of
+the future encryption-side conformance run (an independent writer → the
+1.4.x and 1.5.x readers → the Go and Rust readers); they are marked "no"
+until that run exists — the existence of the independent *decryptors* does
+not count.
+
+| Path | Reader spec | Writer spec | Prod. writer observed | Det. vector | Indep. writer | Prod. reader accepted indep. output |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|
+| v14 single cipher: aes-gcm, aes-gcm-siv, aes-siv, chacha20, xchacha fmt 2, fernet | yes | yes | both | wk01–03, 06–08 | no | no |
+| Threefish-512 / -1024 multi-block | yes | yes | both | wk04, wk05 | no | no |
+| §14.2 metadata bytes (insertion order, separators, sparse config) | yes | yes | both | every deterministic vector | no | no |
+| cascade (canonical and alias names, AES-SIV layer, XChaCha layer) | yes | yes | both | wk09, wk10 | no | no |
+| streaming single cipher; streaming AES-SIV | yes | yes | both | wk11, wk12 | no | no |
+| cascade over streaming, 1.4.x rule / 1.5.x scheme 2 | yes | yes | 1.4.x / 1.5.x | wk13 / wk14 | no | no |
+| envelope: no slots; cascade wrap; streaming | yes | yes | both | wk15–wk17 | no | no |
+| recovery slots: passphrase, recovery_code, pqc, shamir | yes | yes | both / both / both / 1.5.x | wk18, wk19, (pqc: §13.44 reader vector), wk20 | no | no |
+| PQC hybrid: aes-gcm, aes-siv, xchacha data ciphers | yes | yes | both | wk21–wk23 (frozen) | no | no |
+| PQC hybrid: Threefish data cipher | yes (1.5.x form) | MUST NOT | 1.5.x (1.4.x mislabels) | wk24 (frozen) | no | no |
+| recipient mode | yes | yes | both (different profiles) | wk25, wk31 (frozen) | no | no |
+| hidden keyless / keyed / streaming | yes | yes | both | wk26–wk28 | no | no |
+| ASCII armor | yes | yes | both | wk29 | no | no |
+| compatibility writer: v13 sequential | yes | yes | both | wk30 | no | no |
+| compatibility writer: v11, v9, v7 | yes | yes (MAY) | both | none | no | no |
+| pepper mixing | yes | out of scope | both (device) | none | no | no |
+| broken combinations (§14.15) | reader rejects | MUST NOT | emitted | pinned by `expectedFailure` tests | n/a | n/a |
+
+### 14.19 Writer-side security requirements (informative)
+
+These are implementation requirements, kept apart from the byte-format
+rules above:
+
+- every nonce, salt, DEK, recovery secret and decoy byte MUST come from a
+  CSPRNG (§14.3); a nonce MUST NOT be reused under the same key by any
+  primitive above (a per-file key with a fresh random salt makes the file's
+  nonces single-use; envelope re-wraps draw a fresh wrap nonce);
+- the metadata object MUST be final before the AAD is taken from it, and the
+  AAD bytes MUST be frozen before the bulk encryption starts (§14.2, §14.8
+  step 7); a writer MUST NOT patch the metadata after encryption;
+- a failed or aborted encryption MUST NOT be resumed with the same nonces or
+  DEK; start over with fresh values;
+- the password, the derived key, the DEK, slot KEKs, the recovery code, the
+  Shamir secret and PQC private keys MUST never be serialised into the file
+  except in the wrapped forms this document defines (`pqc_private_key`,
+  `wrapped_dek`, slot `wrap`); the reference wipes them from memory after
+  use, and an implementation SHOULD do the same where its language permits;
+- `encrypted_at` is a wall-clock leak by design; a writer MAY round it
+  further, but MUST keep the format;
+- the plaintext-release rule of §1 is reader-side; the writer's counterpart
+  is never to emit `original_hash` (§14.14).
+
+---
+
 ## Appendix A. Legacy format versions 3–11
 
 Everything here is read-only compatibility. A prototype MAY skip it.
@@ -5428,6 +6462,19 @@ numbers drift; anchor on the symbol.
 | §9.2 recipient | `crypt_core.py`: `decrypt_file_asymmetric`; `asymmetric_core.py`: `PasswordWrapper.unwrap_password`, `_wrap_info_v3`, `MetadataCanonicalizer`; `pqc_signing.py`: `LIBOQS_SIG_NAMES` (ML-DSA-* → Dilithium*) |
 | §10 hashes | `crypt_core.py`: `calculate_hash`, `decrypt_file` post-decrypt check; `streaming.py` hash check |
 | §13 vectors | `unittests/testfiles/format_spec/` (+ `manifest.json`, `pepper_kat.json`, key files), `unittests/testfiles/format_versions/`, `unittests/test_format_spec_vectors.py`, `unittests/test_format_md_integrity.py` (structural lint of this document), `scripts/format_spec_section.py` (section renderer) |
+| §14.1 version gate | `crypt_core.py`: `encrypt_file` (`LATEST_STABLE_FORMAT_VERSION`, the `format_version` / `xor_mode` / `allow_insecure_legacy_xor` checks, streaming version force) |
+| §14.2 metadata | `crypt_core.py`: `create_metadata_v6` (single cipher, PQC), `create_metadata_v8` (cascade, streaming), the envelope / `xchacha_nonce_format` / `xor_mode` stamps at the end of `encrypt_file`, `json.dumps(metadata)` + `base64.b64encode` + `b":"` assembly; `_reject_unapplied_hash_rounds`, `_kdf_security_preflight_independent` |
+| §14.3 randomness | every `secrets.token_bytes` call in `crypt_core.encrypt_file` (`get_algorithm_nonce`), `cascade.py`, `streaming.py` (`StreamingEncryptor.__init__`), `envelope.py` (`generate_dek`, `wrap_dek`), `recovery_slots.py` (`build_*_slot`, `generate_recovery_code`), `pqc.py` (`PQCipher.encrypt`), `asymmetric_core.py` (`PasswordWrapper.wrap_password`), `hidden_header.py` (`wrap_hidden`); 1.5.x `secret_sharing.py` (`split_secret`, `secrets.randbelow`) |
+| §14.5 single cipher | `crypt_core.py`: `encrypt_file` → `do_encrypt` dispatch, `get_algorithm_nonce`, `XChaCha20Poly1305` (format 2), `CamelliaCipher` (blocked); `algorithm_warnings.is_encryption_blocked_for_algorithm` |
+| §14.6 cascade | `cascade.py`: `CascadeEncryption.encrypt`, `CascadeKeyDerivation.derive_layer_keys`, `get_total_overhead`; `cascade_validator.py`; `registry/cipher_registry.py` (`generate_nonce`, `nonce_size`) |
+| §14.7 streaming | `streaming.py`: `StreamingEncryptor.encrypt_file`, `encrypt_chunk`, `get_chunk_count`, `should_use_streaming`, `STREAMING_SUPPORTED_ALGORITHMS`; 1.5.x `derive_chunk_cascade_salt`, `CASCADE_NONCE_SCHEME_PER_CHUNK` |
+| §14.8 envelope | `crypt_core.py`: `encrypt_file` envelope block; `envelope.py`: `generate_dek`, `wrap_dek`, `wrap_dek_cascade`, `wrapped_dek_aad`, `envelope_aad`; `recovery_slots.py`: `compute_slot_set_mac` |
+| §14.9 slots | `recovery_slots.py`: `build_recovery_slots`, `build_passphrase_slot`, `build_recovery_code_slot`, `generate_recovery_code`, `build_pqc_slot`; 1.5.x `build_shamir_slot`, `secret_sharing.split_secret`; `crypt_core.add_recovery_slots` (random ids, re-wrap) |
+| §14.10 PQC hybrid | `pqc.py`: `PQCipher.generate_keypair`, `encrypt`, `_derive_symmetric_key`; `crypt_core.py`: `encrypt_file` private-key wrap (`# DO NOT CHANGE` block), `pqc_algo_map` |
+| §14.11 recipient | `crypt_core.py`: `encrypt_file_asymmetric`; `asymmetric_core.py`: `PasswordWrapper.wrap_password`, `_wrap_info_v3`, `MetadataCanonicalizer`; `pqc_signing.py` |
+| §14.12 hidden | `hidden_header.py`: `wrap_hidden`, `_subkeys`, `derive_outer_key`; `crypt_core.py`: the `hidden_header` branch of `encrypt_file` / `encrypt_file_asymmetric`; `streaming.py` (empty-body wrap) |
+| §14.13 armor | `armor.py`: `armor`, `_crc24_line`, `armor_file` |
+| §14.17 writer KATs | `scripts/format_spec_writer_kat.py` (injection seams, manifest), `unittests/testfiles/format_spec/writer_kat/`, `unittests/test_format_writer_kats.py` |
 
 ---
 
