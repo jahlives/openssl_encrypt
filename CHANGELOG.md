@@ -96,6 +96,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **FORMAT.md 1.4.3: asymmetric `key_id` is the identity fingerprint**
+  (gitlab#312, github#190; `FORMAT_1_4_3_RECIPIENT_KEY_ID.md`). The Rust
+  writer interoperability run showed that the spec's description of
+  `asymmetric.recipients[].key_id` / `sender.key_id` as opaque identity-layer
+  identifiers let a clean-room writer emit placeholders that no production
+  reader can open (recipient lookup fails before decapsulation although the
+  ML-KEM / wrap-v3 / payload construction is correct). §9.2 now states the
+  normative rule — `key_id` MUST equal the identity fingerprint, matched by
+  exact string comparison, the sender resolved by the same string — and
+  defines the v2 fingerprint completely (domain tag
+  `openssl_encrypt-identity-fingerprint-v2`, length-prefixed algorithm names
+  and raw public keys, SHA-256, colon-separated lowercase hex); §14.11 is
+  aligned and placeholders are declared non-conforming. Verified against both
+  lines' writer, reader and identity store; an independent file carrying the
+  spec-computed fingerprints decrypts on 1.4.x and 1.5.x with full Dilithium3
+  signature verification. New `test_format_recipient_key_id.py`; integrity
+  lint pins the wording. No production behaviour, fixture or writer KAT
+  changed; on-disk `format_version` stays 14. Documentation and tests only.
+
 - **FORMAT.md 1.4.2: clarifications from the independent Rust writer
   clean-room run** (gitlab#312, github#190;
   `FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md`). The Rust writer reproduced 25 of 25

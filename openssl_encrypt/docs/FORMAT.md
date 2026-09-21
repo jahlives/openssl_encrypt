@@ -1,6 +1,14 @@
 # openssl_encrypt — On-Disk Format Specification
 
-> **Spec version:** 1.4.2 (2026-09-19) — 1.4.1 plus three clarifications from the independent Rust writer
+> **Spec version:** 1.4.3 (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
+> (`FORMAT_1_4_3_RECIPIENT_KEY_ID.md`): `asymmetric.recipients[].key_id` and `asymmetric.sender.key_id` are NOT
+> arbitrary opaque labels — they MUST equal the identity fingerprint, which §9.2 now defines completely
+> (`openssl_encrypt-identity-fingerprint-v2`: SHA-256 over a domain tag and the length-prefixed KEM algorithm
+> name, KEM public key, signature algorithm name and signing public key, rendered as colon-separated lowercase hex
+> pairs); the reader selects the recipient entry and resolves the sender by exact string comparison with that
+> fingerprint. A Rust writer that emitted placeholder ids produced files whose ML-KEM / wrap-v3 / payload construction
+> was correct but which no production reader could open. No format change: on-disk `format_version` remains 14.
+> **Spec version 1.4.2** (2026-09-19) — 1.4.1 plus three clarifications from the independent Rust writer
 > clean-room run (`FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md`; 25 of 25 deterministic §14.17 vectors byte-exact on its
 > frozen pre-exposure implementation, 0 blocking ambiguities, 0 contradictions, 0 missing rules): §9.2 / §14.11
 > pin the recipient signature primitive by generation AND wire sizes — CRYSTALS-Dilithium round 3 `Dilithium3`
@@ -1345,15 +1353,56 @@ recipient with ML-KEM.
    (the AES key is the first 32 bytes of the Base64 TEXT, a historical quirk that is normative)
 ```
 
-**Fingerprint construction is outside this file-format specification.** A
-writer receives recipient and sender `key_id` values from the identity
-layer; generation or validation of those identifiers is outside the on-disk
-format contract **[restated in 1.4.1]**. The
-`key_id` strings are opaque identifiers produced by the identity store
-(colon-separated lowercase hex digests of the public key material); a
-decryptor selects its recipient entry by exact string comparison with the
-`key_id` the caller supplies for its own identity, and never needs to
-recompute a fingerprint from key bytes.
+**`key_id` = identity fingerprint (normative) [corrected in 1.4.3].** Spec 1.4
+– 1.4.2 described `key_id` as an opaque identifier of the identity layer,
+which a clean-room writer read as "any stable string" and emitted
+placeholders; the production readers then failed at recipient lookup while
+the ML-KEM / wrap-v3 / payload construction of the same file was correct.
+The rule is:
+
+1. `asymmetric.recipients[].key_id` MUST equal the **identity fingerprint**
+   of the recipient identity, computed from that identity's public keys as
+   defined below; it is not a caller-chosen label.
+2. The reader selects its recipient entry by an **exact string comparison**
+   of `key_id` with its own identity's fingerprint (no normalisation, no
+   prefix match).
+3. `asymmetric.sender.key_id` MUST likewise equal the sender identity's
+   fingerprint; a reader that was not given the sender's public key
+   explicitly resolves the sender by looking this string up in its identity
+   store (exact match) to obtain the signing public key for step 2.
+4. The fingerprint is a function of the identity's two public keys and two
+   algorithm names (v2, the form every identity created since the v2
+   introduction carries and every current writer emits):
+
+```
+LP(b)       = uint32_be(len(b)) || b
+material    = b"openssl_encrypt-identity-fingerprint-v2\x00"          (domain tag; the trailing byte is NUL)
+              || LP(UTF-8(kem_algorithm))                                (e.g. b"ML-KEM-768")
+              || LP(kem_public_key)                                      (raw liboqs public key, 1184 bytes for ML-KEM-768)
+              || LP(UTF-8(sig_algorithm))                                (the ON-DISK name, e.g. b"ML-DSA-65" — not "Dilithium3")
+              || LP(sig_public_key)                                      (raw round-3 Dilithium public key, 1952 bytes for ML-DSA-65)
+fingerprint = SHA256(material) rendered as 32 lowercase hex byte pairs joined by ":"     (95 characters, e.g. "72:1d:1a:…:9f:f2")
+```
+
+   Both keys of the identity enter the fingerprint, so a recipient's
+   fingerprint depends on its signing key as well as on its KEM key, and a
+   writer that generates an identity from raw keys MUST hold both public
+   keys to compute it. Verified against the reference: `identity create`
+   stores exactly this value, `identity import` recomputes it from the
+   document's keys and refuses a mismatch, the writer copies
+   `recipient.fingerprint` / `sender.fingerprint` into `key_id`, and the
+   reader compares `key_id == own fingerprint`.
+5. Legacy v1 fingerprints (`SHA256(kem_public_key || sig_public_key)`,
+   same rendering) exist on identities created before v2; the reference
+   store accepts an identity whose stored fingerprint matches either form,
+   and files written for such an identity carry the v1 string. A current
+   writer MUST emit the v2 form for identities it creates and MUST copy an
+   existing identity's stored fingerprint unchanged; a reader compares
+   strings and never recomputes.
+
+The fingerprint hash is SHA-256 in every identity the tool has written; the
+`SHA512` / `BLAKE2b` variants of the reference helper are not used for
+identities and MUST NOT be emitted.
 
 ---
 
@@ -6012,10 +6061,12 @@ The forward operation of §9.2 (`encrypt_file_asymmetric`), `format_version`
                                                                                  a recipient identity with another KEM cannot be addressed)
        wk = HKDF-SHA256(ikm = ss, salt = none, len = 32, info = b"openssl_encrypt.password_wrap.v3|" || b"ML-KEM-768" || b"|ct=" || SHA256(encaps))
        encrypted_password = nonce_r(12 random) || AES-256-GCM.encrypt(wk, nonce_r, bulk_password, aad = none)
-       entry = {key_id: recipient fingerprint (an opaque string received from the identity layer, §9.2), kem_algorithm: "ML-KEM-768", encapsulated_key: b64(encaps),
+       entry = {key_id: the recipient's identity fingerprint — the v2 construction of §9.2 over the recipient's KEM and signing
+                public keys, NOT an arbitrary label [corrected in 1.4.3], kem_algorithm: "ML-KEM-768", encapsulated_key: b64(encaps),
                 encrypted_password: b64(...), wrap_version: 3}
 6. metadata_unsigned = {format_version: 7, mode: "asymmetric", derivation_config, asymmetric: {recipients: [entries], sender:
-                        {key_id: sender fingerprint, sig_algorithm: "ML-DSA-65"}}, hashes: {encrypted_hash}, encryption: {algorithm: "aes-gcm", encryption_data: "aes-gcm"}}
+                        {key_id: the sender's identity fingerprint (§9.2 v2 construction), sig_algorithm: "ML-DSA-65"}}, hashes: {encrypted_hash},
+                        encryption: {algorithm: "aes-gcm", encryption_data: "aes-gcm"}}
 7. canon = JSON(metadata_unsigned, sort_keys, separators (",", ":"), ensure_ascii = false)
    signature = Dilithium3-sign(sender signing private key, canon)              (liboqs "Dilithium3" under the on-disk name "ML-DSA-65", §9.2:
                                                                                 CRYSTALS-Dilithium round 3, public key 1952 bytes, signature 3293
@@ -6035,6 +6086,16 @@ library or module name such as `dilithium3`: the Rust clean-room run
 this format accepts **[added in 1.4.2]**. `aead_binding` and `xor_mode` are
 never written on recipient files; the payload AEAD has no AAD. Only wrap
 version 3 is written by either line (versions 1 and 2 are read-only, §9.2).
+
+**Identity fingerprints [corrected in 1.4.3].** A writer that addresses an
+identity it did not create copies the identity's stored fingerprint
+unchanged; a writer that creates identities computes the §9.2 v2 fingerprint
+from the KEM and signing public keys and the two on-disk algorithm names. A
+file whose `recipients[].key_id` is not the recipient's fingerprint is
+unreadable by every production reader (recipient lookup fails before
+decapsulation), and a `sender.key_id` that is not the sender's fingerprint
+defeats the reader's automatic sender resolution. Placeholder values such as
+`"aabbcc"` are never conforming.
 
 **Derivation profile [canonical choice].** The two lines write different
 default derivation configs for the bulk password: 1.4.x

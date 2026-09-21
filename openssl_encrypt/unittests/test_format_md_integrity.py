@@ -152,6 +152,12 @@ REQUIRED_PHRASES = [
     "The writer KAT corpus contains **25\ndeterministic vectors**",  # §14.17 count
     "wk30 exercises the optional\n`format_version` 13 sequential compatibility-writer profile",  # §14.17
     "FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md",  # maintainer record
+    # --- 1.4.3: recipient / sender key_id = identity fingerprint (FORMAT_1_4_3_RECIPIENT_KEY_ID.md) ---
+    "**`key_id` = identity fingerprint (normative) [corrected in 1.4.3].**",  # §9.2
+    'b"openssl_encrypt-identity-fingerprint-v2\\x00"',  # §9.2 domain tag
+    "exact string comparison",  # §9.2 rule 2
+    'Placeholder values such as\n`"aabbcc"` are never conforming.',  # §14.11
+    "FORMAT_1_4_3_RECIPIENT_KEY_ID.md",  # maintainer record
 ]
 # Statements that must NOT reappear (documentation errors corrected in 1.3.1).
 FORBIDDEN_PHRASES = [
@@ -162,6 +168,8 @@ FORBIDDEN_PHRASES = [
     "`sha384`, `sha512`, `sha3-256`, `sha3-384`, `sha3-512`, `blake2b`, `blake2s`.",  # §11 before 1.4 (W-15)
     "`K` raw for a cascade master key\nor an envelope KEK",  # §14.4 before 1.4.1 (withdrawn)
     "layer_info: [{cipher:\n<literal string>",  # §14.6 before 1.4.1
+    "`key_id` strings are opaque identifiers produced by the identity store",  # §9.2 before 1.4.3 (withdrawn)
+    "an opaque string received from the identity layer",  # §14.11 before 1.4.3 (withdrawn)
 ]
 MIN_LINES = 6400
 
