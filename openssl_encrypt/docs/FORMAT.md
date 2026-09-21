@@ -8,6 +8,9 @@
 > pairs); the reader selects the recipient entry and resolves the sender by exact string comparison with that
 > fingerprint. A Rust writer that emitted placeholder ids produced files whose ML-KEM / wrap-v3 / payload construction
 > was correct but which no production reader could open. No format change: on-disk `format_version` remains 14.
+> *Evidence update (2026-09-21, spec version unchanged — verification/evidence update only; no normative format*
+> *change):* §14.18 and §14.11 now record that the independent Rust writer, regenerated under the 1.4.3 rule,
+> passed both production readers unmodified with signature verification enabled.
 > **Spec version 1.4.2** (2026-09-19) — 1.4.1 plus three clarifications from the independent Rust writer
 > clean-room run (`FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md`; 25 of 25 deterministic §14.17 vectors byte-exact on its
 > frozen pre-exposure implementation, 0 blocking ambiguities, 0 contradictions, 0 missing rules): §9.2 / §14.11
@@ -6097,6 +6100,26 @@ decapsulation), and a `sender.key_id` that is not the sender's fingerprint
 defeats the reader's automatic sender resolution. Placeholder values such as
 `"aabbcc"` are never conforming.
 
+> **Interoperability evidence (informative, not a normative rule).** After
+> the 1.4.3 `key_id` correction the independent FORMAT-based Rust writer
+> regenerated its asymmetric artifact using the normative recipient and
+> sender fingerprints of §9.2. The regenerated file was tested unmodified —
+> no metadata patching and no signature bypass in the full-path test.
+> Both production readers, `openssl_encrypt 1.4.9-stable` and `1.5.0-dev`,
+> resolved the recipient by fingerprint, verified the Rust-generated
+> Dilithium3 (on-disk `ML-DSA-65`) signature before decapsulation
+> (`--with-key <recipient identity> --verify-from <sender contact>`,
+> without `--no-verify`), decapsulated ML-KEM-768, unwrapped wrap version 3,
+> reproduced the recorded derivation (SHA-512 ×5, BLAKE2b ×3), decrypted
+> the AES-GCM payload and recovered the expected plaintext with exit status
+> 0. History preserved: the original Rust artifact used placeholder ids
+> because specs 1.4–1.4.2 permitted that reading; a test-only patched copy
+> had already shown the ML-KEM / wrap-v3 / KDF / payload construction to be
+> interoperable; 1.4.3 corrected the identifier rule; the regenerated
+> artifact then passed as described. The superseded failure was an
+> identity-addressing ambiguity of the specification, not a defect of the
+> Rust cryptographic construction.
+
 **Derivation profile [canonical choice].** The two lines write different
 default derivation configs for the bulk password: 1.4.x
 `hash_config {sha512: 5, blake2b: 3}`, `kdf_config {pbkdf2: {rounds: 100000},
@@ -6359,12 +6382,16 @@ Companion of §13.0 for the writer side. Levels: **reader specified** (§1–§1
 **writer specified** (§14); **production writer observed** (the reference
 writes it today; the line if only one); **deterministic writer vector** (a
 byte-exact §14.17 vector exists); **independent writer exercised** (an
-implementation written from §14 alone produced the form); **production
-reader accepted independent output**. The last two columns are the target of
-the future encryption-side conformance run (an independent writer → the
-1.4.x and 1.5.x readers → the Go and Rust readers); they are marked "no"
-until that run exists — the existence of the independent *decryptors* does
-not count.
+implementation written from this specification, using §14 as the normative
+writer contract together with the sections it cross-references, produced
+the form); **production reader accepted independent output**. The last two
+columns are filled by the encryption-side conformance run (an independent
+writer → the 1.4.x and 1.5.x readers → the Go and Rust readers); a row is
+marked "no" until such a run has exercised it — the existence of the
+independent *decryptors* does not count. So far only the recipient-mode row
+has been through that run (the independent Rust writer's regenerated
+artifact, §14.11 interoperability evidence); the remaining rows stay "no"
+until their own runs exist.
 
 | Path | Reader spec | Writer spec | Prod. writer observed | Det. vector | Indep. writer | Prod. reader accepted indep. output |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
@@ -6378,7 +6405,7 @@ not count.
 | recovery slots: passphrase, recovery_code, pqc, shamir | yes | yes | both / both / both / 1.5.x | wk18, wk19, (pqc: §13.44 reader vector), wk20 | no | no |
 | PQC hybrid: aes-gcm, aes-siv, xchacha data ciphers | yes | yes | both | wk21–wk23 (frozen) | no | no |
 | PQC hybrid: Threefish data cipher | yes (1.5.x form) | MUST NOT | 1.5.x (1.4.x mislabels) | wk24 (frozen) | no | no |
-| recipient mode | yes | yes | both (different profiles) | wk25, wk31 (frozen) | no | no |
+| recipient mode | yes | yes | both (different profiles) | wk25, wk31 (frozen) | yes (Rust writer, regenerated under 1.4.3) | yes: 1.4.9-stable and 1.5.0-dev, unmodified file, full signature verification (not only `--no-verify`) |
 | hidden keyless / keyed / streaming | yes | yes | both | wk26–wk28 | no | no |
 | ASCII armor | yes | yes | both | wk29 | no | no |
 | compatibility writer: v13 sequential | yes | yes | both | wk30 | no | no |

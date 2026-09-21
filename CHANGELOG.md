@@ -22,6 +22,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **FORMAT.md 1.4.3 evidence update (spec version unchanged; no normative
+  change)** (gitlab#312, github#190). §14.18 records that the independent
+  Rust writer, regenerated under the 1.4.3 `key_id` rule, was exercised for
+  recipient mode and that both production readers (1.4.9-stable, 1.5.0-dev)
+  accepted its unmodified artifact with full Dilithium3 signature
+  verification; the "independent writer exercised" column is now defined
+  as an implementation written from the specification with §14 as the
+  writer contract (recipient writing necessarily follows §9.2), and §14.11
+  carries a short informative interoperability note preserving the
+  placeholder-id history. No fingerprint rule, wire format, cryptography,
+  fixture, vector or source changed; on-disk `format_version` remains 14.
+
 - **The RandomX binding source moved to its own repository**
   (`world/openssl_encrypt_randomx`, history preserved via subtree split): the
   in-tree `randomx_native/` directory is gone and CI no longer builds it. The
