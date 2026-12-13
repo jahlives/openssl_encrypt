@@ -540,6 +540,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **`DEBUG=1` in the environment no longer switches on detailed errors and
+  raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
+  fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message
+  builder, the two `details` sites in `secure_error_handler` and
+  `secure_memory` read the variable directly, so a `DEBUG=1` exported for an
+  unrelated tool silently made this tool print failure causes and skip the
+  error wrapping and timing jitter. `--debug` (`set_debug_mode(True)`) is now
+  the only switch, and it also surfaces details in SecureError messages,
+  which previously only the environment variable did; `reset_debug_mode()`
+  added. `PYTEST_CURRENT_TEST` handling is unchanged. Tests:
+  `test_debug_env_trigger_343.py`.
+
 - **Cascade envelope DEK re-wrap no longer reuses every layer's (key, nonce)**
   (gitlab#319, ADVISORY 2026-45, GHSA-m6gc-3343-m4hc). A cascade envelope file
   wraps its random data key (DEK) under the same cipher chain as the payload;

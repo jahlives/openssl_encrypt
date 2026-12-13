@@ -127,6 +127,17 @@ def set_debug_mode(enabled):
         _debug_state.debug_mode = bool(enabled)
 
 
+def reset_debug_mode():
+    """Forget an explicit set_debug_mode() call (back to the default, off).
+
+    Thread-local like set_debug_mode(); intended for tests and for callers
+    that enable debug mode for one operation only.
+    """
+    with _debug_mutex:
+        _init_debug_state()
+        _debug_state.debug_mode = None
+
+
 def get_debug_mode():
     """
     Get current debug mode state.
@@ -134,23 +145,16 @@ def get_debug_mode():
     Returns:
         bool: True if debug mode is enabled, False otherwise
 
-    Priority order:
-    1. Thread-local state (if explicitly set via set_debug_mode())
-    2. DEBUG environment variable (for backward compatibility)
-    3. Default to False
+    Debug mode is ON only after an explicit set_debug_mode(True) in this
+    thread -- the CLI does that for ``--debug``. gitlab#343: the former
+    fallback to a ``DEBUG=1`` environment variable is gone; a variable
+    exported for some unrelated tool must not switch this one to detailed
+    error text and raw-exception passthrough.
     """
-    # Check thread-local state first (takes priority over environment)
     with _debug_mutex:
         _init_debug_state()
-        # Check if debug_mode was explicitly set (not None)
         if _debug_state.debug_mode is not None:
             return _debug_state.debug_mode
-
-    # Fall back to environment variable for backward compatibility
-    if os.environ.get("DEBUG") == "1":
-        return True
-
-    # Default to False
     return False
 
 
@@ -279,10 +283,9 @@ class SecureError(Exception):
         self.details = details
         self.original_exception = original_exception
 
-        # Determine if we're in test/debug mode
-        self.debug_mode = (
-            os.environ.get("PYTEST_CURRENT_TEST") is not None or os.environ.get("DEBUG") == "1"
-        )
+        # Detailed text only under pytest or an explicit --debug
+        # (set_debug_mode); never from a DEBUG environment variable (gitlab#343).
+        self.debug_mode = os.environ.get("PYTEST_CURRENT_TEST") is not None or get_debug_mode()
 
         # Build the error message based on environment
         if self.debug_mode and details:
@@ -447,10 +450,7 @@ def secure_error_handler(func=None, error_category=None):
                 # Get details only in debug mode
                 details = (
                     str(e)
-                    if (
-                        os.environ.get("PYTEST_CURRENT_TEST") is not None
-                        or os.environ.get("DEBUG") == "1"
-                    )
+                    if (os.environ.get("PYTEST_CURRENT_TEST") is not None or get_debug_mode())
                     else None
                 )
 
@@ -485,10 +485,7 @@ def secure_error_handler(func=None, error_category=None):
                 # Get details only in debug mode
                 details = (
                     str(e)
-                    if (
-                        os.environ.get("PYTEST_CURRENT_TEST") is not None
-                        or os.environ.get("DEBUG") == "1"
-                    )
+                    if (os.environ.get("PYTEST_CURRENT_TEST") is not None or get_debug_mode())
                     else None
                 )
 

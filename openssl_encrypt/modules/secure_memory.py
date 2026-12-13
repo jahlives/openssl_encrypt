@@ -320,10 +320,11 @@ class SecureMemoryAllocator:
         self.has_minherit = False
         self.supports_madv_dontdump = False
 
-        # Debug mode (disabled by default)
-        self.debug_mode = (
-            os.environ.get("DEBUG") == "1" or os.environ.get("PYTEST_CURRENT_TEST") is not None
-        )
+        # Debug mode (disabled by default): pytest or an explicit --debug
+        # (crypt_errors.set_debug_mode); never a DEBUG env var (gitlab#343).
+        from .crypt_errors import get_debug_mode
+
+        self.debug_mode = get_debug_mode() or os.environ.get("PYTEST_CURRENT_TEST") is not None
         self.quiet = not self.debug_mode  # Quiet mode is the opposite of debug mode
 
         # Memory-locking status, surfaced to callers regardless of debug mode
@@ -1380,7 +1381,9 @@ def secure_erase_system_memory(trigger_gc=True, full_sweep=False):
         return True
 
     except Exception as e:
-        # Fail silently in production, log in debug mode
-        if os.environ.get("DEBUG") == "1":
+        # Fail silently in production, log only under an explicit --debug
+        from .crypt_errors import get_debug_mode
+
+        if get_debug_mode():
             eprint(f"Error in secure memory erasure: {str(e)}")
         return False
