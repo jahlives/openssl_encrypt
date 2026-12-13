@@ -158,6 +158,10 @@ REQUIRED_PHRASES = [
     "exact string comparison",  # §9.2 rule 2
     'Placeholder values such as\n`"aabbcc"` are never conforming.',  # §14.11
     "FORMAT_1_4_3_RECIPIENT_KEY_ID.md",  # maintainer record
+    # --- 1.4.3 evidence update: independent Rust writer, recipient mode (§14.11 / §14.18) ---
+    "**Interoperability evidence (informative, not a normative rule).**",  # §14.11 evidence block
+    "| recipient mode | yes | yes | both (different profiles) | wk25, wk31 (frozen) | yes",  # §14.18 row
+    'a row is\nmarked "no" until such a run has exercised it',  # §14.18 column rule (replaces the pre-evidence wording)
 ]
 # Statements that must NOT reappear (documentation errors corrected in 1.3.1).
 FORBIDDEN_PHRASES = [
@@ -170,8 +174,10 @@ FORBIDDEN_PHRASES = [
     "layer_info: [{cipher:\n<literal string>",  # §14.6 before 1.4.1
     "`key_id` strings are opaque identifiers produced by the identity store",  # §9.2 before 1.4.3 (withdrawn)
     "an opaque string received from the identity layer",  # §14.11 before 1.4.3 (withdrawn)
+    'they are marked "no"\nuntil that run exists',  # §14.18 before the 1.4.3 evidence update (withdrawn)
+    "the future encryption-side conformance run",  # §14.18 before the 1.4.3 evidence update (withdrawn)
 ]
-MIN_LINES = 6400
+MIN_LINES = 6650
 
 
 def _read():

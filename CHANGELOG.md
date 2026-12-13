@@ -34,6 +34,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   placeholder-id history. No fingerprint rule, wire format, cryptography,
   fixture, vector or source changed; on-disk `format_version` remains 14.
 
+- **FORMAT.md integrity lint pins the 1.4.3 evidence update** (gitlab#312,
+  github#190). `test_format_md_integrity.py` now requires the §14.11
+  interoperability-evidence block, the §14.18 recipient-mode row's
+  "independent writer exercised" cell and the current "a row is marked no
+  until such a run has exercised it" column rule, forbids the withdrawn
+  pre-evidence §14.18 wording, and raises the line-count floor to 6650 —
+  a scripted edit that regenerates §14.18 from an older template no longer
+  passes silently. Test-only; FORMAT.md itself is unchanged.
+
 - **The RandomX binding source moved to its own repository**
   (`world/openssl_encrypt_randomx`, history preserved via subtree split): the
   in-tree `randomx_native/` directory is gone and CI no longer builds it. The
