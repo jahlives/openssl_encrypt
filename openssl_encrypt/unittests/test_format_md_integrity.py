@@ -159,8 +159,9 @@ REQUIRED_PHRASES = [
     'Placeholder values such as\n`"aabbcc"` are never conforming.',  # §14.11
     "FORMAT_1_4_3_RECIPIENT_KEY_ID.md",  # maintainer record
     # --- 1.4.3 evidence update: independent Rust writer, recipient mode (§14.11 / §14.18) ---
-    "**Interoperability evidence (informative, not a normative rule).**",  # §14.11 evidence block
-    "| recipient mode | yes | yes | both (different profiles) | wk25, wk31 (frozen) | yes",  # §14.18 row
+    "**Interoperability report held outside this repository (informative, not\n> a normative rule).**",  # §14.11
+    "| recipient mode | yes | yes | both (different profiles) | wk25, wk31 (frozen) | no (Rust-writer run reported outside this repository, §14.11) | no",  # §14.18 row
+    "neither does a run whose\nevidence is not committed to this repository",  # §14.18 column rule
     'a row is\nmarked "no" until such a run has exercised it',  # §14.18 column rule (replaces the pre-evidence wording)
 ]
 # Statements that must NOT reappear (documentation errors corrected in 1.3.1).
@@ -176,6 +177,9 @@ FORBIDDEN_PHRASES = [
     "an opaque string received from the identity layer",  # §14.11 before 1.4.3 (withdrawn)
     'they are marked "no"\nuntil that run exists',  # §14.18 before the 1.4.3 evidence update (withdrawn)
     "the future encryption-side conformance run",  # §14.18 before the 1.4.3 evidence update (withdrawn)
+    "yes (Rust writer, regenerated under 1.4.3)",  # §14.18 row 2026-09-21..12-13: evidence not held in-repo (withdrawn)
+    "So far only the recipient-mode row",  # §14.18 lead, same period (withdrawn)
+    "**Interoperability evidence (informative, not a normative rule).**",  # §14.11 heading, same period (withdrawn)
 ]
 MIN_LINES = 6650
 

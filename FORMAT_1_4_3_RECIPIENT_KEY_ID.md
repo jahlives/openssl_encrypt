@@ -53,6 +53,15 @@ The original failed artefact (or its recorded hash) must be preserved next to
 the regenerated one, with the note that the failure was the specification's
 identifier ambiguity, not the cryptographic construction.
 
+*Addendum 2026-12-13.* The clean-room environment later reported that the
+regenerated Rust artefact was accepted unmodified by both production readers
+with signature verification enabled (FORMAT.md §14.11 carries that report as
+informative text). None of that run's evidence — artefact hashes and sizes,
+command log, reader commits or version strings — has been committed to this
+repository, so it is not re-verifiable here and FORMAT.md §14.18 keeps the
+recipient-mode "independent writer" cells at "no". The tables below record
+the in-repository Python-writer run only.
+
 To exercise the corrected rule end to end in this environment, the frozen
 independent Python writer (unchanged; like the Rust writer it takes `key_id`
 as an input) was driven by a harness that computes the fingerprint from the

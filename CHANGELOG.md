@@ -22,26 +22,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **FORMAT.md 1.4.3 evidence update (spec version unchanged; no normative
-  change)** (gitlab#312, github#190). §14.18 records that the independent
-  Rust writer, regenerated under the 1.4.3 `key_id` rule, was exercised for
-  recipient mode and that both production readers (1.4.9-stable, 1.5.0-dev)
-  accepted its unmodified artifact with full Dilithium3 signature
-  verification; the "independent writer exercised" column is now defined
-  as an implementation written from the specification with §14 as the
-  writer contract (recipient writing necessarily follows §9.2), and §14.11
-  carries a short informative interoperability note preserving the
-  placeholder-id history. No fingerprint rule, wire format, cryptography,
-  fixture, vector or source changed; on-disk `format_version` remains 14.
+- **FORMAT.md 1.4.3 evidence note (spec version unchanged; no normative
+  change)** (gitlab#312, github#190). §14.11 carries an informative note
+  that the independent Rust writer, regenerated under the 1.4.3 `key_id`
+  rule, was reported from the clean-room environment as accepted unmodified
+  by both production readers with full Dilithium3 signature verification;
+  the placeholder-id history is preserved. That report's evidence (artifact
+  hash and size, command log, reader commits) is held outside this
+  repository and is not re-verifiable here, so the §14.18 recipient-mode
+  "independent writer exercised" / "production reader accepted" cells stay
+  "no" with a pointer to the note (an earlier edit had marked them "yes";
+  reverted 2026-12-13 — a run without committed evidence does not count).
+  The "independent writer exercised" column is defined as an implementation
+  written from the specification with §14 as the writer contract.
+  `FORMAT_1_4_3_RECIPIENT_KEY_ID.md` records the same in an addendum. No
+  fingerprint rule, wire format, cryptography, fixture, vector or source
+  changed; on-disk `format_version` remains 14.
 
 - **FORMAT.md integrity lint pins the 1.4.3 evidence update** (gitlab#312,
   github#190). `test_format_md_integrity.py` now requires the §14.11
-  interoperability-evidence block, the §14.18 recipient-mode row's
-  "independent writer exercised" cell and the current "a row is marked no
-  until such a run has exercised it" column rule, forbids the withdrawn
-  pre-evidence §14.18 wording, and raises the line-count floor to 6650 —
-  a scripted edit that regenerates §14.18 from an older template no longer
-  passes silently. Test-only; FORMAT.md itself is unchanged.
+  interoperability-report block, the §14.18 recipient-mode row with its
+  "no" cells and the "a row is marked no until such a run has exercised it"
+  / "neither does a run whose evidence is not committed" column rule,
+  forbids the withdrawn §14.18 wording (both the pre-evidence sentence and
+  the reverted "yes" cells), and raises the line-count floor to 6650 — a
+  scripted edit that regenerates §14.18 from an older template no longer
+  passes silently.
 
 - **The RandomX binding source moved to its own repository**
   (`world/openssl_encrypt_randomx`, history preserved via subtree split): the
