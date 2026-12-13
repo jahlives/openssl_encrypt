@@ -736,7 +736,7 @@ See `flatpak/README.md` for detailed build instructions.
 ### PyPI / Source Installation
 
 **Requirements:**
-- Python 3.11+ (3.12 or 3.13 recommended)
+- Python 3.11 - 3.14 (3.12 or 3.13 recommended; 3.14 builds blake3 and the RandomX binding from source and needs a Rust toolchain; 3.15 is refused until the pinned wheels ship 3.15 builds)
 
 **Core Dependencies:**
 ```

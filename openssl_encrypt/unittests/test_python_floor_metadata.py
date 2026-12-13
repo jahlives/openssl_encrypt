@@ -29,7 +29,10 @@ class TestMainPackageFloor(unittest.TestCase):
     def test_python_requires_is_3_11(self):
         match = re.search(r"python_requires\s*=\s*[\"']([^\"']+)[\"']", self.setup_py)
         self.assertIsNotNone(match, "setup.py must declare python_requires")
-        self.assertEqual(match.group(1), PYTHON_FLOOR)
+        # The floor is one specifier of the set; gitlab#344 added an upper
+        # bound next to it (pinned in test_python_requires_344.py).
+        specifiers = {spec.strip() for spec in match.group(1).split(",")}
+        self.assertIn(PYTHON_FLOOR, specifiers)
 
     def test_classifiers_match_floor(self):
         for minor in DROPPED_MINORS:

@@ -393,5 +393,10 @@ setup(
         "Topic :: Utilities",
         "Operating System :: OS Independent",
     ],
-    python_requires=">=3.11",
+    # gitlab#344: upper bound = newest classifier. The pinned production wheels
+    # (blake3 1.0.5 <= cp313, rpds-py 0.30.0 <= cp314, openssl-encrypt-randomx
+    # 1.0.0 cp313) have no 3.15 builds and their sdist backends do not support
+    # 3.15 yet, so pip must refuse up front instead of aborting mid-install.
+    # Raise the bound together with the classifiers once the wheels catch up.
+    python_requires=">=3.11,<3.15",
 )

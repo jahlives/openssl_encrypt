@@ -22,6 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`python_requires` gains an upper bound: `>=3.11,<3.15`** (gitlab#344,
+  github#199). The pinned production wheels have no Python 3.15 builds
+  (`blake3` 1.0.5 up to cp313, `rpds-py` 0.30.0 up to cp314,
+  `openssl-encrypt-randomx` 1.0.0 cp313) and their sdist build backends do
+  not support 3.15 yet, so an install on 3.15 aborted part-way through the
+  hash-pinned requirements. pip now refuses up front with a clear message;
+  3.14 stays supported (it builds blake3 and the RandomX binding from source).
+  A test pins the bound to the newest Python classifier and to the README
+  requirements line so the three cannot drift apart.
+
 - **FORMAT.md 1.4.3 evidence note (spec version unchanged; no normative
   change)** (gitlab#312, github#190). §14.11 carries an informative note
   that the independent Rust writer, regenerated under the 1.4.3 `key_id`
