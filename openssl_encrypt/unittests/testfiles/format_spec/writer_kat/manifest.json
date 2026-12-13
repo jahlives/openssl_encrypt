@@ -448,7 +448,7 @@
   },
   "wk16_v14_envelope_cascade": {
    "section": "14.8",
-   "description": "envelope with cascade bulk cipher (cascade DEK wrap, fixed salt, format 12)",
+   "description": "envelope with cascade bulk cipher (cascade DEK wrap, random cascade_wrap_salt, format 12)",
    "plaintext_file": "plain.txt",
    "written_by": "both (byte-identical)",
    "deterministic": true,
@@ -475,14 +475,20 @@
      "source": "secrets.token_bytes:generate_dek"
     },
     {
-     "name": "cascade_salt",
+     "name": "cascade_wrap_salt",
      "len": 32,
      "hex": "83f20744f356f22797772776b62919fa89d4d8dc6e02fef47bdc61e8f594c5dc",
+     "source": "secrets.token_bytes:generate_cascade_wrap_salt"
+    },
+    {
+     "name": "cascade_salt",
+     "len": 32,
+     "hex": "69cdad8bff8e5af5865763aa70e2306365dbff0d60b6cfc2872c3bf84ae43bb4",
      "source": "secrets.token_bytes:encrypt_file"
     }
    ],
-   "size": 1273,
-   "sha256": "1b3790e6976d08f18385f9165df389f37279e2418f705f298e61b918abae6305"
+   "size": 1365,
+   "sha256": "00d934333ee579d68337adc3f5918c19112d668142b017927e4e90abb9888d69"
   },
   "wk17_v14_envelope_stream": {
    "section": "14.8",

@@ -1,6 +1,14 @@
 # openssl_encrypt — On-Disk Format Specification
 
-> **Spec version:** 1.4.3 (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
+> **Spec version:** 1.5.0 (2026-12-13) — 1.4.3 plus one additive envelope field (gitlab#319, security): a cascade
+> DEK wrap now carries its own random 32-byte salt in `encryption.cascade_wrap_salt`; the reader derives the wrap's
+> cascade master salt from that field and uses the historical fixed literal ONLY when the field is absent (legacy
+> files). Rationale: every cascade layer derives its key AND nonce from HKDF(wrap_key, master_salt) and wrap_key is a
+> function of the KEK alone, so re-wrapping the same DEK under the same KEK with a different slot-count AAD
+> (add-recovery / remove-recovery) reused every layer's (key, nonce). A writer MUST draw a fresh salt for every wrap
+> (§14.8); a reader MUST reject a present field that is not exactly 32 bytes and MUST NOT fall back to the fixed salt
+> for it (§8.1). The field is excluded from the bulk AAD like `wrapped_dek` (§6.2). On-disk `format_version` remains 14.
+> **Spec version 1.4.3** (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
 > (`FORMAT_1_4_3_RECIPIENT_KEY_ID.md`): `asymmetric.recipients[].key_id` and `asymmetric.sender.key_id` are NOT
 > arbitrary opaque labels — they MUST equal the identity fingerprint, which §9.2 now defines completely
 > (`openssl_encrypt-identity-fingerprint-v2`: SHA-256 over a domain tag and the length-prefixed KEM algorithm
@@ -422,7 +430,7 @@ Cascade:
 ```
 
 Envelope fields (`wrapped_dek`, `dek_slot_count`, `dek_slots`,
-`dek_slots_mac`) are additive under `encryption` (§8). Pepper fields
+`dek_slots_mac`, `cascade_wrap_salt`) are additive under `encryption` (§8). Pepper fields
 (`hsm_plugin`, `hsm_config`, `pepper_plugin`, `pepper_name`,
 `pepper_wrap_version`) are described in §5.6. PQC single-keypair fields
 (`pqc_public_key`, `pqc_private_key`, `pqc_key_encrypted`, `pqc_key_salt`,
@@ -853,7 +861,8 @@ only verifies against those bytes.
 ```
 reduced = deep copy of metadata
 delete reduced["derivation_config"]                                      (whole subtree)
-delete reduced["encryption"]["wrapped_dek"], ["dek_slots"], ["dek_slots_mac"], ["dek_slot_count"]  (if present)
+delete reduced["encryption"]["wrapped_dek"], ["dek_slots"], ["dek_slots_mac"], ["dek_slot_count"],
+       ["cascade_wrap_salt"]                                                 (if present; spec 1.5.0)
 aad = JSON(reduced, sort_keys, separators (",", ":"), ensure_ascii)  as UTF-8 bytes
 ```
 
@@ -1136,6 +1145,7 @@ fields are purely additive under `encryption`:
 | `encryption.dek_slot_count` | int      | number of recovery slots, bound into the wrap AAD (absent on early files) |
 | `encryption.dek_slots`      | JSON list| recovery slots (may be empty)                          |
 | `encryption.dek_slots_mac`  | b64      | HMAC-SHA256 over the canonical slot list, keyed from the DEK |
+| `encryption.cascade_wrap_salt` | b64   | 32-byte per-wrap master salt of a cascade DEK wrap (spec 1.5.0, gitlab#319); absent on files written before it ⇒ the fixed legacy salt of §8.1 |
 
 ### 8.1 Password path (normative)
 
@@ -1150,8 +1160,11 @@ plain bulk cipher:
     DEK     = AES-256-GCM-decrypt(wrap_key, nonce, ct || tag, wrap_aad)
 
 cascade bulk cipher (encryption.cascade == true):
+    master_salt = base64_decode(encryption.cascade_wrap_salt)  if the field is present
+                      (MUST decode to exactly 32 bytes, else REJECT the file — never fall back to the fixed salt)
+                = b"oesc.envelope.cascade-wrap.salt1" (32 bytes)   if the field is absent (legacy, pre-1.5.0 writers)
     DEK = CascadeDecrypt(ciphertext = base64_decode(wrapped_dek), master_key = wrap_key,
-                         master_salt = b"oesc.envelope.cascade-wrap.salt1" (32 bytes),
+                         master_salt = master_salt,
                          cipher_chain = encryption.cipher_chain, hkdf_hash = encryption.hkdf_hash,
                          format_version = 12 (fixed, regardless of the file's version),
                          xchacha_nonce_format = encryption.xchacha_nonce_format (default 1),
@@ -5928,15 +5941,19 @@ The forward operation of §8.1, in the order the reference performs it
    wrap_key = HKDF-SHA256(ikm = KEK, salt = none, info = b"openssl_encrypt.envelope.dek-wrap.v1", len = 32)
    wrap_aad = b"openssl_encrypt.envelope.wrapped-dek.slot-count.v1|" || ascii(count)          (ALWAYS present: count 0 is written)
    plain bulk cipher:   wrapped_dek = nonce(12 random) || AES-256-GCM.encrypt(wrap_key, nonce, DEK, wrap_aad)
-   cascade bulk cipher: wrapped_dek = CascadeEncrypt(DEK, master_key = wrap_key, master_salt = b"oesc.envelope.cascade-wrap.salt1",
+   cascade bulk cipher: cascade_wrap_salt = 32 random bytes   (FRESH for every wrap of the DEK — gitlab#319: the cascade derives
+                                                                each layer's key AND nonce from it; a fixed salt reuses (key, nonce)
+                                                                as soon as the DEK is re-wrapped under the same KEK)
+                        wrapped_dek = CascadeEncrypt(DEK, master_key = wrap_key, master_salt = cascade_wrap_salt,
                                        chain = cipher_chain, hkdf_hash, format_version = 12, xchacha_nonce_format = 2, aad = wrap_aad)   (§14.6 forward)
 5. dek_slots_mac = HMAC-SHA256(HKDF-SHA256(DEK, none, b"openssl_encrypt.envelope.slot-set-mac.v1", 32),
                                JSON(slots, sort_keys, separators (",", ":"), ensure_ascii))          only when count > 0
 6. metadata = §14.2 object; under encryption append wrapped_dek = b64, dek_slot_count = count,
-              then (count > 0) dek_slots = slots, dek_slots_mac = b64; aead_binding = true; hashes = {}
+              then (cascade) cascade_wrap_salt = b64, then (count > 0) dek_slots = slots, dek_slots_mac = b64;
+              aead_binding = true; hashes = {}
 7. bulk_aad = envelope_aad(metadata)                (§6.2: computed from the FINAL object of step 6 — after every envelope
                                                      member, xor_mode and xchacha_nonce_format are in place; the reduced
-                                                     form drops derivation_config and the four envelope members, keeps
+                                                     form drops derivation_config and the five envelope members, keeps
                                                      everything else including streaming and encrypted_at)
 8. payload = bulk encryption of the plaintext with key = DEK (32 bytes, used as-is: no §5.5 transform) and aad = bulk_aad:
               §14.5 (single), §14.6 (cascade master_key = DEK), §14.7 (streaming, aad_prefix = bulk_aad)
@@ -5946,8 +5963,13 @@ The forward operation of §8.1, in the order the reference performs it
 There is no circularity: `wrapped_dek` and the slots are inserted before
 the AAD is computed, and the AAD excludes exactly those members and the
 derivation config, so a later slot add/remove (which re-wraps the DEK under
-the same KEK with a fresh nonce and the new count, and recomputes the MAC)
-leaves the bulk AAD — and the bulk ciphertext — unchanged.
+the same KEK with the new count — a fresh 12-byte nonce for the plain wrap, a
+fresh `cascade_wrap_salt` for the cascade wrap — and recomputes the MAC)
+leaves the bulk AAD — and the bulk ciphertext — unchanged. The cascade salt
+MUST be redrawn on every rewrap (slot add/remove and rekey): the same KEK
+wrapping the same DEK under a reused salt reuses every layer's (key, nonce)
+(gitlab#319). Writers that still emit the fixed legacy salt without the field
+are non-conforming from spec 1.5.0 on; readers keep accepting such files.
 
 **Bulk ciphers.** `aes-gcm`, `aes-gcm-siv`, `chacha20-poly1305`,
 `xchacha20-poly1305`, `aes-siv` (the 32-byte DEK is the AES-SIV key,
@@ -6360,7 +6382,7 @@ of the reading line and the clean-room decryptor decrypt every vector.
 | `wk13_v14_stream_cascade_14x` | 14.7 | 1.4.x | yes | 1.4.x per-chunk salt rule; readable by 1.4.x only |
 | `wk14_v14_stream_cascade_15x` | 14.7 | 1.5.x | yes | `cascade_nonce_scheme: 2`; readable by 1.5.x only |
 | `wk15_v14_envelope_noslots` | 14.8 | both | yes | `dek_slot_count: 0`, no MAC, canonical reduced AAD |
-| `wk16_v14_envelope_cascade` | 14.8 | both | yes | cascade DEK wrap (fixed salt, format 12) |
+| `wk16_v14_envelope_cascade` | 14.8 | both | yes | cascade DEK wrap (random `cascade_wrap_salt`, format 12; regenerated for spec 1.5.0) |
 | `wk17_v14_envelope_stream` | 14.8 | both | yes | streaming `aad_prefix = envelope_aad` |
 | `wk18_v14_envelope_passphrase_slot` | 14.9 | both | yes | passphrase slot with the writer's Argon2 defaults, slot MAC |
 | `wk19_v14_envelope_code_slot` | 14.9 | both | yes | recovery-code slot; the manifest carries the Base32 text form |

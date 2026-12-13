@@ -83,6 +83,7 @@ DRAW_NAMES = {
     ("encrypt_file", 12): ["pqc_key_wrap_nonce"],
     ("get_algorithm_nonce", None): ["cipher_nonce"],
     ("generate_dek", 32): ["dek"],
+    ("generate_cascade_wrap_salt", 32): ["cascade_wrap_salt"],
     ("wrap_dek", 12): ["dek_wrap_nonce"],
     ("__init__", 16): ["stream_nonce_prefix"],
     ("wrap_hidden", 24): ["hidden_nonce"],
@@ -557,7 +558,7 @@ VECTORS = {
     ),
     "wk16_v14_envelope_cascade": dict(
         section="14.8",
-        desc="envelope with cascade bulk cipher (cascade DEK wrap, fixed salt, format 12)",
+        desc="envelope with cascade bulk cipher (cascade DEK wrap, random cascade_wrap_salt, format 12)",
         pt="plain.txt",
         build=_sym(
             "cascade",

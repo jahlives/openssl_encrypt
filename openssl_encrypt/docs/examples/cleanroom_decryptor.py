@@ -1023,7 +1023,8 @@ def envelope_aad(meta):
 
     r = copy.deepcopy(meta)
     r.pop("derivation_config", None)
-    for k in ("wrapped_dek", "dek_slots", "dek_slots_mac", "dek_slot_count"):
+    # §6.2: the five envelope members (cascade_wrap_salt since spec 1.5.0)
+    for k in ("wrapped_dek", "dek_slots", "dek_slots_mac", "dek_slot_count", "cascade_wrap_salt"):
         r.get("encryption", {}).pop(k, None)
     return json.dumps(r, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
@@ -1262,9 +1263,19 @@ def unwrap_dek(meta, kek):
     )
     w = base64.b64decode(enc["wrapped_dek"])
     if enc.get("cascade"):
+        # §8.1 (spec 1.5.0): the wrap's master salt is encryption.cascade_wrap_salt
+        # when present (exactly 32 bytes, else reject -- never fall back to the
+        # fixed salt); the fixed literal is for legacy files without the field.
+        if "cascade_wrap_salt" in enc:
+            check(isinstance(enc["cascade_wrap_salt"], str), "cascade_wrap_salt is not a string")
+            wrap_salt = base64.b64decode(enc["cascade_wrap_salt"], validate=True)
+            check(len(wrap_salt) == 32, "cascade_wrap_salt must decode to 32 bytes")
+        else:
+            wrap_salt = b"oesc.envelope.cascade-wrap.salt1"
+        note("envelope.cascade_wrap_salt", wrap_salt)
         dek = cascade_decrypt(
             wk,
-            b"oesc.envelope.cascade-wrap.salt1",
+            wrap_salt,
             enc["cipher_chain"],
             enc.get("hkdf_hash", "sha256"),
             12,

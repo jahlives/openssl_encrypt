@@ -226,6 +226,21 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-45: Cascade Envelope Key Re-Wrap Reused Per-Layer Keys and Nonces — Slot-Count Binding Forgeable — Resolved
+
+**Severity:** High · **CWE-323** (Reusing a Nonce, Key Pair in Encryption) / **CWE-347** (Improper Verification of Cryptographic Signature)
+**Affected versions:** cascade envelope files on which `add-recovery` or `remove-recovery` was run, up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** an envelope file whose bulk cipher is a cascade wraps its data key (DEK) under the same cipher chain (`encryption.wrapped_dek`). The cascade derives every layer's key *and nonce* from HKDF(wrap_key, master_salt), and the wrap key is a function of the password key alone. The wrap used a fixed master salt on the assumption that a DEK is wrapped exactly once per password key. Recovery-slot management (`add-recovery`, `remove-recovery`) re-wraps the same DEK under the same password key with a different slot-count associated data, so each slot change produced a second AEAD output under identical (key, nonce) on every cascade layer.
+
+**Impact:** an attacker holding two versions of such a file's header (sync history, backups, version control, the `.slotbak_*` copy left by an interrupted slot change) can apply standard nonce-reuse analysis to recover the per-layer authentication keys (GCM GHASH key, Poly1305 one-time key) and forge a `wrapped_dek` that authenticates under `dek_slot_count 0` — which defeats the slot-stripping defense of ADVISORY 2026-44 for cascade envelopes — or produce a wrap of a corrupted DEK (denial of decryption). Confidentiality of the DEK and payload was not broken (identical plaintext under identical keys yields identical ciphertext). Plain AES-GCM envelopes draw a random wrap nonce and were never affected; files on which no slot change was ever made carry a single wrap and are not exposed.
+
+**Fixed in 1.4.10 / 1.5.0:** every cascade DEK wrap draws its own random 32-byte salt, stored as `encryption.cascade_wrap_salt` next to `wrapped_dek` and excluded from the bulk AEAD associated data for the same reason `wrapped_dek` is. `encrypt`, `rekey`, `add-recovery` and `remove-recovery` all redraw it; the reader derives the wrap's master salt from the field and uses the historical fixed salt only when the field is absent. A present field that is malformed or not exactly 32 bytes is rejected, and a salted wrap never falls back to the fixed salt. FORMAT.md 1.5.0 records the reader and writer rules (§8.1, §14.8, §6.2).
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Cascade envelope files written by earlier versions still decrypt; running `rekey`, `add-recovery` or `remove-recovery` once on the fixed release re-wraps the DEK with a fresh salt. Headers already exposed through sync or backup history should be treated as having leaked their wrap authentication keys: re-encrypt such files (a new DEK and password salt) rather than relying on a re-wrap alone.
+
+**Disclosure:** tracked as gitlab#319 and GHSA-m6gc-3343-m4hc (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review (two independent reviewers).
+
 ### ADVISORY 2026-44: Recovery-Slot Presence Was Not Authenticated — Recovery Slots Could Be Stripped Undetected — Resolved
 
 **Severity:** Medium · **CWE-354** (Improper Validation of Integrity Check Value) / **CWE-347** (Improper Verification of Cryptographic Signature)

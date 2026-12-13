@@ -523,6 +523,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Cascade envelope DEK re-wrap no longer reuses every layer's (key, nonce)**
+  (gitlab#319, ADVISORY 2026-45, GHSA-m6gc-3343-m4hc). A cascade envelope file
+  wraps its random data key (DEK) under the same cipher chain as the payload;
+  the cascade derives each layer's key *and nonce* from HKDF(wrap_key, salt),
+  and the wrap used a fixed salt on the assumption that a DEK is wrapped once
+  per password key. `add-recovery` / `remove-recovery` re-wrap the same DEK
+  under the same password key with a different slot-count AAD, so two header
+  versions of one file carried two AEAD outputs under identical (key, nonce)
+  on every layer — enough for an attacker holding both to recover the layer
+  authentication keys and forge a wrap for `dek_slot_count 0`, defeating the
+  slot-stripping defense of ADVISORY 2026-44 for cascade envelopes (plain
+  AES-GCM envelopes draw a random wrap nonce and were never affected). Every
+  cascade wrap now draws its own random 32-byte salt, written as
+  `encryption.cascade_wrap_salt` (excluded from the bulk AAD like
+  `wrapped_dek`); `encrypt`, `rekey`, `add-recovery` and `remove-recovery`
+  all redraw it. A file without the field is read with the legacy fixed salt;
+  a file with the field never falls back to it, and a malformed field is
+  rejected. Existing cascade envelope files are healed by their next `rekey`,
+  `add-recovery` or `remove-recovery`. FORMAT.md 1.5.0 (§8.1 reader rule,
+  §14.8 writer rule, §6.2 AAD exclusion); writer KAT wk16 regenerated; the
+  pre-fix wk16 bytes are kept as a legacy fixture; on-disk `format_version`
+  remains 14. Regression tests: `test_cascade_wrap_salt_319.py`.
+
 - **Independent-path KDF entries with `rounds: 0` are rejected cleanly; USB
   copy filter covers raw test keys** (gitlab#307, security review of the
   FORMAT.md 1.2 change set). A crafted v14 header with an argon2 or randomx

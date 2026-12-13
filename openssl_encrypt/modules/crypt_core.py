@@ -8191,12 +8191,19 @@ def encrypt_file(
     # to the DEK, so every downstream bulk path (one-shot, cascade, streaming)
     # transparently uses the DEK.
     _envelope_wrapped_dek = None
+    _envelope_cascade_wrap_salt = None  # gitlab#319: per-wrap salt for a cascade DEK wrap
     _envelope_dek_slots = None
     _envelope_dek_slots_mac = None
     _envelope_dek_slot_count = 0
     # Recovery credentials imply envelope mode (recovery slots wrap the DEK).
     if envelope or recovery_credentials:
-        from .envelope import generate_dek, wrap_dek, wrap_dek_cascade, wrapped_dek_aad
+        from .envelope import (
+            generate_cascade_wrap_salt,
+            generate_dek,
+            wrap_dek,
+            wrap_dek_cascade,
+            wrapped_dek_aad,
+        )
 
         _dek = generate_dek()
         try:
@@ -8218,7 +8225,11 @@ def encrypt_file(
                 # is never the weak link (matches the bulk's guarantee). New
                 # files use the real 192-bit XChaCha construction for any
                 # xchacha layer, so the DEK wrap must mirror the bulk (format 2)
-                # to keep envelope and bulk in the same nonce format.
+                # to keep envelope and bulk in the same nonce format. Every wrap
+                # draws its own salt (gitlab#319): the cascade derives each
+                # layer's key AND nonce from it, so a fixed salt would reuse
+                # (key, nonce) the moment the DEK is re-wrapped under the same KEK.
+                _envelope_cascade_wrap_salt = generate_cascade_wrap_salt()
                 _envelope_wrapped_dek = wrap_dek_cascade(
                     bytes(_dek),
                     key,
@@ -8226,6 +8237,7 @@ def encrypt_file(
                     cascade_hash,
                     xchacha_nonce_format=2,
                     aad=_wrap_aad,
+                    wrap_salt=_envelope_cascade_wrap_salt,
                 )
             else:
                 _envelope_wrapped_dek = wrap_dek(bytes(_dek), key, aad=_wrap_aad)
@@ -8377,6 +8389,12 @@ def encrypt_file(
             # bulk AAD, so decrypt fails closed if the slots are stripped, while
             # slot add/remove stays an O(header) header rewrite.
             metadata.setdefault("encryption", {})["dek_slot_count"] = _envelope_dek_slot_count
+            # gitlab#319: the salt of THIS cascade wrap (absent for a plain wrap;
+            # excluded from the bulk AAD like wrapped_dek).
+            if _envelope_cascade_wrap_salt is not None:
+                metadata["encryption"]["cascade_wrap_salt"] = base64.b64encode(
+                    _envelope_cascade_wrap_salt
+                ).decode("ascii")
         # Recovery slots are additive: present only when recovery credentials
         # were supplied. Absent on every other file (full backward compat).
         if _envelope_dek_slots:
@@ -9248,6 +9266,12 @@ def encrypt_file(
             # bulk AAD, so decrypt fails closed if the slots are stripped, while
             # slot add/remove stays an O(header) header rewrite.
             metadata.setdefault("encryption", {})["dek_slot_count"] = _envelope_dek_slot_count
+            # gitlab#319: the salt of THIS cascade wrap (absent for a plain wrap;
+            # excluded from the bulk AAD like wrapped_dek).
+            if _envelope_cascade_wrap_salt is not None:
+                metadata["encryption"]["cascade_wrap_salt"] = base64.b64encode(
+                    _envelope_cascade_wrap_salt
+                ).decode("ascii")
         # Recovery slots are additive: present only when recovery credentials
         # were supplied. Absent on every other file (full backward compat).
         if _envelope_dek_slots:
@@ -9557,6 +9581,12 @@ def encrypt_file(
             # bulk AAD, so decrypt fails closed if the slots are stripped, while
             # slot add/remove stays an O(header) header rewrite.
             metadata.setdefault("encryption", {})["dek_slot_count"] = _envelope_dek_slot_count
+            # gitlab#319: the salt of THIS cascade wrap (absent for a plain wrap;
+            # excluded from the bulk AAD like wrapped_dek).
+            if _envelope_cascade_wrap_salt is not None:
+                metadata["encryption"]["cascade_wrap_salt"] = base64.b64encode(
+                    _envelope_cascade_wrap_salt
+                ).decode("ascii")
         # Recovery slots are additive: present only when recovery credentials
         # were supplied. Absent on every other file (full backward compat).
         if _envelope_dek_slots:
@@ -10683,7 +10713,9 @@ def _rekey_envelope_fast(
         eligibility itself (gitlab#148).
     """
     from .envelope import (
+        cascade_wrap_salt_from_metadata,
         envelope_aad,
+        generate_cascade_wrap_salt,
         unwrap_dek,
         unwrap_dek_cascade,
         wrap_dek,
@@ -10775,6 +10807,8 @@ def _rekey_envelope_fast(
     # the DEK wrap keeps its existing slot-count binding (absent => legacy None)
     # on both unwrap and rewrap.
     _wrap_aad = wrapped_dek_aad(encryption.get("dek_slot_count"))
+    # gitlab#319: a cascade wrap carries its own salt (absent => legacy fixed salt).
+    _old_wrap_salt = cascade_wrap_salt_from_metadata(encryption) if is_cascade else None
     try:
         if is_cascade:
             dek = unwrap_dek_cascade(
@@ -10784,6 +10818,7 @@ def _rekey_envelope_fast(
                 hkdf_hash,
                 xchacha_nonce_format=_xchacha_format,
                 aad=_wrap_aad,
+                wrap_salt=_old_wrap_salt,
             )
         else:
             dek = unwrap_dek(base64.b64decode(wrapped_b64), old_kek, aad=_wrap_aad)
@@ -10806,6 +10841,9 @@ def _rekey_envelope_fast(
         )
         try:
             if is_cascade:
+                # Fresh per-wrap salt (gitlab#319); a legacy fixed-salt file is
+                # upgraded to a salted wrap by its first rekey.
+                _new_wrap_salt = generate_cascade_wrap_salt()
                 new_wrapped = wrap_dek_cascade(
                     bytes(dek),
                     new_kek,
@@ -10813,7 +10851,11 @@ def _rekey_envelope_fast(
                     hkdf_hash,
                     xchacha_nonce_format=_xchacha_format,
                     aad=_wrap_aad,
+                    wrap_salt=_new_wrap_salt,
                 )
+                new_meta["encryption"]["cascade_wrap_salt"] = base64.b64encode(
+                    _new_wrap_salt
+                ).decode("ascii")
             else:
                 new_wrapped = wrap_dek(bytes(dek), new_kek, aad=_wrap_aad)
         finally:
@@ -11086,7 +11128,12 @@ def _recover_envelope_dek(
     """Recover the envelope DEK via the password or a recovery credential, then
     authenticate the existing slot set with it (fail-closed). Returns a
     bytearray (caller must secure_memzero it)."""
-    from .envelope import unwrap_dek, unwrap_dek_cascade, wrapped_dek_aad
+    from .envelope import (
+        cascade_wrap_salt_from_metadata,
+        unwrap_dek,
+        unwrap_dek_cascade,
+        wrapped_dek_aad,
+    )
     from .recovery_slots import (
         MAX_DEK_SLOTS,
         unlock_passphrase_slot,
@@ -11164,6 +11211,7 @@ def _recover_envelope_dek(
                     enc.get("hkdf_hash", "sha256"),
                     xchacha_nonce_format=enc.get("xchacha_nonce_format", 1),
                     aad=_wrap_aad,
+                    wrap_salt=cascade_wrap_salt_from_metadata(enc),  # gitlab#319
                 )
             else:
                 dek = unwrap_dek(base64.b64decode(wrapped_b64), kek, aad=_wrap_aad)
@@ -11636,6 +11684,8 @@ def _password_unwrap_and_rewrapper(meta: dict, password, allow_high_kdf_cost: bo
         DecryptionError: If the password is wrong (unwrap fails).
     """
     from .envelope import (
+        cascade_wrap_salt_from_metadata,
+        generate_cascade_wrap_salt,
         unwrap_dek,
         unwrap_dek_cascade,
         wrap_dek,
@@ -11700,6 +11750,7 @@ def _password_unwrap_and_rewrapper(meta: dict, password, allow_high_kdf_cost: bo
                 hkdf_hash,
                 xchacha_nonce_format=xchacha_format,
                 aad=old_aad,
+                wrap_salt=cascade_wrap_salt_from_metadata(enc),  # gitlab#319
             )
         else:
             dek = unwrap_dek(base64.b64decode(wrapped_b64), kek, aad=old_aad)
@@ -11721,6 +11772,12 @@ def _password_unwrap_and_rewrapper(meta: dict, password, allow_high_kdf_cost: bo
     def rewrap(new_count: int) -> str:
         new_aad = wrapped_dek_aad(new_count)
         if is_cascade:
+            # gitlab#319: the SAME KEK re-wraps the SAME DEK here, so a fixed
+            # salt would reuse every cascade layer's (key, nonce) with a new
+            # AAD. Draw a fresh salt per rewrap and record it in the header
+            # (the caller writes ``meta``, of which ``enc`` is the live
+            # encryption sub-dict).
+            new_wrap_salt = generate_cascade_wrap_salt()
             wb = wrap_dek_cascade(
                 bytes(dek),
                 kek,
@@ -11728,7 +11785,9 @@ def _password_unwrap_and_rewrapper(meta: dict, password, allow_high_kdf_cost: bo
                 hkdf_hash,
                 xchacha_nonce_format=xchacha_format,
                 aad=new_aad,
+                wrap_salt=new_wrap_salt,
             )
+            enc["cascade_wrap_salt"] = base64.b64encode(new_wrap_salt).decode("ascii")
         else:
             wb = wrap_dek(bytes(dek), kek, aad=new_aad)
         return base64.b64encode(wb).decode("ascii")
@@ -13452,7 +13511,12 @@ def decrypt_file(
         key = bytes(_dek)
         secure_memzero(_dek)
     elif _wrapped_dek_b64:
-        from .envelope import unwrap_dek, unwrap_dek_cascade, wrapped_dek_aad
+        from .envelope import (
+            cascade_wrap_salt_from_metadata,
+            unwrap_dek,
+            unwrap_dek_cascade,
+            wrapped_dek_aad,
+        )
 
         # F17/F18 (gitlab#234): bind the unwrap to the recovery-slot count. A
         # stripped or zeroed count fails the unwrap here (no legacy fallback);
@@ -13474,6 +13538,8 @@ def decrypt_file(
                         "xchacha_nonce_format", 1
                     ),
                     aad=_wrap_aad,
+                    # gitlab#319: per-wrap salt (absent => legacy fixed salt)
+                    wrap_salt=cascade_wrap_salt_from_metadata(metadata.get("encryption", {})),
                 )
             else:
                 _dek = unwrap_dek(base64.b64decode(_wrapped_dek_b64), _kek, aad=_wrap_aad)

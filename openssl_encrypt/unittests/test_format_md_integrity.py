@@ -163,6 +163,13 @@ REQUIRED_PHRASES = [
     "| recipient mode | yes | yes | both (different profiles) | wk25, wk31 (frozen) | no (Rust-writer run reported outside this repository, §14.11) | no",  # §14.18 row
     "neither does a run whose\nevidence is not committed to this repository",  # §14.18 column rule
     'a row is\nmarked "no" until such a run has exercised it',  # §14.18 column rule (replaces the pre-evidence wording)
+    # --- 1.5.0: per-wrap cascade DEK-wrap salt (gitlab#319) ---
+    "**Spec version:** 1.5.0 (2026-12-13)",  # header
+    "master_salt = base64_decode(encryption.cascade_wrap_salt)  if the field is present",  # §8.1 reader rule
+    "never fall back to the fixed salt",  # §8.1 fail-closed
+    "cascade_wrap_salt = 32 random bytes   (FRESH for every wrap of the DEK",  # §14.8 writer rule
+    "The cascade salt\nMUST be redrawn on every rewrap (slot add/remove and rekey)",  # §14.8
+    '["cascade_wrap_salt"]',  # §6.2 reduced-AAD exclusion
 ]
 # Statements that must NOT reappear (documentation errors corrected in 1.3.1).
 FORBIDDEN_PHRASES = [
@@ -180,6 +187,9 @@ FORBIDDEN_PHRASES = [
     "yes (Rust writer, regenerated under 1.4.3)",  # §14.18 row 2026-09-21..12-13: evidence not held in-repo (withdrawn)
     "So far only the recipient-mode row",  # §14.18 lead, same period (withdrawn)
     "**Interoperability evidence (informative, not a normative rule).**",  # §14.11 heading, same period (withdrawn)
+    'wrapped_dek = CascadeEncrypt(DEK, master_key = wrap_key, master_salt = b"oesc.envelope.cascade-wrap.salt1"',  # §14.8 before 1.5.0 (fixed salt; gitlab#319)
+    "cascade DEK wrap (fixed salt, format 12)",  # §14.17 wk16 before 1.5.0
+    "form drops derivation_config and the four envelope members",  # §14.8 before 1.5.0 (now five)
 ]
 MIN_LINES = 6650
 
