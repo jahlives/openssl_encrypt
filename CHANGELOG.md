@@ -979,6 +979,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **fido2 HSM plugin failed to import without the `fido2` package; HSM
+  auto-load imported every plugin** (gitlab#342, github#197). The plugin
+  guarded its `fido2` imports but used `CtapHidDevice` in method annotations,
+  which Python evaluates at class definition, so a missing `fido2` produced
+  `NameError: name 'CtapHidDevice' is not defined` instead of the plugin's
+  own "FIDO2 library not available" message; `from __future__ import
+  annotations` fixes it. `decrypt_file`'s HSM auto-load discovered and loaded
+  EVERY plugin to find the one named in the file metadata (on 1.4.x that
+  also re-registered the steganography plugin on each HSM decrypt, "already
+  registered, replacing"); it now tries candidates under an `hsm/` directory
+  first and stops at the first match, consulting other directories only when
+  none matched. Re-registering the same plugin class through a second
+  discovery path is now a debug-level no-op that keeps the live
+  registration; a different class under an existing id still warns and
+  replaces. Tests: `test_plugin_hsm_autoload_342.py`.
+
 - **`check-argon2` reported "NOT AVAILABLE" while Argon2 worked** (gitlab#341).
   `check_argon2_support()` imported `argon2` only in its metadata-fallback
   branch, so whenever `importlib.metadata` knew the package the following

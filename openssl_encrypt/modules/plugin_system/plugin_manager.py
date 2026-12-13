@@ -641,6 +641,17 @@ class PluginManager:
         """
         with self.lock:
             if plugin.plugin_id in self.plugins:
+                existing = self.plugins[plugin.plugin_id]
+                if type(existing.plugin) is type(plugin):
+                    # gitlab#342: the same plugin class reached again through a
+                    # second discovery path (a package AND one of its modules
+                    # both listed as plugin directories). Nothing changes; keep
+                    # the live registration instead of re-initializing it.
+                    logger.debug(
+                        f"Plugin {plugin.plugin_id} already registered from "
+                        f"{existing.file_path}; ignoring duplicate load of {file_path}"
+                    )
+                    return existing
                 logger.warning(f"Plugin {plugin.plugin_id} already registered, replacing")
 
             config = self.config_manager.get_plugin_config(plugin.plugin_id)

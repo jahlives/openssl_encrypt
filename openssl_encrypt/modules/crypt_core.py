@@ -12300,6 +12300,40 @@ def rekey_file(
 HSM_COMPATIBLE_FAMILIES: tuple = (frozenset({"yubikey_hsm", "onlykey_hsm"}),)
 
 
+def _auto_load_hsm_plugin(plugin_manager, hsm_plugin_name: str):
+    """Load only what is needed to resolve the HSM plugin a file names (gitlab#342).
+
+    The previous auto-load imported EVERY discovered plugin (keyserver, pepper,
+    telemetry, steganography, ...) just to find one HSM plugin, and on 1.4.x
+    that sweep re-registered the steganography plugin on each HSM decrypt.
+    Candidates that live under a directory named ``hsm`` are tried first and
+    loading stops at the first plugin that resolves ``hsm_plugin_name``; the
+    remaining candidates are only consulted when none of them matched, so a
+    third-party HSM plugin in another plugin directory still loads.
+
+    Args:
+        plugin_manager: A ``PluginManager`` (anything with ``discover_plugins``,
+            ``load_plugin`` and ``get_hsm_plugin``).
+        hsm_plugin_name: The plugin name recorded in the file metadata.
+
+    Returns:
+        The resolved HSM plugin instance, or ``None`` if no candidate provides it.
+    """
+
+    def _under_hsm_dir(path: str) -> bool:
+        parts = os.path.normpath(path).split(os.sep)
+        return "hsm" in {part.lower() for part in parts[:-1]}
+
+    candidates = list(plugin_manager.discover_plugins())
+    ordered = sorted(candidates, key=lambda p: (0 if _under_hsm_dir(p) else 1, p))
+    for plugin_file in ordered:
+        plugin_manager.load_plugin(plugin_file)
+        plugin = plugin_manager.get_hsm_plugin(hsm_plugin_name)
+        if plugin is not None:
+            return plugin
+    return None
+
+
 def _hsm_plugins_compatible(provided_id: str, stored_id: str) -> bool:
     """Check whether a user-provided HSM plugin may decrypt a file.
 
@@ -13098,14 +13132,9 @@ def decrypt_file(
                     from .plugin_system import PluginType, create_default_plugin_manager
 
                     plugin_manager = create_default_plugin_manager()
-                    discovered = plugin_manager.discover_plugins()
-
-                    # Load discovered plugins
-                    for plugin_file in discovered:
-                        plugin_manager.load_plugin(plugin_file)
-
-                    # Get HSM plugin by name from plugin manager
-                    hsm_plugin = plugin_manager.get_hsm_plugin(hsm_plugin_name)
+                    # gitlab#342: try hsm/ candidates first and stop at the first
+                    # match instead of importing every plugin in every directory.
+                    hsm_plugin = _auto_load_hsm_plugin(plugin_manager, hsm_plugin_name)
 
                     if not hsm_plugin:
                         # List available HSM plugins for better error message

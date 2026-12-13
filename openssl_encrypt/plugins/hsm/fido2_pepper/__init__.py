@@ -22,6 +22,13 @@ Usage:
     openssl_encrypt decrypt --hsm fido2 secret.txt.enc
 """
 
+# gitlab#342: the fido2 names below are imported inside a try/except so the
+# plugin can report "FIDO2 library not available"; without this future import
+# the method annotations that mention them (CtapHidDevice) are evaluated at
+# class definition and the whole module failed with NameError when fido2 was
+# missing -- hiding the clean message.
+from __future__ import annotations
+
 import getpass
 import json
 import logging
