@@ -3004,6 +3004,13 @@ def setup_list_algorithms_parser(subparser):
         default="detailed",
         help="Output format (default: detailed)",
     )
+    subparser.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit with status 1 if any supported algorithm is unavailable in this "
+        "environment (lists the missing package and install step for each). "
+        "File-independent: validates a fresh installation.",
+    )
 
 
 def setup_hsm_parser(subparser):

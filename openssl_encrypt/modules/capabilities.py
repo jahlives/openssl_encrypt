@@ -161,7 +161,19 @@ _JSON_FIELDS = {
     # Envelope endpoints list their "data" fields.
     "version": ["version", "git_commit", "python", "platform"],
     "show-version-file": ["version", "git_commit", "author", "license", "copyright", "history"],
-    "list-algorithms": ["ciphers", "hashes", "kdfs", "kems", "signatures"],
+    "list-algorithms": [
+        "ciphers",
+        "hashes",
+        "kdfs",
+        "kems",
+        "signatures",
+        # gitlab#341: per-algorithm availability with the missing package/install
+        # step, the optional-library and HSM-backend probes, and a summary.
+        "algorithms",
+        "libraries",
+        "hsm_backends",
+        "summary",
+    ],
     "list-available-algorithms": [
         "ciphers",
         "hashes",

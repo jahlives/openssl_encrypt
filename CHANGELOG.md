@@ -123,6 +123,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`list-algorithms` names the missing dependency, probes libraries and HSM
+  backends, and gains `--check`** (gitlab#341, github#196). Every unavailable
+  algorithm now shows the install step and package (e.g. `pip install
+  ./threefish_native -- package openssl-encrypt-threefish`) instead of
+  "requires additional package"; new Libraries and HSM backends sections list
+  `openssl-encrypt-threefish`, `argon2-cffi`, `blake3`, `openssl-encrypt-randomx`,
+  `liboqs-python`, `yubikey-manager`, `fido2` and `python-pkcs11` with their
+  versions; a closing "N of M supported algorithms available" summary lists
+  the fix for each missing one; `--check` exits 1 when anything supported is
+  unavailable so a fresh venv can be validated in one command. `--json` keeps
+  its five name lists and adds `algorithms` (per-algorithm `available` +
+  `missing_dependency`), `libraries`, `hsm_backends` and `summary`;
+  `list-available-algorithms` reads from the same table (adds `package` and
+  `install` per library). One table in `registry/dependencies.py` feeds all
+  of them. File-independent by design: nothing here runs on the encrypt or
+  decrypt path, which keeps its full-chain, generic-error behaviour.
+
 - **FORMAT.md 1.4.3: asymmetric `key_id` is the identity fingerprint**
   (gitlab#312, github#190; `FORMAT_1_4_3_RECIPIENT_KEY_ID.md`). The Rust
   writer interoperability run showed that the spec's description of
@@ -961,6 +978,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Windows-only whirlpool marker) no longer leak into `[dev]`.
 
 ### Fixed
+
+- **`check-argon2` reported "NOT AVAILABLE" while Argon2 worked** (gitlab#341).
+  `check_argon2_support()` imported `argon2` only in its metadata-fallback
+  branch, so whenever `importlib.metadata` knew the package the following
+  `argon2.low_level` access raised `NameError`, swallowed by the blanket
+  handler into `(False, None, [])`. The import now precedes the version lookup;
+  a regression test pins the check to `ARGON2_AVAILABLE`.
 
 - **Files encrypted before 1.3.5 with BLAKE3 hash rounds decrypt again**
   (gitlab#304, github#186; ported from 1.5.x commit 808693b1): releases 1.0.3

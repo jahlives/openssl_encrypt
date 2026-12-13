@@ -2020,9 +2020,18 @@ def show_algorithm_registry(args):
 
     Args:
         args: Parsed command line arguments with category and format options
+
+    Returns:
+        bool: True if any supported algorithm in the listed categories is
+        unavailable in this environment (gitlab#341; drives ``--check``).
     """
     try:
         from .registry import format_algorithm_help
+        from .registry.dependencies import (
+            format_dependency_sections,
+            format_summary,
+            supported_algorithm_summary,
+        )
 
         category = getattr(args, "category", "all")
         output_format = getattr(args, "format", "detailed")
@@ -2073,6 +2082,17 @@ def show_algorithm_registry(args):
                     for algo in algorithms:
                         eprint(f"  {algo}")
 
+        # gitlab#341: which optional libraries / HSM backends this environment
+        # has (all-categories view only), then an honest summary. Nothing here
+        # reads a file -- it is the check to run on a fresh installation.
+        if category == "all":
+            eprint()
+            eprint(format_dependency_sections())
+        eprint()
+        eprint(format_summary(categories))
+        _available, _total, _missing = supported_algorithm_summary(categories)
+        return bool(_missing)
+
     except ImportError:
         eprint("Error: Registry system not available.")
         eprint("The algorithm registry module could not be imported.")
@@ -2092,8 +2112,6 @@ def output_available_algorithms_json(args):
     Args:
         args: Parsed command line arguments
     """
-    import subprocess
-
     try:
         from .registry import (
             CipherRegistry,
@@ -2115,111 +2133,13 @@ def output_available_algorithms_json(args):
         "libraries": {},
     }
 
-    # Library availability checks
-    libraries = {
-        "threefish_native": {
-            "available": False,
-            "version": None,
-            "required_for": ["threefish-512", "threefish-1024"],
-        },
-        "blake3": {"available": False, "version": None, "required_for": ["blake3"]},
-        "argon2-cffi": {
-            "available": False,
-            "version": None,
-            "required_for": ["argon2id", "argon2i", "argon2d"],
-        },
-        "randomx": {"available": False, "version": None, "required_for": ["randomx"]},
-        "liboqs": {
-            "available": False,
-            "version": None,
-            "required_for": [
-                "ml-kem-*",
-                "kyber*",
-                "hqc-*",
-                "mayo-*",
-                "cross-*",
-                "ml-dsa-*",
-                "slh-dsa-*",
-                "fn-dsa-*",
-            ],
-        },
-    }
+    # Library availability checks -- one shared table (gitlab#341): the same
+    # probes and install hints that ``list-algorithms`` prints. Keys and the
+    # available/version/required_for fields are unchanged for the GUI; the
+    # package and install fields are additive.
+    from .registry.dependencies import dependency_report
 
-    # Check threefish_native
-    try:
-        import threefish_native
-
-        libraries["threefish_native"]["available"] = True
-        libraries["threefish_native"]["version"] = getattr(
-            threefish_native, "__version__", "installed"
-        )
-    except ImportError:
-        pass
-
-    # Check blake3
-    try:
-        import blake3
-
-        libraries["blake3"]["available"] = True
-        libraries["blake3"]["version"] = getattr(blake3, "__version__", "installed")
-    except ImportError:
-        pass
-
-    # Check argon2-cffi
-    try:
-        import argon2
-
-        libraries["argon2-cffi"]["available"] = True
-        libraries["argon2-cffi"]["version"] = getattr(argon2, "__version__", "installed")
-    except ImportError:
-        pass
-
-    # Check randomx (using subprocess for safety - may cause SIGILL on
-    # unsupported CPUs). One child PER candidate binding: a fatally crashing
-    # randomx_native must not mask a working PyPI binding. The child gets the
-    # scrubbed allowlist environment (#88) — this process's env can carry
-    # password variables, and the child's whole job is importing native code.
-    from .randomx import _get_python_executable, _get_subprocess_env
-
-    randomx_python_exe = _get_python_executable()
-    if randomx_python_exe is not None:
-        for randomx_module in ("randomx_native", "randomx"):
-            try:
-                proc = subprocess.run(
-                    [
-                        randomx_python_exe,
-                        "-c",
-                        f"import {randomx_module} as m; "
-                        "print(getattr(m, '__version__', 'installed'))",
-                    ],
-                    capture_output=True,
-                    timeout=10,
-                    check=False,
-                    env=_get_subprocess_env(),
-                )
-            except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-                continue
-            if proc.returncode == 0:
-                raw_version = proc.stdout.decode(errors="replace").strip()
-                # A planted module's __version__ must not reach the terminal
-                # verbatim: printable ASCII only, bounded length.
-                safe_version = re.sub(r"[^\x20-\x7e]", "?", raw_version)[:64]
-                libraries["randomx"]["available"] = True
-                libraries["randomx"]["version"] = f"{safe_version} ({randomx_module})"
-                break
-
-    # Check liboqs
-    try:
-        import oqs
-
-        libraries["liboqs"]["available"] = True
-        libraries["liboqs"]["version"] = (
-            oqs.get_version()
-            if hasattr(oqs, "get_version")
-            else getattr(oqs, "__version__", "installed")
-        )
-    except ImportError:
-        pass
+    libraries = dependency_report()["libraries"]
 
     result["libraries"] = libraries
 
@@ -7191,9 +7111,19 @@ def main_with_args(args=None):
                     get_available_kems,
                     get_available_signatures,
                 )
+                from .registry.dependencies import (
+                    algorithm_availability,
+                    dependency_report,
+                    supported_algorithm_summary,
+                )
             except ImportError:
                 emit_json_error("Registry system not available")
                 sys.exit(1)
+            # gitlab#341: the five name lists stay exactly as before (GUI
+            # contract); availability, the missing package/install step, the
+            # library and HSM probes and a summary are ADDED next to them.
+            _avail, _total, _missing = supported_algorithm_summary()
+            _report = dependency_report()
             emit_json(
                 {
                     "ciphers": list(get_available_ciphers()),
@@ -7201,11 +7131,17 @@ def main_with_args(args=None):
                     "kdfs": list(get_available_kdfs()),
                     "kems": list(get_available_kems()),
                     "signatures": list(get_available_signatures()),
+                    "algorithms": algorithm_availability(),
+                    "libraries": _report["libraries"],
+                    "hsm_backends": _report["hsm_backends"],
+                    "summary": {"available": _avail, "total": _total, "missing": _missing},
                 }
             )
-            sys.exit(0)
-        show_algorithm_registry(args)
-        sys.exit(0)
+            # --check: the document is still emitted; the exit status carries
+            # the verdict for scripts/CI.
+            sys.exit(1 if (getattr(args, "check", False) and _missing) else 0)
+        _missing_any = show_algorithm_registry(args)
+        sys.exit(1 if (getattr(args, "check", False) and _missing_any) else 0)
 
     elif args.action == "list-available-algorithms":
         output_available_algorithms_json(args)
@@ -7274,8 +7210,10 @@ def main_with_args(args=None):
                 eprint(f"✗ Argon2 functionality test: FAILED with error: {e}")
         else:
             eprint("✗ Argon2 is NOT AVAILABLE")
+            from .registry.dependencies import dependency_by_key
+
             eprint("\nTo enable Argon2 support, install the argon2-cffi package:")
-            eprint("    pip install argon2-cffi")
+            eprint(f"    {dependency_by_key('argon2-cffi').install}")
         sys.exit(0)
 
     elif args.action == "check-pqc":

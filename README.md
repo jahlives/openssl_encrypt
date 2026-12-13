@@ -784,6 +784,32 @@ install is just:
 pip install openssl-encrypt-randomx
 ```
 
+**Threefish ciphers:** `threefish-512` / `threefish-1024` are served by the
+`openssl-encrypt-threefish` extension (`threefish_native`), which is NOT on
+PyPI — it is built from the `threefish_native/` directory in this repository
+with maturin and needs a Rust toolchain. The Flatpak builds it in; a source
+checkout must do it once per environment:
+
+```bash
+pip install maturin
+pip install ./threefish_native
+```
+
+**Verify your environment:** the catalogue is file-independent and never
+touches a key, so run it on every fresh installation. It prints a ✓/✗ per
+supported algorithm with the missing package and install step, the optional
+libraries and HSM backends with their versions, and a summary; `--check`
+exits 1 when anything supported is unavailable (for scripts and CI):
+
+```bash
+python -m openssl_encrypt.crypt list-algorithms --check
+```
+
+A file that names an algorithm this environment cannot run still fails with
+the generic decryption error only after the full key-derivation chain — by
+design, errors never tell a caller which part failed. Run the catalogue
+first; use `--debug` locally to see the underlying exception.
+
 ### Recovering legacy files with dropped KDF stages
 
 Older versions could silently skip a configured key-derivation stage

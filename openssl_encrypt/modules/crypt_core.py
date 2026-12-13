@@ -1282,6 +1282,13 @@ def check_argon2_support():
         return False, None, []
 
     try:
+        # gitlab#341: ``argon2`` must be bound in THIS scope regardless of
+        # which version lookup succeeds -- it used to be imported only in the
+        # metadata-fallback branch, so the ``argon2.low_level`` access below
+        # raised NameError whenever importlib.metadata knew the package, and
+        # the blanket handler turned a working Argon2 into "NOT AVAILABLE".
+        import argon2
+
         # Get version using importlib.metadata instead of direct attribute
         # access
         try:
@@ -1291,8 +1298,6 @@ def check_argon2_support():
         except (ImportError, importlib.metadata.PackageNotFoundError):
             # Fall back to old method for older Python versions or if metadata
             # not found
-            import argon2
-
             version = getattr(argon2, "__version__", "unknown")
 
         # Check which variants are supported
