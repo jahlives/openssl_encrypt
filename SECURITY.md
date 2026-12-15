@@ -226,6 +226,21 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-48: Asymmetric Decrypt Echoed the Plaintext to stdout Alongside the Output File — Resolved
+
+**Severity:** Medium · **CWE-532** (Insertion of Sensitive Information into Log File) / **CWE-200** (Exposure of Sensitive Information to an Unauthorized Actor)
+**Affected versions:** the `decrypt --with-key` (asymmetric, identity-based) route up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** after `decrypt_file_asymmetric` had written the plaintext to the output file (`-o`, `--overwrite`, or the name derived from the input), the CLI additionally printed the entire plaintext to stdout — in quiet and non-quiet mode alike. Under `--json` the plaintext preceded the JSON envelope on the machine-readable channel. The symmetric route printed only when no output file was requested.
+
+**Impact:** decrypted content that the user directed into a file also ended up wherever stdout went: terminal scrollback and multiplexer history, `script(1)`/CI transcripts, shell pipes and redirections, and the stdout captured by front-ends such as the GUI. Consumers of `--json` output received plaintext bytes before the envelope and could misparse or log them. No cryptographic weakness; the exposure is local to the machine running the decryption and to whatever captured its stdout.
+
+**Fixed in 1.4.10 / 1.5.0:** the asymmetric route never prints the plaintext. Plain mode reports success on stderr; `--json` emits exactly one `{"status": "ok", "data": {"action": "decrypt", "input": …, "output": …}}` document, the same shape as the symmetric path. `-o /dev/stdout` still delivers the plaintext, once, from the file writer.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Until then, run asymmetric decryption with stdout redirected to `/dev/null` (`… --with-key ID -o out 1>/dev/null`) and review terminal/transcript histories where sensitive files were decrypted.
+
+**Disclosure:** tracked as gitlab#321 and GHSA-45rm-255x-rvwj (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review.
+
 ### ADVISORY 2026-47: GPG Signature Verification Matched the Expected Fingerprint by Suffix — Short-Id Collision Accepted a Foreign Signing Key — Resolved
 
 **Severity:** High · **CWE-347** (Improper Verification of Cryptographic Signature) / **CWE-295** (Improper Certificate Validation)

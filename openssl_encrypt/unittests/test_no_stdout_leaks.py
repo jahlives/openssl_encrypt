@@ -151,15 +151,8 @@ STDOUT_WHITELIST = [
         1,
         "template compare JSON output",
     ),
-    # crypt_cli.py — decrypted plaintext outputs. One shape, four call sites
-    # (asymmetric and asymmetric-path-2, each with a quiet variant): the calls
-    # are textually identical, so one entry authorizes exactly that shape.
-    (
-        "modules/crypt_cli.py",
-        'print(plaintext.decode("utf-8", errors="replace"))',
-        4,
-        "asymmetric decrypted plaintext (2 paths x quiet/non-quiet)",
-    ),
+    # crypt_cli.py — decrypted plaintext outputs (the asymmetric route no
+    # longer prints any: gitlab#321).
     (
         "modules/crypt_cli.py",
         "print(decrypted.decode().rstrip())",
@@ -444,9 +437,12 @@ def _get_source_files() -> list:
     package_root = os.path.join(os.path.dirname(__file__), "..")
 
     for root, dirs, files in os.walk(package_root):
-        # Skip test directories and cache
+        # Skip test directories, cache and the standalone documentation
+        # examples (docs/examples/cleanroom_decryptor.py prints its own
+        # conformance report by design; aligned with the 1.5.x lint).
+        dirs[:] = [d for d in dirs if d not in ("unittests", "__pycache__", ".git", "examples")]
         basename = os.path.basename(root)
-        if basename in ("unittests", "__pycache__", ".git"):
+        if basename in ("unittests", "__pycache__", ".git", "examples"):
             continue
 
         for f in files:

@@ -93,6 +93,7 @@
                                 <strong>Hardening (gitlab#343):</strong> a <code>DEBUG=1</code> environment variable no longer switches the tool to detailed error messages or raw exceptions; only the <code>--debug</code> option does.
                                 <strong>Packaging (gitlab#344, github#199):</strong> the pip package now declares Python 3.11 to 3.14 (<code>python_requires=">=3.11,<3.15"</code>); Python 3.15 is refused up front until the pinned dependency wheels ship 3.15 builds. The Flatpak bundles its own interpreter and is unaffected.
                                 <strong>Security (gitlab#316, ADVISORY 2026-46):</strong> the plugin sandbox no longer deserialises the result object sent back by the isolated child process; a validated plain-data document over a byte pipe replaces it, so a sandboxed plugin can no longer run code in the main process. <strong>Security (gitlab#318, ADVISORY 2026-47):</strong> plugin and source-integrity signature checks require the full signing-key fingerprint to match exactly; a shortened key id no longer passes.
+                                <strong>Security (gitlab#321, ADVISORY 2026-48):</strong> asymmetric decryption no longer prints the decrypted content to the terminal in addition to writing the output file; <code>--json</code> emits a single result document.
               </div>
           </div>
 

@@ -4689,6 +4689,47 @@ def handle_telemetry_command(args):
     return 0
 
 
+def _report_asymmetric_decrypt_success(args, output_file: str) -> None:
+    """Report a successful asymmetric decryption without echoing the plaintext.
+
+    gitlab#321: the asymmetric route always writes the plaintext to
+    ``output_file`` (``-o``, ``--overwrite`` or the name derived from the
+    input), so that file is its single destination. Earlier releases also
+    ``print()``ed the whole plaintext — with ``-o`` it landed in terminal
+    scrollback, transcripts and pipes as well, and under ``--json`` it
+    preceded the envelope. Plain mode gets a stderr line; ``--json`` gets
+    exactly one stdout document, the same shape as the symmetric path.
+
+    Args:
+        args: Parsed CLI arguments (``quiet``, ``json``, ``input``).
+        output_file: Path the plaintext was written to.
+    """
+    if not getattr(args, "quiet", False):
+        eprint("\nAsymmetric decryption successful! ✅")
+    if getattr(args, "json", False):
+        from .json_output import emit_json
+
+        emit_json({"action": "decrypt", "input": args.input, "output": output_file})
+
+
+def _report_asymmetric_decrypt_failure(args, exc: BaseException) -> None:
+    """Report a failed asymmetric decryption on stderr and, under ``--json``,
+    as the one stdout error document (gitlab#321).
+
+    The asymmetric branches ``sys.exit(1)`` directly, bypassing the final
+    one-document gate, so the envelope has to be emitted here. The exception
+    text can carry header-supplied strings (algorithm names, identity names),
+    hence ``sanitize_for_display``.
+    """
+    detail = str(exc) or type(exc).__name__  # e.g. InvalidTag carries no message
+    eprint(f"ERROR: Asymmetric decryption failed: {sanitize_for_display(detail)}")
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            emit_json_error("asymmetric decryption failed (see stderr for details)")
+
+
 def main():
     """
     Main function that handles the command-line interface.
@@ -11784,7 +11825,10 @@ def main_with_args(args=None):
 
                                 # Decrypt
                                 try:
-                                    plaintext = decrypt_file_asymmetric(
+                                    # gitlab#321: the return value (a bytes copy of the
+                                    # plaintext) is not bound: the output file is the
+                                    # plaintext's only destination.
+                                    decrypt_file_asymmetric(
                                         input_file=args.input,
                                         output_file=output_file,
                                         recipient=recipient,
@@ -11800,35 +11844,21 @@ def main_with_args(args=None):
                                         ),
                                     )
 
-                                    try:
-                                        if not args.quiet:
-                                            eprint("\nAsymmetric decryption successful! ✅")
-                                            # Show decrypted content as last line with blank line before
-                                            eprint()
-                                            print(plaintext.decode("utf-8", errors="replace"))
-                                        else:
-                                            # In quiet mode, show only decrypted content
-                                            print(plaintext.decode("utf-8", errors="replace"))
+                                    # gitlab#321: the plaintext was written to
+                                    # output_file; it is never echoed to stdout.
+                                    _report_asymmetric_decrypt_success(args, output_file)
 
-                                        # Shred original if requested
-                                        if args.shred:
-                                            secure_shred_file(
-                                                args.input,
-                                                args.shred_passes,
-                                                args.quiet,
-                                            )
-                                    finally:
-                                        # Clean up plaintext from memory
-                                        from .secure_memory import secure_memzero
-
-                                        secure_memzero(plaintext)
+                                    # Shred original if requested
+                                    if args.shred:
+                                        secure_shred_file(
+                                            args.input,
+                                            args.shred_passes,
+                                            args.quiet,
+                                        )
 
                                     sys.exit(0)
                                 except Exception as e:
-                                    eprint(
-                                        f"ERROR: Asymmetric decryption failed: {e}",
-                                        file=sys.stderr,
-                                    )
+                                    _report_asymmetric_decrypt_failure(args, e)
                                     sys.exit(1)
                         except Exception:
                             # Not asymmetric format, continue with normal decryption
@@ -11975,7 +12005,8 @@ def main_with_args(args=None):
 
                             # Decrypt
                             try:
-                                plaintext = decrypt_file_asymmetric(
+                                # gitlab#321: return value (plaintext copy) not bound.
+                                decrypt_file_asymmetric(
                                     input_file=args.input,
                                     output_file=temp_output,
                                     recipient=recipient,
@@ -11995,34 +12026,18 @@ def main_with_args(args=None):
 
                                     shutil.move(temp_output, output_file)
 
-                                try:
-                                    if not args.quiet:
-                                        eprint("\nAsymmetric decryption successful! ✅")
-                                        # Show decrypted content as last line with blank line before
-                                        eprint()
-                                        print(plaintext.decode("utf-8", errors="replace"))
-                                    else:
-                                        # In quiet mode, show only decrypted content
-                                        print(plaintext.decode("utf-8", errors="replace"))
+                                # gitlab#321: the plaintext was written to
+                                # output_file; it is never echoed to stdout.
+                                _report_asymmetric_decrypt_success(args, output_file)
 
-                                    # Shred original if requested
-                                    if args.shred:
-                                        from .crypt_utils import shred_file
-
-                                        shred_file(args.input, passes=args.shred_passes)
-                                finally:
-                                    # Clean up plaintext from memory
-                                    from .secure_memory import secure_memzero
-
-                                    secure_memzero(plaintext)
+                                # Shred original if requested
+                                if args.shred:
+                                    secure_shred_file(args.input, args.shred_passes, args.quiet)
 
                                 sys.exit(0)
 
                             except Exception as e:
-                                eprint(
-                                    f"ERROR: Asymmetric decryption failed: {e}",
-                                    file=sys.stderr,
-                                )
+                                _report_asymmetric_decrypt_failure(args, e)
                                 if args.debug:
                                     import traceback
 

@@ -602,17 +602,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now be full fingerprints (40 or 64 hex) and identical; two equal short ids
   are rejected too. Enrollment already enforced this (gitlab#136). Tests:
   `test_fingerprint_exact_match_318.py`.
-
-- **GPG signature verification binds to the full fingerprint with exact
-  equality** (gitlab#318, ADVISORY 2026-47, GHSA-g775-3c2p-qpcp).
-  `verify_detached` accepted the expected fingerprint when either value was a
-  suffix of the other, and `TrustAnchor` documented 16-character key ids as
-  acceptable, so a key ground to end in a trusted anchor's short id (a
-  tractable collision) passed the anchor check for plugin signatures and for
-  the source-integrity manifest, which share the verifier. Both values must
-  now be full fingerprints (40 or 64 hex) and identical; two equal short ids
-  are rejected too. Enrollment already enforced this (gitlab#136). Tests:
-  `test_fingerprint_exact_match_318.py`.
+- **Asymmetric decrypt no longer echoes the plaintext to stdout**
+  (gitlab#321, ADVISORY 2026-48, GHSA-45rm-255x-rvwj). After
+  `decrypt_file_asymmetric` had written the plaintext to the output file, the
+  CLI also `print()`ed the whole plaintext in both the quiet and the
+  non-quiet branch — so with `-o` it landed in terminal scrollback, `script`
+  transcripts, pipes and the GUI's captured stdout as well, and under
+  `--json` it preceded the envelope, breaking the one-document rule. The
+  asymmetric route always writes a file (`-o`, `--overwrite` or the name
+  derived from the input), so that file is now the plaintext's single
+  destination: plain mode reports success on stderr only, `--json` emits
+  exactly one `{"action": "decrypt", "input", "output"}` document like the
+  symmetric path, and `-o /dev/stdout` still delivers the plaintext once,
+  from the writer. Tests: `test_asymmetric_decrypt_stdout_321.py` (file,
+  quiet, `--json`, derived output name, source pin).
 
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
