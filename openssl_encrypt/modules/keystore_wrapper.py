@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 
 from .crypt_core import decrypt_file as original_decrypt_file
 from .crypt_core import encrypt_file as original_encrypt_file
-from .crypt_utils import eprint
+from .crypt_utils import eprint, sanitize_for_display
 from .keystore_utils import (
     _coerce_format_version,
     extract_key_id_from_metadata,
@@ -81,7 +81,7 @@ def encrypt_file_with_keystore(
     # If we're using a keystore key, ensure the key ID is in hash_config
     if key_id is not None:
         if not quiet:
-            eprint(f"Storing key ID in metadata: {key_id}")
+            eprint(f"Storing key ID in metadata: {sanitize_for_display(str(key_id))[:120]}")
         hash_config_copy["pqc_keystore_key_id"] = key_id
 
         # If dual encryption is enabled, set the flag in the metadata
@@ -464,8 +464,8 @@ def encrypt_file_with_keystore(
     extracted_key_id = extract_key_id_from_metadata(output_file, False)
     if key_id is not None and extracted_key_id != key_id and not quiet:
         eprint(
-            f"Warning: Key ID in metadata ({extracted_key_id}) "
-            + f"doesn't match original key ID ({key_id})"
+            f"Warning: Key ID in metadata ({sanitize_for_display(str(extracted_key_id))[:120]}) "
+            + f"doesn't match original key ID ({sanitize_for_display(str(key_id))[:120]})"
         )
 
     return True
@@ -669,7 +669,9 @@ def decrypt_file_with_keystore(
 
         if extracted_key_id:
             if not quiet:
-                eprint(f"Using key ID from metadata: {extracted_key_id}")
+                eprint(
+                    f"Using key ID from metadata: {sanitize_for_display(str(extracted_key_id))[:120]}"
+                )
             key_id = extracted_key_id
 
     # Try to get the PQC key using our improved helper function
@@ -736,12 +738,16 @@ def decrypt_file_with_keystore(
                         if not quiet:
                             eprint(f"Keys in keystore: {len(keys)}")
                             for k in keys:
-                                eprint(f"  - {k['key_id']} ({k.get('algorithm', 'unknown')})")
+                                eprint(
+                                    f"  - {sanitize_for_display(str(k['key_id']))[:120]} ({k.get('algorithm', 'unknown')})"
+                                )
 
                         # Check if key ID exists
                         if key_id not in [k["key_id"] for k in keys]:
                             if not quiet:
-                                eprint(f"Key ID {key_id} not found in keystore")
+                                eprint(
+                                    f"Key ID {sanitize_for_display(str(key_id))[:120]} not found in keystore"
+                                )
                     except Exception as le:
                         if not quiet and kwargs.get("verbose", False):
                             eprint(f"Error listing keys: {le}")
@@ -790,7 +796,9 @@ def decrypt_file_with_keystore(
                         raise
 
                 if not quiet:
-                    eprint(f"Retrieved private key for key ID {key_id} from keystore")
+                    eprint(
+                        f"Retrieved private key for key ID {sanitize_for_display(str(key_id))[:120]} from keystore"
+                    )
                     if dual_encryption:
                         eprint("Key successfully decrypted with both keystore and file passwords")
 

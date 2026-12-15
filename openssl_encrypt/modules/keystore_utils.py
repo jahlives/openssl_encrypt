@@ -11,7 +11,7 @@ import os
 from typing import Any, Dict, Optional, Tuple
 
 from .crypt_errors import ValidationError
-from .crypt_utils import eprint
+from .crypt_utils import eprint, sanitize_for_display
 
 # Set up module-level logger
 logger = logging.getLogger(__name__)
@@ -81,7 +81,7 @@ def extract_key_id_from_metadata(encrypted_file: str, verbose: bool = False) -> 
                             key_id = metadata["derivation_config"]["keystore_id"]
                             if verbose:
                                 logger.info(
-                                    f"Found key ID in format version 6 metadata derivation_config: {key_id}"
+                                    f"Found key ID in format version 6 metadata derivation_config: {sanitize_for_display(str(key_id))[:120]}"
                                 )
                             return key_id
                         # Also check old location for backward compatibility (dual encryption migration)
@@ -108,7 +108,7 @@ def extract_key_id_from_metadata(encrypted_file: str, verbose: bool = False) -> 
                             ]
                             if verbose:
                                 logger.info(
-                                    f"Found key ID in format version 5 metadata derivation_config: {key_id}"
+                                    f"Found key ID in format version 5 metadata derivation_config: {sanitize_for_display(str(key_id))[:120]}"
                                 )
                             return key_id
                         # Also check for dual_encryption flag in kdf_config
@@ -130,7 +130,7 @@ def extract_key_id_from_metadata(encrypted_file: str, verbose: bool = False) -> 
                             key_id = metadata["hash_config"]["pqc_keystore_key_id"]
                             if verbose:
                                 logger.info(
-                                    f"Found key ID in format version 5 legacy location: {key_id}"
+                                    f"Found key ID in format version 5 legacy location: {sanitize_for_display(str(key_id))[:120]}"
                                 )
                             return key_id
                     # Handle format_version 4
@@ -146,7 +146,7 @@ def extract_key_id_from_metadata(encrypted_file: str, verbose: bool = False) -> 
                             ]
                             if verbose:
                                 logger.info(
-                                    f"Found key ID in format version 4 metadata derivation_config: {key_id}"
+                                    f"Found key ID in format version 4 metadata derivation_config: {sanitize_for_display(str(key_id))[:120]}"
                                 )
                             return key_id
                         # Also check for dual_encryption flag in kdf_config
@@ -168,7 +168,7 @@ def extract_key_id_from_metadata(encrypted_file: str, verbose: bool = False) -> 
                             key_id = metadata["hash_config"]["pqc_keystore_key_id"]
                             if verbose:
                                 logger.info(
-                                    f"Found key ID in format version 4 legacy location: {key_id}"
+                                    f"Found key ID in format version 4 legacy location: {sanitize_for_display(str(key_id))[:120]}"
                                 )
                             return key_id
                     # Handle format_version 1-3
@@ -178,7 +178,9 @@ def extract_key_id_from_metadata(encrypted_file: str, verbose: bool = False) -> 
                     ):
                         key_id = metadata["hash_config"]["pqc_keystore_key_id"]
                         if verbose:
-                            logger.info(f"Found key ID in metadata JSON: {key_id}")
+                            logger.info(
+                                f"Found key ID in metadata JSON: {sanitize_for_display(str(key_id))[:120]}"
+                            )
                         return key_id
                 except json.JSONDecodeError:
                     if verbose:
@@ -222,7 +224,9 @@ def extract_key_id_from_metadata(encrypted_file: str, verbose: bool = False) -> 
                     if "hash_config" in header_config:
                         key_id = header_config["hash_config"].get("pqc_keystore_key_id")
                         if key_id and verbose:
-                            eprint(f"Found key ID in metadata: {key_id}")
+                            eprint(
+                                f"Found key ID in metadata: {sanitize_for_display(str(key_id))[:120]}"
+                            )
                         return key_id
                 except Exception as e:
                     if verbose:
@@ -375,7 +379,9 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
         if "derivation_config" in metadata and "keystore_id" in metadata["derivation_config"]:
             key_id = metadata["derivation_config"]["keystore_id"]
             if not getattr(args, "quiet", False):
-                eprint(f"Found key ID in metadata derivation_config (v6): {key_id}")
+                eprint(
+                    f"Found key ID in metadata derivation_config (v6): {sanitize_for_display(str(key_id))[:120]}"
+                )
     elif format_version >= 4 and metadata:
         # Check for key ID in the v4+ structure (all use the same kdf_config
         # layout; v6 is handled by the dedicated branch above)
@@ -387,12 +393,14 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
             key_id = metadata["derivation_config"]["kdf_config"]["pqc_keystore_key_id"]
             if not getattr(args, "quiet", False):
                 version_label = f"v{format_version}"
-                eprint(f"Found key ID in metadata derivation_config ({version_label}): {key_id}")
+                eprint(
+                    f"Found key ID in metadata derivation_config ({version_label}): {sanitize_for_display(str(key_id))[:120]}"
+                )
     elif hash_config and "pqc_keystore_key_id" in hash_config:
         # Legacy format (1-3)
         key_id = hash_config["pqc_keystore_key_id"]
         if not getattr(args, "quiet", False):
-            eprint(f"Found key ID in hash_config: {key_id}")
+            eprint(f"Found key ID in hash_config: {sanitize_for_display(str(key_id))[:120]}")
 
     # If no key ID found yet, try extracting from file
     if not key_id and hasattr(args, "input") and args.input:
@@ -400,87 +408,20 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
         # which now includes regex-based extraction for robustness
         key_id = extract_key_id_from_metadata(args.input, getattr(args, "verbose", False))
         if key_id and not getattr(args, "quiet", False):
-            eprint(f"Found key ID in file metadata: {key_id}")
+            eprint(f"Found key ID in file metadata: {sanitize_for_display(str(key_id))[:120]}")
 
-    # Check for embedded private key
+    # gitlab#357: an embedded private key is NEVER handed back from here. The
+    # core decrypt path is the only consumer of encryption.pqc_private_key: it
+    # decrypts the key with the file password when pqc_key_encrypted is set and
+    # refuses it otherwise (gitlab#229). Returning it as an "explicit" key would
+    # skip that gate (the sentinel itself is read from the file's own metadata).
+    # untrusted metadata: a key id is a string or nothing
+    if key_id is not None and not isinstance(key_id, str):
+        if not getattr(args, "quiet", False):
+            eprint("Ignoring a non-string key ID in file metadata")
+        key_id = None
     if key_id == "EMBEDDED_PRIVATE_KEY":
-        if hasattr(args, "input") and args.input:
-            try:
-                # Read the file to extract the embedded private key
-                with open(args.input, "rb") as f:
-                    file_data = f.read(8192)  # Read enough to get the embedded key
-
-                parts = file_data.split(b":", 1)
-                if len(parts) > 1:
-                    metadata_b64 = parts[0]
-                    metadata_json = base64.b64decode(metadata_b64).decode("utf-8")
-                    header_config = json.loads(metadata_json)
-
-                    # Get format version from metadata
-                    format_version = _coerce_format_version(header_config, 3)
-
-                    if format_version >= 4:  # v4+ hierarchical metadata (see crypt_core gate fix)
-                        # Extract from format version 4/5/6/7/9 structure (all use encryption section)
-                        if (
-                            "encryption" in header_config
-                            and "pqc_private_key" in header_config["encryption"]
-                        ):
-                            embedded_private_key = header_config["encryption"]["pqc_private_key"]
-                            if embedded_private_key:
-                                if not getattr(args, "quiet", False):
-                                    eprint(
-                                        f"Successfully retrieved embedded private key from format v{format_version} metadata"
-                                    )
-
-                                # Decode the private key
-                                private_key = base64.b64decode(embedded_private_key)
-
-                                # Extract public key as well
-                                if "pqc_public_key" in header_config["encryption"]:
-                                    public_key = base64.b64decode(
-                                        header_config["encryption"]["pqc_public_key"]
-                                    )
-
-                                    # Return the key pair
-                                    pqc_keypair = (public_key, private_key)
-                                    pqc_private_key = private_key
-                                    return (
-                                        pqc_keypair,
-                                        pqc_private_key,
-                                        "EMBEDDED_PRIVATE_KEY",
-                                    )
-                    else:
-                        # Legacy format (v1-3)
-                        if "hash_config" in header_config:
-                            embedded_private_key = header_config["hash_config"].get(
-                                "pqc_private_key"
-                            )
-                            if embedded_private_key:
-                                if not getattr(args, "quiet", False):
-                                    eprint(
-                                        "Successfully retrieved embedded private key from metadata"
-                                    )
-
-                                # Decode the private key
-                                private_key = base64.b64decode(embedded_private_key)
-
-                                # Extract public key as well
-                                if "pqc_public_key" in header_config["hash_config"]:
-                                    public_key = base64.b64decode(
-                                        header_config["hash_config"]["pqc_public_key"]
-                                    )
-
-                                    # Return the key pair
-                                    pqc_keypair = (public_key, private_key)
-                                    pqc_private_key = private_key
-                                    return (
-                                        pqc_keypair,
-                                        pqc_private_key,
-                                        "EMBEDDED_PRIVATE_KEY",
-                                    )
-            except Exception as e:
-                if getattr(args, "verbose", False):
-                    logger.info(f"Failed to extract embedded private key: {e}")
+        return None, None, key_id
 
     # Check for dual encryption flag in metadata
     dual_encryption = False
@@ -565,9 +506,6 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
     if hasattr(args, "pqc_keyfile") and args.pqc_keyfile and os.path.exists(args.pqc_keyfile):
         try:
             # Load key pair from file
-            import base64
-            import json
-
             with open(args.pqc_keyfile, "r") as f:
                 # MED-8 Security fix: Use secure JSON validation for PQC key file loading
                 json_content = f.read()
@@ -581,14 +519,14 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
                     key_data = secure_json_loads(json_content)
                 except (JSONSecurityError, JSONValidationError) as e:
                     eprint(f"Error: PQC key file validation failed: {e}")
-                    return False
+                    return None, None, None
                 except ImportError:
                     # Fallback to basic JSON loading if validator not available
                     try:
                         key_data = json.loads(json_content)
                     except json.JSONDecodeError as e:
                         eprint(f"Error: Invalid JSON in PQC key file: {e}")
-                        return False
+                        return None, None, None
 
             if "public_key" in key_data and "private_key" in key_data:
                 # Check if the private key is encrypted
@@ -768,7 +706,9 @@ def store_pqc_key_in_keystore(metadata, keystore_path, keystore_password, key_id
             # Check if update_key method exists in PQCKeystore
             if hasattr(keystore, "update_key"):
                 if not quiet:
-                    eprint(f"Updating existing key in keystore: {key_id}")
+                    eprint(
+                        f"Updating existing key in keystore: {sanitize_for_display(str(key_id))[:120]}"
+                    )
                 # Update the key using the update_key method
                 keystore.update_key(
                     key_id=key_id,
@@ -779,7 +719,9 @@ def store_pqc_key_in_keystore(metadata, keystore_path, keystore_password, key_id
             else:
                 # If update_key doesn't exist, try to remove and recreate the key
                 if not quiet:
-                    eprint(f"Replacing existing key in keystore: {key_id}")
+                    eprint(
+                        f"Replacing existing key in keystore: {sanitize_for_display(str(key_id))[:120]}"
+                    )
                 keystore.remove_key(key_id)
                 keystore.add_key(
                     algorithm=algorithm,
@@ -834,7 +776,9 @@ def store_pqc_key_in_keystore(metadata, keystore_path, keystore_password, key_id
                 metadata["pqc_keystore_key_id"] = key_id
 
         if not quiet:
-            eprint(f"Successfully stored PQC key in keystore with ID: {key_id}")
+            eprint(
+                f"Successfully stored PQC key in keystore with ID: {sanitize_for_display(str(key_id))[:120]}"
+            )
 
         return key_id
 
@@ -990,7 +934,9 @@ def auto_generate_pqc_key(args, hash_config, format_version=3):
                 keystore.save_keystore()
 
                 if not getattr(args, "quiet", False):
-                    eprint(f"Added new key to keystore with ID: {key_id}")
+                    eprint(
+                        f"Added new key to keystore with ID: {sanitize_for_display(str(key_id))[:120]}"
+                    )
 
             # Store key ID in metadata based on format version
             if format_version == 6:

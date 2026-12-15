@@ -753,6 +753,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line the plugin's yubikey-manager availability probe had been reduced to a
   no-op (always "available"); it is restored.
 
+- **Keystore decrypt path can no longer hand the file's own embedded PQC
+  private key to the decryptor as an explicit key** (gitlab#357, hardening).
+  `get_pqc_key_for_decryption` resolved the key id from the file's own
+  metadata and, for the `EMBEDDED_PRIVATE_KEY` sentinel, returned
+  `encryption.pqc_private_key` verbatim without checking `pqc_key_encrypted`;
+  `decrypt_file_with_keystore` passed it on as the explicit key, which skips
+  the gitlab#229 default-deny gate — the one condition that lets a crafted
+  hybrid file decrypt under any password. The branch was unreachable in every
+  shipped release (a later function-local `import base64` left the name
+  unbound at that point and the error was swallowed), so this is latent, not
+  an advisory. The helper now returns no key for the sentinel: the core's
+  embedded-key handling (password-decrypted when marked encrypted, refused
+  otherwise) is the only consumer. Tests:
+  `test_keystore_embedded_key_bypass_357.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message
