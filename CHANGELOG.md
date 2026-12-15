@@ -803,6 +803,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the portable USB helper encode the same way. Tests:
   `test_encrypt_password_encoding_360.py`.
 
+- **USB wrapper writes decrypted content to stdout** (gitlab#361,
+  hardening). The generated `crypt.py` on a portable drive decrypted to a
+  temp file and emitted text content through its stderr helper (binary
+  content already went to stdout), so plaintext landed in the diagnostic
+  stream — captured by logs, lost from pipelines. Both cases now write the
+  bytes to stdout; status lines stay on stderr. Tests:
+  `test_usb_helper_stdout_361.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

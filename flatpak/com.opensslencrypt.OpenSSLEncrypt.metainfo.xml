@@ -54,6 +54,7 @@
         <p>Hardening (gitlab#324): the YubiKey/OnlyKey hardware pepper is HKDF-SHA256-normalised with a domain-separation label and the file records the derivation and the device serial, so decryption challenges the device that encrypted (another connected device holding the same secret still works) and several connected devices with no match are refused instead of silently using the first; files written before keep decrypting unchanged. OnlyKey slot auto-detection no longer aborts when the first slot holds no secret.</p>
         <p>Hardening (gitlab#358): shredding never follows a symbolic link — a link given as the target is refused and a link inside a shredded directory is removed without touching its target.</p>
         <p>Hardening (gitlab#360): an unencodable password from the environment or --password is reported with a fixed message instead of echoing the character.</p>
+        <p>Hardening (gitlab#361): the portable USB wrapper writes decrypted content to stdout instead of stderr.</p>
         <p>Hardening (gitlab#357): the keystore decrypt path no longer returns a file's embedded PQC private key as an explicit key (a latent bypass of the gitlab#229 gate, unreachable in shipped releases).</p>
         <p>Hardening (gitlab#356): the PQC adapter refuses an unknown data cipher label instead of silently encrypting or decrypting with AES-GCM.</p>
 </description>

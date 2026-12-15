@@ -1451,6 +1451,13 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
+# The bundled library ships next to this file (gitlab#361): make it importable
+# for every command, not only the workspace ones, so the staging-plaintext
+# shred below can always run on a machine without openssl_encrypt installed.
+_LIB_DIR = Path(__file__).parent / "openssl_encrypt_lib"
+if str(_LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(_LIB_DIR))
+
 
 def eprint(*args, **kwargs):
     """Local, not imported: this file runs as a standalone script on the
@@ -1535,6 +1542,22 @@ def _load_workspace_key(script_dir):
     finally:
         del secure_pw
     return creator, key
+
+
+def _normalise_output_args(args):
+    """Rewrite --output=PATH / -o=PATH into the two-token form."""
+    out = []
+    for index, a in enumerate(args):
+        if a == "--":  # everything after the terminator is positional
+            out.extend(args[index:])
+            break
+        if a.startswith("--output=") or a.startswith("-o="):
+            out.extend(["-o", a.split("=", 1)[1]])
+        elif a.startswith("-o") and len(a) > 2 and not a.startswith("--"):
+            out.extend(["-o", a[2:]])  # attached short-option value: -oPATH
+        else:
+            out.append(a)
+    return out
 
 
 def run_unlock(script_dir, workspace_dir):
@@ -1646,6 +1669,9 @@ def main():
         # Build base CLI command
         cli_path = lib_dir / "openssl_encrypt" / "crypt.py"
         cmd = [sys.executable, str(cli_path), operation]
+        # gitlab#361: --output=PATH / -o=PATH are the same flag; normalise so the
+        # scans below see one shape and never mis-route plaintext or ciphertext
+        args = _normalise_output_args(args)
 
         if operation == "encrypt":
             # For encryption, handle workspace output automatically
@@ -1660,7 +1686,7 @@ def main():
                     input_file = args[i + 1]
                     modified_args.extend([args[i], args[i + 1]])
                     i += 2
-                elif args[i] == "-o" and i + 1 < len(args):
+                elif args[i] in ("-o", "--output") and i + 1 < len(args):
                     # User specified output, keep it
                     modified_args.extend([args[i], args[i + 1]])
                     output_specified = True
@@ -1698,7 +1724,7 @@ def main():
 
                     modified_args.extend([args[i], input_file])
                     i += 2
-                elif args[i] == "-o":
+                elif args[i] in ("-o", "--output"):
                     output_to_stdout = False
                     if i + 1 < len(args):
                         output_file = args[i + 1]
@@ -1721,29 +1747,27 @@ def main():
 
             # If outputting to stdout, use temp file
             if output_to_stdout:
-                temp_f = tempfile.NamedTemporaryFile(mode='w+b', delete=False)
-                temp_output = temp_f.name
-                temp_f.close()
+                # gitlab#361: the plaintext staging file lives in a private directory
+                # on the drive's own workspace (not the host's temp dir), is never
+                # pre-created (so the CLI can claim the output path itself), and is
+                # removed on every exit below.
+                import shutil as _shutil
+                temp_dir = tempfile.mkdtemp(prefix=".decrypt-", dir=str(workspace_dir))
+                temp_output = os.path.join(temp_dir, "plaintext")
                 modified_args.extend(["-o", temp_output])
 
                 eprint(f"🔓 Decrypting {{Path(input_file).name if input_file else 'file'}}...")
 
                 cmd.extend(modified_args)
-                result = subprocess.run(cmd, capture_output=True, text=True, cwd=str(lib_dir))
 
                 try:
+                    result = subprocess.run(cmd, capture_output=True, text=True, cwd=str(lib_dir))
                     if result.returncode == 0:
-                        # Output decrypted content to stdout
+                        # gitlab#361: plaintext goes to stdout, binary-safe, streamed;
+                        # eprint() is stderr and is for status lines only.
                         with open(temp_output, 'rb') as f:
-                            content = f.read()
-
-                        try:
-                            # Try to decode as text first
-                            text_content = content.decode('utf-8')
-                            print(text_content, end='')
-                        except UnicodeDecodeError:
-                            # Binary content, output raw bytes
-                            sys.stdout.buffer.write(content)
+                            _shutil.copyfileobj(f, sys.stdout.buffer)
+                        sys.stdout.buffer.flush()
 
                         eprint("\\n✓ File decrypted successfully")
                     else:
@@ -1752,9 +1776,23 @@ def main():
                             eprint(result.stderr)
                         sys.exit(1)
                 finally:
-                    # Clean up temporary file
+                    # Clean up the staging file and its private directory
+                    # the staging file is plaintext on removable media: shred, not unlink
+                    try:
+                        from openssl_encrypt.modules.crypt_utils import secure_shred_file
+
+                        if os.path.exists(temp_output) and not secure_shred_file(
+                            temp_output, passes=1, quiet=True
+                        ):
+                            eprint("Warning: could not shred the staging plaintext file")
+                    except Exception as e:
+                        eprint("Warning: could not shred the staging plaintext file: %s" % e)
                     try:
                         os.unlink(temp_output)
+                    except Exception:
+                        pass
+                    try:
+                        os.rmdir(temp_dir)
                     except Exception:
                         pass
                 return
@@ -1820,7 +1858,7 @@ if __name__ == "__main__":
             logger.debug("Created transparent encryption helper scripts")
 
         except Exception as e:
-            logger.warning(f"Failed to create encryption helpers: {{e}}")
+            logger.warning(f"Failed to create encryption helpers: {e}")
 
     def _cleanup_temp_files(self):
         """Clean up temporary files"""
