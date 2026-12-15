@@ -849,6 +849,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server-supplied `Retry-After` is clamped. Tests:
   `test_telemetry_server_url_366.py`.
 
+- **Plugin configuration refuses to store credentials** (gitlab#367,
+  hardening). Configuration keys that looked like credentials only produced
+  a warning and the value was written to the plaintext
+  `~/.openssl_encrypt/plugins/<id>/config.json`. A key that IS a credential
+  (`password`, `secret`, `api_key`, `token`, `private_key`, ... with a
+  non-empty string value, nested values included) is now refused with a
+  pointer to the project convention of owner-only secret files referenced by
+  `*_file` keys; reference, identifier, hash and setting keys (`*_file`,
+  `*_path`, `*_env`, `*_id`, `*_name`, `*_url`, `*_hash`, ...) and numbers,
+  booleans and empty placeholders are unaffected; camelCase and kebab-case
+  names are recognised. A credential a plugin stored before this rule is
+  kept (with a warning) so the plugin can still be enabled or disabled, but
+  no new one can be written. Tests:
+  `test_plugin_config_credentials_367.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message
