@@ -226,6 +226,21 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-49: The Default `encrypt` Route Applied No Password Policy; `rekey` Ignored Its Policy Option — Resolved
+
+**Severity:** Medium · **CWE-521** (Weak Password Requirements) / **CWE-693** (Protection Mechanism Failure)
+**Affected versions:** the `encrypt` and `rekey` subcommands up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** the `encrypt` subcommand declared `--force-password` ("force acceptance of weak passwords") but none of the password-policy options; the CLI's compatibility layer then set the policy to `none` for it, so a password supplied with `-p`, through the environment variable, `--password-file` or the interactive prompt was never checked against any policy, while the documentation and the monolithic parser advertised a `standard` default. `rekey` accepted `--password-policy` and never consulted it (and offered `strict`, a level the policy engine does not implement). The `generate-password` and `encrypt --random` paths read the same compatibility default, so a requested length below the policy minimum was not raised either; `add-recovery` (own option, mapped to `standard`) was not affected.
+
+**Impact:** users who relied on the tool to refuse weak passwords (the documented default) could encrypt files, and re-key existing files, with passwords such as `weak` or `password123` without any warning or refusal. The KDF chain and ciphers are unaffected; the exposure is to offline guessing of files protected by weak passwords that the tool should have rejected.
+
+**Fixed in 1.4.10 / 1.5.0:** `encrypt` and `rekey` share one password-policy option group (`--password-policy` with the real levels `minimal`/`basic`/`standard`/`paranoid`, default `standard`, plus the length, entropy, strict-strength, common-password and custom-list overrides); `none` is not a choice and `--force-password` is the single, documented override. The compatibility default for subcommands without the group is `standard`; the gates apply to `encrypt` only, so `decrypt` and the rekey old password never refuse an existing credential and files encrypted with weak passwords stay decryptable. `rekey` validates the new password on every input path; `generate-password` and `encrypt --random` raise a requested length to the policy minimum (`generate-password` has `--force-password` to keep it). A refusal under `--json` is one error document, and the reason is printed even under `--quiet`; the legacy parser's `--password-policy none` is refused for `encrypt`, and the single prompt of `--quiet encrypt` is gated as well. The explicit overrides (`--min-password-length`, `--min-password-entropy`, `--disable-common-password-check`) were discarded by the policy engine whenever a level was set, i.e. always; they now apply on top of the level in the commands that expose them (`encrypt`, `rekey`, `generate-password`, `encrypt --random`). Residual: the `PYTEST_CURRENT_TEST` environment variable still disables the three pre-existing encrypt gates (env-var, `-p` and confirmed-prompt paths; test scaffolding, tracked as gitlab#351).
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Files already encrypted with a weak password are not made weaker by this change, but they were never protected by the policy: re-key them with a strong password (`rekey` now enforces the policy) and consider `check-password` to assess existing passwords.
+
+**Disclosure:** tracked as gitlab#322 and GHSA-rw52-ccm6-h467 (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review.
+
 ### ADVISORY 2026-48: Asymmetric Decrypt Echoed the Plaintext to stdout Alongside the Output File — Resolved
 
 **Severity:** Medium · **CWE-532** (Insertion of Sensitive Information into Log File) / **CWE-200** (Exposure of Sensitive Information to an Unauthorized Actor)

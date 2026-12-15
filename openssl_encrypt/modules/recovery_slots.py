@@ -902,11 +902,11 @@ def _policy_checked_passphrase(value, source, args=None):
 
     level = getattr(args, "password_policy", None) or "standard"
     # "none" is treated as "standard", not as an escape hatch. main_with_args
-    # back-fills password_policy="none" for namespaces that lack the
-    # attribute, so honouring it would make this check a silent no-op the day
-    # --password-policy is renamed or dropped from the subparser -- a fix that
-    # fails OPEN with nothing to notice (gitlab#149 review). --force-password
-    # is the one documented override.
+    # back-fills password_policy="standard" for namespaces that lack the
+    # attribute (it was "none" before gitlab#322); the legacy parser can still
+    # pass "none", and honouring it would make this check a silent no-op -- a
+    # fix that fails OPEN with nothing to notice (gitlab#149 review).
+    # --force-password is the one documented override.
     if level == "none":
         level = "standard"
 

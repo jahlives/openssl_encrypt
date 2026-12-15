@@ -497,6 +497,106 @@ def _add_hidden_header_args(subparser):
     )
 
 
+_POLICY_LEVELS = ("minimal", "basic", "standard", "paranoid")
+
+
+def _policy_level_choice(value: str) -> str:
+    """argparse type for ``--password-policy`` that never echoes the token.
+
+    A mis-ordered ``-p`` password would otherwise be printed back by the
+    standard "invalid choice: '...'" message (same hazard the project avoids
+    for ``--threshold``).
+    """
+    if value in _POLICY_LEVELS:
+        return value
+    raise argparse.ArgumentTypeError("expected one of: " + ", ".join(_POLICY_LEVELS))
+
+
+def _policy_level_or_none(value: str) -> str:
+    """Like :func:`_policy_level_choice` but also accepts ``none`` (report-only
+    evaluation in check-password)."""
+    if value == "none" or value in _POLICY_LEVELS:
+        return value
+    raise argparse.ArgumentTypeError("expected one of: none, " + ", ".join(_POLICY_LEVELS))
+
+
+def _non_echoing_int(value: str) -> int:
+    """``type=int`` for a policy minimum: positive, never echoing the token.
+
+    Zero or a negative value would silently disable the check it configures.
+    """
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
+    if parsed < 1 or parsed > 100_000:
+        raise argparse.ArgumentTypeError("expected a positive integer (1-100000)")
+    return parsed
+
+
+def _non_echoing_float(value: str) -> float:
+    """``type=float`` for a policy minimum: finite and positive, never echoing."""
+    import math
+
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive number") from None
+    if not math.isfinite(parsed) or parsed <= 0 or parsed > 100_000:
+        raise argparse.ArgumentTypeError("expected a positive number (finite)")
+    return parsed
+
+
+def _add_password_policy_arguments(subparser, *, default: str = "standard") -> None:
+    """Add the password-policy option group shared by encrypt and rekey.
+
+    gitlab#322: the encrypt subparser declared ``--force-password`` but none
+    of the policy options, and the compatibility layer then set the policy to
+    ``none`` for it, so the default encrypt route never checked a password.
+    ``none`` is deliberately not a choice: ``--force-password`` is the single,
+    documented override (same reasoning as add-recovery, gitlab#149).
+
+    Args:
+        subparser: The subcommand parser to extend.
+        default: Policy level applied when ``--password-policy`` is absent.
+    """
+    policy_group = subparser.add_argument_group("Password Policy")
+    policy_group.add_argument(
+        "--password-policy",
+        default=default,
+        type=_policy_level_choice,
+        metavar="LEVEL",
+        help=f"Password policy level to enforce: {', '.join(_POLICY_LEVELS)} "
+        f"(default: {default}); --force-password accepts a password the policy refuses",
+    )
+    policy_group.add_argument(
+        "--min-password-length",
+        type=_non_echoing_int,
+        metavar="N",
+        help="Minimum password length (overrides policy level)",
+    )
+    policy_group.add_argument(
+        "--min-password-entropy",
+        type=_non_echoing_float,
+        metavar="BITS",
+        help="Minimum password entropy in bits (overrides policy level)",
+    )
+    policy_group.add_argument(
+        "--strict-strength",
+        action="store_true",
+        help="Gate on the pattern-aware strength estimate instead of raw entropy",
+    )
+    policy_group.add_argument(
+        "--disable-common-password-check",
+        action="store_true",
+        help="Disable checking against common password lists",
+    )
+    policy_group.add_argument(
+        "--custom-password-list",
+        help="Path to a custom common-password list (augments the built-in list)",
+    )
+
+
 def setup_encrypt_parser(subparser):
     """Set up arguments specific to the encrypt command."""
     # Get only algorithms available in 1.0.0
@@ -629,6 +729,8 @@ def setup_encrypt_parser(subparser):
         action="store_true",
         help="Force acceptance of weak passwords (use with caution)",
     )
+    # gitlab#322: the policy the password above is checked against.
+    _add_password_policy_arguments(subparser)
 
     _add_hidden_header_args(subparser)
 
@@ -1640,38 +1742,10 @@ def setup_rekey_parser(subparser):
     )
 
     # Password policy options
-    policy_group = subparser.add_argument_group("Password Policy")
-    policy_group.add_argument(
-        "--password-policy",
-        default="standard",
-        choices=["none", "basic", "standard", "strict"],
-        help="Password policy level for new password (default: standard)",
-    )
-    policy_group.add_argument(
-        "--min-password-length",
-        type=int,
-        help="Minimum password length override",
-    )
-    policy_group.add_argument(
-        "--min-password-entropy",
-        type=float,
-        help="Minimum password entropy override",
-    )
-    policy_group.add_argument(
-        "--strict-strength",
-        action="store_true",
-        help="Gate on the pattern-aware strength estimate instead of raw entropy",
-    )
-    policy_group.add_argument(
-        "--disable-common-password-check",
-        action="store_true",
-        help="Disable common password list check",
-    )
-    policy_group.add_argument(
-        "--custom-password-list",
-        metavar="FILE",
-        help="Path to custom common password list",
-    )
+    # gitlab#322: the new password is validated against this policy (the
+    # former group offered "strict", a level PasswordPolicy did not know, and
+    # "none"; it was also never consulted).
+    _add_password_policy_arguments(subparser)
 
     # Add keyring arguments
     _add_keyring_arguments(subparser)
@@ -1715,8 +1789,11 @@ def setup_check_password_parser(subparser):
     subparser.add_argument(
         "--password-policy",
         default="standard",
-        choices=["none", "minimal", "basic", "standard", "paranoid"],
-        help="Policy level to evaluate against (default: standard; 'none' reports strength only)",
+        type=_policy_level_or_none,
+        metavar="LEVEL",
+        help="Policy level to evaluate against: none, minimal, basic, standard, paranoid "
+        "(default: standard; 'none' reports strength only). An invalid value is never "
+        "echoed (gitlab#322): a mis-ordered password must not land in the error text",
     )
     subparser.add_argument(
         "--strict-strength",
@@ -1742,6 +1819,15 @@ def setup_generate_password_parser(subparser):
         default=argparse.SUPPRESS,
         help="Emit the generated password as JSON on stdout instead of the "
         "on-screen display (the password is the payload; it never goes to stderr)",
+    )
+    # gitlab#322: the generated password is checked against the policy (the
+    # compat default used to be "none"); --force-password keeps a shorter
+    # requested length.
+    _add_password_policy_arguments(subparser)
+    subparser.add_argument(
+        "--force-password",
+        action="store_true",
+        help="Keep a requested length below the policy minimum (use with caution)",
     )
     subparser.add_argument(
         "length",
@@ -1925,19 +2011,22 @@ def setup_derive_password_parser(subparser):
     # Password policy options
     subparser.add_argument(
         "--password-policy",
-        choices=["none", "basic", "standard", "strict"],
+        type=_policy_level_or_none,
+        metavar="LEVEL",
         default="none",
-        help="Password policy level (default: none for derive-password)",
+        help="Password policy level: none, minimal, basic, standard, paranoid "
+        "(default: none for derive-password). gitlab#322: an invalid value is never echoed "
+        "and the former 'strict' pseudo-level is gone",
     )
     subparser.add_argument(
         "--min-password-length",
-        type=int,
+        type=_non_echoing_int,
         default=None,
         help=argparse.SUPPRESS,
     )
     subparser.add_argument(
         "--min-password-entropy",
-        type=float,
+        type=_non_echoing_float,
         default=None,
         help=argparse.SUPPRESS,
     )
@@ -2051,7 +2140,8 @@ def setup_add_recovery_parser(subparser):
         # "none" is deliberately absent: it would be a second, silent bypass
         # alongside --force-password, which the refusal message actually names.
         # One documented, auditable override is enough (gitlab#149 review).
-        choices=["minimal", "basic", "standard", "paranoid"],
+        type=_policy_level_choice,
+        metavar="LEVEL",
         default="standard",
         help="Policy level the new recovery passphrase must meet (default: standard)",
     )

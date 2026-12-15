@@ -616,6 +616,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   symmetric path, and `-o /dev/stdout` still delivers the plaintext once,
   from the writer. Tests: `test_asymmetric_decrypt_stdout_321.py` (file,
   quiet, `--json`, derived output name, source pin).
+- **The default `encrypt` route now enforces the password policy; `rekey`
+  validates the new password** (gitlab#322, ADVISORY 2026-49,
+  GHSA-rw52-ccm6-h467). The `encrypt` subcommand offered `--force-password`
+  ("force acceptance of weak passwords") but declared none of the policy
+  options, and the compatibility layer then set the policy to `none` for it,
+  so no password given with `-p`, the environment variable, `--password-file`
+  or the prompt was ever checked, while the documentation advertised a
+  `standard` default. `rekey` accepted `--password-policy` and never
+  consulted it, and offered `strict`, a level the policy engine does not
+  know. Both subcommands now share one option group (`--password-policy`
+  with the real levels `minimal`/`basic`/`standard`/`paranoid`, default
+  `standard`; `--min-password-length`, `--min-password-entropy`,
+  `--strict-strength`, `--disable-common-password-check`,
+  `--custom-password-list`); `none` is not a choice, `--force-password` is
+  the single documented override. The compatibility default for subcommands
+  without the group is `standard`. The rekey NEW password is validated on
+  the argument, file, environment and prompt paths (on refusal the prompt
+  buffers are wiped before exiting). The gates apply to `encrypt` only:
+  `decrypt` and the rekey OLD password share the password-resolution block
+  and an existing credential is never refused by a policy, so files
+  encrypted with weak passwords stay decryptable. A refusal under `--json`
+  is exactly one error document (the encrypt gates exited past the final
+  gate before), and the reason plus the `--force-password` hint are printed
+  even under `--quiet`. The compat default also means `generate-password`
+  and `encrypt --random` now honour the policy minimum (a requested length
+  below it is raised with a note; `generate-password` gained the policy
+  group and `--force-password` to keep a shorter length). The policy
+  options use argparse types that never echo an invalid token (a
+  mis-ordered password); `check-password` stops echoing too, and the
+  length/entropy minimums must be positive and finite (zero, negative or
+  `nan` used to disable the check they configure). The legacy monolithic
+  parser still offers `--password-policy none`; for `encrypt` it is now
+  refused with exit 2 instead of disabling the gates, and the single
+  prompt of `--quiet encrypt` is gated like the confirmed prompt.
+  Behaviour change: on the subcommand route `rekey --password-policy none`
+  and `strict` are rejected with exit 2 before anything is written (the
+  legacy route maps `none` to `standard`). `encrypt --random` refuses, like
+  every other password source, when the generated password fails the
+  caller's own override.
+  The policy engine itself applied the explicit overrides
+  (`--min-password-length`, `--min-password-entropy`,
+  `--disable-common-password-check`) only when no level was set, which never
+  happens, so every CLI accepted and silently discarded them; they now apply
+  on top of the selected level (effective for `encrypt`, `rekey`,
+  `generate-password` and `encrypt --random`, the commands that expose
+  them; a generated `--random` password that fails the caller's own
+  override is now refused instead of silently used). The legacy monolithic
+  parser's and `derive-password`'s policy options use the same non-echoing
+  types, and `derive-password` no longer offers the `strict` pseudo-level. Known residual: the `PYTEST_CURRENT_TEST`
+  environment variable still disables the three pre-existing encrypt gates
+  (env-var, `-p` and confirmed-prompt paths; the quiet-prompt and rekey gates
+  have no such escape) — test scaffolding, tracked as gitlab#351 with the
+  other policy residuals. Weak passwords in existing CLI tests now pass
+  `--force-password` explicitly. Tests: `test_encrypt_password_policy_322.py`.
 
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`

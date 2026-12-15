@@ -70,13 +70,13 @@ class PasswordPolicy:
     def __init__(
         self,
         policy_level: str = "standard",
-        min_length: int = 12,
-        require_lowercase: bool = True,
-        require_uppercase: bool = True,
-        require_digits: bool = True,
-        require_special: bool = True,
-        min_entropy: float = ENTROPY_MODERATE,
-        check_common_passwords: bool = True,
+        min_length: Optional[int] = None,
+        require_lowercase: Optional[bool] = None,
+        require_uppercase: Optional[bool] = None,
+        require_digits: Optional[bool] = None,
+        require_special: Optional[bool] = None,
+        min_entropy: Optional[float] = None,
+        check_common_passwords: Optional[bool] = None,
         common_passwords_path: Optional[str] = None,
         strict_strength: bool = False,
     ):
@@ -97,17 +97,35 @@ class PasswordPolicy:
                 of the raw search-space entropy. Enabled automatically for the
                 ``paranoid`` level; can be forced on for any level.
         """
-        # Apply predefined policy level if specified
+        # Baseline: the predefined level (or the historical defaults when no
+        # level is given), then the caller's EXPLICIT overrides on top.
+        # gitlab#322: the overrides used to be applied only when no level was
+        # set -- which never happened -- so --min-password-length,
+        # --min-password-entropy and --disable-common-password-check were
+        # accepted by every CLI and silently discarded.
         if policy_level:
             self._apply_policy_level(policy_level)
         else:
-            # Use provided parameters
+            self.min_length = 12
+            self.require_lowercase = True
+            self.require_uppercase = True
+            self.require_digits = True
+            self.require_special = True
+            self.min_entropy = self.ENTROPY_MODERATE
+            self.check_common_passwords = True
+        if min_length is not None:
             self.min_length = min_length
+        if require_lowercase is not None:
             self.require_lowercase = require_lowercase
+        if require_uppercase is not None:
             self.require_uppercase = require_uppercase
+        if require_digits is not None:
             self.require_digits = require_digits
+        if require_special is not None:
             self.require_special = require_special
+        if min_entropy is not None:
             self.min_entropy = min_entropy
+        if check_common_passwords is not None:
             self.check_common_passwords = check_common_passwords
 
         # strict_strength may already be set by the policy level (paranoid). An

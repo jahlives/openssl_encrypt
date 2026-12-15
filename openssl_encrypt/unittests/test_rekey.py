@@ -664,6 +664,7 @@ class TestRekeyWithHashConfig(unittest.TestCase):
                 "oldpass",
                 "--rekey-password",
                 "newpass",
+                "--force-password",  # weak test password (gitlab#322 policy)
                 "--force-password",
                 "--standard",
                 "--sha512-rounds",
@@ -753,6 +754,7 @@ class TestRekeyWithHashConfig(unittest.TestCase):
                 "oldpass",
                 "--rekey-password",
                 "newpass",
+                "--force-password",  # weak test password (gitlab#322 policy)
                 "--force-password",
                 "--sha512-rounds",
                 "100",
@@ -858,6 +860,7 @@ class TestRekeyCLI(unittest.TestCase):
                 "oldpass",
                 "--rekey-password",
                 "newpass",
+                "--force-password",  # weak test password (gitlab#322 policy)
                 "--force-password",
                 "--quiet",
             ],
@@ -932,6 +935,7 @@ class TestRekeyCLI(unittest.TestCase):
                 "oldpass",
                 "--rekey-password",
                 "newpass",
+                "--force-password",  # weak test password (gitlab#322 policy)
                 "--force-password",
                 "--quiet",
             ],
@@ -1013,6 +1017,7 @@ class TestRekeyCLI(unittest.TestCase):
                 "oldpass",
                 "--rekey-password",
                 "newpass",
+                "--force-password",  # weak test password (gitlab#322 policy)
                 "--force-password",
                 "--algorithm",
                 "aes-gcm",
@@ -1095,6 +1100,7 @@ class TestRekeyCLI(unittest.TestCase):
                 "wrongpass",
                 "--rekey-password",
                 "newpass",
+                "--force-password",  # weak test password (gitlab#322 policy)
                 "--force-password",
                 "--quiet",
             ],
@@ -1229,6 +1235,7 @@ class TestRekeyCLI(unittest.TestCase):
                 old_pw_file,
                 "--rekey-password-file",
                 new_pw_file,
+                "--force-password",  # weak test password (gitlab#322 policy)
                 "--force-password",
                 "--quiet",
             ],

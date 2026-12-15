@@ -4852,6 +4852,81 @@ def _report_asymmetric_decrypt_failure(args, exc: BaseException) -> None:
             emit_json_error("asymmetric decryption failed (see stderr for details)")
 
 
+def _password_policy_from_args(args) -> PasswordPolicy:
+    """Build the PasswordPolicy selected by the policy option group."""
+    params = {}
+    if getattr(args, "min_password_length", None) is not None:
+        params["min_length"] = args.min_password_length
+    if getattr(args, "min_password_entropy", None) is not None:
+        params["min_entropy"] = args.min_password_entropy
+    params["strict_strength"] = getattr(args, "strict_strength", False)
+    if getattr(args, "disable_common_password_check", False):
+        params["check_common_passwords"] = False
+    if getattr(args, "custom_password_list", None):
+        params["common_passwords_path"] = args.custom_password_list
+    return PasswordPolicy(policy_level=getattr(args, "password_policy", "standard"), **params)
+
+
+def _raise_policy_refusal(policy: PasswordPolicy, password: str) -> None:
+    """Validate ``password`` against ``policy``; on refusal print the policy
+    reasons and raise ``ValidationError`` (gitlab#322).
+
+    Replaces ``validate_password_or_raise(quiet=...)`` on the encrypt gates:
+    that call printed the strength/entropy figure of the refused credential
+    (it inverts to the candidate's character classes), and its exception text
+    is replaced by the generic security message outside ``--debug``, which
+    hid the actual reason. Reasons are canned policy strings only.
+    """
+    valid, messages = policy.validate_password(password, quiet=True)
+    if valid:
+        return
+    informational = ("Password strength:", "Password weakness:")
+    for msg in messages or []:
+        if not msg.startswith(informational):
+            eprint(f"Password validation failed: {msg}")
+    raise crypt_errors.ValidationError("password does not meet the password policy")
+
+
+def _exit_policy_refusal(args) -> None:
+    """Exit 1 after a password-policy refusal; one error document under --json.
+
+    gitlab#322: the encrypt gates ``sys.exit(1)`` directly, bypassing the
+    final one-document gate, so a ``--json`` caller got no envelope at all.
+    """
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            emit_json_error("password does not meet the password policy")
+    sys.exit(1)
+
+
+def _check_new_password_policy(args, password: str, what: str) -> bool:
+    """Report whether ``password`` meets the selected policy (gitlab#322).
+
+    Used for the rekey NEW password. ``--force-password`` accepts anything.
+    Prints the verdict (reason + override hint regardless of ``--quiet``;
+    no strength or entropy figure). Only policy text reaches stderr;
+    the password never does. Callers wipe their buffers, then call
+    :func:`_exit_policy_refusal`.
+    """
+    if getattr(args, "force_password", False):
+        return True
+    policy = _password_policy_from_args(args)
+    valid, messages = policy.validate_password(password, quiet=True)
+    if valid:
+        return True
+    # No entropy figure for the refused credential: like the recovery
+    # passphrase check, the number inverts to the candidate's character
+    # classes and distinct-character count, and users retry near variants.
+    informational = ("Password strength:", "Password weakness:")
+    for msg in messages or []:
+        if not msg.startswith(informational):
+            eprint(f"{what} validation failed: {msg}")
+    eprint("Use --force-password to bypass validation (not recommended)")
+    return False
+
+
 def main():
     """
     Main function that handles the command-line interface.
@@ -6225,20 +6300,30 @@ def main_with_args(args=None):
     policy_group = parser.add_argument_group(
         "Password Policy Options", "Configure password strength validation"
     )
+    # gitlab#322: the same non-echoing types as the subparser group -- an
+    # invalid token may be a mis-ordered password and must not be printed
+    # back by argparse. "none" stays accepted here (check-password reports
+    # strength only); for encrypt it is refused after parsing.
+    from .crypt_cli_subparser import _non_echoing_float, _non_echoing_int, _policy_level_or_none
+
     policy_group.add_argument(
         "--password-policy",
-        choices=["minimal", "basic", "standard", "paranoid", "none"],
+        type=_policy_level_or_none,
+        metavar="LEVEL",
         default="standard",
-        help="Password policy level to enforce (default: standard)",
+        help="Password policy level to enforce: minimal, basic, standard, paranoid, none "
+        "(default: standard)",
     )
     policy_group.add_argument(
         "--min-password-length",
-        type=int,
+        type=_non_echoing_int,
+        metavar="N",
         help="Minimum password length (overrides policy level)",
     )
     policy_group.add_argument(
         "--min-password-entropy",
-        type=float,
+        type=_non_echoing_float,
+        metavar="BITS",
         help="Minimum password entropy in bits (overrides policy level)",
     )
     policy_group.add_argument(
@@ -6383,7 +6468,9 @@ def main_with_args(args=None):
 
     # Add compatibility layer for subparser args - set missing attributes to defaults
     default_attrs = {
-        "password_policy": "none",
+        # gitlab#322: subcommands without the policy group get the documented
+        # default, not a silent bypass.
+        "password_policy": "standard",
         "argon2_preset": None,
         "sha512": None,
         "sha256": None,
@@ -6502,6 +6589,24 @@ def main_with_args(args=None):
     for attr, default_val in default_attrs.items():
         if not hasattr(args, attr):
             setattr(args, attr, default_val)
+
+    # gitlab#322: the legacy (monolithic) parser still offers --password-policy
+    # none; for encrypt that would silently disable every gate. The subparser
+    # does not offer it: --force-password is the single documented override.
+    if getattr(args, "action", None) == "encrypt" and (
+        getattr(args, "password_policy", None) == "none"
+    ):
+        eprint(
+            "ERROR: --password-policy none is not accepted for encrypt; "
+            "use --force-password to accept a password the policy refuses."
+        )
+        if getattr(args, "json", False):
+            from .json_output import document_emitted, emit_json_error
+
+            if not document_emitted():
+                emit_json_error("--password-policy none is not accepted for encrypt")
+        # `sys` is rebound by a later local import in this function.
+        raise SystemExit(2)
 
     # F21/F22 (gitlab#258): accept the steganography password via the
     # CRYPT_STEGO_PASSWORD environment variable (out of the world-readable argv).
@@ -8606,6 +8711,20 @@ def main_with_args(args=None):
                             for msg in msgs:
                                 if "Password strength:" in msg:
                                     eprint(f"\n{msg}")
+                        # gitlab#322: now that --min-password-entropy and friends
+                        # are effective, a generated password CAN fail the
+                        # caller's own requirement; never swallow that verdict.
+                        if not valid:
+                            eprint(
+                                "ERROR: the generated password does not meet the requested "
+                                "policy (raise --random, relax the override, or pass "
+                                "--force-password):"
+                            )
+                            for msg in msgs:
+                                if not msg.startswith(("Password strength:", "Password weakness:")):
+                                    eprint(f"  {msg}")
+                            if not args.force_password:
+                                _exit_policy_refusal(args)
 
                     password_secure.extend(generated_password.encode())
 
@@ -8735,7 +8854,8 @@ def main_with_args(args=None):
 
                     # Validate password strength if policy is enabled, not in force mode, and not in test mode
                     if (
-                        args.password_policy != "none"
+                        args.action == "encrypt"  # gitlab#322: never gate an EXISTING credential
+                        and args.password_policy != "none"
                         and not args.force_password
                         and not in_test_mode
                     ):
@@ -8765,21 +8885,16 @@ def main_with_args(args=None):
                             )
 
                             # Validate the password (will raise ValidationError if invalid)
-                            policy.validate_password_or_raise(env_password, quiet=args.quiet)
+                            _raise_policy_refusal(policy, env_password)
 
-                        except crypt_errors.ValidationError as e:
+                        except crypt_errors.ValidationError:
                             # Always display password strength information before validation failure
-                            if not args.quiet:
-                                # Calculate and display password strength
-                                entropy, strength = get_password_strength(env_password)
-                                eprint(
-                                    f"\nPassword strength: {strength} (entropy: {entropy:.1f} bits)"
-                                )
-                                eprint(f"Password validation failed: {str(e)}")
-                                eprint(
-                                    "Use --force-password to bypass validation (not recommended)"
-                                )
-                            sys.exit(1)
+                            # gitlab#322: no strength/entropy figure for a refused credential (it
+                            # inverts to the candidate's character classes; users retry variants).
+                            # gitlab#322: the reason and the override are not silenced by
+                            # --quiet; a bare exit 1 is indistinguishable from a wrong password.
+                            eprint("Use --force-password to bypass validation (not recommended)")
+                            _exit_policy_refusal(args)
 
                     password_secure.extend(env_password.encode())
 
@@ -8790,7 +8905,8 @@ def main_with_args(args=None):
 
                     # Validate password strength if policy is enabled, not in force mode, and not in test mode
                     if (
-                        args.password_policy != "none"
+                        args.action == "encrypt"  # gitlab#322: never gate an EXISTING credential
+                        and args.password_policy != "none"
                         and not args.force_password
                         and not in_test_mode
                     ):
@@ -8820,21 +8936,16 @@ def main_with_args(args=None):
                             )
 
                             # Validate the password (will raise ValidationError if invalid)
-                            policy.validate_password_or_raise(args.password, quiet=args.quiet)
+                            _raise_policy_refusal(policy, args.password)
 
-                        except crypt_errors.ValidationError as e:
+                        except crypt_errors.ValidationError:
                             # Always display password strength information before validation failure
-                            if not args.quiet:
-                                # Calculate and display password strength
-                                entropy, strength = get_password_strength(args.password)
-                                eprint(
-                                    f"\nPassword strength: {strength} (entropy: {entropy:.1f} bits)"
-                                )
-                                eprint(f"Password validation failed: {str(e)}")
-                                eprint(
-                                    "Use --force-password to bypass validation (not recommended)"
-                                )
-                            sys.exit(1)
+                            # gitlab#322: no strength/entropy figure for a refused credential (it
+                            # inverts to the candidate's character classes; users retry variants).
+                            # gitlab#322: the reason and the override are not silenced by
+                            # --quiet; a bare exit 1 is indistinguishable from a wrong password.
+                            eprint("Use --force-password to bypass validation (not recommended)")
+                            _exit_policy_refusal(args)
 
                     password_secure.extend(args.password.encode())
 
@@ -8858,7 +8969,9 @@ def main_with_args(args=None):
                                 in_test_mode = os.environ.get("PYTEST_CURRENT_TEST") is not None
 
                                 if (
-                                    args.password_policy != "none"
+                                    args.action
+                                    == "encrypt"  # gitlab#322: never gate an EXISTING credential
+                                    and args.password_policy != "none"
                                     and not args.force_password
                                     and not in_test_mode
                                 ):
@@ -8889,19 +9002,14 @@ def main_with_args(args=None):
                                             policy_level=args.password_policy,
                                             **policy_params,
                                         )
-                                        policy.validate_password_or_raise(
-                                            pwd1.decode("utf-8", errors="ignore")
+                                        _raise_policy_refusal(
+                                            policy, pwd1.decode("utf-8", errors="ignore")
                                         )
 
-                                    except crypt_errors.ValidationError as e:
-                                        # Calculate and display password strength
-                                        entropy, strength = get_password_strength(
-                                            pwd1.decode("utf-8", errors="ignore")
-                                        )
-                                        eprint(
-                                            f"\nPassword strength: {strength} (entropy: {entropy:.1f} bits)"
-                                        )
-                                        eprint(f"Password validation failed: {str(e)}")
+                                    except crypt_errors.ValidationError:
+                                        # gitlab#322: no strength/entropy figure for a refused
+                                        # credential (it inverts to the candidate's character
+                                        # classes; users retry variants).
                                         eprint(
                                             "Use --force-password to bypass validation (not recommended)"
                                         )
@@ -8929,6 +9037,15 @@ def main_with_args(args=None):
                         # getting the password.
                         if args.quiet or getattr(args, "progress", False):
                             tty_clear_line()
+
+                        # gitlab#322: --quiet encrypt prompts once but is a NEW
+                        # credential like the confirmed prompt above; same gate
+                        # (reason + override hint are not silenced by --quiet).
+                        if args.action == "encrypt" and not _check_new_password_policy(
+                            args, pwd, "Password"
+                        ):
+                            del pwd
+                            _exit_policy_refusal(args)
 
                         password_secure.extend(pwd.encode("utf-8"))
                         # 'pwd' is an immutable str from getpass and cannot be
@@ -9028,6 +9145,9 @@ def main_with_args(args=None):
                             "(contains an unpaired surrogate)"
                         )
                         sys.exit(1)
+                    # gitlab#322: --password-policy was accepted and ignored here.
+                    if not _check_new_password_policy(args, rekey_pw_arg, "New password"):
+                        _exit_policy_refusal(args)
                 else:
                     # Interactive double-prompt for new password
                     match = False
@@ -9038,6 +9158,17 @@ def main_with_args(args=None):
                         pwd2 = bytearray(getpass.getpass("Confirm new password: ").encode())
 
                         if pwd1 == pwd2:
+                            # gitlab#322: validate the NEW password before it
+                            # is accepted (the prompt str is transient; the
+                            # decoded copy below is only used for the check).
+                            # On refusal the prompt buffers are wiped BEFORE
+                            # exiting (#81/#89 invariant).
+                            if not _check_new_password_policy(
+                                args, pwd1.decode("utf-8", "surrogateescape"), "New password"
+                            ):
+                                secure_memzero(pwd1)
+                                secure_memzero(pwd2)
+                                _exit_policy_refusal(args)
                             # Copy before wiping — rekey_password must outlive
                             # the wiped prompt buffers
                             rekey_password = bytes(pwd1)
