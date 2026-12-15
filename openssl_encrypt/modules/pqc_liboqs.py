@@ -89,9 +89,10 @@ class PQAlgorithm(Enum):
 # Mapping from our enum values to liboqs algorithm names
 LIBOQS_ALGORITHM_MAPPING: Dict[str, str] = {
     # KEMs
-    "ML-KEM-512": "ML_KEM_512",
-    "ML-KEM-768": "ML_KEM_768",
-    "ML-KEM-1024": "ML_KEM_1024",
+    # gitlab#365: liboqs enables the hyphenated FIPS names, not ML_KEM_*/ML_DSA_*
+    "ML-KEM-512": "ML-KEM-512",
+    "ML-KEM-768": "ML-KEM-768",
+    "ML-KEM-1024": "ML-KEM-1024",
     "Kyber512": "Kyber512",  # Legacy names still supported in liboqs
     "Kyber768": "Kyber768",
     "Kyber1024": "Kyber1024",
@@ -99,12 +100,13 @@ LIBOQS_ALGORITHM_MAPPING: Dict[str, str] = {
     "HQC-192": "HQC-192",
     "HQC-256": "HQC-256",
     # Signatures
-    "ML-DSA-44": "ML_DSA_44",
-    "ML-DSA-65": "ML_DSA_65",
-    "ML-DSA-87": "ML_DSA_87",
-    "SLH-DSA-SHA2-128F": "SLH-DSA-SHA2-128F",
-    "SLH-DSA-SHA2-192F": "SLH-DSA-SHA2-192F",
-    "SLH-DSA-SHA2-256F": "SLH-DSA-SHA2-256F",
+    "ML-DSA-44": "ML-DSA-44",
+    "ML-DSA-65": "ML-DSA-65",
+    "ML-DSA-87": "ML-DSA-87",
+    # liboqs still ships SLH-DSA under the SPHINCS+ round-3 "simple" names
+    "SLH-DSA-SHA2-128F": "SPHINCS+-SHA2-128f-simple",
+    "SLH-DSA-SHA2-192F": "SPHINCS+-SHA2-192f-simple",
+    "SLH-DSA-SHA2-256F": "SPHINCS+-SHA2-256f-simple",
     "FN-DSA-512": "Falcon-512",
     "FN-DSA-1024": "Falcon-1024",
     # MAYO and CROSS signature algorithms
@@ -439,9 +441,13 @@ class PQSigner:
                 secret_key,
                 _expected_length(self.sig.details, "length_secret_key"),
             )
-            # Set the secret key if provided
-            self.sig.import_secret_key(secret_key)
-
+            # liboqs-python takes the secret key at construction; the old
+            # import_secret_key() no longer exists (gitlab#365)
+            signer = oqs.Signature(self.liboqs_algorithm, secret_key)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # cleanse the key copy inside the binding
         signature = self.sig.sign(message)
         return signature
 

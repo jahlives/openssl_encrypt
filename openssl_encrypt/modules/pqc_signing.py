@@ -192,7 +192,10 @@ class PQCSigner:
 
         try:
             signer = oqs.Signature(self.liboqs_name, private_key)
-            signature = signer.sign(message)
+            try:
+                signature = signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's copy of the key
 
             if not self.quiet:
                 logger.debug(f"Created signature: {len(signature)} bytes")
@@ -218,7 +221,8 @@ class PQCSigner:
         Security:
             - Uses constant-time comparison internally (via liboqs)
             - Fast operation (~1-5ms) suitable for DoS protection
-            - Does not raise exception on invalid signature
+            - Does not raise on an invalid signature (returns False); raises
+              SignatureVerificationError only when the backend itself fails
         """
         if not isinstance(message, bytes):
             raise TypeError("Message must be bytes")
@@ -229,7 +233,15 @@ class PQCSigner:
 
         try:
             verifier = oqs.Signature(self.liboqs_name, secret_key=None)
-            is_valid = verifier.verify(message, signature, public_key)
+            try:
+                # liboqs zero-pads a short key but the binding raises on a longer
+                # one: an over-long public key is a bad key, not a backend error
+                expected = verifier.details.get("length_public_key")
+                if expected is not None and len(public_key) > expected:
+                    return False
+                is_valid = verifier.verify(message, signature, public_key)
+            finally:
+                verifier.free()
 
             if not self.quiet:
                 logger.debug(f"Signature verification: {'VALID' if is_valid else 'INVALID'}")
@@ -237,9 +249,17 @@ class PQCSigner:
             return is_valid
 
         except Exception as e:
-            # Verification failures are not exceptional - return False
-            logger.debug(f"Verification failed: {e}")
-            return False
+            # gitlab#365: liboqs reports a bad, truncated or malformed signature
+            # or key as False. An exception here is a backend or mechanism
+            # error and must not be mistaken for 'invalid signature' -- a
+            # misconfiguration would otherwise fail every verification silently.
+            logger.warning(
+                f"Signature verification could not run ({type(e).__name__}); "
+                "treating as a verification error"
+            )
+            raise SignatureVerificationError(
+                f"Signature verification could not run: {type(e).__name__}"
+            ) from e
 
     def get_signature_size(self) -> int:
         """

@@ -821,6 +821,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `create-usb` keeps `standard` as its default. Tests:
   `test_verify_usb_profile_362.py`.
 
+- **liboqs wrappers: correct mechanism names and an honest verify()**
+  (gitlab#365, github#214). `pqc_liboqs.LIBOQS_ALGORITHM_MAPPING` named the
+  ML-KEM and ML-DSA mechanisms with underscores and the SLH-DSA ones by their
+  FIPS label; liboqs enables only the hyphenated ML-* names and
+  `SPHINCS+-SHA2-*f-simple`, so those wrappers could not be constructed, and
+  `PQSigner.sign` called a `import_secret_key()` that current liboqs-python
+  no longer has. The mapping and the signer are fixed (the live ML-DSA path
+  was `pqc_signing.PQCSigner`, which was unaffected). `PQCSigner.verify`
+  turned every exception into `False`; a backend or mechanism error is now
+  logged and raised as `SignatureVerificationError`, so a misconfiguration
+  can no longer fail every verification silently — liboqs itself still
+  answers `False` for a bad, truncated or malformed signature or key, and an
+  over-long public key is a bad key, not an error. Every per-call signer
+  (the wrappers and the signature registry) now frees the binding object
+  after signing so its copy of the private key is cleansed. Tests:
+  `test_pqc_liboqs_names_365.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

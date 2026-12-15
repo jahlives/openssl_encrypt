@@ -178,7 +178,10 @@ class MLDSA44(SignatureBase):
 
         try:
             signer = oqs.Signature("ML-DSA-44", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -236,7 +239,10 @@ class MLDSA65(SignatureBase):
 
         try:
             signer = oqs.Signature("ML-DSA-65", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -294,7 +300,10 @@ class MLDSA87(SignatureBase):
 
         try:
             signer = oqs.Signature("ML-DSA-87", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -357,7 +366,10 @@ class SLHDSASHA2128F(SignatureBase):
 
         try:
             signer = oqs.Signature("SPHINCS+-SHA2-128f-simple", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -415,7 +427,10 @@ class SLHDSASHA2192F(SignatureBase):
 
         try:
             signer = oqs.Signature("SPHINCS+-SHA2-192f-simple", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -473,7 +488,10 @@ class SLHDSASHA2256F(SignatureBase):
 
         try:
             signer = oqs.Signature("SPHINCS+-SHA2-256f-simple", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -536,7 +554,10 @@ class FNDSA512(SignatureBase):
 
         try:
             signer = oqs.Signature("Falcon-512", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -600,7 +621,10 @@ class FNDSA1024(SignatureBase):
 
         try:
             signer = oqs.Signature("Falcon-1024", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -663,7 +687,10 @@ class MAYO1(SignatureBase):
 
         try:
             signer = oqs.Signature("MAYO-1", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -721,7 +748,10 @@ class MAYO3(SignatureBase):
 
         try:
             signer = oqs.Signature("MAYO-3", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -779,7 +809,10 @@ class MAYO5(SignatureBase):
 
         try:
             signer = oqs.Signature("MAYO-5", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -842,7 +875,10 @@ class CROSS128(SignatureBase):
 
         try:
             signer = oqs.Signature("cross-rsdp-128-balanced", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -900,7 +936,10 @@ class CROSS192(SignatureBase):
 
         try:
             signer = oqs.Signature("cross-rsdp-192-balanced", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
@@ -958,7 +997,10 @@ class CROSS256(SignatureBase):
 
         try:
             signer = oqs.Signature("cross-rsdp-256-balanced", secret_key_bytes)
-            return signer.sign(message)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
             # Zero secret key copy if original was SecureBytes
             if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
