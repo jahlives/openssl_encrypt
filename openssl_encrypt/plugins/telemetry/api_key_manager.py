@@ -26,6 +26,13 @@ from typing import Dict, Optional
 
 import requests
 
+from ...modules.file_permissions import (
+    PermissionLevel,
+    create_secure_directory,
+    create_secure_file,
+)
+from .server_url import validate_server_url
+
 
 class APIKeyManager:
     """
@@ -46,7 +53,8 @@ class APIKeyManager:
             config: Configuration object with server_url and key storage path
         """
         self.config = config
-        self.server_url = config.server_url
+        # gitlab#366: registration and key handling only over https
+        self.server_url = validate_server_url(config.server_url)
         self.key_file = config.buffer_path.parent / "api_key.json"
         self._cached_key_data = None
 
@@ -97,14 +105,14 @@ class APIKeyManager:
         Args:
             data: Dictionary with client_id, api_key, expires
         """
-        # Ensure parent directory exists
-        self.key_file.parent.mkdir(parents=True, exist_ok=True)
-
-        # Write key data
-        with open(self.key_file, "w") as f:
+        # gitlab#366: the API key is a bearer token -- create the directory and
+        # the file owner-only from the start, never world-readable until a chmod
+        create_secure_directory(self.key_file.parent, PermissionLevel.OWNER_FULL)
+        fd = create_secure_file(self.key_file, PermissionLevel.OWNER_ONLY)
+        with os.fdopen(fd, "w") as f:
             json.dump(data, f, indent=2)
 
-        # Set secure permissions (0600)
+        # Keep the permissions tight even if the file pre-existed
         self._ensure_key_file_permissions()
 
         # Update cache
@@ -186,7 +194,7 @@ class APIKeyManager:
         try:
             # Send registration request (empty POST, server generates client_id)
             response = requests.post(
-                f"{self.server_url}/api/v1/telemetry/register",
+                f"{validate_server_url(self.server_url)}/api/v1/telemetry/register",
                 timeout=10,
             )
 

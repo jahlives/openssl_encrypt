@@ -838,6 +838,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after signing so its copy of the private key is cleansed. Tests:
   `test_pqc_liboqs_names_365.py`.
 
+- **Telemetry server URL must be https** (gitlab#366, hardening).
+  `TELEMETRY_SERVER_URL` was used as-is and the uploader attached the API key
+  as a bearer token to whatever it was; `verify=True` only matters once the
+  scheme is https, so a plain-http or scheme-less URL sent the key in
+  cleartext. The URL is validated once (configuration, key manager, uploader
+  and at every request): https only, plain http accepted for localhost alone,
+  no credentials, query or fragment; the error never echoes the URL. The API
+  key file and its directory are created owner-only from the start, and a
+  server-supplied `Retry-After` is clamped. Tests:
+  `test_telemetry_server_url_366.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

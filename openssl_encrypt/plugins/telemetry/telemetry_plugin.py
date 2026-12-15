@@ -40,6 +40,7 @@ from ...modules.plugin_system.plugin_base import (
 from ...modules.telemetry_filter import TelemetryEvent
 from .api_key_manager import APIKeyManager
 from .local_buffer import LocalBuffer
+from .server_url import validate_server_url  # noqa: F401  (re-exported)
 from .uploader import TelemetryUploader
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,10 @@ class TelemetryPluginConfig:
     max_buffer_size: int = 10000
     batch_size: int = 100
     upload_interval: int = 3600  # 1 hour
+
+    def __post_init__(self):
+        # gitlab#366: the API key travels as a bearer token to this URL
+        self.server_url = validate_server_url(self.server_url)
 
 
 class OpenSSLEncryptTelemetryPlugin(TelemetryPlugin):

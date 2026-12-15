@@ -57,6 +57,7 @@
         <p>Hardening (gitlab#361): the portable USB wrapper writes decrypted content to stdout instead of stderr.</p>
         <p>Fix (gitlab#362, github#213): verify-usb derives with the security profile the drive was created with (recorded on the drive, overridable with --security-profile) instead of always standard.</p>
         <p>Fix (gitlab#365, github#214): liboqs wrappers use the mechanism names liboqs enables (ML-KEM-*, ML-DSA-*, SPHINCS+ for SLH-DSA) and the current signing API; a signature backend error is raised instead of being reported as an invalid signature.</p>
+        <p>Hardening (gitlab#366): the telemetry server URL must be https (plain http only for localhost); the API key is never sent to anything else.</p>
         <p>Hardening (gitlab#357): the keystore decrypt path no longer returns a file's embedded PQC private key as an explicit key (a latent bypass of the gitlab#229 gate, unreachable in shipped releases).</p>
         <p>Hardening (gitlab#356): the PQC adapter refuses an unknown data cipher label instead of silently encrypting or decrypting with AES-GCM.</p>
 </description>
