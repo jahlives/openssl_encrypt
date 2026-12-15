@@ -14,10 +14,17 @@ Security Features:
 - Process isolation where possible
 """
 
+import base64
 import gc
+import json
 import logging
+import math
 import multiprocessing
+import multiprocessing.connection
 import os
+import queue
+import select
+import struct
 import sys
 
 try:
@@ -209,6 +216,285 @@ class PluginImportGuard:
         return self.find_module(fullname, path)
 
 
+# ---------------------------------------------------------------------------
+# Child -> parent result channel (gitlab#316, GHSA-m33q-5hq7-4w55)
+#
+# The worker used to return its PluginResult through a multiprocessing.Queue,
+# which the parent read with Queue.get() -- i.e. pickle.loads() on bytes the
+# CHILD produced. The child runs the (untrusted) plugin: it controls the object
+# it returns and, with a little effort, the raw bytes written to the queue's
+# pipe, so a crafted __reduce__ gave arbitrary code execution in the HOST
+# process, outside every sandbox restriction. The channel is now a one-way
+# pipe carrying a size-capped JSON document that the parent validates against
+# the fixed schema below and reconstructs explicitly; nothing from the child is
+# ever unpickled. ``bytes`` values travel as {"__bytes__": base64}.
+# ---------------------------------------------------------------------------
+MAX_RESULT_BYTES = 1024 * 1024  # hard cap on one result document
+_MAX_RESULT_MESSAGE_CHARS = 64 * 1024
+_MAX_RESULT_DEPTH = 16
+_BYTES_TAG = "__bytes__"
+_RESULT_STATUSES = ("success", "error")
+
+
+def _to_wire(value, depth=0):
+    """JSON-safe form of a result value; raises TypeError for anything else."""
+    if depth > _MAX_RESULT_DEPTH:
+        raise TypeError("result data nested too deeply")
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise TypeError("non-finite float in result data")
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {_BYTES_TAG: base64.b64encode(bytes(value)).decode("ascii")}
+    if isinstance(value, (list, tuple)):
+        return [_to_wire(v, depth + 1) for v in value]
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError("result data keys must be strings")
+            if k.startswith("__") and k.endswith("__"):
+                # Same policy as _from_wire, so a benign-but-reserved key fails
+                # at encode time with an accurate message, not as "malformed".
+                raise TypeError("reserved key in result data")
+            out[k] = _to_wire(v, depth + 1)
+        return out
+    raise TypeError(f"unsupported type in result data: {type(value).__name__}")
+
+
+def _from_wire(value, depth=0):
+    """Inverse of _to_wire with strict validation; raises ValueError."""
+    if depth > _MAX_RESULT_DEPTH:
+        raise ValueError("result data nested too deeply")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            # parse_constant catches the NaN/Infinity tokens; 1e999 overflows
+            # to inf through parse_float and must be refused here.
+            raise ValueError("non-finite number in result data")
+        return value
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, list):
+        return [_from_wire(v, depth + 1) for v in value]
+    if isinstance(value, dict):
+        if set(value.keys()) == {_BYTES_TAG}:
+            encoded = value[_BYTES_TAG]
+            if not isinstance(encoded, str):
+                raise ValueError("bytes tag must carry a base64 string")
+            return base64.b64decode(encoded, validate=True)
+        out = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError("result data keys must be strings")
+            if k.startswith("__") and k.endswith("__"):
+                raise ValueError("reserved key in result data")
+            out[k] = _from_wire(v, depth + 1)
+        return out
+    raise ValueError(f"unsupported type in result document: {type(value).__name__}")
+
+
+def _encode_result(status: str, payload) -> bytes:
+    """Serialise the worker's outcome. ``payload`` is a PluginResult for
+    "success" and a message string for "error". Never raises: a result that
+    cannot be expressed in the schema becomes an error document."""
+    try:
+        if status == "success":
+            doc = {
+                "status": "success" if payload.success else "error",
+                "message": str(payload.message)[:_MAX_RESULT_MESSAGE_CHARS],
+                "data": _to_wire(dict(payload.data or {})),
+            }
+        else:
+            doc = {
+                "status": "error",
+                "message": str(payload)[:_MAX_RESULT_MESSAGE_CHARS],
+                "data": {},
+            }
+        raw = json.dumps(doc, ensure_ascii=True, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, AttributeError) as e:
+        raw = json.dumps(
+            {
+                "status": "error",
+                "message": f"plugin returned non-serialisable result data: {type(e).__name__}",
+                "data": {},
+            }
+        ).encode("utf-8")
+    if len(raw) > MAX_RESULT_BYTES:
+        raw = json.dumps(
+            {"status": "error", "message": "plugin result exceeds the size limit", "data": {}}
+        ).encode("utf-8")
+    return raw
+
+
+def _reject_json_constant(name):
+    """json.loads parse_constant hook: NaN/Infinity never enter result data."""
+    raise ValueError(f"non-finite number in result document: {name}")
+
+
+def _decode_result_detailed(raw):
+    """Validate a child-produced result document and rebuild the PluginResult.
+
+    Returns:
+        ``(result, malformed)`` -- ``malformed`` is True when ``raw`` was not a
+        well-formed document of the fixed schema (including a pickle stream);
+        the result is then a generic error. The flag is out-of-band so the
+        parent never keys a decision on child-controlled message text.
+
+    No code path here evaluates or unpickles the input.
+    """
+    from ..crypt_utils import sanitize_for_display
+
+    try:
+        if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_RESULT_BYTES:
+            raise ValueError("result document missing or too large")
+        doc = json.loads(bytes(raw).decode("utf-8"), parse_constant=_reject_json_constant)
+        if not isinstance(doc, dict) or set(doc.keys()) != {"status", "message", "data"}:
+            raise ValueError("result document has the wrong shape")
+        status, message, data = doc["status"], doc["message"], doc["data"]
+        if status not in _RESULT_STATUSES or not isinstance(message, str):
+            raise ValueError("result document has an invalid status or message")
+        if not isinstance(data, dict):
+            raise ValueError("result data must be an object")
+        decoded = _from_wire(data)
+        if not isinstance(decoded, dict):
+            # A top-level bytes tag decodes to bytes: data must stay an object.
+            raise ValueError("result data must be an object")
+        # Child-controlled text: neutralise lone surrogates (json smuggles
+        # them as \udcXX escapes; strict log handlers choke on them) and
+        # escape terminal control sequences before the message can reach
+        # logs or the terminal (gitlab#172 class).
+        message = message[:_MAX_RESULT_MESSAGE_CHARS].encode("utf-8", "replace").decode("utf-8")
+        message = sanitize_for_display(message)
+        result = PluginResult(success=(status == "success"), message=message, data=decoded)
+    except (ValueError, TypeError, UnicodeDecodeError, RecursionError) as e:
+        logger.error(f"Rejected malformed plugin result document: {type(e).__name__}")
+        return PluginResult.error_result("Plugin returned a malformed result document"), True
+    return result, False
+
+
+def _decode_result(raw) -> PluginResult:
+    """Validate a child-produced result document and rebuild the PluginResult
+    (see :func:`_decode_result_detailed`); malformed input yields an error result."""
+    return _decode_result_detailed(raw)[0]
+
+
+# Pipe connection types that carry the validated-schema bytes. PipeConnection
+# (Windows named pipes) is NOT a subclass of Connection, so both are listed.
+_CONNECTION_TYPES = (multiprocessing.connection.Connection,) + (
+    (multiprocessing.connection.PipeConnection,)
+    if hasattr(multiprocessing.connection, "PipeConnection")
+    else ()
+)
+
+
+def _send_result(result_sink, status: str, payload) -> None:
+    """Deliver the worker outcome -- ALLOWLIST dispatch (gitlab#316).
+
+    * a pipe connection (production: the write end of the parent's one-way
+      pipe) receives the validated-schema bytes via ``send_bytes``;
+    * exactly ``queue.Queue`` (the stdlib, in-process class) keeps the
+      (status, payload) tuple -- the test suite calls _plugin_worker directly
+      with it; no process boundary, nothing is unpickled;
+    * everything else is refused. In particular every multiprocessing queue
+      (Queue, JoinableQueue, SimpleQueue, manager proxies) pickles on put and
+      its reader unpickles -- the very channel this fix removed.
+    """
+    if isinstance(result_sink, _CONNECTION_TYPES):
+        result_sink.send_bytes(_encode_result(status, payload))
+        return
+    if type(result_sink) is queue.Queue:
+        result_sink.put((status, payload))
+        return
+    raise TypeError(
+        f"unsupported plugin result sink {type(result_sink).__name__}: only a pipe "
+        f"connection or an in-process queue.Queue is allowed (gitlab#316)"
+    )
+
+
+class _ResultReadTimeout(Exception):
+    """The deadline passed while a result frame was still incomplete."""
+
+
+def _read_exact(fd: int, n: int, deadline: float) -> bytes:
+    """Read exactly ``n`` bytes from ``fd`` before ``deadline`` (monotonic)."""
+    buf = bytearray()
+    # poll() rather than select(): select() rejects fds >= FD_SETSIZE (1024),
+    # which a long-running host with a raised nofile limit can reach.
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    while len(buf) < n:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _ResultReadTimeout("result read deadline exceeded")
+        if not poller.poll(int(min(remaining, 0.5) * 1000) or 1):
+            continue
+        chunk = os.read(fd, n - len(buf))
+        if not chunk:
+            raise EOFError("result channel closed mid-message")
+        buf += chunk
+    return bytes(buf)
+
+
+def _recv_frame_watchdog(reader, deadline: float, process) -> bytes:
+    """Deadline-bounded read for platforms whose pipe handles cannot be
+    select()ed (Windows named pipes). A timer kills the child at the deadline;
+    with the parent's write copy already closed, the child's exit closes the
+    last writer and the blocking ``recv_bytes`` raises, which is mapped to a
+    timeout. Residual: a stray third holder of the write handle could still
+    keep the read open on this path (the select() path has no such residual).
+    """
+    if process is None:
+        # Without a process to kill the timer could not unblock the read:
+        # refuse rather than silently fall back to an unbounded wait.
+        raise ValueError("_recv_frame_watchdog needs the child process to bound the read")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _ResultReadTimeout("result read deadline exceeded")
+    fired = threading.Event()
+
+    def _abort():
+        fired.set()
+        try:
+            process.kill()
+        except Exception:  # pragma: no cover - best effort
+            pass
+
+    timer = threading.Timer(remaining, _abort)
+    timer.daemon = True
+    timer.start()
+    try:
+        return reader.recv_bytes(MAX_RESULT_BYTES)
+    except (OSError, EOFError, ValueError):
+        if fired.is_set():
+            raise _ResultReadTimeout("result read deadline exceeded") from None
+        raise
+    finally:
+        timer.cancel()
+
+
+def _recv_frame_with_deadline(reader, deadline: float, process=None) -> bytes:
+    """Read one Connection frame (4-byte big-endian length + body) from the
+    pipe without ever blocking past ``deadline``.
+
+    ``Connection.recv_bytes`` blocks until the whole message has arrived once
+    a header is readable, so a child (or any stray holder of the write fd)
+    that sends a header and then stalls could hang the host past the plugin
+    timeout. On POSIX the frame is read manually with select(), which bounds
+    every wait, and the length is checked against MAX_RESULT_BYTES before the
+    body is read. On Windows (no select() on pipe handles) the watchdog
+    variant is used.
+    """
+    if os.name == "nt" or not hasattr(select, "poll"):
+        return _recv_frame_watchdog(reader, deadline, process)
+    fd = reader.fileno()
+    (length,) = struct.unpack("!i", _read_exact(fd, 4, deadline))
+    if length < 0 or length > MAX_RESULT_BYTES:
+        raise OSError(f"result frame of {length} bytes exceeds the limit")
+    return _read_exact(fd, length, deadline)
+
+
 def _plugin_worker(plugin, context, result_queue):
     """
     Worker function for multiprocessing-based plugin execution.
@@ -219,7 +505,9 @@ def _plugin_worker(plugin, context, result_queue):
     Args:
         plugin: Plugin instance to execute
         context: Security context for execution
-        result_queue: Queue to return results
+        result_queue: Result sink -- the write end of a one-way pipe
+            (production; receives a validated-schema JSON document) or a
+            queue-like object when called in-process.
     """
     # Resource limits set below are PROCESS-WIDE and must be restored in the
     # finally: in the spawned worker the process exits so it does not matter,
@@ -262,7 +550,7 @@ def _plugin_worker(plugin, context, result_queue):
         try:
             _validate_plugin_source(plugin)
         except SandboxViolationError as e:
-            result_queue.put(("error", str(e)))
+            _send_result(result_queue, "error", str(e))
             return
 
         # H8: apply the FULL runtime sandbox (file/network/process
@@ -288,7 +576,7 @@ def _plugin_worker(plugin, context, result_queue):
             saved_state = sandbox._setup_restricted_environment(context)
 
             result = plugin.execute(context)
-            result_queue.put(("success", result))
+            _send_result(result_queue, "success", result)
         finally:
             # Restore patched globals AND the working directory. Not strictly
             # required in the spawned worker process (it exits next), but it
@@ -310,7 +598,12 @@ def _plugin_worker(plugin, context, result_queue):
                 except Exception:  # pragma: no cover - best effort
                     pass
     except Exception as e:
-        result_queue.put(("error", str(e)))
+        try:
+            _send_result(result_queue, "error", str(e))
+        except Exception:  # pragma: no cover - the channel itself failed
+            # Nothing left to report through; do not let plugin-controlled
+            # text escape via the child's traceback on inherited stderr.
+            pass
     finally:
         # Restore process-wide resource limits. Harmless in the spawned worker
         # (about to exit); essential in-process - a leaked RLIMIT_CPU would
@@ -1014,37 +1307,98 @@ class PluginSandbox:
         # Spawn creates a fresh Python interpreter, avoiding threading issues
         ctx = multiprocessing.get_context("spawn")
 
-        # Create communication queue
-        result_queue = ctx.Queue()
+        # gitlab#316: one-way byte pipe instead of a Queue. The parent reads
+        # raw bytes (recv_bytes, size-capped) and validates them as a JSON
+        # document of a fixed schema -- it never unpickles child output.
+        reader, writer = ctx.Pipe(duplex=False)
 
         # Create and start process (using module-level _plugin_worker for picklability)
-        process = ctx.Process(
-            target=_plugin_worker, args=(plugin, context, result_queue), daemon=True
-        )
+        process = ctx.Process(target=_plugin_worker, args=(plugin, context, writer), daemon=True)
+
+        def _stop(reason: str) -> PluginResult:
+            logger.warning(f"Plugin {plugin.plugin_id} {reason}, terminating...")
+            process.terminate()
+            process.join(timeout=1.0)
+            if process.is_alive():
+                logger.error(f"Plugin {plugin.plugin_id} did not terminate, force killing...")
+                process.kill()
+                process.join(timeout=5.0)  # uninterruptible I/O can outlive SIGKILL briefly
+                if process.is_alive():
+                    logger.error(f"Plugin {plugin.plugin_id} child could not be reaped (daemon)")
+            return PluginResult.error_result(
+                f"Plugin execution timed out after {max_execution_time} seconds"
+            )
 
         try:
             process.start()
-            process.join(timeout=max_execution_time)
+            writer.close()  # parent keeps only the read end
 
-            # Handle timeout - process is still running
+            # Read the result WHILE the child runs, under one deadline. The pipe
+            # buffer is far smaller than MAX_RESULT_BYTES, so a child writing a
+            # large document blocks in send_bytes until the parent drains it;
+            # joining first would deadlock that into a false timeout. The same
+            # deadline bounds recv_bytes against a partial message kept open by
+            # a stray fd holder, so the host can never hang here.
+            deadline = time.monotonic() + max_execution_time
+            raw = None
+            channel_error = None
+            try:
+                while raw is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return _stop(f"timed out after {max_execution_time}s")
+                    try:
+                        if reader.poll(min(0.1, remaining)):
+                            raw = _recv_frame_with_deadline(reader, deadline, process)
+                            break
+                    except _ResultReadTimeout:
+                        return _stop("stalled while sending its result")
+                    except (OSError, EOFError, ValueError, struct.error) as e:
+                        channel_error = e
+                        break
+                    if not process.is_alive():
+                        # Exited without a result (crash, or nothing sent). One
+                        # last short look at the pipe, then stop waiting.
+                        try:
+                            if reader.poll(0.5):
+                                # A document that has fully arrived is not
+                                # discarded because the budget expired during
+                                # the last look (same idea as teardown_floor).
+                                raw = _recv_frame_with_deadline(
+                                    reader, max(deadline, time.monotonic() + 0.5), process
+                                )
+                        except _ResultReadTimeout:
+                            return _stop("stalled while sending its result")
+                        except (OSError, EOFError, ValueError, struct.error) as e:
+                            channel_error = e
+                        break
+            finally:
+                try:
+                    reader.close()
+                except OSError:
+                    pass
+
+            # The child must now exit: within the remaining budget, with a
+            # small floor for its own teardown (environment restore, temp-dir
+            # shredding) when a result is already in hand. A lingering child
+            # is terminated, but a validated result is NOT discarded for it.
+            teardown_floor = 2.0 if raw is not None else 0.0
+            process.join(timeout=max(deadline - time.monotonic(), teardown_floor))
             if process.is_alive():
+                if raw is None:
+                    return _stop(f"timed out after {max_execution_time}s")
                 logger.warning(
-                    f"Plugin {plugin.plugin_id} timed out after {max_execution_time}s, terminating..."
+                    f"Plugin {plugin.plugin_id} returned a result but kept running, terminating..."
                 )
                 process.terminate()
                 process.join(timeout=1.0)
-
                 if process.is_alive():
-                    logger.error(f"Plugin {plugin.plugin_id} did not terminate, force killing...")
                     process.kill()
-                    process.join()
+                    process.join(timeout=5.0)
 
-                return PluginResult.error_result(
-                    f"Plugin execution timed out after {max_execution_time} seconds"
-                )
-
-            # Check if process crashed or failed
-            if process.exitcode != 0:
+            # Check if process crashed or failed (a lingering child that was
+            # terminated AFTER delivering a result keeps its result).
+            if process.exitcode != 0 and raw is None:
                 logger.error(
                     f"Plugin {plugin.plugin_id} process failed with exit code {process.exitcode}"
                 )
@@ -1052,30 +1406,27 @@ class PluginSandbox:
                     f"Plugin process crashed or failed (exit code: {process.exitcode})"
                 )
 
-            # Process completed normally (exitcode == 0), get result from queue
-            try:
-                # Use timeout to avoid hanging if queue has issues
-                import queue
-
-                status, data = result_queue.get(timeout=1.0)
-                if status == "success":
-                    return data
-                else:
-                    return PluginResult.error_result(f"Plugin error: {data}")
-            except queue.Empty:
-                # Queue is empty even though process completed successfully
+            # Process completed normally (exitcode == 0): decode the result bytes.
+            if channel_error is not None:
                 logger.error(
-                    f"Plugin {plugin.plugin_id} completed but returned no result (queue empty)"
+                    f"Failed to read result from pipe for {plugin.plugin_id}: {channel_error}"
+                )
+                return PluginResult.error_result(
+                    f"Plugin result channel error: {type(channel_error).__name__}"
+                )
+            if raw is None:
+                logger.error(
+                    f"Plugin {plugin.plugin_id} completed but returned no result (pipe empty)"
                 )
                 return PluginResult.error_result(
                     "Plugin completed but did not return a result (internal error)"
                 )
-            except Exception as e:
-                # Other queue errors
-                logger.error(f"Failed to get result from queue for {plugin.plugin_id}: {e}")
-                return PluginResult.error_result(
-                    f"Plugin queue error: {type(e).__name__}: {str(e)}"
-                )
+            decoded, malformed = _decode_result_detailed(raw)
+            if malformed:
+                return decoded
+            if not decoded.success:
+                return PluginResult.error_result(f"Plugin error: {decoded.message}", decoded.data)
+            return decoded
 
         except Exception as e:
             # Cleanup process if still running
@@ -1084,7 +1435,7 @@ class PluginSandbox:
                 process.join(timeout=1.0)
                 if process.is_alive():
                     process.kill()
-                    process.join()
+                    process.join(timeout=5.0)
             return PluginResult.error_result(f"Process execution error: {str(e)}")
 
     def _cleanup_temp_directory(self, temp_dir: str):
@@ -1109,140 +1460,3 @@ class PluginSandbox:
                         pass  # Continue with deletion even if secure overwrite fails
 
             shutil.rmtree(temp_dir)
-
-
-class IsolatedPluginExecutor:
-    """
-    Execute plugins in completely isolated processes (optional advanced isolation).
-
-    This provides the highest level of isolation but with performance overhead.
-    Use for untrusted plugins that require maximum security.
-    """
-
-    @staticmethod
-    def execute_in_process(
-        plugin_code: str, context_data: Dict[str, Any], timeout: float = 30.0
-    ) -> PluginResult:
-        """
-        Execute plugin in isolated process.
-
-        Args:
-            plugin_code: Plugin code to execute
-            context_data: Serialized context data
-            timeout: Execution timeout
-
-        Returns:
-            PluginResult with execution results
-        """
-
-        def target_function(plugin_code, context_data, result_queue):
-            """Target function for isolated execution."""
-            try:
-                # Validate plugin code via AST analysis before execution
-                is_safe, violations = analyze_plugin_code(
-                    plugin_code, "<isolated-exec>", strict_mode=True
-                )
-                if not is_safe:
-                    critical = [v for v in violations if v.severity == "critical"]
-                    msgs = "; ".join(f"L{v.line}: {v.description}" for v in critical[:5])
-                    result_queue.put(
-                        (
-                            "error",
-                            PluginResult.error_result(f"Code failed security analysis: {msgs}"),
-                        )
-                    )
-                    return
-
-                # Apply resource limits (Linux only)
-                try:
-                    import resource as _resource
-
-                    if hasattr(_resource, "RLIMIT_CPU"):
-                        _resource.setrlimit(_resource.RLIMIT_CPU, (60, 60))
-                    if hasattr(_resource, "RLIMIT_FSIZE"):
-                        _resource.setrlimit(
-                            _resource.RLIMIT_FSIZE, (50 * 1024 * 1024, 50 * 1024 * 1024)
-                        )
-                    if hasattr(_resource, "RLIMIT_NOFILE"):
-                        _resource.setrlimit(_resource.RLIMIT_NOFILE, (64, 64))
-                except (ImportError, OSError, ValueError):
-                    pass
-
-                # Install import guard to block dangerous modules
-                guard = PluginImportGuard(None)
-                guard.hide_dangerous_modules()
-                sys.meta_path.insert(0, guard)
-
-                # Create minimal execution environment with restricted builtins
-                exec_globals = {
-                    "__builtins__": {
-                        "print": print,
-                        "len": len,
-                        "str": str,
-                        "int": int,
-                        "float": float,
-                        "dict": dict,
-                        "list": list,
-                        "tuple": tuple,
-                        "set": set,
-                        "bool": bool,
-                        "bytes": bytes,
-                        "bytearray": bytearray,
-                        "range": range,
-                        "enumerate": enumerate,
-                        "zip": zip,
-                        "map": map,
-                        "filter": filter,
-                        "sorted": sorted,
-                        "reversed": reversed,
-                        "isinstance": isinstance,
-                        "issubclass": issubclass,
-                        "hasattr": hasattr,
-                        "None": None,
-                        "True": True,
-                        "False": False,
-                        "Exception": Exception,
-                        "ValueError": ValueError,
-                        "TypeError": TypeError,
-                        "KeyError": KeyError,
-                    }
-                }
-
-                # Execute plugin code (intentional for isolated execution)
-                exec(plugin_code, exec_globals)  # noqa: S102
-
-                # Get result (simplified)
-                result = PluginResult.success_result("Isolated execution completed")
-                result_queue.put(("success", result))
-
-            except Exception as e:
-                result = PluginResult.error_result(f"Isolated execution error: {str(e)}")
-                result_queue.put(("error", result))
-
-        # Create process with timeout using spawn for fork-safety
-        ctx = multiprocessing.get_context("spawn")
-        result_queue = ctx.Queue()
-        process = ctx.Process(
-            target=target_function, args=(plugin_code, context_data, result_queue)
-        )
-
-        try:
-            process.start()
-            process.join(timeout=timeout)
-
-            if process.is_alive():
-                process.terminate()
-                process.join()
-                return PluginResult.error_result("Plugin execution timed out")
-
-            if not result_queue.empty():
-                status, result = result_queue.get()
-                return result
-            else:
-                return PluginResult.error_result("No result returned from isolated execution")
-
-        except Exception as e:
-            if process.is_alive():
-                process.terminate()
-                process.join()
-            return PluginResult.error_result(f"Isolated execution error: {str(e)}")

@@ -103,7 +103,6 @@ from .plugin_config import (
 )
 from .plugin_manager import PluginManager, PluginRegistration
 from .plugin_sandbox import (
-    IsolatedPluginExecutor,
     PluginSandbox,
     ResourceMonitor,
     SandboxViolationError,
@@ -136,7 +135,6 @@ __all__ = [
     # Security components
     "PluginSandbox",
     "ResourceMonitor",
-    "IsolatedPluginExecutor",
     # Exceptions
     "SandboxViolationError",
     "ConfigValidationError",

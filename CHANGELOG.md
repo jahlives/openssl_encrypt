@@ -550,6 +550,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Plugin sandbox: the child-to-parent result channel no longer unpickles
+  plugin output** (gitlab#316, ADVISORY 2026-46, GHSA-m33q-5hq7-4w55). The
+  process-isolated executor read the worker's result with
+  `multiprocessing.Queue.get()`, i.e. `pickle.loads()` on bytes the untrusted
+  child produced: a plugin whose source passed the AST scan controlled the
+  object it returned (or the raw bytes on the queue's pipe) and could run
+  arbitrary code in the HOST process via `__reduce__`, outside every sandbox
+  restriction. The channel is now a one-way pipe read with a size-capped
+  `recv_bytes`; the payload is a JSON document of a fixed schema (`status`,
+  `message`, `data` with JSON types and base64-tagged `bytes`, depth and size
+  limits) that the parent validates and rebuilds into a `PluginResult`
+  explicitly. Pickle streams, malformed documents and oversized results become
+  error results without being evaluated. The exported but unused
+  `IsolatedPluginExecutor` (a restricted-`__builtins__` `exec` with its own
+  `Queue.get()` result path, trivially escapable) is removed (gitlab#317).
+  The parent reads the pipe with a deadline-bounded frame reader (poll-based;
+  a watchdog variant on Windows) while the child runs, so a large result is
+  drained instead of deadlocking and a stalled or partial frame can never
+  hang the host past the plugin timeout; the result sink is an allowlist (pipe
+  connection, or an in-process `queue.Queue` for direct callers) so no
+  multiprocessing queue can ever carry results again. Tests:
+  `test_sandbox_result_channel_316.py` (real spawned round trips incl. a
+  raising plugin, a 400 KB result and a child that exits non-zero after
+  sending; a `__reduce__` payload that must not fire; partial-frame and
+  oversized-frame handling; sink allowlist; source-level pins).
+- **GPG signature verification binds to the full fingerprint with exact
+  equality** (gitlab#318, ADVISORY 2026-47, GHSA-g775-3c2p-qpcp).
+  `verify_detached` accepted the expected fingerprint when either value was a
+  suffix of the other, and `TrustAnchor` documented 16-character key ids as
+  acceptable, so a key ground to end in a trusted anchor's short id (a
+  tractable collision) passed the anchor check for plugin signatures and for
+  the source-integrity manifest, which share the verifier. Both values must
+  now be full fingerprints (40 or 64 hex) and identical; two equal short ids
+  are rejected too. Enrollment already enforced this (gitlab#136). Tests:
+  `test_fingerprint_exact_match_318.py`.
+
+- **GPG signature verification binds to the full fingerprint with exact
+  equality** (gitlab#318, ADVISORY 2026-47, GHSA-g775-3c2p-qpcp).
+  `verify_detached` accepted the expected fingerprint when either value was a
+  suffix of the other, and `TrustAnchor` documented 16-character key ids as
+  acceptable, so a key ground to end in a trusted anchor's short id (a
+  tractable collision) passed the anchor check for plugin signatures and for
+  the source-integrity manifest, which share the verifier. Both values must
+  now be full fingerprints (40 or 64 hex) and identical; two equal short ids
+  are rejected too. Enrollment already enforced this (gitlab#136). Tests:
+  `test_fingerprint_exact_match_318.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

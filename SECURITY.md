@@ -226,6 +226,36 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-47: GPG Signature Verification Matched the Expected Fingerprint by Suffix — Short-Id Collision Accepted a Foreign Signing Key — Resolved
+
+**Severity:** High · **CWE-347** (Improper Verification of Cryptographic Signature) / **CWE-295** (Improper Certificate Validation)
+**Affected versions:** plugin-signature and source-integrity verification up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `integrity/gpg_runner.verify_detached` compared the signing key's primary fingerprint against the expected value suffix-tolerantly (either value accepted as a suffix of the other), and the plugin trust-anchor model documented 16-character key ids as an acceptable stored form. A 64-bit key id is a tractable collision target: an attacker who grinds an OpenPGP key whose full fingerprint ends in a trusted anchor's short id produces a `GOODSIG`/`VALIDSIG` that passed the anchor check. The same verifier guards plugin signatures (the ENFORCE policy that gates third-party plugin loading) and the source-integrity manifests.
+
+**Impact:** with a colliding key, an attacker could sign a malicious plugin or a tampered source-integrity manifest that the tool accepted as trusted. Exploitation requires a short-id anchor to be in use or a verifier called with a short expected value; anchors derived from enrolled keys carry full fingerprints, and enrollment already refused short ids (gitlab#136), which limits exposure to older or hand-edited anchors and to callers passing abbreviated values.
+
+**Fixed in 1.4.10 / 1.5.0:** `verify_detached` requires both the expected and the reported fingerprint to be full primary-key fingerprints (40 hex characters for v4 keys, 64 for v5) and exactly equal after normalisation; a short expected value, a short reported value, or two equal short ids are all rejected. The trust-anchor documentation no longer admits short ids.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Review `~/.openssl_encrypt/plugins/trusted_keys` (or your configured trust-anchor store) for anchors whose stored fingerprint is shorter than 40 characters and re-enroll them with the full fingerprint confirmed out of band.
+
+**Disclosure:** tracked as gitlab#318 and GHSA-g775-3c2p-qpcp (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review.
+
+### ADVISORY 2026-46: Plugin Sandbox Result Channel Unpickled Untrusted Child Output — Host Code Execution From a Sandboxed Plugin — Resolved
+
+**Severity:** Critical · **CWE-502** (Deserialization of Untrusted Data)
+**Affected versions:** the process-isolated plugin executor up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `PluginSandbox._execute_in_process` ran the plugin in a spawned child and read its result with `multiprocessing.Queue.get()`, which deserialises with `pickle.loads()`. The child executes the untrusted plugin, so the plugin controlled the object it returned — and, with little effort, the raw bytes written to the queue's pipe. A crafted `__reduce__` therefore executed arbitrary code in the host process, outside every sandbox restriction (file, network and process patches, import guard, resource limits). The existing `__setstate__` hardening protected only objects sent *into* the child.
+
+**Impact:** a third-party plugin whose source passes the AST scan — or any plugin loaded under a `warn`/`off` signature policy — could escalate from the sandboxed child to full host code execution with the user's privileges. Under the default ENFORCE signature policy, exploitation requires a plugin signed by a trusted anchor (see also ADVISORY 2026-47).
+
+**Fixed in 1.4.10 / 1.5.0:** the result channel is a one-way pipe. The child serialises its outcome as a JSON document of a fixed schema (`status`, `message`, `data` restricted to JSON types, `bytes` as base64 under a reserved tag, bounded depth and size); the parent reads raw bytes with a size-capped `recv_bytes`, validates the document and rebuilds the `PluginResult` explicitly. No code path unpickles or evaluates child output; pickle streams, malformed documents and oversized results become error results. The exported but unused `IsolatedPluginExecutor` — a restricted-`__builtins__` `exec` that was trivially escapable and carried its own `Queue.get()` result path — is removed (gitlab#317).
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Until then, keep the plugin signature policy at ENFORCE (the default) and load only plugins signed by anchors you enrolled yourself.
+
+**Disclosure:** tracked as gitlab#316 and GHSA-m33q-5hq7-4w55 (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review.
+
 ### ADVISORY 2026-45: Cascade Envelope Key Re-Wrap Reused Per-Layer Keys and Nonces — Slot-Count Binding Forgeable — Resolved
 
 **Severity:** High · **CWE-323** (Reusing a Nonce, Key Pair in Encryption) / **CWE-347** (Improper Verification of Cryptographic Signature)
