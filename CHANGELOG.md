@@ -1068,6 +1068,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Stdout-leak lint on 1.4.x scanned `docs/examples/` and had been red since
+  the gitlab#319 port** (test only). `test_no_stdout_leaks` walked the whole
+  package except `unittests/`, so the standalone conformance report printed
+  by `docs/examples/cleanroom_decryptor.py` (three un-whitelisted `print`
+  calls added with the gitlab#319 cleanroom update) failed the lint on this
+  line. The walk now skips the `examples` directory, as the 1.5.x lint
+  already did. Landed with gitlab#321 (5f7d7a56).
 - **fido2 HSM plugin failed to import without the `fido2` package; HSM
   auto-load imported every plugin** (gitlab#342, github#197). The plugin
   guarded its `fido2` imports but used `CtapHidDevice` in method annotations,
