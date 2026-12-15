@@ -48,6 +48,7 @@
         <p>Packaging (gitlab#344): the pip package now declares Python 3.11 to 3.14; Python 3.15 is refused up front until the pinned dependency wheels ship 3.15 builds. The Flatpak is unaffected (it bundles its own interpreter).</p>
         <p>Security (gitlab#316, ADVISORY 2026-46): the plugin sandbox no longer deserialises the result object sent back by the isolated child process; a validated plain-data document replaces it, so a sandboxed plugin can no longer run code in the main process. Security (gitlab#318, ADVISORY 2026-47): plugin and source-integrity signature checks require the full signing-key fingerprint to match exactly; a shortened key id no longer passes.</p>
         <p>Security (gitlab#321, ADVISORY 2026-48): asymmetric decryption no longer prints the decrypted content to the terminal in addition to writing the output file; machine-readable mode emits a single result document.</p>
+        <p>Fix (gitlab#349): --shred no longer destroys the result when the input path holds it (--overwrite, or -o naming the input) and reports the skipped shred; asymmetric encryption with --shred works; the default decrypt output name no longer depends on dots in directory names and is reserved atomically.</p>
 </description>
     </release>
     <release version="1.4.9" date="2026-08-12" type="stable" urgency="high">

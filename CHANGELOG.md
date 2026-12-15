@@ -1068,6 +1068,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Asymmetric CLI: `--overwrite --shred` destroyed the result, asymmetric
+  `encrypt --shred` raised ImportError, and the default decrypt output name
+  split the whole path** (gitlab#349, github#205). `decrypt --with-key ID
+  -i f.enc --overwrite --shred` replaced `f.enc` in place with the plaintext
+  and then shredded that same path, leaving neither ciphertext nor plaintext
+  behind after a "decryption successful" message; asymmetric `encrypt
+  --overwrite --shred` would have shredded the fresh ciphertext the same
+  way, and asymmetric `encrypt --shred` imported a non-existent
+  `crypt_utils.shred_file`, so success was reported, a traceback followed
+  and the plaintext original stayed on disk. The same loss was reachable on
+  every encrypt/decrypt path, symmetric included, through the supported
+  same-file spelling `-i f -o f --shred`, which the symmetric paths'
+  `not --overwrite` guard did not cover. All five shred sites now go through
+  one helper: the shred is skipped when the input path holds the result
+  (`--overwrite`, or `-o` naming the input by path, symlink or hardlink),
+  and the skip is announced on stderr regardless of `--quiet`, since the
+  previous contents were replaced via a new inode and were never wiped; a
+  failed shred is reported regardless of `--quiet` as well. Without `-o`,
+  the asymmetric decrypt output name was `input.rsplit(".", 1)[0]` on the
+  whole path, so `/home/u/my.dir/file` wrote the plaintext to
+  `/home/u/my`; it is now derived from the basename (strip `.enc`, else
+  append `.dec`), settled before the passphrase prompt, and reserved
+  atomically (`O_CREAT|O_EXCL|O_NOFOLLOW`, 0600) so an existing file, a
+  dangling symlink or a race-planted entry refuses the run up front; the
+  reservation is removed again if decryption fails. Tests:
+  `test_asymmetric_shred_overwrite_349.py`.
 - **Stdout-leak lint on 1.4.x scanned `docs/examples/` and had been red since
   the gitlab#319 port** (test only). `test_no_stdout_leaks` walked the whole
   package except `unittests/`, so the standalone conformance report printed

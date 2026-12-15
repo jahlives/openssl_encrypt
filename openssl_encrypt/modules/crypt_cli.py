@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import signal
+import stat
 import sys
 import time
 import uuid
@@ -4710,6 +4711,127 @@ def _report_asymmetric_decrypt_success(args, output_file: str) -> None:
         from .json_output import emit_json
 
         emit_json({"action": "decrypt", "input": args.input, "output": output_file})
+
+
+def _shred_targets_the_result(input_path: str, output_path) -> bool:
+    """True when shredding ``input_path`` would destroy the file just produced.
+
+    gitlab#349: ``--overwrite`` and ``-i f -o f`` (a supported same-file
+    rewrite) both leave the RESULT at the input path; shredding "the input"
+    there wipes the only copy of what the run just wrote.
+    """
+    if not output_path:
+        return False
+    try:
+        return os.path.samefile(input_path, output_path)
+    except (OSError, TypeError, ValueError):
+        try:
+            return os.path.realpath(input_path) == os.path.realpath(output_path)
+        except (OSError, TypeError, ValueError):
+            return False
+
+
+def _shred_input_after_success(args, output_path) -> None:
+    """Honour ``--shred`` after a successful encrypt/decrypt (gitlab#349).
+
+    Skips — loudly, regardless of ``--quiet`` — when the input path now holds
+    the result (``--overwrite`` or ``-o`` naming the input): the previous
+    contents were replaced via a new inode and are NOT overwritten, so the
+    user must know that no wipe happened. Reports a failed shred regardless
+    of ``--quiet`` as well; a silent exit 0 with the original intact is the
+    one outcome a shredding flag must never produce.
+    """
+    if not getattr(args, "shred", False):
+        return
+    try:
+        st = os.stat(args.input)  # follow symlinks: the shred target is the real file
+    except (OSError, TypeError, ValueError):
+        st = None
+    if st is not None and not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+        # /dev/stdin, /dev/fd/N, /proc/self/fd/N, FIFOs, device nodes: a
+        # stream or node, nothing to overwrite (regular files under /dev/shm
+        # ARE shredded — the rule is the type, not the prefix).
+        eprint(
+            "Note: --shred skipped: the input is not a regular file, so there is nothing to overwrite."
+        )
+        return
+    if getattr(args, "overwrite", False) or _shred_targets_the_result(args.input, output_path):
+        eprint(
+            "WARNING: --shred skipped: the input path now holds the result, so there is no "
+            "separate original to shred. The previous contents were replaced, not wiped, "
+            "and may remain recoverable from the unlinked blocks."
+        )
+        return
+    if not getattr(args, "quiet", False):
+        eprint("Shredding the original file as requested...")
+    if not secure_shred_file(args.input, args.shred_passes, getattr(args, "quiet", False)):
+        eprint(f"WARNING: shredding {sanitize_for_display(args.input)} failed; it may still exist.")
+
+
+def _reserve_output_path(path: str) -> Optional[str]:
+    """Atomically claim ``path`` for the plaintext (gitlab#349).
+
+    ``O_CREAT|O_EXCL|O_NOFOLLOW`` at 0600 either creates a fresh regular file
+    we own or fails: an existing file, a dangling symlink or a race-planted
+    entry all refuse. The later write then lands on a file we created.
+
+    Returns:
+        None on success, otherwise the OS error text (no path included).
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        os.close(os.open(path, flags, 0o600))
+    except OSError as exc:
+        return os.strerror(exc.errno) if exc.errno else exc.__class__.__name__
+    return None
+
+
+def _discard_reserved_output(path) -> None:
+    """Remove a reserved-but-unused output file after a failed decryption."""
+    if not path:
+        return
+    try:
+        if os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) == 0:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def _report_asymmetric_output_error(args, output_file: str, reason: str) -> None:
+    """Refuse a run whose default output path cannot be created (gitlab#349).
+
+    Distinct from a decryption failure: nothing was decrypted. Under ``--json``
+    the one error document is emitted here.
+    """
+    eprint(
+        f"ERROR: cannot create output file {sanitize_for_display(output_file)}: "
+        f"{sanitize_for_display(reason)} (pass --output or --overwrite)"
+    )
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            emit_json_error("cannot create the output file (see stderr for details)")
+
+
+def _asymmetric_derived_output(input_path: str) -> str:
+    """Default output path for an asymmetric decrypt without ``--output``.
+
+    gitlab#349: the former ``input.rsplit(".", 1)[0]`` split the WHOLE path,
+    so ``/home/u/my.dir/file`` became ``/home/u/my``. Only the basename is
+    considered: a trailing ``.enc`` is stripped, anything else gets ``.dec``.
+
+    Args:
+        input_path: The ciphertext path given with ``-i``.
+
+    Returns:
+        The derived plaintext path, in the input's directory.
+    """
+    directory, base = os.path.split(input_path)
+    derived = base[: -len(".enc")] if base.endswith(".enc") else ""
+    if derived in ("", ".", ".."):
+        derived = base + ".dec"
+    return os.path.join(directory, derived) if directory else derived
 
 
 def _report_asymmetric_decrypt_failure(args, exc: BaseException) -> None:
@@ -9882,10 +10004,9 @@ def main_with_args(args=None):
                         eprint(f"Encrypted file: {output_file}")
 
                     # Shred original if requested
-                    if args.shred:
-                        from .crypt_utils import shred_file
-
-                        shred_file(args.input, passes=args.shred_passes)
+                    # gitlab#349: never shred the path that now holds the
+                    # ciphertext (--overwrite or -o naming the input).
+                    _shred_input_after_success(args, output_file)
 
                     # Defense-in-depth (gitlab#223 review f4): the guard that
                     # refuses --random-password-out for asymmetric runs makes
@@ -11658,10 +11779,8 @@ def main_with_args(args=None):
                     # nothing from scrollback, a pipe, or a log.
 
                 # If shredding was requested and encryption was successful
-                if args.shred and not args.overwrite:
-                    if not args.quiet:
-                        eprint("Shredding the original file as requested...")
-                    secure_shred_file(args.input, args.shred_passes, args.quiet)
+                # gitlab#349: also skips (loudly) when -o names the input.
+                _shred_input_after_success(args, args.output)
 
                 # Keep LAST in this block: post-processing above (armor
                 # rewrite, audit log, shred) can still fail, and those
@@ -11720,146 +11839,183 @@ def main_with_args(args=None):
                                     )
                                     sys.exit(1)
 
-                                # First load identity metadata to check protection level
-                                recipient_metadata = store.get_by_name(
-                                    args.key_identity, load_private_keys=False
-                                )
-                                if recipient_metadata is None:
-                                    eprint(
-                                        f"ERROR: Identity '{args.key_identity}' not found ❌",
-                                        file=sys.stderr,
-                                    )
-                                    sys.exit(1)
-
-                                # Determine if passphrase is needed
-                                from .identity_protection import ProtectionLevel
-
-                                recipient_passphrase = None
-                                if (
-                                    not recipient_metadata.protection
-                                    or recipient_metadata.protection.level
-                                    != ProtectionLevel.HSM_ONLY
-                                ):
-                                    recipient_passphrase = getpass.getpass(
-                                        f"Passphrase for identity '{args.key_identity}': "
-                                    )
-
-                                # Clear passphrase prompt line immediately in quiet mode
-                                if args.quiet and recipient_passphrase:
-                                    sys.stderr.write("\033[F\033[K")
-                                    sys.stderr.flush()
-
-                                try:
-                                    recipient = store.get_by_name(
-                                        args.key_identity,
-                                        passphrase=recipient_passphrase,
-                                        load_private_keys=True,
-                                    )
-                                    if recipient is None:
-                                        eprint(
-                                            f"ERROR: Identity '{args.key_identity}' not found ❌",
-                                            file=sys.stderr,
-                                        )
-                                        sys.exit(1)
-                                except Exception as e:
-                                    error_msg = (
-                                        f"ERROR: Failed to load identity '{args.key_identity}'"
-                                    )
-                                    if str(e):
-                                        error_msg += f": {e}"
-                                    error_msg += " ❌"
-                                    eprint(error_msg, file=sys.stderr)
-                                    sys.exit(1)
-                                finally:
-                                    # Clean up passphrase from memory
-                                    if "recipient_passphrase" in locals() and recipient_passphrase:
-                                        from .secure_memory import secure_memzero
-
-                                        secure_memzero(recipient_passphrase)
-
-                                # Load sender public key for verification
-                                sender_public_key = None
-                                skip_verification = getattr(args, "skip_verification", False)
-
-                                if not skip_verification:
-                                    if hasattr(args, "verify_from") and args.verify_from:
-                                        sender = store.get_by_name(
-                                            args.verify_from,
-                                            passphrase=None,
-                                            load_private_keys=False,
-                                        )
-                                        if sender is None:
-                                            eprint(
-                                                f"ERROR: Sender identity '{args.verify_from}' not found ❌",
-                                                file=sys.stderr,
-                                            )
-                                            sys.exit(1)
-                                        sender_public_key = sender.signing_public_key
-                                    else:
-                                        # Try to load sender from metadata
-                                        sender_key_id = (
-                                            metadata.get("asymmetric", {})
-                                            .get("sender", {})
-                                            .get("key_id")
-                                        )
-                                        if sender_key_id:
-                                            sender = store.get_by_fingerprint(
-                                                sender_key_id,
-                                                passphrase=None,
-                                                load_private_keys=False,
-                                            )
-                                            if sender:
-                                                sender_public_key = sender.signing_public_key
-
-                                # Determine output file
+                                # gitlab#349: settle the output path BEFORE any
+                                # credential prompt. Without -o the name is
+                                # derived from the basename and the path is
+                                # reserved atomically (O_EXCL|O_NOFOLLOW), so an
+                                # existing file, a dangling symlink or a
+                                # race-planted entry refuses the run up front.
+                                reserved_output = None
                                 if args.overwrite:
                                     output_file = args.input
                                 elif args.output:
                                     output_file = args.output
                                 else:
-                                    output_file = (
-                                        args.input.rsplit(".", 1)[0]
-                                        if "." in args.input
-                                        else args.input + ".dec"
-                                    )
+                                    output_file = _asymmetric_derived_output(args.input)
+                                    reserve_error = _reserve_output_path(output_file)
+                                    if reserve_error:
+                                        _report_asymmetric_output_error(
+                                            args, output_file, reserve_error
+                                        )
+                                        sys.exit(1)
+                                    reserved_output = output_file
+                                    # Any exit before success (wrong passphrase,
+                                    # missing sender, Ctrl-C) must not leave the
+                                    # empty reservation behind, or the retry
+                                    # would be refused with "exists".
+                                    temp_files_to_cleanup.append(reserved_output)
 
-                                # Decrypt
+                                completed = False
                                 try:
-                                    # gitlab#321: the return value (a bytes copy of the
-                                    # plaintext) is not bound: the output file is the
-                                    # plaintext's only destination.
-                                    decrypt_file_asymmetric(
-                                        input_file=args.input,
-                                        output_file=output_file,
-                                        recipient=recipient,
-                                        sender_public_key=sender_public_key,
-                                        skip_verification=skip_verification,
-                                        quiet=args.quiet,
-                                        progress=args.progress,
-                                        verbose=args.verbose,
-                                        hidden_header=_hidden_for_decrypt(args),
-                                        second_password=_hidden_second_password,
-                                        allow_high_kdf_cost=getattr(
-                                            args, "allow_high_kdf_cost", False
-                                        ),
+                                    # First load identity metadata to check protection level
+                                    recipient_metadata = store.get_by_name(
+                                        args.key_identity, load_private_keys=False
                                     )
+                                    if recipient_metadata is None:
+                                        eprint(
+                                            f"ERROR: Identity '{args.key_identity}' not found ❌",
+                                            file=sys.stderr,
+                                        )
+                                        sys.exit(1)
 
-                                    # gitlab#321: the plaintext was written to
-                                    # output_file; it is never echoed to stdout.
-                                    _report_asymmetric_decrypt_success(args, output_file)
+                                    # Determine if passphrase is needed
+                                    from .identity_protection import ProtectionLevel
 
-                                    # Shred original if requested
-                                    if args.shred:
-                                        secure_shred_file(
-                                            args.input,
-                                            args.shred_passes,
-                                            args.quiet,
+                                    recipient_passphrase = None
+                                    if (
+                                        not recipient_metadata.protection
+                                        or recipient_metadata.protection.level
+                                        != ProtectionLevel.HSM_ONLY
+                                    ):
+                                        recipient_passphrase = getpass.getpass(
+                                            f"Passphrase for identity '{args.key_identity}': "
                                         )
 
+                                    # Clear passphrase prompt line immediately in quiet mode
+                                    if args.quiet and recipient_passphrase:
+                                        sys.stderr.write("\033[F\033[K")
+                                        sys.stderr.flush()
+
+                                    try:
+                                        recipient = store.get_by_name(
+                                            args.key_identity,
+                                            passphrase=recipient_passphrase,
+                                            load_private_keys=True,
+                                        )
+                                        if recipient is None:
+                                            eprint(
+                                                f"ERROR: Identity '{args.key_identity}' not found ❌",
+                                                file=sys.stderr,
+                                            )
+                                            sys.exit(1)
+                                    except Exception as e:
+                                        error_msg = (
+                                            f"ERROR: Failed to load identity '{args.key_identity}'"
+                                        )
+                                        if str(e):
+                                            error_msg += f": {e}"
+                                        error_msg += " ❌"
+                                        eprint(error_msg, file=sys.stderr)
+                                        sys.exit(1)
+                                    finally:
+                                        # Clean up passphrase from memory
+                                        if (
+                                            "recipient_passphrase" in locals()
+                                            and recipient_passphrase
+                                        ):
+                                            from .secure_memory import secure_memzero
+
+                                            secure_memzero(recipient_passphrase)
+
+                                    # Load sender public key for verification
+                                    sender_public_key = None
+                                    skip_verification = getattr(args, "skip_verification", False)
+
+                                    if not skip_verification:
+                                        if hasattr(args, "verify_from") and args.verify_from:
+                                            sender = store.get_by_name(
+                                                args.verify_from,
+                                                passphrase=None,
+                                                load_private_keys=False,
+                                            )
+                                            if sender is None:
+                                                eprint(
+                                                    f"ERROR: Sender identity '{args.verify_from}' not found ❌",
+                                                    file=sys.stderr,
+                                                )
+                                                sys.exit(1)
+                                            sender_public_key = sender.signing_public_key
+                                        else:
+                                            # Try to load sender from metadata
+                                            sender_key_id = (
+                                                metadata.get("asymmetric", {})
+                                                .get("sender", {})
+                                                .get("key_id")
+                                            )
+                                            if sender_key_id:
+                                                sender = store.get_by_fingerprint(
+                                                    sender_key_id,
+                                                    passphrase=None,
+                                                    load_private_keys=False,
+                                                )
+                                                if sender:
+                                                    sender_public_key = sender.signing_public_key
+
+                                    # Determine output file
+                                    # gitlab#349: the output path is settled above
+                                    # (before the passphrase prompt); ``reserved``
+                                    # names a file this run created and must drop
+                                    # again if decryption fails.
+
+                                    # Decrypt
+                                    try:
+                                        # gitlab#321: the return value (a bytes copy of the
+                                        # plaintext) is not bound: the output file is the
+                                        # plaintext's only destination.
+                                        decrypt_file_asymmetric(
+                                            input_file=args.input,
+                                            output_file=output_file,
+                                            recipient=recipient,
+                                            sender_public_key=sender_public_key,
+                                            skip_verification=skip_verification,
+                                            quiet=args.quiet,
+                                            progress=args.progress,
+                                            verbose=args.verbose,
+                                            hidden_header=_hidden_for_decrypt(args),
+                                            second_password=_hidden_second_password,
+                                            allow_high_kdf_cost=getattr(
+                                                args, "allow_high_kdf_cost", False
+                                            ),
+                                        )
+                                    except Exception as e:
+                                        _report_asymmetric_decrypt_failure(args, e)
+                                        sys.exit(1)
+                                    # gitlab#349: the reservation IS the result now.
+                                    # Commit it before anything else can fail, so no
+                                    # exit cleanup or discard can ever touch it.
+                                    if reserved_output in temp_files_to_cleanup:
+                                        temp_files_to_cleanup.remove(reserved_output)
+                                    completed = True
+                                    try:
+                                        # gitlab#321: the plaintext was written to
+                                        # output_file; it is never echoed to stdout.
+                                        _report_asymmetric_decrypt_success(args, output_file)
+                                        _shred_input_after_success(args, output_file)
+                                    except Exception as e:
+                                        eprint(
+                                            "WARNING: post-processing after a successful decryption "
+                                            f"failed: {sanitize_for_display(str(e) or type(e).__name__)}; "
+                                            f"the plaintext was written to "
+                                            f"{sanitize_for_display(output_file)} and was kept."
+                                        )
+                                        sys.exit(1)
                                     sys.exit(0)
-                                except Exception as e:
-                                    _report_asymmetric_decrypt_failure(args, e)
-                                    sys.exit(1)
+                                finally:
+                                    # gitlab#349: a wrong passphrase, a missing sender or Ctrl-C
+                                    # must not leave the empty reservation behind (the retry
+                                    # would be refused with "exists").
+                                    if not completed:
+                                        _discard_reserved_output(reserved_output)
                         except Exception:
                             # Not asymmetric format, continue with normal decryption
                             pass
@@ -11996,11 +12152,14 @@ def main_with_args(args=None):
                                 output_file = args.output
                                 temp_output = output_file
                             else:
-                                # Remove .enc extension if present
-                                if args.input.endswith(".enc"):
-                                    output_file = args.input[:-4]
-                                else:
-                                    output_file = args.input + ".dec"
+                                output_file = _asymmetric_derived_output(args.input)
+                                reserve_error = _reserve_output_path(output_file)
+                                if reserve_error:
+                                    _report_asymmetric_output_error(
+                                        args, output_file, reserve_error
+                                    )
+                                    sys.exit(1)
+                                temp_files_to_cleanup.append(output_file)
                                 temp_output = output_file
 
                             # Decrypt
@@ -12025,17 +12184,6 @@ def main_with_args(args=None):
                                     import shutil
 
                                     shutil.move(temp_output, output_file)
-
-                                # gitlab#321: the plaintext was written to
-                                # output_file; it is never echoed to stdout.
-                                _report_asymmetric_decrypt_success(args, output_file)
-
-                                # Shred original if requested
-                                if args.shred:
-                                    secure_shred_file(args.input, args.shred_passes, args.quiet)
-
-                                sys.exit(0)
-
                             except Exception as e:
                                 _report_asymmetric_decrypt_failure(args, e)
                                 if args.debug:
@@ -12043,6 +12191,23 @@ def main_with_args(args=None):
 
                                     traceback.print_exc()
                                 sys.exit(1)
+                            # gitlab#349: commit the result before post-processing.
+                            if output_file in temp_files_to_cleanup:
+                                temp_files_to_cleanup.remove(output_file)
+                            try:
+                                # gitlab#321: the plaintext was written to
+                                # output_file; it is never echoed to stdout.
+                                _report_asymmetric_decrypt_success(args, output_file)
+                                _shred_input_after_success(args, output_file)
+                            except Exception as e:
+                                eprint(
+                                    "WARNING: post-processing after a successful decryption "
+                                    f"failed: {sanitize_for_display(str(e) or type(e).__name__)}; "
+                                    f"the plaintext was written to "
+                                    f"{sanitize_for_display(output_file)} and was kept."
+                                )
+                                sys.exit(1)
+                            sys.exit(0)
 
             except (json.JSONDecodeError, FileNotFoundError, KeyError):
                 # Not asymmetric or can't read metadata - continue with symmetric decryption
@@ -12423,6 +12588,9 @@ def main_with_args(args=None):
                         # Successful replacement means we don't need to clean
                         # up the temp file
                         temp_files_to_cleanup.remove(temp_output)
+                        # gitlab#349: --shred has nothing separate to wipe here;
+                        # say so instead of staying silent.
+                        _shred_input_after_success(args, output_file)
                     else:
                         # Clean up the temp file if it exists
                         if os.path.exists(temp_output):
@@ -12672,10 +12840,9 @@ def main_with_args(args=None):
                         emit_json({"action": "decrypt", "input": args.input, "output": args.output})
 
                 # If shredding was requested and decryption was successful
-                if args.shred and success:
-                    if not args.quiet:
-                        eprint("Shredding the encrypted file as requested...")
-                    secure_shred_file(args.input, args.shred_passes, args.quiet)
+                if success:
+                    # gitlab#349: also skips (loudly) when -o names the input.
+                    _shred_input_after_success(args, args.output)
             else:
                 # Handle PQC key operations for decryption to screen
                 pqc_private_key = None
