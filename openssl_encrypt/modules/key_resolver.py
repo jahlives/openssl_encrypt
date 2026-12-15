@@ -141,6 +141,15 @@ class KeyResolver:
             try:
                 bundle = self.keyserver_plugin.fetch_key(identifier)
 
+                if bundle and not bundle.matches_identifier(identifier):
+                    # gitlab#323: never prompt the user to trust a bundle that
+                    # names a different identity than the one they asked for.
+                    logger.error(
+                        f"Keyserver returned a bundle for '{sanitize_for_display(bundle.name)}' "
+                        f"when '{sanitize_for_display(identifier)}' was requested; refused"
+                    )
+                    raise KeyNotFoundError(f"Key not found for identifier: '{identifier}'")
+
                 if bundle:
                     logger.info(f"Found '{identifier}' on keyserver: '{bundle.name}'")
 
@@ -170,6 +179,7 @@ class KeyResolver:
                     return identity
 
             except (
+                KeyNotFoundError,
                 TrustDeclinedError,
                 InvalidSignatureError,
                 InvalidFingerprintError,

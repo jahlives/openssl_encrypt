@@ -670,6 +670,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   have no such escape) — test scaffolding, tracked as gitlab#351 with the
   other policy residuals. Weak passwords in existing CLI tests now pass
   `--force-password` explicitly. Tests: `test_encrypt_password_policy_322.py`.
+- **Keyserver client: certificate pinning enforced on the TLS connection;
+  fetched keys bound to the requested identity** (gitlab#323, ADVISORY
+  2026-50, GHSA-6v8j-7r3c-725p). The pinning adapter overrode
+  `HTTPAdapter.cert_verify` and read `conn.sock`, but requests calls that hook
+  with the connection POOL before any connection exists, so with pinning
+  configured every request failed with `AttributeError` — pinning was never
+  functional, and a deployment that enabled it could only switch it off. The
+  pin now lives in the urllib3 connection: after the TLS handshake (after CA
+  and hostname verification) the peer certificate of THAT connection is
+  hashed and the connection is torn down unless the SHA-256 is pinned; the
+  pin is additional to CA/hostname verification (an unverified connection is
+  refused rather than pinned-only); pins are normalised (case, colons) and
+  validated; an adapter without pins is refused and so is a configuration
+  with `enable_cert_pinning` but no `cert_fingerprints` (it used to run
+  unpinned with a debug-level note); the pinned pool class subclasses
+  whatever HTTPS pool class the manager already uses, so SOCKS or HTTP
+  proxies keep working and are pinned too; if the urllib3 hook is missing
+  the adapter refuses instead of running unpinned, and `urllib3>=2,<3` is
+  now a declared dependency. The keyserver session never follows redirects
+  (a 307 from a configured server would re-POST the login body to an
+  attacker-chosen URL; a redirect to `http://` would leave the pinned
+  adapter). `keyserver enable`/`disable` rewrote the configuration file
+  without the pin fields, silently un-pinning the next run; the file now
+  round-trips them, and the credential-file paths must be absolute (a
+  missing path used to become the CWD-relative file `None`).
+  Separately, a bundle fetched for an identifier was verified only by its own
+  self-signature and then cached and returned for that identifier even when
+  it named a different identity: the search endpoint's first result was
+  taken blindly, the cache matched fingerprints by prefix and let the newest
+  of several same-name rows win, and the resolver prompted the user to trust
+  whatever came back. A hostile or compromised keyserver could answer a
+  lookup for `alice` with a validly self-signed `alice-backup` bundle and the
+  sender would encrypt to it. A bundle must now name the requested
+  identifier itself (`PublicKeyBundle.matches_identifier`: full fingerprint by
+  value, email case-insensitively, name exactly; a prefix is never an
+  identifier); search results are filtered the same way and the fingerprint
+  endpoint must return that fingerprint; the number of search candidates
+  examined is bounded; the cache matches exactly, refuses to choose between
+  several keys for one name or address, and ignores a row whose stored name
+  disagrees with its bundle; the resolver re-checks the binding before the
+  trust prompt. The keyserver guide no longer documents fingerprint-prefix
+  search, and the plugin's own test suite (not run by CI) was brought in
+  line with the new contract. Tests:
+  `test_keyserver_pinning_binding_323.py` (a live local TLS server with
+  correct, wrong, mixed and differently formatted pins, pin-plus-CA
+  refusal, empty-pin refusal, plugin mounting; binding of search, legacy and
+  fingerprint responses, cache exactness/ambiguity, resolver refusal before
+  the prompt).
 
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`

@@ -4115,6 +4115,18 @@ def handle_keyserver_command(args):
     # Import keyserver components
     try:
         from ..plugins.keyserver import KeyserverConfig, KeyserverPlugin
+        from ..plugins.keyserver.config import ConfigError as _KsConfigError
+
+        def _plugin_or_exit(cfg):
+            """Construct the plugin; a configuration refusal (gitlab#323: pinning
+            enabled without pins, unsupported urllib3) is an error line, not a
+            traceback."""
+            try:
+                return KeyserverPlugin(cfg)
+            except _KsConfigError as exc:
+                eprint(f"✗ Keyserver configuration error: {sanitize_for_display(str(exc))}")
+                sys.exit(1)
+
         from .identity import IdentityStore
     except ImportError as e:
         eprint(f"Error: Keyserver plugin not available: {e}")
@@ -4124,8 +4136,10 @@ def handle_keyserver_command(args):
     try:
         config = KeyserverConfig.from_file()
     except Exception as e:
-        eprint(f"Error: Failed to load keyserver configuration: {e}")
-        return
+        # gitlab#323: a refused configuration (pinning enabled without pins,
+        # relative credential paths) is an error, not a silent success.
+        eprint(f"Error: Failed to load keyserver configuration: {sanitize_for_display(str(e))}")
+        sys.exit(1)
 
     # Handle subcommands
     action = args.keyserver_action
@@ -4152,7 +4166,7 @@ def handle_keyserver_command(args):
 
     elif action == "status":
         # Show keyserver status
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         cache_stats = plugin.get_cache_stats()
 
         if getattr(args, "json", False):
@@ -4202,7 +4216,7 @@ def handle_keyserver_command(args):
             eprint("✗ Keyserver plugin is disabled. Enable with: openssl-encrypt keyserver enable")
             return
 
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
 
         # Use custom server if specified
         server_url = args.server if hasattr(args, "server") and args.server else None
@@ -4259,7 +4273,7 @@ def handle_keyserver_command(args):
             eprint("✗ Keyserver plugin is disabled. Enable with: openssl-encrypt keyserver enable")
             return
 
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         client_id = args.client_id
         server_url = args.server if hasattr(args, "server") and args.server else None
 
@@ -4294,7 +4308,7 @@ def handle_keyserver_command(args):
             eprint("✗ Keyserver plugin is disabled. Enable with: openssl-encrypt keyserver enable")
             return
 
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         identifier = args.identifier
 
         eprint(f"Searching for '{identifier}' on keyserver...")
@@ -4336,7 +4350,7 @@ def handle_keyserver_command(args):
             silent_trust_callback,
         )
 
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         store = IdentityStore(resolve_identity_store_path(args))
 
         # Use silent trust if --no-trust-prompt is set
@@ -4365,7 +4379,7 @@ def handle_keyserver_command(args):
 
         from .key_bundle import PublicKeyBundle
 
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         store = IdentityStore(resolve_identity_store_path(args))
 
         # Load identity (with private keys for signing)
@@ -4453,8 +4467,9 @@ def handle_keyserver_command(args):
 
     elif action == "cache-clear":
         # Clear cache
-        plugin = KeyserverPlugin(config)
-        count = plugin.cache.get_pending_count()
+        plugin = _plugin_or_exit(config)
+        # gitlab#353: KeyserverCache has no get_pending_count(); use the stats.
+        count = int(plugin.get_cache_stats().get("total_entries", 0))
 
         if count == 0:
             eprint("Cache is already empty")
@@ -4471,7 +4486,7 @@ def handle_keyserver_command(args):
 
     elif action == "cache-stats":
         # Show cache statistics
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         stats = plugin.get_cache_stats()
 
         if getattr(args, "json", False):

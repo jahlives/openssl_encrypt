@@ -23,6 +23,7 @@ DESIGN PRINCIPLES:
 import base64
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, Optional
 
@@ -65,6 +66,24 @@ class InvalidFingerprintError(KeyBundleError):
     """Raised when fingerprint doesn't match keys"""
 
     pass
+
+
+# gitlab#323: how a free-text identifier is interpreted when it is bound to
+# a bundle. A FULL fingerprint (hex pairs with colons, 16-64 bytes) compares by
+# value, an address compares case-insensitively, anything else is an exact,
+# case-sensitive identity name. Prefixes are never identifiers.
+_FULL_FINGERPRINT_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){15,63}$")
+
+
+def identifier_kind(identifier: str) -> str:
+    """Classify ``identifier`` as ``"fingerprint"``, ``"email"`` or ``"name"``."""
+    if not isinstance(identifier, str) or not identifier:
+        return "name"
+    if _FULL_FINGERPRINT_RE.match(identifier):
+        return "fingerprint"
+    if "@" in identifier:
+        return "email"
+    return "name"
 
 
 @dataclass(frozen=True)
@@ -326,6 +345,21 @@ class PublicKeyBundle:
         except Exception as e:
             logger.error(f"Bundle verification failed: {e}")
             raise InvalidSignatureError(f"Bundle verification failed: {e}")
+
+    def matches_identifier(self, identifier: str) -> bool:
+        """True if this bundle IS the identity named by ``identifier`` (gitlab#323).
+
+        A bundle fetched or cached for an identifier must name that identifier
+        itself; a validly self-signed bundle for ``alice-backup`` must never be
+        returned for ``alice``. Fingerprints compare by value (full only),
+        emails case-insensitively, names exactly.
+        """
+        kind = identifier_kind(identifier)
+        if kind == "fingerprint":
+            return self.fingerprint.lower() == identifier.lower()
+        if kind == "email":
+            return bool(self.email) and self.email.casefold() == identifier.casefold()
+        return self.name == identifier
 
     def _calculate_fingerprint(self) -> str:
         """

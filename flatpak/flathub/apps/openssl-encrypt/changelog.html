@@ -96,6 +96,7 @@
                                 <strong>Security (gitlab#321, ADVISORY 2026-48):</strong> asymmetric decryption no longer prints the decrypted content to the terminal in addition to writing the output file; <code>--json</code> emits a single result document.
                                 <strong>Fix (gitlab#349, github#205):</strong> <code>--shred</code> no longer destroys the result when the input path holds it (<code>--overwrite</code>, or <code>-o</code> naming the input) and reports the skipped shred; asymmetric encryption with <code>--shred</code> works; the default decrypt output name no longer depends on dots in directory names and is reserved atomically.
                                 <strong>Security (gitlab#322, ADVISORY 2026-49):</strong> the encrypt command now checks the password against the password policy (default standard) instead of silently skipping the check, and rekey validates the new password; <code>--force-password</code> remains the explicit override.
+                                <strong>Security (gitlab#323, ADVISORY 2026-50):</strong> keyserver certificate pinning is now enforced on the TLS connection itself (the previous implementation could not work), and a key fetched from a keyserver must belong to the identity that was asked for; look-alike results and ambiguous cache entries are refused.
               </div>
           </div>
 

@@ -226,6 +226,21 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-50: Keyserver Client Trusted Unbound Key Bundles and Its Certificate Pinning Never Functioned — Resolved
+
+**Severity:** High · **CWE-295** (Improper Certificate Validation) / **CWE-345** (Insufficient Verification of Data Authenticity)
+**Affected versions:** the keyserver plugin (`openssl-encrypt keyserver …`, keyserver lookups during `encrypt --for-identity`) up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** two defects in the keyserver client. (1) A public-key bundle fetched for an identifier (name, email or fingerprint) was accepted after verifying only its own self-signature; nothing bound it to the identifier that was requested. The search endpoint's first result was used as is, the local cache matched fingerprints by prefix and returned the newest of several same-name entries, and the trust prompt showed whatever bundle came back. (2) Certificate pinning (`enable_cert_pinning` with `cert_fingerprints`) was implemented in `HTTPAdapter.cert_verify`, which requests invokes with the connection pool before a connection exists; every pinned request therefore failed with `AttributeError`. Pinning could not protect anything, and the only way to use the keyserver with pinning configured was to turn pinning off.
+
+**Impact:** a hostile or compromised keyserver, or anyone able to register a look-alike identity on a legitimate one, could answer a lookup for `alice` with a validly self-signed bundle for another identity; the user was shown a trust prompt for that bundle and, if they accepted, encrypted to the attacker's key. Deployments that configured certificate pins received no pinning at all. The local identity store, the self-signature check and the trust prompt remained in place, which limits the exposure to users who confirmed a prompt for a name they did not scrutinise.
+
+**Fixed in 1.4.10 / 1.5.0:** a bundle must name the requested identifier itself (full fingerprint by value, email case-insensitively, name exactly; a prefix is never an identifier), at every layer: the plugin's fetch, the search-result selection, the fingerprint endpoint, the cache (exact match, refusal when several keys claim one name or address, bundle content authoritative over row columns) and the resolver before the trust prompt. Certificate pinning is enforced by the urllib3 connection after the TLS handshake against the peer certificate of that connection, in addition to CA and hostname verification; pins are normalised and validated, an adapter without pins is refused, a configuration that enables pinning without fingerprints is refused instead of running unpinned, an unverified (CA-less) connection is refused rather than pinned-only, proxied connections keep their proxy pool class and are pinned too, the keyserver session never follows redirects (credential-bearing requests included), and `keyserver enable`/`disable` no longer drop the pin configuration when rewriting the file.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Review contacts imported from a keyserver (`identity list`) for names that do not match the person you intended; re-verify fingerprints out of band for any contact you are unsure about and remove the rest. If you had configured certificate pins, confirm after upgrading that the keyserver is reachable (the pin is now really checked) and that the pinned fingerprint is the server's current certificate. The credential-file paths (`api_token_file`, `refresh_token_file`, `password_file`) are now required to be absolute; a configuration that persisted a missing path as the literal `None` is refused, and a file literally named `None` in a working directory may hold a stored keyserver password or token from such a configuration and should be deleted.
+
+**Disclosure:** tracked as gitlab#323 and GHSA-6v8j-7r3c-725p (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review (two independent reviewer runs).
+
 ### ADVISORY 2026-49: The Default `encrypt` Route Applied No Password Policy; `rekey` Ignored Its Policy Option — Resolved
 
 **Severity:** Medium · **CWE-521** (Weak Password Requirements) / **CWE-693** (Protection Mechanism Failure)

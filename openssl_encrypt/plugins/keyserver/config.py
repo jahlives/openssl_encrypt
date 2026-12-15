@@ -4,8 +4,8 @@ Keyserver Plugin Configuration
 
 This module handles configuration for the keyserver plugin.
 
-Configuration is stored in: ~/.openssl_encrypt/plugins/keyserver.json
-API token (if set) is stored separately in: ~/.openssl_encrypt/keyserver/token
+Configuration is stored in: ~/.openssl_encrypt/plugins/keyserver/config.json
+API token (if set) is stored separately in: ~/.openssl_encrypt/plugins/keyserver/token
 with restrictive permissions (0600) for security.
 
 SECURITY:
@@ -18,6 +18,7 @@ SECURITY:
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -40,6 +41,27 @@ class ConfigError(Exception):
     pass
 
 
+_PIN_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def normalise_cert_fingerprint(fingerprint) -> str:
+    """Canonical SHA-256 certificate pin: 64 lowercase hex characters.
+
+    Colons, spaces and upper case are tolerated on input (gitlab#323).
+
+    Raises:
+        ConfigError: If the value is not a SHA-256 fingerprint.
+    """
+    if not isinstance(fingerprint, str):
+        raise ConfigError("cert_fingerprints entries must be strings")
+    value = fingerprint.strip().lower().replace(":", "").replace(" ", "")
+    if not _PIN_HEX_RE.match(value):
+        raise ConfigError(
+            "cert_fingerprints entries must be SHA-256 fingerprints (64 hex characters)"
+        )
+    return value
+
+
 @dataclass
 class KeyserverConfig:
     """
@@ -60,7 +82,7 @@ class KeyserverConfig:
         read_timeout_seconds: Read timeout (default: 30s)
         upload_enabled: Allow uploading keys to keyserver (default: True)
         api_token: API token for uploads (Bearer token, optional)
-        api_token_file: Path to API token file (default: ~/.openssl_encrypt/keyserver/token)
+        api_token_file: Path to API token file (default: ~/.openssl_encrypt/plugins/keyserver/token)
     """
 
     enabled: bool = False  # OPT-IN by default
@@ -91,10 +113,30 @@ class KeyserverConfig:
         # Convert string paths to Path objects
         if isinstance(self.cache_path, str):
             self.cache_path = Path(self.cache_path).expanduser()
-        if isinstance(self.api_token_file, str):
-            self.api_token_file = Path(self.api_token_file).expanduser()
-        if isinstance(self.refresh_token_file, str):
-            self.refresh_token_file = Path(self.refresh_token_file).expanduser()
+        if self.cache_path is None:
+            raise ConfigError(
+                "cache_path is not set (the keyserver data directory could not be secured)"
+            )
+        # gitlab#323: cache hits are returned without re-verifying the self-
+        # signature, so a CWD-relative cache file would be trusted key material.
+        if not isinstance(self.cache_path, Path) or not self.cache_path.is_absolute():
+            raise ConfigError("cache_path must be an absolute path")
+        # gitlab#323: the credential files (API token, refresh token, password)
+        # must be real, absolute paths. The defaults are None when the plugin
+        # data directory cannot be secured, and a persisted None would come
+        # back as the CWD-relative path "None" and receive the cleartext
+        # password; a relative path configured by hand has the same problem.
+        for attr in ("api_token_file", "refresh_token_file", "password_file"):
+            value = getattr(self, attr)
+            if isinstance(value, str):
+                value = Path(value).expanduser()
+                setattr(self, attr, value)
+            if value is None:
+                raise ConfigError(
+                    f"{attr} is not set (the keyserver data directory could not be secured)"
+                )
+            if not isinstance(value, Path) or not value.is_absolute():
+                raise ConfigError(f"{attr} must be an absolute path")
 
         # Validate server URLs are HTTPS only
         for server in self.servers:
@@ -114,6 +156,20 @@ class KeyserverConfig:
             raise ConfigError("cache_ttl_seconds must be positive")
         if self.cache_max_entries <= 0:
             raise ConfigError("cache_max_entries must be positive")
+        # gitlab#323: "pinning on" without pins would silently run unpinned,
+        # and a malformed pin must be a readable configuration error rather
+        # than a traceback from the adapter.
+        if self.cert_fingerprints is not None:
+            if not isinstance(self.cert_fingerprints, list):
+                raise ConfigError("cert_fingerprints must be a list of SHA-256 fingerprints")
+            self.cert_fingerprints = [
+                normalise_cert_fingerprint(fp) for fp in self.cert_fingerprints
+            ]
+        if self.enable_cert_pinning and not self.cert_fingerprints:
+            raise ConfigError(
+                "enable_cert_pinning is set but cert_fingerprints is empty; add the server's "
+                "SHA-256 certificate fingerprint or disable pinning"
+            )
 
     @classmethod
     def from_file(cls, config_path: Optional[Path] = None) -> "KeyserverConfig":
@@ -121,7 +177,7 @@ class KeyserverConfig:
         Load configuration from JSON file.
 
         Args:
-            config_path: Path to config file (default: ~/.openssl_encrypt/plugins/keyserver.json)
+            config_path: Path to config file (default: ~/.openssl_encrypt/plugins/keyserver/config.json)
 
         Returns:
             KeyserverConfig instance
@@ -148,6 +204,10 @@ class KeyserverConfig:
                 data["cache_path"] = Path(data["cache_path"]).expanduser()
             if "api_token_file" in data:
                 data["api_token_file"] = Path(data["api_token_file"]).expanduser()
+            if "refresh_token_file" in data:
+                data["refresh_token_file"] = Path(data["refresh_token_file"]).expanduser()
+            if "password_file" in data:
+                data["password_file"] = Path(data["password_file"]).expanduser()
 
             config = cls(**data)
             logger.info(f"Loaded keyserver config from {config_path}")
@@ -162,7 +222,7 @@ class KeyserverConfig:
         Save configuration to JSON file.
 
         Args:
-            config_path: Path to config file (default: ~/.openssl_encrypt/plugins/keyserver.json)
+            config_path: Path to config file (default: ~/.openssl_encrypt/plugins/keyserver/config.json)
 
         Note:
             API token is NOT saved to config file. Use save_api_token() separately.
@@ -186,6 +246,12 @@ class KeyserverConfig:
             "read_timeout_seconds": self.read_timeout_seconds,
             "upload_enabled": self.upload_enabled,
             "api_token_file": str(self.api_token_file),
+            "refresh_token_file": str(self.refresh_token_file),
+            "password_file": str(self.password_file),  # all three validated absolute
+            # gitlab#323: `keyserver enable/disable` rewrite this file; dropping
+            # the pin configuration here silently un-pinned the next run.
+            "enable_cert_pinning": self.enable_cert_pinning,
+            "cert_fingerprints": self.cert_fingerprints,
         }
 
         try:

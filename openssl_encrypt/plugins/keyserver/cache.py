@@ -24,8 +24,8 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from ...modules.crypt_utils import eprint
-from ...modules.key_bundle import PublicKeyBundle
+from ...modules.crypt_utils import eprint, sanitize_for_display
+from ...modules.key_bundle import PublicKeyBundle, identifier_kind
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +125,7 @@ class KeyserverCache:
         Get bundle from cache by identifier.
 
         Searches by:
-        1. Fingerprint (exact or prefix match)
+        1. Fingerprint (exact match only)
         2. Name (exact match)
         3. Email (exact match)
 
@@ -139,6 +139,11 @@ class KeyserverCache:
             - Checks TTL and returns None if expired
             - Updates last_accessed and access_count
             - Automatically cleans up expired entries
+
+        gitlab#323: matching is EXACT -- a full fingerprint by value, an identity
+        name exactly, an email address case-insensitively. A fingerprint prefix
+        is not an identifier, and when several keys claim one name or address
+        the lookup is refused (None) rather than picking one.
         """
         now = int(time.time())
         expiry_cutoff = now - self.ttl_seconds
@@ -147,23 +152,56 @@ class KeyserverCache:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
-            # Search by fingerprint (exact or prefix), name, or email
-            cursor.execute(
-                """
-                SELECT * FROM cache
-                WHERE (fingerprint LIKE ? || '%' OR name = ? OR email = ?)
-                AND fetched_at >= ?
-                ORDER BY fetched_at DESC
-                LIMIT 1
-            """,
-                (identifier, identifier, identifier, expiry_cutoff),
-            )
+            # gitlab#323: exact match only -- a FULL fingerprint by value, a
+            # name exactly, an address case-insensitively. The former prefix
+            # match let any short identifier hit any key, and the newest of
+            # several same-name rows won silently.
+            kind = identifier_kind(identifier)
+            if kind == "fingerprint":
+                cursor.execute(
+                    """
+                    SELECT * FROM cache
+                    WHERE lower(fingerprint) = lower(?) AND fetched_at >= ?
+                    ORDER BY fetched_at DESC
+                    LIMIT 2
+                """,
+                    (identifier, expiry_cutoff),
+                )
+            elif kind == "email":
+                cursor.execute(
+                    """
+                    SELECT * FROM cache
+                    WHERE lower(email) = lower(?) AND fetched_at >= ?
+                    ORDER BY fetched_at ASC
+                    LIMIT 2
+                """,
+                    (identifier, expiry_cutoff),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT * FROM cache
+                    WHERE name = ? AND fetched_at >= ?
+                    ORDER BY fetched_at ASC
+                    LIMIT 2
+                """,
+                    (identifier, expiry_cutoff),
+                )
 
-            row = cursor.fetchone()
+            rows = cursor.fetchall()
 
-            if row is None:
+            if not rows:
                 logger.debug(f"Cache miss for '{identifier}'")
                 return None
+            if len({r["fingerprint"] for r in rows}) > 1:
+                # Two different keys claim this name/address: do not pick one.
+                logger.warning(
+                    "Cache holds several keys for '%s'; refusing to choose -- "
+                    "look the key up by its full fingerprint",
+                    identifier,
+                )
+                return None
+            row = rows[0]
 
             # Update access statistics
             cursor.execute(
@@ -181,7 +219,14 @@ class KeyserverCache:
             try:
                 bundle_data = json.loads(row["bundle_json"])
                 bundle = PublicKeyBundle.from_dict(bundle_data)
-                logger.debug(f"Cache hit for '{identifier}' -> '{bundle.name}'")
+                if not bundle.matches_identifier(identifier):
+                    # Row columns and bundle content disagree (older cache or
+                    # tampering): the bundle itself is the authority.
+                    logger.warning(f"Cached bundle does not name '{identifier}'; ignored")
+                    return None
+                logger.debug(
+                    f"Cache hit for '{identifier}' -> '{sanitize_for_display(bundle.name)}'"
+                )
                 return bundle
             except Exception as e:
                 logger.error(f"Failed to deserialize cached bundle: {e}")
@@ -226,7 +271,9 @@ class KeyserverCache:
 
             conn.commit()
 
-        logger.debug(f"Cached bundle for '{bundle.name}' (fp: {bundle.fingerprint[:20]}...)")
+        logger.debug(
+            f"Cached bundle for '{sanitize_for_display(bundle.name)}' (fp: {bundle.fingerprint[:20]}...)"
+        )
 
     def _cleanup_expired(self) -> int:
         """

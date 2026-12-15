@@ -23,16 +23,15 @@ Features:
 import base64
 import hashlib
 import logging
-import re
 import ssl
 from typing import List, Optional, Set
 
 import requests
 from requests.adapters import HTTPAdapter
-from urllib3.poolmanager import PoolManager
+from urllib3.exceptions import SSLError as _Urllib3SSLError
 
 from ...modules.crypt_utils import eprint, sanitize_for_display
-from ...modules.key_bundle import PublicKeyBundle, create_pop_signature
+from ...modules.key_bundle import PublicKeyBundle, create_pop_signature, identifier_kind
 from ...modules.plugin_system.plugin_base import (
     BasePlugin,
     PluginCapability,
@@ -41,7 +40,7 @@ from ...modules.plugin_system.plugin_base import (
     PluginType,
 )
 from .cache import KeyserverCache
-from .config import KeyserverConfig
+from .config import ConfigError, KeyserverConfig, normalise_cert_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -56,65 +55,124 @@ def _safe_body(response) -> str:
     return sanitize_for_display(response.text[:200])
 
 
+_MAX_SEARCH_CANDIDATES = 64
+
+
+def _make_pinned_pool_class(pins: frozenset, base_pool: type) -> type:
+    """Build a subclass of ``base_pool`` whose connections enforce ``pins``.
+
+    gitlab#323: the former adapter overrode ``HTTPAdapter.cert_verify`` and
+    read ``conn.sock`` -- but requests calls ``cert_verify`` with the
+    connection POOL before any connection exists, so with pinning configured
+    every request died with AttributeError. The pin now lives in the urllib3
+    connection: right after the TLS handshake (after CA and hostname
+    verification), the peer certificate of THAT connection is hashed and the
+    connection is torn down unless the hash is pinned. ``base_pool`` is the
+    pool class the manager would have used anyway (plain HTTPS, or the SOCKS
+    variant when a SOCKS proxy is configured), so proxying is preserved.
+    """
+    base_conn = base_pool.ConnectionCls
+
+    class PinnedHTTPSConnection(base_conn):  # type: ignore[misc,valid-type]
+        def connect(self) -> None:  # type: ignore[override]
+            super().connect()
+            if not getattr(self, "is_verified", False):
+                # The pin is ADDITIONAL to CA/hostname verification; a pool
+                # created with cert_reqs=CERT_NONE must not be pinned-only.
+                self.close()
+                raise _Urllib3SSLError("Certificate pinning requires CA/hostname verification")
+            sock = self.sock
+            try:
+                cert_der = sock.getpeercert(binary_form=True) if sock is not None else None
+            except Exception:  # pragma: no cover - defensive
+                cert_der = None
+            if not cert_der:
+                self.close()
+                raise _Urllib3SSLError("Certificate pinning failed: no peer certificate")
+            fingerprint = hashlib.sha256(cert_der).hexdigest()
+            if fingerprint not in pins:
+                self.close()
+                raise _Urllib3SSLError(
+                    f"Certificate pinning failed: fingerprint {fingerprint} is not pinned"
+                )
+            logger.debug("Certificate pinning validated: %s", fingerprint)
+
+    class PinnedHTTPSConnectionPool(base_pool):  # type: ignore[misc,valid-type]
+        ConnectionCls = PinnedHTTPSConnection
+
+    return PinnedHTTPSConnectionPool
+
+
 class CertPinningAdapter(HTTPAdapter):
     """
     HTTPAdapter that validates server certificate fingerprints.
 
-    Implements certificate pinning by comparing the server's certificate
-    SHA-256 fingerprint against a list of expected fingerprints.
+    Implements certificate pinning by comparing the SHA-256 fingerprint of the
+    peer certificate of every HTTPS connection against the expected set. The
+    check is ADDITIONAL to CA and hostname verification, never a replacement.
     """
 
-    def __init__(self, expected_fingerprints: list, *args, **kwargs):
+    def __init__(self, expected_fingerprints: list, *args, **kwargs) -> None:
         """
         Initialize adapter with expected certificate fingerprints.
 
         Args:
-            expected_fingerprints: List of SHA-256 fingerprints (hex strings)
+            expected_fingerprints: Non-empty list of SHA-256 fingerprints
+                (hex strings, colons optional, case-insensitive).
+
+        Raises:
+            ValueError: If no fingerprint is given or one is malformed. An
+                adapter without pins would either refuse everything or pin
+                nothing; neither is what "pinning enabled" means.
         """
-        self.expected_fingerprints = [fp.lower().replace(":", "") for fp in expected_fingerprints]
+        try:
+            pins = frozenset(normalise_cert_fingerprint(fp) for fp in (expected_fingerprints or []))
+        except ConfigError as exc:
+            raise ValueError(str(exc)) from None
+        if not pins:
+            raise ValueError("certificate pinning requires at least one fingerprint")
+        self.expected_fingerprints = sorted(pins)
+        self._pins = pins
         super().__init__(*args, **kwargs)
 
-    def init_poolmanager(self, *args, **kwargs):
-        """Initialize pool manager with custom SSL context."""
-        kwargs["assert_hostname"] = True
+    def _pin(self, manager: object) -> None:
+        """Install the pinned HTTPS pool class on ``manager`` -- fail closed.
+
+        The pinned class subclasses whatever HTTPS pool class the manager
+        already uses (plain, or SOCKS when a SOCKS proxy is in play), and
+        the ``http`` entry is left alone. ``pool_classes_by_scheme`` is a
+        urllib3 internal: if it is missing, pinning cannot be guaranteed and
+        the adapter refuses rather than running unpinned.
+        """
+        existing = getattr(manager, "pool_classes_by_scheme", None)
+        if not isinstance(existing, dict) or "https" not in existing:
+            raise ConfigError(
+                "certificate pinning is not supported with the installed urllib3 "
+                "(no pool_classes_by_scheme)"
+            )
+        base = existing["https"]
+        if getattr(base, "_oe_pins", None) == self._pins:
+            return  # already pinned (requests re-uses cached proxy managers)
+        pinned = _make_pinned_pool_class(self._pins, base)
+        pinned._oe_pins = self._pins
+        # Rebind (never mutate): the manager shares the module-level dict.
+        updated = dict(existing)
+        updated["https"] = pinned
+        manager.pool_classes_by_scheme = updated  # type: ignore[attr-defined]
+        if manager.pool_classes_by_scheme.get("https") is not pinned:  # type: ignore[attr-defined]
+            raise ConfigError("certificate pinning could not be installed")
+
+    def init_poolmanager(self, *args, **kwargs) -> None:
+        """Initialize pool manager with pinned HTTPS connections."""
         kwargs["cert_reqs"] = ssl.CERT_REQUIRED
-        return super().init_poolmanager(*args, **kwargs)
+        super().init_poolmanager(*args, **kwargs)
+        self._pin(self.poolmanager)
 
-    def cert_verify(self, conn, url, verify, cert):
-        """Verify certificate fingerprint after standard SSL verification."""
-        # First do standard SSL verification
-        super().cert_verify(conn, url, verify, cert)
-
-        # Then verify certificate pinning
-        if not self.expected_fingerprints:
-            return  # No pinning configured
-
-        # Get the peer certificate
-        sock = conn.sock
-        if sock is None:
-            raise ssl.SSLError("No socket connection available for certificate pinning")
-
-        try:
-            # Get DER-encoded certificate
-            cert_der = sock.getpeercert(binary_form=True)
-            if cert_der is None:
-                raise ssl.SSLError("Could not retrieve peer certificate")
-
-            # Compute SHA-256 fingerprint
-            fingerprint = hashlib.sha256(cert_der).hexdigest()
-
-            # Validate against expected fingerprints
-            if fingerprint not in self.expected_fingerprints:
-                raise ssl.SSLError(
-                    f"Certificate pinning failed: fingerprint {fingerprint} not in expected list"
-                )
-
-            logger.debug(f"Certificate pinning validated: {fingerprint}")
-
-        except ssl.SSLError:
-            raise
-        except Exception as e:
-            raise ssl.SSLError(f"Certificate pinning validation failed: {e}")
+    def proxy_manager_for(self, proxy, **proxy_kwargs):  # type: ignore[no-untyped-def]
+        """Pinned HTTPS connections through a proxy as well."""
+        manager = super().proxy_manager_for(proxy, **proxy_kwargs)
+        self._pin(manager)
+        return manager
 
 
 class KeyserverError(Exception):
@@ -186,7 +244,19 @@ class KeyserverPlugin(BasePlugin):
 
         # Create requests session with certificate pinning if enabled
         self.session = requests.Session()
-        if self.config.enable_cert_pinning and self.config.cert_fingerprints:
+        # gitlab#323: never follow redirects. A 307/308 from a configured
+        # keyserver would re-POST the login body (client_id, password) to an
+        # attacker-chosen URL, outside the pinned adapter and the HTTPS-only
+        # guarantee; API endpoints never legitimately redirect.
+        self.session.max_redirects = 0
+        if self.config.enable_cert_pinning:
+            # gitlab#323: "pinning on" with no pins must not silently run
+            # unpinned (the former short-circuit only logged at DEBUG).
+            if not self.config.cert_fingerprints:
+                raise ConfigError(
+                    "enable_cert_pinning is set but cert_fingerprints is empty; add the "
+                    "server's SHA-256 certificate fingerprint or disable pinning"
+                )
             adapter = CertPinningAdapter(self.config.cert_fingerprints)
             self.session.mount("https://", adapter)
             logger.info(
@@ -394,9 +464,9 @@ class KeyserverPlugin(BasePlugin):
             logger.debug("Keyserver plugin disabled, returning None")
             return None
 
-        # Priority 1: Check cache
+        # Priority 1: Check cache (exact match, gitlab#323)
         cached_bundle = self.cache.get(identifier)
-        if cached_bundle:
+        if cached_bundle and cached_bundle.matches_identifier(identifier):
             logger.debug(f"Found '{identifier}' in cache")
             return cached_bundle
 
@@ -415,6 +485,17 @@ class KeyserverPlugin(BasePlugin):
                         logger.error(f"Signature verification failed: {e}")
                         verified = False
 
+                    if verified and not bundle.matches_identifier(identifier):
+                        # gitlab#323: a validly self-signed bundle for ANOTHER
+                        # identity must never be returned (or cached) for this
+                        # identifier.
+                        logger.warning(
+                            "Keyserver %s returned a bundle for '%s' that does not name the "
+                            "requested identifier; refused",
+                            server,
+                            sanitize_for_display(bundle.name),
+                        )
+                        continue
                     if verified:
                         # Cache for future use (best-effort)
                         try:
@@ -436,80 +517,80 @@ class KeyserverPlugin(BasePlugin):
         logger.info(f"Key not found for '{identifier}' on any keyserver")
         return None
 
-    _FINGERPRINT_PATTERN = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2})+$")
-
     def _fetch_from_server(self, server_url: str, identifier: str) -> Optional[PublicKeyBundle]:
         """
         Fetch bundle from specific keyserver.
 
+        gitlab#323: the result is bound to ``identifier`` -- the fingerprint
+        endpoint must return THAT fingerprint, and from a search response the
+        first bundle that names the identifier (exact name, case-insensitive
+        email, full fingerprint) is chosen; a prefix or a look-alike is never
+        accepted.
+
         Args:
             server_url: Keyserver base URL (e.g., "https://keys.example.com")
-            identifier: Fingerprint, name, or email to search for
+            identifier: Full fingerprint, name, or email to search for
 
         Returns:
-            PublicKeyBundle if found (unverified), None otherwise
+            PublicKeyBundle if found (self-signature unverified), None otherwise
 
         Raises:
             NetworkError: If network request fails
         """
-        is_fingerprint = bool(self._FINGERPRINT_PATTERN.match(identifier))
+        is_fingerprint = identifier_kind(identifier) == "fingerprint"
+        timeout = (self.config.connect_timeout_seconds, self.config.read_timeout_seconds)
+
+        def _candidates(data) -> list:
+            if not isinstance(data, dict):
+                return []
+            if isinstance(data.get("keys"), list):
+                keys = [k for k in data["keys"] if isinstance(k, dict)]
+            elif isinstance(data.get("key"), dict):
+                keys = [data["key"]]
+            else:
+                return []
+            # The server controls the list length: bound the work it can cause.
+            return keys[:_MAX_SEARCH_CANDIDATES]
+
+        def _first_match(data) -> Optional[PublicKeyBundle]:
+            malformed = 0
+            for key_dict in _candidates(data):
+                try:
+                    bundle = PublicKeyBundle.from_dict(key_dict, verify=False)
+                except Exception as e:
+                    malformed += 1
+                    if malformed == 1:
+                        logger.warning("Ignoring malformed bundle from %s: %s", server_url, e)
+                    continue
+                if bundle.matches_identifier(identifier):
+                    return bundle
+                logger.debug(
+                    "Skipping bundle '%s' from %s: does not name the requested identifier",
+                    sanitize_for_display(bundle.name),
+                    server_url,
+                )
+            return None
 
         try:
+            # allow_redirects=False: a redirect to http:// would leave the pinned
+            # https adapter entirely.
             if is_fingerprint:
-                # Use exact fingerprint endpoint
-                url = f"{server_url}/api/v1/keys/{identifier}"
-                response = self.session.get(
-                    url,
-                    timeout=(
-                        self.config.connect_timeout_seconds,
-                        self.config.read_timeout_seconds,
-                    ),
-                )
-
-                if response.status_code == 200:
-                    data = response.json()
-                    if "key" in data and data["key"]:
-                        return PublicKeyBundle.from_dict(data["key"])
-                    return None
-                elif response.status_code == 404:
-                    return None
-                else:
-                    raise NetworkError(
-                        f"Keyserver returned status {response.status_code}: {_safe_body(response)}"
-                    )
+                url = f"{server_url}/api/v1/keys/{identifier.lower()}"
+                response = self.session.get(url, timeout=timeout, allow_redirects=False)
             else:
-                # Use search endpoint
-                search_url = f"{server_url}/api/v1/keys/search"
-                params = {"q": identifier}
                 response = self.session.get(
-                    search_url,
-                    params=params,
-                    timeout=(
-                        self.config.connect_timeout_seconds,
-                        self.config.read_timeout_seconds,
-                    ),
+                    f"{server_url}/api/v1/keys/search",
+                    params={"q": identifier},
+                    timeout=timeout,
+                    allow_redirects=False,
                 )
-
-                if response.status_code == 200:
-                    data = response.json()
-
-                    if "keys" in data and data["keys"]:
-                        # New list response — return first result
-                        return PublicKeyBundle.from_dict(data["keys"][0])
-                    elif "key" in data and data["key"]:
-                        # Legacy single-key response
-                        return PublicKeyBundle.from_dict(data["key"])
-                    else:
-                        return None
-
-                elif response.status_code == 404:
-                    return None
-
-                else:
-                    raise NetworkError(
-                        f"Keyserver returned status {response.status_code}: {_safe_body(response)}"
-                    )
-
+            if response.status_code == 200:
+                return _first_match(response.json())
+            if response.status_code == 404:
+                return None
+            raise NetworkError(
+                f"Keyserver returned status {response.status_code}: {_safe_body(response)}"
+            )
         except requests.exceptions.Timeout:
             raise NetworkError("Request timeout")
         except requests.exceptions.ConnectionError as e:
@@ -523,13 +604,14 @@ class KeyserverPlugin(BasePlugin):
 
     def search_keys(self, query: str) -> List[PublicKeyBundle]:
         """
-        Search for public key bundles by email, name, or fingerprint prefix.
+        Search for public key bundles by email, name, or fingerprint (the server
+        decides how it matches a partial query; results are self-signature verified).
 
         Queries all configured servers and returns all verified, deduplicated results.
         Does NOT cache results (use fetch_key for cached single-key retrieval).
 
         Args:
-            query: Search string (email, name, or fingerprint prefix)
+            query: Search string (email, name, or fingerprint)
 
         Returns:
             List of verified PublicKeyBundle objects. Empty list if plugin disabled,
@@ -553,6 +635,7 @@ class KeyserverPlugin(BasePlugin):
                         self.config.connect_timeout_seconds,
                         self.config.read_timeout_seconds,
                     ),
+                    allow_redirects=False,
                 )
 
                 if response.status_code == 404:
@@ -569,18 +652,21 @@ class KeyserverPlugin(BasePlugin):
                 if not key_list:
                     continue
 
-                for key_dict in key_list:
+                if not isinstance(key_list, list):
+                    continue
+                for key_dict in key_list[:_MAX_SEARCH_CANDIDATES]:
                     try:
-                        bundle = PublicKeyBundle.from_dict(key_dict)
-                        if bundle.verify_signature():
-                            # Deduplicate by fingerprint
-                            if bundle.fingerprint not in seen:
-                                seen[bundle.fingerprint] = bundle
-                        else:
+                        bundle = PublicKeyBundle.from_dict(key_dict, verify=False)
+                        # The engine raises on failure (handled below); a False
+                        # return from a substitute implementation is refused too.
+                        if not bundle.verify_signature():
                             logger.warning(
-                                f"search_keys: signature verification failed for bundle "
-                                f"from {server}"
+                                f"search_keys: signature verification failed for bundle from {server}"
                             )
+                            continue
+                        # Deduplicate by fingerprint
+                        if bundle.fingerprint not in seen:
+                            seen[bundle.fingerprint] = bundle
                     except Exception as e:
                         logger.error(f"search_keys: error processing bundle from {server}: {e}")
 

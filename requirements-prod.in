@@ -7,6 +7,7 @@ PyYAML>=6.0.2,<7.0.0
 blake3>=1.0.0,<2.0.0
 jsonschema>=4.0.0,<5.0.0
 requests>=2.31.0,<3.0.0
+urllib3>=2.0,<3.0  # keyserver certificate pinning uses the urllib3 2.x pool API (gitlab#323)
 
 # Steganography dependencies (v1.3.0)
 Pillow>=12.3.0,<13.0.0  # Dependabot: 13 image-parsing CVEs fixed in 12.3.0 (relevant: steganography parses attacker-supplied covers)

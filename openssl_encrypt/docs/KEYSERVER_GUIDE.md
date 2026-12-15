@@ -158,7 +158,7 @@ Waiting for email confirmation... (press Ctrl+C to cancel)
 ============================================================
 Client ID:   cd94f345a0067203e01212fb4fa9ff8b
 Token Type:  Bearer
-Token File:  /home/alice/.openssl_encrypt/keyserver/token
+Token File:  /home/alice/.openssl_encrypt/plugins/keyserver/token
 ============================================================
 
 API token has been securely saved.
@@ -193,8 +193,8 @@ Logging in to keyserver...
 ============================================================
 Client ID:     cd94f345a0067203e01212fb4fa9ff8b
 Token Type:    Bearer
-Token File:    /home/alice/.openssl_encrypt/keyserver/token
-Refresh File:  /home/alice/.openssl_encrypt/keyserver/refresh_token
+Token File:    /home/alice/.openssl_encrypt/plugins/keyserver/token
+Refresh File:  /home/alice/.openssl_encrypt/plugins/keyserver/refresh_token
 ============================================================
 
 API tokens have been securely saved.
@@ -306,11 +306,11 @@ Search for a public key on the keyserver. **No authentication required.**
 # Search by email
 openssl-encrypt keyserver search alice@example.com
 
-# Search by name
-openssl-encrypt keyserver search "Alice Smith"
+# Search by name (exact identity name)
+openssl-encrypt keyserver search alice
 
-# Search by fingerprint (full or prefix)
-openssl-encrypt keyserver search 3a:4b:5c:d1
+# Search by full fingerprint
+openssl-encrypt keyserver search 3a:4b:5c:d1:...:9f   # all 32 hex pairs
 
 # Output as JSON
 openssl-encrypt keyserver search alice@example.com --json
@@ -321,7 +321,7 @@ openssl-encrypt keyserver search alice@example.com --json
 | `identifier` | Yes | Fingerprint, name, or email to search |
 | `--json` | No | Output in JSON format |
 
-Search priority: exact fingerprint > fingerprint prefix > exact name > exact email.
+The result must name the identifier you asked for: a full fingerprint by value, an email address (case-insensitive), or an identity name (exact). A fingerprint prefix is not an identifier (gitlab#323); the keyserver may still match partial queries internally, but only a bundle that is the requested identity is returned.
 
 #### `keyserver import`
 
@@ -388,7 +388,7 @@ Output:
 
 ```
 API Token: eyJhbGci...FkSY (masked)
-Token file: /home/alice/.openssl_encrypt/keyserver/token
+Token file: /home/alice/.openssl_encrypt/plugins/keyserver/token
 ```
 
 #### `keyserver clear-token`
@@ -480,8 +480,8 @@ The keyserver uses two JWT tokens:
 
 | Token | Lifetime | Stored At | Purpose |
 |-------|----------|-----------|---------|
-| Access token | 60 minutes | `~/.openssl_encrypt/keyserver/token` | API authentication |
-| Refresh token | 7 days | `~/.openssl_encrypt/keyserver/refresh_token` | Obtain new token pair |
+| Access token | 60 minutes | `~/.openssl_encrypt/plugins/keyserver/token` | API authentication |
+| Refresh token | 7 days | `~/.openssl_encrypt/plugins/keyserver/refresh_token` | Obtain new token pair |
 
 Both files are created with `0600` permissions (owner read/write only).
 
@@ -542,8 +542,8 @@ openssl-encrypt keyserver search bob@example.com
 # By name
 openssl-encrypt keyserver search "Bob Jones"
 
-# By fingerprint prefix
-openssl-encrypt keyserver search 3a:4b:5c
+# By full fingerprint
+openssl-encrypt keyserver search 3a:4b:5c:...:9f
 
 # JSON output for scripting
 openssl-encrypt keyserver search bob@example.com --json
@@ -628,12 +628,13 @@ Example:
 | `servers` | list[str] | `["https://keys.openssl-encrypt.org"]` | Keyserver URLs (HTTPS only) |
 | `cache_ttl_seconds` | int | `86400` (24h) | Cache entry lifetime |
 | `cache_max_entries` | int | `1000` | Maximum cached keys |
-| `cache_path` | str | `~/.openssl_encrypt/keyserver/cache.db` | SQLite cache database path |
+| `cache_path` | str | `~/.openssl_encrypt/plugins/keyserver/cache.db` | SQLite cache database path |
+| `password_file` | str | `~/.openssl_encrypt/plugins/keyserver/password` | Stored login password (absolute path required) |
+| `refresh_token_file` | str | `~/.openssl_encrypt/plugins/keyserver/refresh_token` | Stored refresh token (absolute path required) |
 | `connect_timeout_seconds` | int | `10` | TCP connection timeout |
 | `read_timeout_seconds` | int | `30` | HTTP read timeout |
 | `upload_enabled` | bool | `true` | Allow key uploads |
-| `api_token_file` | str | `~/.openssl_encrypt/keyserver/token` | Access token file path |
-| `refresh_token_file` | str | `~/.openssl_encrypt/keyserver/refresh_token` | Refresh token file path |
+| `api_token_file` | str | `~/.openssl_encrypt/plugins/keyserver/token` | Access token file path (absolute path required) |
 | `enable_cert_pinning` | bool | `false` | Enable certificate pinning |
 | `cert_fingerprints` | list[str] | `null` | Expected SHA-256 cert fingerprints |
 
@@ -644,9 +645,10 @@ Example:
 | File | Path | Permissions | Content |
 |------|------|-------------|---------|
 | Config | `~/.openssl_encrypt/plugins/keyserver/config.json` | 0600 | JSON settings |
-| Access token | `~/.openssl_encrypt/keyserver/token` | 0600 | JWT access token |
-| Refresh token | `~/.openssl_encrypt/keyserver/refresh_token` | 0600 | JWT refresh token |
-| Cache | `~/.openssl_encrypt/keyserver/cache.db` | 0600 | SQLite database |
+| Access token | `~/.openssl_encrypt/plugins/keyserver/token` | 0600 | JWT access token |
+| Refresh token | `~/.openssl_encrypt/plugins/keyserver/refresh_token` | 0600 | JWT refresh token |
+| Password | `~/.openssl_encrypt/plugins/keyserver/password` | 0600 | Stored login password |
+| Cache | `~/.openssl_encrypt/plugins/keyserver/cache.db` | 0600 | SQLite database |
 
 ---
 
@@ -664,10 +666,18 @@ For additional security, you can pin the keyserver's TLS certificate fingerprint
 ```
 
 **How it works:**
-1. Standard TLS verification runs first (hostname, certificate chain)
-2. Server certificate's SHA-256 fingerprint is computed
-3. Compared against the configured list
-4. Connection fails if fingerprint doesn't match
+1. Standard TLS verification runs first (hostname, certificate chain); a
+   connection that skipped it is refused rather than pinned-only
+2. The SHA-256 fingerprint of the peer certificate of each new connection is
+   computed (the check runs inside the connection, right after the handshake)
+3. Compared against the configured list (colons and upper case are accepted)
+4. Connection fails if fingerprint doesn't match; keyserver requests never
+   follow redirects
+
+`enable_cert_pinning: true` with an empty or malformed `cert_fingerprints`
+is a configuration error (the plugin refuses to start) rather than a silent
+fallback to unpinned connections. `keyserver enable`/`disable` preserve the
+pin configuration when they rewrite the file.
 
 **Getting a server's fingerprint:**
 
@@ -715,7 +725,7 @@ Max Entries:    1000
 TTL:            86400 seconds (24 hours)
 Total Accesses: 156
 Most Accessed:  alice@example.com (47 times)
-Cache Path:     /home/alice/.openssl_encrypt/keyserver/cache.db
+Cache Path:     /home/alice/.openssl_encrypt/plugins/keyserver/cache.db
 ```
 
 ---
@@ -887,8 +897,8 @@ vi ~/.openssl_encrypt/plugins/keyserver/config.json
 The plugin expects `0600` permissions on token files. Fix:
 
 ```bash
-chmod 600 ~/.openssl_encrypt/keyserver/token
-chmod 600 ~/.openssl_encrypt/keyserver/refresh_token
+chmod 600 ~/.openssl_encrypt/plugins/keyserver/token
+chmod 600 ~/.openssl_encrypt/plugins/keyserver/refresh_token
 ```
 
 ### Cache issues
@@ -904,4 +914,4 @@ openssl-encrypt keyserver cache-clear --force
 - Key may not have been uploaded yet
 - Key may have been revoked
 - Try searching by different identifiers (fingerprint, name, email)
-- Partial fingerprint search works (prefix match)
+- Fingerprint search requires the full fingerprint (a prefix is not an identifier, gitlab#323)

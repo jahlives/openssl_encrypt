@@ -75,7 +75,9 @@ class TestRegisterWithEmailRequest:
         assert call_args[1]["json"] == {"email": "user@example.com"}
 
     def test_uses_custom_server_url(self, plugin):
-        """Plugin uses custom server URL when provided."""
+        """Plugin uses custom server URL when provided (it must be a configured
+        server: gitlab#241 refuses unconfigured URLs)."""
+        plugin.config.servers.append("https://custom.example.com")
         mock_response = MagicMock()
         mock_response.status_code = 202
         mock_response.json.return_value = {

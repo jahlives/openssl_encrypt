@@ -257,6 +257,7 @@ INSTALL_REQUIRES = [
     "blake3>=1.0.0,<2.0.0",
     "jsonschema>=4.0.0,<5.0.0",
     "requests>=2.31.0,<3.0.0",
+    "urllib3>=2.0,<3.0",  # keyserver certificate pinning uses the urllib3 2.x pool API (gitlab#323)
     "Pillow>=12.3.0,<13.0.0",
     "numpy>=2.1.0,<3.0.0",
     "qrcode[pil]>=7.0.0,<9.0.0",
