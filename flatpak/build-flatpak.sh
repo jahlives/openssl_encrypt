@@ -5,17 +5,36 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "🚀 Building OpenSSL Encrypt Flatpak package..."
 
+usage() {
+    echo "Usage: $0 [-f|--force] [--local-install|--dev-install] [--branch NAME] [--version X.Y.Z]"
+    echo "  -f, --force         Force clean build cache"
+    echo "  --local-install     Install locally (default branch: stable)"
+    echo "  --dev-install       Install locally as versioned dev branch (X.Y.Z-dev, parallel to production and to other dev versions)"
+    echo "  --branch NAME       Use an explicit flatpak branch name (overrides everything else)"
+    echo "  --version X.Y.Z     Expected package version; must match setup.py of the checkout."
+    echo "                      With --local-install the branch becomes X.Y.Z-stable,"
+    echo "                      with --dev-install X.Y.Z-dev."
+    echo ""
+    echo "  The FLATPAK_BRANCH environment variable is still honoured (lowest priority)."
+    echo ""
+    echo "Examples:"
+    echo "  $0                                   # Build only (for build-remote.sh)"
+    echo "  $0 --local-install                   # Build and install as stable"
+    echo "  $0 --local-install --version 1.4.9   # Build and install as 1.4.9-stable"
+    echo "  $0 --local-install --branch my-test  # Build and install as branch my-test"
+    echo "  $0 --dev-install                     # Build and install as development (recommended for testing)"
+}
+
 # Parse command line arguments
 BUILD_FLUTTER=false
 FORCE_CLEAN=false
 LOCAL_INSTALL=false
 DEV_INSTALL=false
-# Use environment variable if set, otherwise default to "stable"
-FLATPAK_BRANCH="${FLATPAK_BRANCH:-stable}"
-echo "📦 Using flatpak branch: $FLATPAK_BRANCH"
+CLI_BRANCH=""
+CLI_VERSION=""
 
-for arg in "$@"; do
-    case $arg in
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --build-flutter)
             BUILD_FLUTTER=true
             echo "🦋 Flutter build requested"
@@ -26,36 +45,108 @@ for arg in "$@"; do
             ;;
         --local-install)
             LOCAL_INSTALL=true
-            echo "🏠 Local installation requested (stable branch)"
             ;;
         --dev-install)
             DEV_INSTALL=true
             LOCAL_INSTALL=true
-            # Version-specific dev branch (e.g. 1.4.5-dev) so multiple dev
-            # versions can stay installed in parallel
-            PKG_VERSION="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$SCRIPT_DIR/../setup.py")"
-            if [[ -z "$PKG_VERSION" ]]; then
-                echo "❌ Could not determine package version from setup.py"
+            ;;
+        --branch=*)
+            CLI_BRANCH="${1#*=}"
+            ;;
+        --branch)
+            if [[ -z "${2:-}" ]]; then
+                echo "❌ --branch requires a value"
+                usage
                 exit 1
             fi
-            FLATPAK_BRANCH="${PKG_VERSION}-dev"
-            echo "🧪 Development installation requested (${FLATPAK_BRANCH} branch)"
+            CLI_BRANCH="$2"
+            shift
+            ;;
+        --version=*)
+            CLI_VERSION="${1#*=}"
+            ;;
+        --version)
+            if [[ -z "${2:-}" ]]; then
+                echo "❌ --version requires a value"
+                usage
+                exit 1
+            fi
+            CLI_VERSION="$2"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
             ;;
         *)
-            echo "Unknown argument: $arg"
-            echo "Usage: $0 [-f|--force] [--local-install|--dev-install]"
-            echo "  -f, --force       Force clean build cache"
-            echo "  --local-install   Install locally as stable branch (overwrites production)"
-            echo "  --dev-install     Install locally as versioned dev branch (X.Y.Z-dev, parallel to production and to other dev versions)"
-            echo ""
-            echo "Examples:"
-            echo "  $0                          # Build only (for build-remote.sh)"
-            echo "  $0 --local-install          # Build and install as stable"
-            echo "  $0 --dev-install            # Build and install as development (recommended for testing)"
+            echo "Unknown argument: $1"
+            usage
             exit 1
             ;;
     esac
+    shift
 done
+
+# Determine package version from the checkout
+PKG_VERSION="$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$SCRIPT_DIR/../setup.py")"
+
+# If a version was requested, make sure the checkout actually is that version
+if [[ -n "$CLI_VERSION" ]]; then
+    if [[ -z "$PKG_VERSION" ]]; then
+        echo "❌ Could not determine package version from setup.py"
+        exit 1
+    fi
+    if [[ "$CLI_VERSION" != "$PKG_VERSION" ]]; then
+        echo "❌ Requested version $CLI_VERSION, but the checkout is version $PKG_VERSION (setup.py)."
+        MATCHING_TAG="$(git -C "$SCRIPT_DIR" tag -l "*${CLI_VERSION}" 2>/dev/null | head -n1)"
+        if [[ -n "$MATCHING_TAG" ]]; then
+            echo "   Check out the matching tag first:"
+            echo "   git checkout $MATCHING_TAG"
+        else
+            echo "   No git tag for $CLI_VERSION exists yet. Either:"
+            echo "   - bump VERSION in setup.py to $CLI_VERSION, or"
+            echo "   - omit --version and just use --branch NAME to build the current checkout"
+        fi
+        exit 1
+    fi
+    echo "🏷  Version check OK: $PKG_VERSION"
+fi
+
+# Resolve the flatpak branch. Priority:
+#   1. --branch
+#   2. --dev-install            -> <version>-dev
+#   3. --version (+ install)    -> <version>-stable
+#   4. FLATPAK_BRANCH env var
+#   5. "stable"
+if [[ -n "$CLI_BRANCH" ]]; then
+    FLATPAK_BRANCH="$CLI_BRANCH"
+elif [[ "$DEV_INSTALL" == "true" ]]; then
+    if [[ -z "$PKG_VERSION" ]]; then
+        echo "❌ Could not determine package version from setup.py"
+        exit 1
+    fi
+    # Version-specific dev branch (e.g. 1.4.5-dev) so multiple dev
+    # versions can stay installed in parallel
+    FLATPAK_BRANCH="${PKG_VERSION}-dev"
+elif [[ -n "$CLI_VERSION" ]]; then
+    FLATPAK_BRANCH="${CLI_VERSION}-stable"
+else
+    FLATPAK_BRANCH="${FLATPAK_BRANCH:-stable}"
+fi
+
+# Flatpak branch names: letters, digits, '_', '-', '.'; must not start with '.' or '-'
+if [[ ! "$FLATPAK_BRANCH" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+    echo "❌ Invalid flatpak branch name: '$FLATPAK_BRANCH'"
+    echo "   Allowed: letters, digits, '_', '-', '.' (must not start with '.' or '-')"
+    exit 1
+fi
+
+echo "📦 Using flatpak branch: $FLATPAK_BRANCH"
+if [[ "$DEV_INSTALL" == "true" ]]; then
+    echo "🧪 Development installation requested (${FLATPAK_BRANCH} branch)"
+elif [[ "$LOCAL_INSTALL" == "true" ]]; then
+    echo "🏠 Local installation requested (${FLATPAK_BRANCH} branch)"
+fi
 
 # Check if flatpak-builder is installed
 if ! command -v flatpak-builder &> /dev/null; then
@@ -96,7 +187,7 @@ flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flat
 
 # Install required runtime and SDK
 echo "📥 Installing required runtime and SDK..."
-flatpak install -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+flatpak install -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
 
 # Build Flutter desktop GUI if requested
 if [[ "$BUILD_FLUTTER" == "true" ]]; then
@@ -118,7 +209,7 @@ else
     echo "🧹 Cleaning up build directories (preserving download cache)..."
     rm -rf build-dir repo
     echo "🔨 Building Flatpak package with incremental build..."
-    echo "ℹ️  Using download cache from .flatpak-builder/ (liboqs, cmake, rust, etc.)"
+    echo "ℹ  Using download cache from .flatpak-builder/ (liboqs, cmake, rust, etc.)"
     flatpak-builder --disable-rofiles-fuse --repo=repo --default-branch="$FLATPAK_BRANCH" build-dir com.opensslencrypt.OpenSSLEncrypt.json
 fi
 
@@ -138,7 +229,7 @@ if [[ "$LOCAL_INSTALL" == "true" ]]; then
     # Clean up any existing local installation and remote for this branch
     echo "🧹 Removing existing $FLATPAK_BRANCH branch installation and remote..."
     # First uninstall the specific app branch
-    flatpak --user uninstall -y com.opensslencrypt.OpenSSLEncrypt//$FLATPAK_BRANCH 2>/dev/null || true
+    flatpak --user uninstall -y "com.opensslencrypt.OpenSSLEncrypt//$FLATPAK_BRANCH" 2>/dev/null || true
     # Then remove the branch-specific remote
     flatpak --user remote-delete "$REMOTE_NAME" 2>/dev/null || true
 
@@ -150,7 +241,7 @@ if [[ "$LOCAL_INSTALL" == "true" ]]; then
 
     # Install the built package with specific branch
     echo "💾 Installing the package locally as $FLATPAK_BRANCH branch..."
-    flatpak --user install -y "$REMOTE_NAME" com.opensslencrypt.OpenSSLEncrypt//$FLATPAK_BRANCH
+    flatpak --user install -y "$REMOTE_NAME" "com.opensslencrypt.OpenSSLEncrypt//$FLATPAK_BRANCH"
 
     echo "✅ Local installation complete $BRANCH_DISPLAY!"
     echo ""
@@ -159,7 +250,7 @@ if [[ "$LOCAL_INSTALL" == "true" ]]; then
     echo "   (the desktop GUI is the separate com.opensslencrypt.OpenSSLEncryptGui app)"
     echo ""
     if [[ "$DEV_INSTALL" == "true" ]]; then
-        echo "ℹ️  This is a development branch - it runs parallel to production"
+        echo "ℹ  This is a development branch - it runs parallel to production"
         echo "   and to dev builds of other versions!"
         echo "   Production (if installed): flatpak run com.opensslencrypt.OpenSSLEncrypt//stable"
         echo "   Development (this build):  flatpak run com.opensslencrypt.OpenSSLEncrypt//$FLATPAK_BRANCH"
@@ -168,7 +259,7 @@ if [[ "$LOCAL_INSTALL" == "true" ]]; then
         echo "    flatpak --user uninstall com.opensslencrypt.OpenSSLEncrypt//development)"
     fi
     echo ""
-    echo "🗑️  To uninstall this $FLATPAK_BRANCH version:"
+    echo "🗑  To uninstall this $FLATPAK_BRANCH version:"
     echo "   flatpak --user uninstall com.opensslencrypt.OpenSSLEncrypt//$FLATPAK_BRANCH"
     echo "   flatpak --user remote-delete $REMOTE_NAME"
 else
@@ -181,8 +272,10 @@ else
 fi
 
 echo ""
-echo "🛠️  Build options:"
+echo "🛠  Build options:"
 echo "   Build only:              $0"
 echo "   Force clean:             $0 --force (or -f)"
 echo "   Stable branch install:   $0 --local-install"
+echo "   Versioned stable:        $0 --local-install --version X.Y.Z   (-> X.Y.Z-stable)"
+echo "   Custom branch:           $0 --local-install --branch NAME"
 echo "   Dev branch install:      $0 --dev-install (recommended for testing)"
