@@ -811,6 +811,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bytes to stdout; status lines stay on stderr. Tests:
   `test_usb_helper_stdout_361.py`.
 
+- **verify-usb uses the drive's security profile** (gitlab#362,
+  github#213). `verify_usb_integrity` always built a STANDARD creator, so
+  the PBKDF2 fallback (used when no hash configuration can be recovered)
+  derived the wrong key for a HIGH_SECURITY or PARANOID drive and reported a
+  good drive as tampered. The profile recorded on the drive at creation
+  (`data/.workspace`) is now read back, and `--security-profile` on
+  `verify-usb` overrides it for drives created before the marker existed;
+  `create-usb` keeps `standard` as its default. Tests:
+  `test_verify_usb_profile_362.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

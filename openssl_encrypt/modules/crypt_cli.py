@@ -6381,8 +6381,11 @@ def main_with_args(args=None):
     usb_group.add_argument(
         "--security-profile",
         choices=["standard", "high-security", "paranoid"],
-        default="standard",
-        help="Security profile for USB drive (default: standard)",
+        default=None,
+        help=(
+            "Security profile: create-usb defaults to standard; verify-usb defaults to the "
+            "profile recorded on the drive (gitlab#362)"
+        ),
     )
     usb_group.add_argument(
         "--executable-path", help="Path to OpenSSL Encrypt executable to include on USB"
@@ -7020,7 +7023,7 @@ def main_with_args(args=None):
                     manifest_hash_config["pbkdf2_iterations"] = args.pbkdf2_iterations
 
             # Create USB
-            security_profile = getattr(args, "security_profile", "standard")
+            security_profile = getattr(args, "security_profile", None) or "standard"
             # The interactive gate lives here, not in the library: a
             # function that prompts is unusable from a script (gitlab#207).
             # _is_removable_drive only ever logged a warning, so a mistyped
@@ -7154,6 +7157,8 @@ def main_with_args(args=None):
                 usb_path=args.usb_path,
                 password=args.password,
                 hash_config=hash_config if hash_config else None,
+                # gitlab#362: the drive's recorded profile is used unless overridden
+                security_profile=getattr(args, "security_profile", None),
             )
 
             if getattr(args, "json", False):

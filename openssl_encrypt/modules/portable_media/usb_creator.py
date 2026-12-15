@@ -88,6 +88,9 @@ class USBCreationError(KeystoreError):
     pass
 
 
+_PORTABLE_DIR_NAME = "openssl_encrypt_portable"
+
+
 class USBSecurityProfile(Enum):
     """Security profiles for USB drives"""
 
@@ -105,7 +108,7 @@ class USBDriveCreator:
     """
 
     # USB Drive configuration
-    PORTABLE_DIR = "openssl_encrypt_portable"
+    PORTABLE_DIR = _PORTABLE_DIR_NAME
     CONFIG_DIR = "config"
     DATA_DIR = "data"
     LOGS_DIR = "logs"
@@ -1484,6 +1487,7 @@ def _load_workspace_key(script_dir):
     from openssl_encrypt.modules.portable_media.usb_creator import (
         USBDriveCreator,
         USBSecurityProfile,
+        resolve_recorded_security_profile,
     )
     from openssl_encrypt.modules.secure_memory import SecureBytes, secure_memzero
 
@@ -1496,15 +1500,8 @@ def _load_workspace_key(script_dir):
 
     # Honor the drive's recorded security profile so a PBKDF2-fallback drive
     # (hash_config absent) re-derives the same key it was sealed with.
-    profile = USBSecurityProfile.STANDARD
-    marker_path = script_dir / "data" / ".workspace"
-    try:
-        if marker_path.exists():
-            recorded = _json.loads(marker_path.read_text(encoding="utf-8")).get("security_profile")
-            if recorded:
-                profile = USBSecurityProfile(recorded)
-    except Exception:
-        profile = USBSecurityProfile.STANDARD
+    # The marker is on an untrusted drive: bounded, validated read (gitlab#362).
+    profile = resolve_recorded_security_profile(script_dir) or USBSecurityProfile.STANDARD
     creator = USBDriveCreator(profile)
 
     salt = creator._load_or_create_salt(script_dir, create=False)
@@ -2304,8 +2301,56 @@ def create_portable_usb(
     return creator.create_portable_usb(usb_path, password, hash_config=hash_config, **kwargs)
 
 
+_WORKSPACE_MARKER_MAX_BYTES = 64 * 1024
+
+
+def resolve_recorded_security_profile(
+    portable_root: Union[str, Path],
+) -> Optional[USBSecurityProfile]:
+    """Read the security profile a drive was created with (gitlab#362).
+
+    The workspace marker ``data/.workspace`` records ``security_profile`` at
+    creation. It is plaintext and unauthenticated, so it is only a hint for
+    which PBKDF2 fallback work factor to derive with: a wrong value makes the
+    verification fail, which is what happens today for every non-STANDARD
+    drive. Anything unexpected is ignored.
+
+    Args:
+        portable_root: The ``openssl_encrypt_portable`` directory on the drive.
+
+    Returns:
+        The recorded profile, or None when there is no usable record.
+    """
+    marker = Path(portable_root) / "data" / ".workspace"
+    try:
+        # untrusted drive: open without following links, check the open file
+        fd = os.open(
+            marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            blob = os.read(fd, _WORKSPACE_MARKER_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(blob) > _WORKSPACE_MARKER_MAX_BYTES:
+            return None
+        recorded = json.loads(blob.decode("utf-8"))
+        if not isinstance(recorded, dict):
+            return None
+        value = recorded.get("security_profile")
+        if not isinstance(value, str):
+            return None
+        return USBSecurityProfile(value)
+    except (OSError, ValueError):
+        return None
+
+
 def verify_usb_integrity(
-    usb_path: str, password: str, hash_config: Optional[Dict] = None
+    usb_path: str,
+    password: str,
+    hash_config: Optional[Dict] = None,
+    security_profile: Optional[Union[str, USBSecurityProfile]] = None,
 ) -> Dict[str, any]:
     """
     Verify USB drive integrity
@@ -2314,9 +2359,24 @@ def verify_usb_integrity(
         usb_path: Path to USB drive
         password: Master password for verification
         hash_config: Hash chaining configuration (same format as main CLI)
+        security_profile: Profile to derive the PBKDF2 fallback with. None
+            uses the profile recorded on the drive, or STANDARD when there
+            is none (gitlab#362).
 
     Returns:
         Verification results dictionary
+
+    Raises:
+        ValueError: If ``security_profile`` is not a known profile name.
     """
-    creator = USBDriveCreator()
+    if security_profile is None:
+        profile = (
+            resolve_recorded_security_profile(Path(usb_path) / _PORTABLE_DIR_NAME)
+            or USBSecurityProfile.STANDARD
+        )
+    elif isinstance(security_profile, USBSecurityProfile):
+        profile = security_profile
+    else:
+        profile = USBSecurityProfile(security_profile)  # ValueError on an unknown name
+    creator = USBDriveCreator(profile)
     return creator.verify_usb_integrity(usb_path, password, hash_config)
