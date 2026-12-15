@@ -778,6 +778,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closed in both directions, matching the native ML-KEM implementation
   (gitlab#295). Tests: `test_pqc_adapter_unknown_cipher_356.py`.
 
+- **`secure_shred_file` no longer follows symbolic links** (gitlab#358,
+  hardening). The function canonicalised its argument with `realpath()`
+  first, so a symlink given as the shred target shredded whatever it pointed
+  at — a link planted in a shared directory, or a file the user had merely
+  linked to and then encrypted with `--shred`; symlinked members of a
+  shredded directory were followed the same way, and the recursive call
+  dropped `secure_mode`. A link given as the target is now refused (shred
+  the target explicitly if that is intended), a link inside a directory is
+  unlinked without being followed, `secure_mode` propagates, and the
+  overwrite always opens with O_NOFOLLOW; the entry is inspected and made
+  writable through a descriptor (never by path), non-regular files are
+  refused, and a shred that did not complete is reported as a failure instead
+  of a success. Tests: `test_shred_symlink_358.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

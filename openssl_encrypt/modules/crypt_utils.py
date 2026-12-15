@@ -476,7 +476,14 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
         file_path: Path to the file to securely delete
         passes: Number of overwrite passes (default: 3)
         quiet: Suppress output messages (default: False)
-        secure_mode: If True, use O_NOFOLLOW to reject symlinks (default: False)
+        secure_mode: Retained for API compatibility and propagated to the
+            recursive directory shred; the overwrite itself always opens with
+            O_NOFOLLOW and a symbolic link given as the target is refused
+            outright (gitlab#358), so the flag no longer changes behaviour
+
+    Note:
+        Only the final path component is protected against symlink swaps;
+        a symbolic link in a PARENT directory is followed by the OS.
 
     Returns:
         bool: True if file was successfully shredded, False otherwise
@@ -491,19 +498,20 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
             eprint(f"Skipping shred for special device file: {file_path}")
         return False
 
-    # Security: Canonicalize path to prevent symlink attacks
-    try:
-        canonical_path = os.path.realpath(os.path.abspath(file_path))
-        if not os.path.samefile(file_path, canonical_path):
-            if not quiet:
-                eprint(
-                    f"Warning: Path canonicalization changed target: {file_path} -> {canonical_path}"
-                )
-        file_path = canonical_path
-    except (OSError, ValueError) as e:
+    # gitlab#358: never follow a symbolic link. The old realpath()
+    # canonicalisation shredded whatever a link pointed at -- a link planted
+    # in a shared directory, or a file the user had merely linked to and then
+    # encrypted with --shred. A link given as the target is refused; shred the
+    # target explicitly if that is what is meant. (lexists: a dangling link
+    # is a link too.)
+    if os.path.islink(file_path):
         if not quiet:
-            eprint(f"Error canonicalizing path '{file_path}': {e}")
+            eprint(
+                f"Refusing to shred a symbolic link: {sanitize_for_display(str(file_path))} "
+                "(shred its target explicitly if that is intended)"
+            )
         return False
+    file_path = os.path.abspath(file_path)
 
     if not os.path.exists(file_path):
         if not quiet:
@@ -518,15 +526,25 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
         success = True
         # First, process all files and subdirectories (bottom-up)
         for root, dirs, files in os.walk(file_path, topdown=False):
-            # Process files first
+            # Process files first. A symlinked member is unlinked, never
+            # followed: only the link belongs to this tree (gitlab#358).
             for name in files:
                 full_path = os.path.join(root, name)
-                if not secure_shred_file(full_path, passes, quiet):
+                if os.path.islink(full_path):
+                    if not _unlink_symlink(full_path, quiet):
+                        success = False
+                    continue
+                if not secure_shred_file(full_path, passes, quiet, secure_mode=secure_mode):
                     success = False
 
-            # Then remove empty directories
+            # Then remove empty directories (a symlink to a directory is
+            # listed here by os.walk and is unlinked, not descended into)
             for name in dirs:
                 dir_path = os.path.join(root, name)
+                if os.path.islink(dir_path):
+                    if not _unlink_symlink(dir_path, quiet):
+                        success = False
+                    continue
                 try:
                     os.rmdir(dir_path)
                     if not quiet:
@@ -550,33 +568,58 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
         return success
 
     try:
-        # Check if file is read-only and modify permissions if needed
-        original_mode = None
+        # gitlab#358: inspect and prepare the entry through a descriptor opened
+        # with O_NOFOLLOW -- never by path, so a link swapped in since the check
+        # above cannot redirect the stat or the chmod. Anything but a regular
+        # file (device, FIFO, link) is refused.
+        # O_NONBLOCK: opening a FIFO without a writer would otherwise block here
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
-            # Attempt to change permissions
-            original_mode = os.stat(file_path).st_mode
-            os.chmod(file_path, original_mode | stat.S_IWUSR)
-        except Exception as e:
-            # If changing permissions fails, we'll still try to remove the file
-            if not quiet:
-                eprint(f"Could not change permissions for {file_path}: {e}")
-
-        # Get file size
-        try:
-            file_size = os.path.getsize(file_path)
+            fd = os.open(file_path, flags)
         except OSError:
-            # If we can't get file size, it might mean the file is already gone or inaccessible
-            # But we'll still consider this a success
-            return True
+            if not quiet:
+                eprint(f"Refusing to shred: cannot open {sanitize_for_display(str(file_path))}")
+            return False
+        try:
+            entry = os.fstat(fd)
+            if not stat.S_ISREG(entry.st_mode):
+                if not quiet:
+                    eprint(
+                        "Refusing to shred a non-regular file: "
+                        f"{sanitize_for_display(str(file_path))}"
+                    )
+                return False
+            file_size = entry.st_size
+            # Make a read-only file writable for the overwrite (on the descriptor)
+            if not entry.st_mode & stat.S_IWUSR:
+                try:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, stat.S_IMODE(entry.st_mode) | stat.S_IWUSR)
+                    else:  # Windows: no fchmod (and no O_NOFOLLOW guarantee anyway)
+                        os.chmod(file_path, stat.S_IMODE(entry.st_mode) | stat.S_IWUSR)
+                except Exception as e:
+                    if not quiet:
+                        eprint(
+                            "Could not change permissions for "
+                            f"{sanitize_for_display(str(file_path))}: {e}"
+                        )
+        finally:
+            os.close(fd)
 
         if file_size == 0:
-            # For empty files, just remove them
+            # For empty files, just remove them -- and say so if that fails
             try:
                 os.unlink(file_path)
                 return True
-            except Exception:
-                # If unlink fails, still return True
-                return True
+            except Exception as e:
+                if not quiet:
+                    eprint(f"Could not remove file {sanitize_for_display(str(file_path))}: {e}")
+                return False
 
         if not quiet:
             eprint(f"\nSecurely shredding file: {file_path}")
@@ -584,8 +627,11 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
             eprint(f"Performing {passes} overwrite passes...")
 
         # Open the file for binary read/write without truncating
+        overwritten = False
         try:
-            with safe_open_file(file_path, "r+b", secure_mode=secure_mode) as f:
+            # O_NOFOLLOW always: a link swapped in after the check above must
+            # not redirect the overwrite (gitlab#358).
+            with safe_open_file(file_path, "r+b", secure_mode=True) as f:
                 # Use a 64KB buffer for efficient overwriting of large files
                 buffer_size = min(65536, file_size)
 
@@ -627,8 +673,9 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
                     os.fsync(f.fileno())
 
             # Truncate the file
-            with safe_open_file(file_path, "wb", secure_mode=secure_mode) as f:
+            with safe_open_file(file_path, "wb", secure_mode=True) as f:
                 f.truncate(0)
+            overwritten = True
 
         except Exception as e:
             # If overwriting fails, we'll still try to remove the file
@@ -638,12 +685,21 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
         # Attempt to remove the file
         try:
             os.unlink(file_path)
-            return True
         except Exception as e:
             # Removal failed — report honestly
             if not quiet:
-                eprint(f"Could not remove file {file_path}: {e}")
+                eprint(f"Could not remove file {sanitize_for_display(str(file_path))}: {e}")
             return False
+        if not overwritten:
+            # gitlab#358: the content is still in the freed blocks -- a plain
+            # unlink is not a shred and must never be reported as one.
+            if not quiet:
+                eprint(
+                    "Removed without a completed overwrite (content may remain on disk): "
+                    f"{sanitize_for_display(str(file_path))}"
+                )
+            return False
+        return True
 
     except Exception as e:
         # Unexpected error during shredding

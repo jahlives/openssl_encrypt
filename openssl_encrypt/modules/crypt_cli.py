@@ -4765,7 +4765,9 @@ def _shred_input_after_success(args, output_path) -> None:
     if not getattr(args, "shred", False):
         return
     try:
-        st = os.stat(args.input)  # follow symlinks: the shred target is the real file
+        # os.stat follows symlinks for the type facts; secure_shred_file itself
+        # refuses a symlinked input and reports it (gitlab#358)
+        st = os.stat(args.input)
     except (OSError, TypeError, ValueError):
         st = None
     if st is not None and not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
