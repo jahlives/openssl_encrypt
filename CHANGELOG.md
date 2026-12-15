@@ -22,6 +22,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **CI: the full unit-test suite runs on `ci/*` scratch branches and exports
+  junit results; `scripts/ci_test_run.py` pushes, polls and compares**
+  (gitlab#345, github#200). The GitLab host (runner tag `high-cpu`) already
+  carries the exact hash-pinned test environment, so it now serves as the
+  remote executor for the TDD baseline/after comparison: the `test` job
+  writes `junit.xml` (exported as a junit report, kept on failure), runs
+  automatically and blocking on `ci/*` branches, while `test-fallback` stays
+  off them and `source-integrity-verify` is advisory there (the manifest is
+  stale on every candidate until the maintainer re-signs; development and
+  release branches keep it blocking). The helper pushes a candidate revision
+  to `ci/<name>`, creates the pipeline, downloads the junit artifact, diffs it
+  by test id against the last successful `test` job of the target branch (or
+  a given pipeline / file), reports regressions and exits non-zero on them;
+  `--compare` works offline. No untested commit ever lands on a development
+  branch. Feature branches keep their manual, non-blocking `test` job.
+  A test pins the CI contract.
+
 - **`python_requires` gains an upper bound: `>=3.11,<3.15`** (gitlab#344,
   github#199). The pinned production wheels have no Python 3.15 builds
   (`blake3` 1.0.5 up to cp313, `rpds-py` 0.30.0 up to cp314,

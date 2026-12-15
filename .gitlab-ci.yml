@@ -101,6 +101,11 @@ source-integrity-verify:
     - if: $CI_COMMIT_BRANCH == "release" && $DOCS_ONLY != "true"
     - if: $CI_COMMIT_BRANCH =~ /^releases\/.*/ && $DOCS_ONLY != "true"
     - if: $CI_COMMIT_BRANCH =~ /^feature\/.*/ && $DOCS_ONLY != "true"
+    # gitlab#345: on ci/* scratch branches the manifest is expected to be
+    # stale (every code change invalidates it until the maintainer re-signs),
+    # so the check reports but does not block the test verdict there.
+    - if: $CI_COMMIT_BRANCH =~ /^ci\/.*/
+      allow_failure: true
     - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $DOCS_ONLY != "true"
 
@@ -332,17 +337,26 @@ test:
     - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && cd ..
     - pip install threefish_native/target/wheels/*.whl --break-system-packages
   script:
-    - python3 -m pytest openssl_encrypt/unittests/ -n auto --dist=worksteal -v --durations=20 --cov=openssl_encrypt --cov-report=term --cov-report=html --cov-report=xml
+    - python3 -m pytest openssl_encrypt/unittests/ -n auto --dist=worksteal -v --durations=20 --junitxml=junit.xml --cov=openssl_encrypt --cov-report=term --cov-report=html --cov-report=xml
   artifacts:
+    when: always  # junit is most valuable when tests FAILED
     reports:
+      junit: junit.xml
       coverage_report:
         coverage_format: cobertura
         path: coverage.xml
     paths:
+      - junit.xml
       - htmlcov/
       - coverage.xml
     expire_in: 1 week
   rules:
+    # gitlab#345: ci/* scratch branches are the remote test executor for the
+    # TDD baseline/after comparison (scripts/ci_test_run.py pushes a candidate
+    # commit there, polls this job and diffs its junit against a baseline).
+    # Automatic and blocking, so the pipeline verdict IS the test verdict.
+    - if: $CI_COMMIT_BRANCH =~ /^ci\/.*/
+      allow_failure: false
     # Manual, non-blocking unit tests on the development feature branches:
     # available via the pipeline "play" button, never automatic and never
     # required (GitLab `when: manual` + `allow_failure`). Matches both
@@ -362,11 +376,13 @@ test:
     - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
   # Fallback configuration if the custom image is not available
   # This ensures the pipeline still works if the image hasn't been built yet
+  # gitlab#345: retry only on runner failures. A failing test suite is
+  # deterministic -- retrying it on script_failure burned up to three full
+  # ~35-minute attempts per pipeline (e.g. pipeline 4217) for the same result.
   retry:
     max: 2
     when:
       - runner_system_failure
-      - script_failure
 
 # Fallback test job that builds liboqs from scratch
 # This runs only if the main test job fails, typically due to missing image
