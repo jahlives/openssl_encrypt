@@ -79,6 +79,17 @@ from .crypt_utils import eprint, prompt_and_read, safe_open_file, sanitize_for_d
 # through debug_secret() (redacted by default, cleartext only with
 # --debug --unsafe-show-secrets).
 from .debug_redaction import debug_secret
+from .hsm_cr_pepper import CONFIG_KEY_DERIVATION as _CR_CONFIG_KEY_DERIVATION
+from .hsm_cr_pepper import CONFIG_KEY_SERIAL as _CR_CONFIG_KEY_SERIAL
+from .hsm_cr_pepper import CR_FAMILY_PLUGIN_IDS as _CR_FAMILY_PLUGIN_IDS
+from .hsm_cr_pepper import (
+    CR_PEPPER_DERIVATION_HKDF_V1,
+    CR_PEPPER_DERIVATION_RAW,
+    CR_PEPPER_DERIVATIONS,
+    CR_PEPPER_LENGTH,
+    CR_RESPONSE_LENGTH,
+)
+from .hsm_cr_pepper import is_valid_serial as _cr_is_valid_serial
 
 # Import integrity plugin for remote metadata verification
 try:
@@ -2428,10 +2439,13 @@ def _combine_peppers(hsm_pepper: bytes = None, remote_pepper: bytes = None) -> b
     the password/salt/pepper level.
 
     Not exploitable, for the reason the original gitlab#100 was rated
-    impractical: both peppers are fixed-length, tool-generated and not
-    attacker-controllable -- a YubiKey HMAC-SHA1 pepper is 20 bytes and a
-    remote pepper is 32 (validated 16-128) -- so no pair of distinct
-    (hsm, remote) inputs can produce the same concatenation.
+    impractical: neither pepper is attacker-controllable. Both are
+    tool-generated (a hardware response, a server-held secret) and the
+    length of each is fixed per source -- HSM: YubiKey/OnlyKey 20 bytes
+    (raw) or 32 bytes (``hkdf-sha256-v1``, gitlab#324), FIDO2 32, PIV 32;
+    remote: 32 (validated 16-128) -- so the split point follows from the
+    recorded HSM configuration and the sources, not from the data, and an
+    adversary who controls neither source cannot move it.
 
     It CANNOT be fixed inside v14: the seed encoding is pinned by
     cross-line golden vectors, so length-prefixing the two sub-fields would
@@ -5625,6 +5639,110 @@ def convert_metadata_v4_to_v3(metadata):
     return old_metadata
 
 
+# gitlab#324: challenge-response pepper binding recorded under encryption.hsm_config.
+_HSM_DERIVATION_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+# The plugins that speak the binding contract: _CR_FAMILY_PLUGIN_IDS (hsm_cr_pepper).
+
+
+def _build_hsm_config(slot, pepper_derivation, device_serial):
+    """Assemble ``encryption.hsm_config`` for the metadata builders.
+
+    Args:
+        slot: Slot the plugin used (already range-checked by the caller), or None.
+        pepper_derivation: Derivation the plugin reported (e.g. ``"hkdf-sha256-v1"``),
+            or None for plugins that do not report one (legacy shape: slot only).
+        device_serial: Device serial the plugin reported, or None.
+
+    Returns:
+        The dict to store, or None when nothing is to be recorded.
+
+    Raises:
+        ValueError: Malformed derivation name or serial.
+    """
+    config = {}
+    if slot is not None:
+        config["slot"] = slot
+    if pepper_derivation is not None:
+        if not isinstance(pepper_derivation, str) or not _HSM_DERIVATION_RE.match(
+            pepper_derivation
+        ):
+            raise ValueError("Invalid HSM pepper derivation name")
+        config["pepper_derivation"] = pepper_derivation
+    if device_serial is not None:
+        if not _cr_is_valid_serial(device_serial):
+            raise ValueError("Invalid HSM device serial: must be a non-negative integer")
+        config["device_serial"] = device_serial
+    return config or None
+
+
+def _hsm_binding_from_result(plugin_id: str, data: dict):
+    """Read the (derivation, serial) a plugin reported after deriving the pepper.
+
+    Only the challenge-response family speaks this contract; whatever another
+    plugin puts under the same keys in ``PluginResult.data`` is its own
+    business and is ignored. A family plugin reports both (serial None when
+    the device has none); anything malformed there is a plugin bug and is
+    refused.
+
+    Args:
+        plugin_id: ``plugin_id`` of the plugin that produced ``data``.
+        data: ``PluginResult.data`` of a successful ``get_hsm_pepper`` call.
+
+    Returns:
+        ``(pepper_derivation, device_serial)``; either may be None.
+
+    Raises:
+        KeyDerivationError: Unknown derivation or malformed serial.
+    """
+    if plugin_id not in _CR_FAMILY_PLUGIN_IDS:
+        return None, None
+    derivation = data.get(_CR_CONFIG_KEY_DERIVATION)
+    if derivation is not None and (
+        not isinstance(derivation, str) or derivation not in CR_PEPPER_DERIVATIONS
+    ):
+        raise KeyDerivationError("HSM plugin reported an unsupported pepper derivation")
+    serial = data.get(_CR_CONFIG_KEY_SERIAL)
+    if serial is not None and not _cr_is_valid_serial(serial):
+        raise KeyDerivationError("HSM plugin reported an invalid device serial")
+    return derivation, serial
+
+
+def _apply_hsm_binding(hsm_context, stored_config, plugin_id: str) -> None:
+    """Hand the recorded pepper derivation / device binding to the plugin on decrypt.
+
+    ``stored_config`` is untrusted file metadata: an unknown derivation or a
+    malformed serial is refused before any device is challenged. A missing
+    derivation means the legacy raw response (files written before gitlab#324).
+    Plugins outside the challenge-response family do not speak the contract;
+    nothing is handed to them.
+
+    Args:
+        hsm_context: The ``PluginSecurityContext`` passed to ``get_hsm_pepper``.
+        stored_config: ``encryption.hsm_config`` from the file (dict or empty).
+        plugin_id: ``plugin_id`` of the plugin about to be called.
+
+    Raises:
+        KeyDerivationError: Malformed binding in the metadata.
+    """
+    if not isinstance(stored_config, dict):
+        if stored_config:
+            raise KeyDerivationError("Invalid HSM configuration in file metadata")
+        stored_config = {}
+    if plugin_id not in _CR_FAMILY_PLUGIN_IDS:
+        return
+    derivation = stored_config.get(_CR_CONFIG_KEY_DERIVATION, CR_PEPPER_DERIVATION_RAW)
+    if derivation is None:
+        derivation = CR_PEPPER_DERIVATION_RAW
+    if not isinstance(derivation, str) or derivation not in CR_PEPPER_DERIVATIONS:
+        raise KeyDerivationError("Unsupported HSM pepper derivation recorded in file metadata")
+    hsm_context.config[_CR_CONFIG_KEY_DERIVATION] = derivation
+    serial = stored_config.get(_CR_CONFIG_KEY_SERIAL)
+    if serial is not None:
+        if not _cr_is_valid_serial(serial):
+            raise KeyDerivationError("Invalid HSM device serial recorded in file metadata")
+        hsm_context.config[_CR_CONFIG_KEY_SERIAL] = serial
+
+
 def create_metadata_v5(
     salt,
     hash_config,
@@ -5636,6 +5754,8 @@ def create_metadata_v5(
     encryption_data="aes-gcm",
     hsm_plugin_name=None,
     hsm_slot_used=None,
+    hsm_pepper_derivation=None,
+    hsm_device_serial=None,
     include_encrypted_hash=True,
     aad_mode=False,
     pepper_plugin_name=None,
@@ -5766,8 +5886,11 @@ def create_metadata_v5(
     # Add HSM configuration if used
     if hsm_plugin_name:
         metadata["encryption"]["hsm_plugin"] = hsm_plugin_name
-        if hsm_slot_used:
-            metadata["encryption"]["hsm_config"] = {"slot": hsm_slot_used}
+        hsm_config = _build_hsm_config(
+            hsm_slot_used if hsm_slot_used else None, hsm_pepper_derivation, hsm_device_serial
+        )
+        if hsm_config:
+            metadata["encryption"]["hsm_config"] = hsm_config
 
     # Add pepper configuration if used
     if pepper_plugin_name:
@@ -5792,6 +5915,8 @@ def create_metadata_v6(
     encryption_data="aes-gcm",
     hsm_plugin_name=None,
     hsm_slot_used=None,
+    hsm_pepper_derivation=None,
+    hsm_device_serial=None,
     include_encrypted_hash=True,
     aad_mode=False,
     keystore_id=None,
@@ -5977,7 +6102,9 @@ def create_metadata_v6(
                     f"Invalid HSM slot '{hsm_slot_used}': must be between 0 and 1000000"
                 )
 
-            metadata["encryption"]["hsm_config"] = {"slot": hsm_slot_used}
+        hsm_config = _build_hsm_config(hsm_slot_used, hsm_pepper_derivation, hsm_device_serial)
+        if hsm_config:
+            metadata["encryption"]["hsm_config"] = hsm_config
 
     # Add pepper configuration if used
     if pepper_plugin_name:
@@ -6015,6 +6142,8 @@ def create_metadata_v8(
     pqc_info: dict = None,
     hsm_plugin_name: str = None,
     hsm_slot_used: int = None,
+    hsm_pepper_derivation: str = None,
+    hsm_device_serial: int = None,
     keystore_id: str = None,
     pepper_plugin_name: str = None,
     pepper_name: str = None,
@@ -6217,7 +6346,9 @@ def create_metadata_v8(
                     f"Invalid HSM slot '{hsm_slot_used}': must be between 0 and 1000000"
                 )
 
-            metadata["encryption"]["hsm_config"] = {"slot": hsm_slot_used}
+        hsm_config = _build_hsm_config(hsm_slot_used, hsm_pepper_derivation, hsm_device_serial)
+        if hsm_config:
+            metadata["encryption"]["hsm_config"] = hsm_config
 
     # Add pepper configuration if used
     if pepper_plugin_name:
@@ -7811,6 +7942,8 @@ def encrypt_file(
         # HSM pepper derivation if HSM plugin provided
         hsm_pepper = None
         hsm_slot_used = None
+        hsm_pepper_derivation = None
+        hsm_device_serial = None
         if hsm_plugin:
             if not quiet:
                 eprint("Deriving hardware-bound pepper from HSM...")
@@ -7827,6 +7960,11 @@ def encrypt_file(
                     },
                 )
                 hsm_context.metadata["salt"] = salt
+                # gitlab#324: challenge-response plugins normalise the device
+                # response (HKDF-SHA256, domain-separated) and report the device
+                # they used; both are recorded so decryption challenges the same
+                # device the same way. Other HSM plugins ignore the request.
+                hsm_context.config[_CR_CONFIG_KEY_DERIVATION] = CR_PEPPER_DERIVATION_HKDF_V1
 
                 # Execute HSM plugin
                 result = hsm_plugin.get_hsm_pepper(salt, hsm_context)
@@ -7836,6 +7974,19 @@ def encrypt_file(
 
                 hsm_pepper = result.data.get("hsm_pepper")
                 hsm_slot_used = result.data.get("slot")
+                hsm_pepper_derivation, hsm_device_serial = _hsm_binding_from_result(
+                    hsm_plugin.plugin_id, result.data
+                )
+                # A family plugin must have derived the pepper the way it was asked
+                # to; reporting "raw" (silent downgrade) or nothing (file would be
+                # written undecryptable) is refused.
+                if (
+                    hsm_plugin.plugin_id in _CR_FAMILY_PLUGIN_IDS
+                    and hsm_pepper_derivation != CR_PEPPER_DERIVATION_HKDF_V1
+                ):
+                    raise KeyDerivationError(
+                        "HSM plugin did not derive the pepper the way it was asked to"
+                    )
 
                 # Comprehensive pepper validation
                 if not hsm_pepper:
@@ -7865,6 +8016,20 @@ def encrypt_file(
                 # gitlab#113 [LOW-1]: hold the pepper in a wipeable buffer so the
                 # finally-block secure_memzero zeroes it in place. The plugin-API
                 # bytes original cannot be wiped (M10 accepted residual).
+                # gitlab#324: the recorded derivation must describe the pepper that
+                # actually entered the key, or the file is written undecryptable.
+                if (
+                    hsm_pepper_derivation == CR_PEPPER_DERIVATION_HKDF_V1
+                    and len(hsm_pepper) != CR_PEPPER_LENGTH
+                ) or (
+                    hsm_pepper_derivation == CR_PEPPER_DERIVATION_RAW
+                    and len(hsm_pepper) != CR_RESPONSE_LENGTH
+                ):
+                    raise KeyDerivationError(
+                        "HSM plugin reported a pepper derivation that does not match the "
+                        "pepper it returned"
+                    )
+
                 hsm_pepper = bytearray(hsm_pepper)
 
                 if not quiet:
@@ -8365,6 +8530,8 @@ def encrypt_file(
             # undecryptable with the correct password.
             hsm_plugin_name=hsm_plugin.plugin_id if hsm_plugin else None,
             hsm_slot_used=hsm_slot_used,
+            hsm_pepper_derivation=hsm_pepper_derivation,
+            hsm_device_serial=hsm_device_serial,
             keystore_id=keystore_id,
             pepper_plugin_name="remote" if has_remote_pepper else None,
             pepper_name=remote_pepper_name,
@@ -9233,6 +9400,8 @@ def encrypt_file(
                 pqc_info=pqc_info,
                 hsm_plugin_name=hsm_plugin.plugin_id if hsm_plugin else None,
                 hsm_slot_used=hsm_slot_used,
+                hsm_pepper_derivation=hsm_pepper_derivation,
+                hsm_device_serial=hsm_device_serial,
                 keystore_id=keystore_id,
                 pepper_plugin_name="remote" if has_remote_pepper else None,
                 pepper_name=remote_pepper_name,
@@ -9251,6 +9420,8 @@ def encrypt_file(
                 encryption_data=encryption_data,
                 hsm_plugin_name=hsm_plugin.plugin_id if hsm_plugin else None,
                 hsm_slot_used=hsm_slot_used,
+                hsm_pepper_derivation=hsm_pepper_derivation,
+                hsm_device_serial=hsm_device_serial,
                 include_encrypted_hash=False,  # AEAD mode: no encrypted_hash
                 aad_mode=True,  # Mark as AEAD binding
                 keystore_id=keystore_id,  # Pass keystore ID if present
@@ -9548,6 +9719,8 @@ def encrypt_file(
                 pqc_info=pqc_info,
                 hsm_plugin_name=hsm_plugin.plugin_id if hsm_plugin else None,
                 hsm_slot_used=hsm_slot_used,
+                hsm_pepper_derivation=hsm_pepper_derivation,
+                hsm_device_serial=hsm_device_serial,
                 keystore_id=keystore_id,
                 pepper_plugin_name="remote" if has_remote_pepper else None,
                 pepper_name=remote_pepper_name,
@@ -9566,6 +9739,8 @@ def encrypt_file(
                 encryption_data=encryption_data,
                 hsm_plugin_name=hsm_plugin.plugin_id if hsm_plugin else None,
                 hsm_slot_used=hsm_slot_used,
+                hsm_pepper_derivation=hsm_pepper_derivation,
+                hsm_device_serial=hsm_device_serial,
                 keystore_id=keystore_id,  # Pass keystore ID if present
                 pepper_plugin_name="remote" if has_remote_pepper else None,
                 pepper_name=remote_pepper_name,
@@ -10233,10 +10408,16 @@ def print_file_info(input_file: str, json_output: bool = False, second_password=
         eprint("  HSM:")
         if hsm_plugin:
             eprint(f"    Plugin:          {sanitize_for_display(hsm_plugin)}")
-        if hsm_config:
+        if isinstance(hsm_config, dict):
             slot = hsm_config.get("slot")
             if slot is not None:
-                eprint(f"    Slot:            {slot}")
+                eprint(f"    Slot:            {sanitize_for_display(str(slot))}")
+            derivation = hsm_config.get("pepper_derivation")
+            if derivation is not None:
+                eprint(f"    Derivation:      {sanitize_for_display(str(derivation))}")
+            serial = hsm_config.get("device_serial")
+            if serial is not None:
+                eprint(f"    Device serial:   {sanitize_for_display(str(serial))}")
 
     # Pepper info
     pepper_plugin = encryption.get("pepper_plugin")
@@ -10537,7 +10718,9 @@ def _append_hsm_flags(lines: list, encryption: dict) -> None:
     short = plugin[:-4] if plugin.endswith("_hsm") else plugin
     lines.append(f"  --hsm {_shq(short)}")
 
-    hsm_cfg = encryption.get("hsm_config") or {}
+    hsm_cfg = encryption.get("hsm_config")
+    if not isinstance(hsm_cfg, dict):  # untrusted header (gitlab#324)
+        hsm_cfg = {}
     slot = hsm_cfg.get("slot")
     if slot is not None:
         lines.append(f"  --hsm-slot {_shq(slot)}")
@@ -12297,7 +12480,7 @@ def rekey_file(
 # protocol and therefore derive identical peppers from the same loaded secret.
 # A file encrypted with one family member may be decrypted with another when
 # the user explicitly selects the plugin via --hsm.
-HSM_COMPATIBLE_FAMILIES: tuple = (frozenset({"yubikey_hsm", "onlykey_hsm"}),)
+HSM_COMPATIBLE_FAMILIES: tuple = (_CR_FAMILY_PLUGIN_IDS,)
 
 
 def _auto_load_hsm_plugin(plugin_manager, hsm_plugin_name: str):
@@ -12837,7 +13020,7 @@ def decrypt_file(
 
         # Extract HSM configuration if present (v5+)
         hsm_plugin_name = encryption.get("hsm_plugin")
-        hsm_config = encryption.get("hsm_config", {})
+        hsm_config = encryption.get("hsm_config") or {}
 
         # Extract pepper configuration if present (v5+)
         pepper_plugin_name = encryption.get("pepper_plugin")
@@ -13218,9 +13401,14 @@ def decrypt_file(
 
                 # Resolve slot: explicit --hsm-slot wins over stored metadata so
                 # a compatible device may hold the secret in a different slot
+                # untrusted metadata: anything but an object is refused here
+                if not isinstance(hsm_config, dict):
+                    raise KeyDerivationError("Invalid HSM configuration in file metadata")
                 resolved_slot = _resolve_hsm_slot(hsm_slot, hsm_config)
                 if resolved_slot:
                     hsm_context.config["slot"] = resolved_slot
+                # gitlab#324: recorded pepper derivation + device binding
+                _apply_hsm_binding(hsm_context, hsm_config, hsm_plugin.plugin_id)
 
                 # Execute HSM plugin
                 result = hsm_plugin.get_hsm_pepper(salt, hsm_context)

@@ -9,9 +9,14 @@ the encrypted file.
 
 Security Model:
 - Salt from encryption is used as Challenge to Yubikey
-- Yubikey's HMAC-SHA1 Response becomes the hsm_pepper
+- Yubikey's HMAC-SHA1 Response is normalised into the hsm_pepper
+  (HKDF-SHA256 with a domain-separation label, gitlab#324; files written
+  before that scheme carry the raw response and keep decrypting)
 - Pepper is combined with password+salt in key derivation
 - Pepper is NEVER stored - requires Yubikey present for decryption
+- The device serial is recorded with the file so the same device is
+  challenged on decryption; with several devices connected and no usable
+  binding the plugin refuses rather than guessing
 
 Supported Modes:
 - Auto-detection: Automatically finds Yubikey slot with Challenge-Response configured
@@ -27,9 +32,16 @@ Usage:
 """
 
 import logging
-from typing import Any, Dict, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ....modules.crypt_utils import eprint, tty_clear_line, tty_write
+from ....modules.hsm_cr_pepper import (
+    is_valid_serial,
+    normalise_cr_pepper,
+    requested_derivation,
+    requested_serial,
+    select_bound_device,
+)
 from ....modules.plugin_system.plugin_base import (
     HSMPlugin,
     PluginCapability,
@@ -39,6 +51,8 @@ from ....modules.plugin_system.plugin_base import (
 
 logger = logging.getLogger(__name__)
 
+_DEVICE_LABEL = "Yubikey"
+
 
 class YubikeyHSMPlugin(HSMPlugin):
     """
@@ -47,9 +61,7 @@ class YubikeyHSMPlugin(HSMPlugin):
 
     def __init__(self):
         super().__init__(
-            plugin_id="yubikey_hsm",
-            name="Yubikey Challenge-Response HSM",
-            version="1.0.0",
+            plugin_id="yubikey_hsm", name="Yubikey Challenge-Response HSM", version="1.0.0"
         )
         self._ykman_available = None
         self._cached_slot = None
@@ -69,36 +81,70 @@ class YubikeyHSMPlugin(HSMPlugin):
         """Check if yubikey-manager is available."""
         if self._ykman_available is None:
             try:
-                pass
+                import ykman  # noqa: F401
 
                 self._ykman_available = True
             except ImportError:
                 self._ykman_available = False
         return self._ykman_available
 
-    def _find_challenge_response_slot(self) -> int:
+    def _list_devices(self) -> List[Tuple[Any, Optional[int]]]:
+        """Enumerate connected Yubikeys as ``(device, serial)`` pairs.
+
+        ``ykman.device.list_all_devices`` returns ``(device, DeviceInfo)``
+        tuples on current versions (older ones returned bare devices, or the
+        list wrapped in a ``(list, state)`` tuple). The serial is taken from
+        ``DeviceInfo.serial`` and is ``None`` whenever it is not an integer
+        (hidden serial, unknown API shape).
+
+        Returns:
+            One ``(device, serial)`` pair per connected Yubikey.
+        """
+        from ykman.device import list_all_devices
+
+        result = list_all_devices()
+        devices = result if isinstance(result, list) else result[0]
+        entries: List[Tuple[Any, Optional[int]]] = []
+        for entry in devices:
+            if isinstance(entry, tuple):
+                device = entry[0]
+                serial = getattr(entry[1], "serial", None) if len(entry) > 1 else None
+            else:
+                device, serial = entry, None
+            entries.append((device, serial if is_valid_serial(serial) else None))
+        return entries
+
+    def _select_device(self, wanted_serial: Optional[int] = None) -> Tuple[Any, Optional[int]]:
+        """Pick the Yubikey to challenge (see ``hsm_cr_pepper.select_bound_device``).
+
+        Args:
+            wanted_serial: Serial recorded with the file, or ``None``.
+
+        Returns:
+            ``(device, serial)`` of the chosen Yubikey.
+
+        Raises:
+            RuntimeError: No Yubikey, or several and none can be bound.
+        """
+        return select_bound_device(self._list_devices(), wanted_serial, _DEVICE_LABEL)
+
+    def _find_challenge_response_slot(self, device: Any = None) -> Optional[int]:
         """
         Auto-detect which Yubikey slot has Challenge-Response configured.
+
+        Args:
+            device: The Yubikey to probe; selected via ``_select_device`` when
+                omitted (refusing an ambiguous multi-device setup).
 
         Returns:
             Slot number (1 or 2) or None if not found
         """
         try:
-            from ykman.device import list_all_devices
             from yubikit.core.otp import OtpConnection
             from yubikit.yubiotp import YubiOtpSession
 
-            # Find connected Yubikey
-            result = list_all_devices()
-            # Handle different API versions: newer returns list, older returns (list, state)
-            devices = result if isinstance(result, list) else result[0]
-            if not devices:
-                self.logger.error("No Yubikey device found")
-                return None
-
-            # Use first device - handle tuple format (device, device_info)
-            device_entry = devices[0]
-            device = device_entry[0] if isinstance(device_entry, tuple) else device_entry
+            if device is None:
+                device, _ = self._select_device()
 
             # Open connection and check slots via OTP (HID) interface
             with device.open_connection(OtpConnection) as conn:
@@ -138,35 +184,31 @@ class YubikeyHSMPlugin(HSMPlugin):
             self.logger.error(f"Error detecting Yubikey slot: {e}")
             return None
 
-    def _calculate_challenge_response(self, challenge: bytes, slot: int) -> bytes:
+    def _calculate_challenge_response(
+        self, challenge: bytes, slot: int, device: Any = None
+    ) -> bytes:
         """
         Perform Challenge-Response operation with Yubikey.
 
         Args:
             challenge: Challenge bytes (salt)
             slot: Yubikey slot (1 or 2)
+            device: The Yubikey to challenge; selected via ``_select_device``
+                when omitted (refusing an ambiguous multi-device setup).
 
         Returns:
-            Response bytes (hsm_pepper)
+            Response bytes (the raw 20-byte HMAC-SHA1; see ``get_hsm_pepper``
+            for the normalisation into the pepper)
 
         Raises:
             Exception: If Yubikey operation fails
         """
         try:
-            from ykman.device import list_all_devices
             from yubikit.core.otp import OtpConnection
             from yubikit.yubiotp import YubiOtpSession
 
-            # Find connected Yubikey
-            result = list_all_devices()
-            # Handle different API versions: newer returns list, older returns (list, state)
-            devices = result if isinstance(result, list) else result[0]
-            if not devices:
-                raise RuntimeError("No Yubikey device found")
-
-            # Use first device - handle tuple format (device, device_info)
-            device_entry = devices[0]
-            device = device_entry[0] if isinstance(device_entry, tuple) else device_entry
+            if device is None:
+                device, _ = self._select_device()
 
             # Perform Challenge-Response via OTP (HID) interface
             with device.open_connection(OtpConnection) as conn:
@@ -207,12 +249,19 @@ class YubikeyHSMPlugin(HSMPlugin):
         """
         Derive HSM pepper from salt using Yubikey Challenge-Response.
 
+        ``context.config`` may carry ``slot`` (1 or 2), ``pepper_derivation``
+        (``"hkdf-sha256-v1"`` for new files, absent/``"raw"`` for files written
+        before gitlab#324) and ``device_serial`` (the Yubikey the file was
+        encrypted with). The result reports the derivation and serial actually
+        used so the writer can record them.
+
         Args:
             salt: The encryption salt (16 bytes) to use as challenge
-            context: Security context with optional slot configuration
+            context: Security context with optional slot / binding configuration
 
         Returns:
-            PluginResult with hsm_pepper in data['hsm_pepper']
+            PluginResult with hsm_pepper in data['hsm_pepper'], plus
+            data['slot'], data['pepper_derivation'] and data['device_serial']
         """
         try:
             # Check if yubikey-manager is available
@@ -228,6 +277,14 @@ class YubikeyHSMPlugin(HSMPlugin):
                     f"Invalid salt length: expected 16 bytes, got {len(salt) if salt else 0}"
                 )
 
+            # Binding requested by the caller (gitlab#324). Both values come from
+            # file metadata on decrypt: fail closed on anything unexpected.
+            try:
+                derivation = requested_derivation(context.config)
+                wanted_serial = requested_serial(context.config)
+            except ValueError as e:
+                return PluginResult.error_result(str(e))
+
             # Determine slot (manual or auto-detect)
             slot = context.config.get("slot")
 
@@ -238,14 +295,18 @@ class YubikeyHSMPlugin(HSMPlugin):
                         f"Invalid Yubikey slot: {slot}. Must be 1 or 2."
                     )
                 self.logger.info(f"Using manually specified slot {slot}")
-            else:
+
+            # Pick the device once; slot detection and the challenge use the same one.
+            device, serial = self._select_device(wanted_serial)
+
+            if not slot:
                 # Auto-detect slot
                 if self._cached_slot:
                     slot = self._cached_slot
                     self.logger.info(f"Using cached slot {slot}")
                 else:
                     self.logger.info("Auto-detecting Challenge-Response slot...")
-                    slot = self._find_challenge_response_slot()
+                    slot = self._find_challenge_response_slot(device)
 
                     if not slot:
                         return PluginResult.error_result(
@@ -269,13 +330,20 @@ class YubikeyHSMPlugin(HSMPlugin):
                 # flush so the GUI sees it BEFORE the blocking CR call, even when
                 # stderr is a pipe (block-buffered).
                 eprint(f"Touch your Yubikey now (slot {slot})...", flush=True)
-            response = self._calculate_challenge_response(salt, slot)
+            response = self._calculate_challenge_response(salt, slot, device)
             tty_clear_line()
 
-            # Response is the hsm_pepper (20 bytes HMAC-SHA1)
+            # Normalise the 20-byte HMAC-SHA1 response into the pepper (gitlab#324)
+            pepper = normalise_cr_pepper(response, salt, derivation)
+
             return PluginResult.success_result(
                 f"Yubikey Challenge-Response successful (slot {slot})",
-                data={"hsm_pepper": response, "slot": slot},
+                data={
+                    "hsm_pepper": pepper,
+                    "slot": slot,
+                    "pepper_derivation": derivation,
+                    "device_serial": serial,
+                },
             )
 
         except Exception as e:

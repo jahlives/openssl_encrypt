@@ -24,6 +24,12 @@ from argon2.low_level import Type, hash_secret_raw
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .crypt_utils import eprint, tty_write
+from .hsm_cr_pepper import (
+    CR_PEPPER_DERIVATION_HKDF_V1,
+    CR_PEPPER_DERIVATION_RAW,
+    CR_PEPPER_LENGTH,
+    CR_RESPONSE_LENGTH,
+)
 from .secure_memory import SecureBytes, secure_memzero
 
 
@@ -122,6 +128,10 @@ class HSMProtectionConfig:
     pkcs11_lib_path: Optional[str] = None
     piv_slot: Optional[int] = None
     biometric: bool = False
+    # gitlab#324: how the challenge-response pepper is derived. None = the
+    # legacy raw HMAC-SHA1 response (identities created before the field
+    # existed); new YubiKey/OnlyKey identities record "hkdf-sha256-v1".
+    pepper_derivation: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -139,6 +149,8 @@ class HSMProtectionConfig:
             data["piv_slot"] = self.piv_slot
         if self.biometric:
             data["biometric"] = self.biometric
+        if self.pepper_derivation is not None:
+            data["pepper_derivation"] = self.pepper_derivation
         return data
 
     @classmethod
@@ -152,6 +164,7 @@ class HSMProtectionConfig:
             pkcs11_lib_path=data.get("pkcs11_lib_path"),
             piv_slot=data.get("piv_slot"),
             biometric=data.get("biometric", False),
+            pepper_derivation=data.get("pepper_derivation"),
         )
 
 
@@ -452,7 +465,8 @@ class IdentityKeyProtectionService:
             identity_name: Identity name (used in challenge)
 
         Returns:
-            20-byte HMAC-SHA1 response from Yubikey
+            The HSM pepper: the raw 20-byte HMAC-SHA1 response for legacy
+            identities, 32 HKDF-normalised bytes otherwise (gitlab#324)
 
         Raises:
             HSMNotAvailableError: Yubikey not found
@@ -460,7 +474,7 @@ class IdentityKeyProtectionService:
         """
         # Check cache first
         if self._cached_pepper is not None:
-            return self._cached_pepper
+            return bytes(self._cached_pepper)
 
         plugin = self._get_hsm_plugin()
         if plugin is None:
@@ -476,6 +490,8 @@ class IdentityKeyProtectionService:
 
         # Generate challenge
         challenge = self._generate_hsm_challenge(hsm_config.challenge_salt, identity_name)
+        # gitlab#324: derivation recorded with the identity (None = legacy raw)
+        cr_derivation = hsm_config.pepper_derivation or CR_PEPPER_DERIVATION_RAW
 
         # Determine slot. Only the Challenge-Response devices use an HMAC-SHA1
         # slot; PIV keys are addressed by their configured piv_slot at plugin
@@ -488,7 +504,9 @@ class IdentityKeyProtectionService:
                 raise HSMNotAvailableError(
                     f"No Challenge-Response slot configured on your "
                     f"{self._device_label}. Please configure an HMAC-SHA1 "
-                    "Challenge-Response slot."
+                    "Challenge-Response slot. If more than one "
+                    f"{self._device_label} is connected, leave only the one "
+                    "holding the secret."
                 )
 
         # Write touch prompt directly to the terminal (bypasses stdout/stderr
@@ -516,6 +534,10 @@ class IdentityKeyProtectionService:
             # falling back), breaking real PIV derivation (gitlab#218).
             if slot is not None:
                 context.config["slot"] = slot
+            # gitlab#324: tell challenge-response plugins how to derive the
+            # pepper (legacy identities: the raw response). PIV derives its own.
+            if self._hsm_type in ("yubikey", "onlykey"):
+                context.config["pepper_derivation"] = cr_derivation
 
             result = plugin.get_hsm_pepper(challenge, context)
             if not result.success:
@@ -528,7 +550,14 @@ class IdentityKeyProtectionService:
             # unexpected length rejects a truncated/garbage response. For a given
             # identity the same device+challenge yields the same length every
             # time, so create and unlock stay consistent.
-            expected_len = 20 if self._hsm_type in ("yubikey", "onlykey") else 32
+            if self._hsm_type in ("yubikey", "onlykey"):
+                expected_len = (
+                    CR_RESPONSE_LENGTH
+                    if cr_derivation == CR_PEPPER_DERIVATION_RAW
+                    else CR_PEPPER_LENGTH
+                )
+            else:
+                expected_len = 32
             if pepper is None or len(pepper) != expected_len:
                 raise HSMNotAvailableError("Invalid HSM pepper returned")
 
@@ -808,6 +837,13 @@ class IdentityKeyProtectionService:
                 pkcs11_lib_path=self._pkcs11_lib_path,
                 piv_slot=self._piv_slot,
                 biometric=self._biometric,
+                # gitlab#324: new challenge-response identities use the
+                # HKDF-normalised pepper; PIV derives its own.
+                pepper_derivation=(
+                    CR_PEPPER_DERIVATION_HKDF_V1
+                    if self._hsm_type in ("yubikey", "onlykey")
+                    else None
+                ),
             )
 
         return IdentityProtection(

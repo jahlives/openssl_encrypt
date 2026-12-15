@@ -51,6 +51,7 @@
         <p>Fix (gitlab#349): --shred no longer destroys the result when the input path holds it (--overwrite, or -o naming the input) and reports the skipped shred; asymmetric encryption with --shred works; the default decrypt output name no longer depends on dots in directory names and is reserved atomically.</p>
         <p>Security (gitlab#322, ADVISORY 2026-49): the encrypt command now checks the password against the password policy (default standard) instead of silently skipping the check, and rekey validates the new password; --force-password remains the explicit override.</p>
         <p>Security (gitlab#323, ADVISORY 2026-50): keyserver certificate pinning is now enforced on the TLS connection itself (the previous implementation could not work), and a key fetched from a keyserver must belong to the identity that was asked for; look-alike results and ambiguous cache entries are refused.</p>
+        <p>Hardening (gitlab#324): the YubiKey/OnlyKey hardware pepper is HKDF-SHA256-normalised with a domain-separation label and the file records the derivation and the device serial, so decryption challenges the device that encrypted (another connected device holding the same secret still works) and several connected devices with no match are refused instead of silently using the first; files written before keep decrypting unchanged. OnlyKey slot auto-detection no longer aborts when the first slot holds no secret.</p>
 </description>
     </release>
     <release version="1.4.9" date="2026-08-12" type="stable" urgency="high">

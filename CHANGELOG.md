@@ -719,6 +719,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fingerprint responses, cache exactness/ambiguity, resolver refusal before
   the prompt).
 
+- **YubiKey / OnlyKey hardware pepper: HKDF-normalised, domain-separated,
+  bound to the device** (gitlab#324, hardening). The two HMAC-SHA1
+  challenge-response plugins returned the device's raw 20-byte response as
+  the pepper (the PIV plugin already HKDF-normalises its signature) and
+  always challenged the first enumerated device, while the file recorded only
+  the slot — with two devices connected the pepper silently came from
+  whichever enumerated first and decryption failed opaquely on another
+  enumeration order. New files record `hsm_config.pepper_derivation =
+  "hkdf-sha256-v1"`: the response is run through HKDF-SHA256 (salted with
+  the challenge, fixed domain-separation label) into a 32-byte pepper, and
+  `hsm_config.device_serial` names the YubiKey that was used; decryption
+  challenges that device, accepts another single connected device holding
+  the same secret (fleets keep working, YubiKey ↔ OnlyKey included) and
+  refuses when several devices are connected and none matches — neither
+  plugin falls back to the first device anywhere any more (OnlyKey exposes no
+  serial over the OTP protocol, so exactly one may be connected). Files
+  written before this change carry no derivation and keep decrypting with
+  the raw response; an unknown derivation or malformed serial in a file is
+  refused before any device is challenged (both fields are AAD-bound on
+  envelope files), and a plugin of the family that answers with any other
+  derivation than the one requested is refused on encryption. Identity
+  protection records the same derivation (new
+  identities HKDF, existing ones unchanged). FORMAT.md §5.6 documents the
+  derivation with a test vector. Found alongside: OnlyKey slot auto-detection classified failures by
+  message text and aborted on the first slot without a secret (the
+  rejection text itself contains "button-press"), so auto-detection only
+  worked when slot 1 held the secret — it now branches on a typed reason;
+  `derive-key --hsm` and the `hsm *-test` commands keep the raw response
+  explicitly (derived passwords stay reproducible); the derivation module
+  and both plugins are in the source-integrity allowlist. Tests:
+  `test_hsm_cr_pepper_324.py`. On this
+  line the plugin's yubikey-manager availability probe had been reduced to a
+  no-op (always "available"); it is restored.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

@@ -194,7 +194,9 @@ class TestCalculateChallengeResponse(unittest.TestCase):
                 plugin._calculate_challenge_response(b"\x00" * 16, slot=1)
         self.assertIn("OnlyKey Challenge-Response failed", str(cm.exception))
 
-    def test_uses_first_device_when_fleet_attached(self):
+    def test_refuses_when_fleet_attached(self):
+        # gitlab#324: no serial to bind to over the OTP protocol, so several
+        # connected OnlyKeys are refused instead of silently using the first.
         plugin = OnlykeyHSMPlugin()
         d1, d2, d3 = _make_mock_device(), _make_mock_device(), _make_mock_device()
         mock_session = MagicMock()
@@ -203,10 +205,11 @@ class TestCalculateChallengeResponse(unittest.TestCase):
         with patch.object(plugin, "_list_onlykey_devices", return_value=[d1, d2, d3]), patch(
             "yubikit.yubiotp.YubiOtpSession", return_value=mock_session
         ):
-            plugin._calculate_challenge_response(b"\x00" * 16, slot=2)
+            with self.assertRaises(RuntimeError) as cm:
+                plugin._calculate_challenge_response(b"\x00" * 16, slot=2)
 
-        # Only the first device should be opened
-        d1.open_connection.assert_called_once()
+        self.assertIn("3 OnlyKey devices", str(cm.exception))
+        d1.open_connection.assert_not_called()
         d2.open_connection.assert_not_called()
         d3.open_connection.assert_not_called()
 

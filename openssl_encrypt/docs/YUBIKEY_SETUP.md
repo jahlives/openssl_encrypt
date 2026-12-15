@@ -315,14 +315,20 @@ sudo pytest tests/test_hsm_plugin.py::TestRealYubikey -v -s
 1. **Encryption**:
    - Generate random 16-byte salt
    - Send salt to Yubikey as challenge
-   - Receive 20-byte HMAC-SHA1 response (hsm_pepper)
+   - Receive 20-byte HMAC-SHA1 response and normalise it with HKDF-SHA256
+     (salted with the challenge, domain-separated) into the 32-byte hsm_pepper
    - Combine: `password + salt + hsm_pepper` → KDF → encryption key
-   - Store only plugin name and slot in metadata (NOT the pepper)
+   - Store only plugin name, slot, the pepper derivation and the device serial
+     in metadata (NOT the pepper)
 
 2. **Decryption**:
-   - Read salt and slot from metadata
+   - Read salt, slot, pepper derivation and device serial from metadata; the
+     recorded device is challenged, another single connected device holding
+     the same secret is accepted, and several connected devices with no match
+     are refused
    - Send salt to Yubikey as challenge (same slot)
-   - Receive same 20-byte hsm_pepper
+   - Derive the same hsm_pepper (files written before 1.4.10 record no
+     derivation and use the raw 20-byte response, unchanged)
    - Combine: `password + salt + hsm_pepper` → KDF → decryption key
 
 ### Why HMAC-SHA1?

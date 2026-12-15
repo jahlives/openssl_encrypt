@@ -9,7 +9,11 @@ wire protocol as YubiKey — only the USB VID/PID differs
 
 Security Model:
 - Salt from encryption is used as Challenge to the OnlyKey
-- OnlyKey's HMAC-SHA1 Response becomes the hsm_pepper
+- OnlyKey's HMAC-SHA1 Response is normalised into the hsm_pepper (HKDF-SHA256
+  with a domain-separation label, gitlab#324; files written before that scheme
+  carry the raw response and keep decrypting)
+- With several OnlyKeys connected the plugin refuses rather than guessing
+  (the OTP protocol exposes no serial to bind to)
 - Pepper is combined with password+salt in key derivation
 - Pepper is NEVER stored - requires OnlyKey present for decryption
 
@@ -33,8 +37,14 @@ Usage:
 
 import logging
 import sys
-from typing import Iterable, List, Set, Tuple
+from typing import Any, Iterable, List, Optional, Set, Tuple
 
+from ....modules.hsm_cr_pepper import (
+    normalise_cr_pepper,
+    requested_derivation,
+    requested_serial,
+    select_bound_device,
+)
 from ....modules.plugin_system.plugin_base import (
     HSMPlugin,
     PluginCapability,
@@ -43,6 +53,28 @@ from ....modules.plugin_system.plugin_base import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Error classes of a challenge-response attempt; auto-detect branches on these
+# (not on message text, gitlab#324): only a REJECTED slot means "try the next".
+CR_REASON_LOCKED = "locked"
+CR_REASON_REJECTED = "rejected"
+CR_REASON_DEVICE = "device"
+CR_REASON_FAILED = "failed"
+
+
+def _cr_error(message: str, reason: str) -> RuntimeError:
+    """Build the RuntimeError for a failed challenge-response, tagged with its class.
+
+    Args:
+        message: User-facing message (never contains key material).
+        reason: One of the ``CR_REASON_*`` constants.
+
+    Returns:
+        A ``RuntimeError`` whose ``reason`` attribute carries the class.
+    """
+    error = RuntimeError(message)
+    error.reason = reason
+    return error
 
 
 class OnlykeyHSMPlugin(HSMPlugin):
@@ -203,7 +235,24 @@ class OnlykeyHSMPlugin(HSMPlugin):
                 devices.append(self._make_otp_device(path, pid))
         return devices
 
-    def _find_challenge_response_slot(self):
+    def _select_device(self) -> Any:
+        """Pick the OnlyKey to challenge (gitlab#324).
+
+        OnlyKey exposes no serial over the YubiKey OTP protocol, so there is
+        nothing to bind a file to: exactly one connected device is required
+        and several are refused instead of silently using the first.
+
+        Returns:
+            The single connected OnlyKey device handle.
+
+        Raises:
+            RuntimeError: No OnlyKey, or more than one.
+        """
+        entries = [(device, None) for device in self._list_onlykey_devices()]
+        device, _ = select_bound_device(entries, None, "OnlyKey")
+        return device
+
+    def _find_challenge_response_slot(self, device: Any = None):
         """
         Auto-detect which OnlyKey slot has Challenge-Response configured.
 
@@ -212,6 +261,10 @@ class OnlykeyHSMPlugin(HSMPlugin):
         for the device button — which proves the slot IS configured for CR
         but requires user interaction) is returned. If no slot responds,
         returns None.
+
+        Args:
+            device: The OnlyKey to probe; selected via ``_select_device``
+                when omitted (refusing an ambiguous multi-device setup).
 
         Returns:
             Slot number (1..12) or None if no CR-configured slot found.
@@ -222,17 +275,16 @@ class OnlykeyHSMPlugin(HSMPlugin):
         except ImportError:
             return None
 
-        try:
-            devices = self._list_onlykey_devices()
-        except Exception as e:
-            logger.error(f"Error enumerating OnlyKey devices: {e}")
-            return None
+        if device is None:
+            try:
+                device = self._select_device()
+            except RuntimeError as e:
+                logger.error(str(e))
+                return None
+            except Exception as e:
+                logger.error(f"Error enumerating OnlyKey devices: {e}")
+                return None
 
-        if not devices:
-            logger.error("No OnlyKey device found")
-            return None
-
-        device = devices[0]
         test_challenge = b"\x00" * 16
 
         try:
@@ -266,9 +318,11 @@ class OnlykeyHSMPlugin(HSMPlugin):
 
         return None
 
-    def _calculate_challenge_response(self, challenge: bytes, slot: int) -> bytes:
+    def _calculate_challenge_response(
+        self, challenge: bytes, slot: int, device: Any = None
+    ) -> bytes:
         """
-        Perform HMAC-SHA1 Challenge-Response against the first connected OnlyKey.
+        Perform HMAC-SHA1 Challenge-Response against the connected OnlyKey.
 
         OnlyKey uses the YubiKey HMAC-SHA1 wire protocol, so we wrap an
         OnlyKey HID device with yubikit's YubiOtpSession and call
@@ -279,9 +333,12 @@ class OnlykeyHSMPlugin(HSMPlugin):
         Args:
             challenge: bytes to feed as HMAC input (typically the encryption salt)
             slot: OnlyKey chalresp slot (1..12)
+            device: The OnlyKey to challenge; selected via ``_select_device``
+                when omitted (refusing an ambiguous multi-device setup).
 
         Returns:
-            20-byte HMAC-SHA1 response
+            20-byte HMAC-SHA1 response (see ``get_hsm_pepper`` for the
+            normalisation into the pepper)
 
         Raises:
             RuntimeError: if no device attached, device not responsive, etc.
@@ -294,11 +351,12 @@ class OnlykeyHSMPlugin(HSMPlugin):
                 f"yubikit not installed: {e}. " f"Install with: pip install yubikey-manager"
             ) from e
 
-        devices = self._list_onlykey_devices()
-        if not devices:
-            raise RuntimeError("No OnlyKey device found")
+        if device is None:
+            try:
+                device = self._select_device()
+            except RuntimeError as e:
+                raise _cr_error(str(e), CR_REASON_DEVICE) from e
 
-        device = devices[0]
         try:
             with device.open_connection(OtpConnection) as conn:
                 session = YubiOtpSession(conn)
@@ -313,22 +371,24 @@ class OnlykeyHSMPlugin(HSMPlugin):
         except Exception as e:
             error_text = str(e).lower()
             if "locked" in error_text:
-                raise RuntimeError(
+                raise _cr_error(
                     "OnlyKey is locked. Enter your PIN on the OnlyKey "
-                    "buttons to unlock it, then retry."
+                    "buttons to unlock it, then retry.",
+                    CR_REASON_LOCKED,
                 ) from e
             if "no data" in error_text:
                 # CommandRejectedError('No data'): the device returned to
                 # idle without computing a response and without requesting
                 # a button press — it actively declined the challenge.
-                raise RuntimeError(
+                raise _cr_error(
                     f"OnlyKey rejected the challenge on slot {slot}. Common causes: "
                     f"the slot has no HMAC-SHA1 secret loaded, or the slot is set to "
                     f"'challenge code' mode in the OnlyKey App — only button-press "
                     f"(or no user presence) mode works over the YubiKey wire "
-                    f"protocol. Load the secret or switch the slot mode, then retry."
+                    f"protocol. Load the secret or switch the slot mode, then retry.",
+                    CR_REASON_REJECTED,
                 ) from e
-            raise RuntimeError(f"OnlyKey Challenge-Response failed: {e}") from e
+            raise _cr_error(f"OnlyKey Challenge-Response failed: {e}", CR_REASON_FAILED) from e
 
     def _autodetect_challenge_response(self, salt: bytes):
         """Auto-detect the CR slot by performing the *real* challenge-response.
@@ -343,9 +403,10 @@ class OnlykeyHSMPlugin(HSMPlugin):
         addressed explicitly with ``--hsm-slot``.
 
         A clean rejection on a slot (no CR secret) means "try the next slot". A
-        locked device, or a slot that is configured but awaiting a button press
-        (timeout), is surfaced immediately — scanning further would not help and
-        would burn through user interactions.
+        locked device, a slot that is configured but awaiting a button press
+        (timeout), or a device-level refusal (no OnlyKey / several connected,
+        gitlab#324) is surfaced immediately — scanning further would not help
+        and would burn through user interactions.
 
         Args:
             salt: 16-byte challenge (the encryption salt)
@@ -364,19 +425,27 @@ class OnlykeyHSMPlugin(HSMPlugin):
                 logger.info(f"Auto-detected OnlyKey Challenge-Response on slot {slot}")
                 return slot, response
             except RuntimeError as e:
-                msg = str(e).lower()
-                # Locked, or configured-but-awaiting-touch: surface immediately
-                # rather than silently moving on to other slots.
-                if "locked" in msg or any(
-                    token in msg for token in ("timeout", "touch", "button", "press")
-                ):
+                # Only a rejected slot means "try the next one". Locked,
+                # awaiting a button press (timeout), a device-level refusal or
+                # any other failure is surfaced immediately. The class comes
+                # from the error's ``reason`` tag; an untagged error (raised
+                # elsewhere) is classified by its message as a fallback.
+                reason = getattr(e, "reason", None)
+                if reason is None:
+                    msg = str(e).lower()
+                    reason = (
+                        CR_REASON_REJECTED
+                        if ("no data" in msg or "rejected the challenge" in msg)
+                        else CR_REASON_FAILED
+                    )
+                if reason != CR_REASON_REJECTED:
                     raise
                 last_error = e
                 logger.debug(f"OnlyKey slot {slot} did not answer: {e}")
                 continue
         raise RuntimeError(
             "No OnlyKey slot answered the Challenge-Response. Configure CR on a "
-            "slot (1..2) with the OnlyKey App in button-press mode, or pass "
+            "slot (1..12) with the OnlyKey App in button-press mode, or pass "
             "--hsm-slot. Last error: " + (str(last_error) if last_error else "none")
         )
 
@@ -384,12 +453,19 @@ class OnlykeyHSMPlugin(HSMPlugin):
         """
         Derive HSM pepper from salt using OnlyKey Challenge-Response.
 
+        ``context.config`` may carry ``slot`` (1..12) and ``pepper_derivation``
+        (``"hkdf-sha256-v1"`` for new files, absent/``"raw"`` for files written
+        before gitlab#324). A ``device_serial`` cannot be matched (OnlyKey
+        exposes none), so exactly one connected device is required.
+
         Args:
             salt: The encryption salt (16 bytes) to use as challenge
-            context: Security context with optional slot configuration
+            context: Security context with optional slot / binding configuration
 
         Returns:
-            PluginResult with hsm_pepper in data['hsm_pepper']
+            PluginResult with hsm_pepper in data['hsm_pepper'], plus
+            data['slot'], data['pepper_derivation'] and data['device_serial']
+            (always ``None`` for OnlyKey)
         """
         try:
             if not self._check_libs_available():
@@ -403,6 +479,14 @@ class OnlykeyHSMPlugin(HSMPlugin):
                 return PluginResult.error_result(
                     f"Invalid salt length: expected 16 bytes, got {actual}"
                 )
+
+            # Binding requested by the caller (gitlab#324). Both values come from
+            # file metadata on decrypt: fail closed on anything unexpected.
+            try:
+                derivation = requested_derivation(context.config)
+                requested_serial(context.config)  # validated; cannot be matched
+            except ValueError as e:
+                return PluginResult.error_result(str(e))
 
             # Determine slot (manual or auto-detect) and perform the
             # Challenge-Response. Each path performs exactly ONE real
@@ -430,9 +514,17 @@ class OnlykeyHSMPlugin(HSMPlugin):
                 self._cached_slot = slot
                 logger.info(f"Auto-detected OnlyKey slot {slot}")
 
+            # Normalise the 20-byte HMAC-SHA1 response into the pepper (gitlab#324)
+            pepper = normalise_cr_pepper(response, salt, derivation)
+
             return PluginResult.success_result(
                 f"OnlyKey Challenge-Response successful (slot {slot})",
-                data={"hsm_pepper": response, "slot": slot},
+                data={
+                    "hsm_pepper": pepper,
+                    "slot": slot,
+                    "pepper_derivation": derivation,
+                    "device_serial": None,
+                },
             )
 
         except Exception as e:

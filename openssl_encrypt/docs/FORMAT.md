@@ -8,6 +8,11 @@
 > (add-recovery / remove-recovery) reused every layer's (key, nonce). A writer MUST draw a fresh salt for every wrap
 > (§14.8); a reader MUST reject a present field that is not exactly 32 bytes and MUST NOT fall back to the fixed salt
 > for it (§8.1). The field is excluded from the bulk AAD like `wrapped_dek` (§6.2). On-disk `format_version` remains 14.
+> *Amended 2026-12-15 (gitlab#324, hardening; spec version unchanged):* two additive members under
+> `encryption.hsm_config` for the HMAC-SHA1 challenge-response family — `pepper_derivation` (`"hkdf-sha256-v1"`:
+> the device response is HKDF-SHA256-normalised into a 32-byte pepper; absent = the legacy raw 20-byte response)
+> and `device_serial` (the YubiKey the file was encrypted with; selection only, not key material). Both sit inside
+> the bulk AAD like the rest of `hsm_config`. §5.6. Every file written before the amendment keeps decrypting.
 > **Spec version 1.4.3** (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
 > (`FORMAT_1_4_3_RECIPIENT_KEY_ID.md`): `asymmetric.recipients[].key_id` and `asymmetric.sender.key_id` are NOT
 > arbitrary opaque labels — they MUST equal the identity fingerprint, which §9.2 now defines completely
@@ -795,14 +800,31 @@ tool's own v3 fixtures with `xchacha20-poly1305`, `aes-gcm-siv` and
 ### 5.6 Peppers (hardware / remote): marker and mixing only
 
 A file that needs a pepper carries, under `encryption`: `hsm_plugin` (with
-`hsm_config.slot`) for a hardware pepper, and/or `pepper_plugin` +
-`pepper_name` for a server-held pepper. Obtaining the bytes (device
-challenge-response, server unwrap governed by `pepper_wrap_version`) is out of
-scope. What enters the derivation:
+`hsm_config.slot`, and since 1.5.0 / 1.4.10 optionally
+`hsm_config.pepper_derivation` and `hsm_config.device_serial`, gitlab#324) for
+a hardware pepper, and/or `pepper_plugin` + `pepper_name` for a server-held
+pepper. Obtaining the bytes (device challenge-response, server unwrap governed
+by `pepper_wrap_version`) is out of scope, with one normative exception for the
+HMAC-SHA1 challenge-response family (`yubikey_hsm` / `onlykey_hsm`):
+
+```
+response   = HMAC-SHA1(device_secret, salt)                      (20 bytes; the salt is the challenge)
+hsm_pepper = response                                             pepper_derivation absent or "raw" (legacy)
+hsm_pepper = HKDF-SHA256(ikm = response, salt = salt,             pepper_derivation = "hkdf-sha256-v1"
+                         info = "openssl_encrypt/hsm/hmac-sha1-challenge-response/pepper/v1", L = 32)
+```
+
+A reader MUST refuse any other `pepper_derivation` value and MUST NOT fall back
+to `raw` for it. `device_serial` (integer) only selects the device to
+challenge; it never enters the derivation, so a fleet device holding the same
+secret still decrypts. Vector: response `b617318655057264e28bc0b6fb378c8ef146be00`
+(RFC 2202 case 1), salt `000102030405060708090a0b0c0d0e0f` →
+`1f99a1fa6a7c748ebec300885a8be622da5b1fff0c4d7b52e527d14972fcdf3d`.
+What enters the derivation:
 
 ```
 pepper = hsm_pepper || remote_pepper          (each absent part is empty; result absent if both are)
-lengths: FIDO2 32 bytes, YubiKey / OnlyKey 20 bytes, PIV 32 bytes; the reader accepts 16..128
+lengths: FIDO2 32 bytes, YubiKey / OnlyKey 20 bytes (raw) or 32 bytes (hkdf-sha256-v1), PIV 32 bytes; the reader accepts 16..128
 v >= 14 (independent only):   LP(pepper) is the third field of the seed (§5.2)
 v <  14, independent:         password || pepper replaces the password before the seed hash
 sequential:                   password || salt || pepper is the initial hash buffer (§5.3 step 2); the accumulator seed ignores the pepper
@@ -6488,7 +6510,8 @@ Everything here is read-only compatibility. A prototype MAY skip it.
   `aead_binding` is always false for v1–v3. §13.61, §13.62.
 - **v4:** the nested shape of §4 without `encryption_data`. **v5:** adds
   `encryption.encryption_data`. **v6:** adds `encryption.hsm_plugin`,
-  `hsm_config.slot`, `pepper_plugin`, `pepper_name`, `derivation_config.keystore_id`.
+  `hsm_config.slot`, `pepper_plugin`, `pepper_name`, `derivation_config.keystore_id`
+  (`hsm_config.pepper_derivation` / `hsm_config.device_serial` are 1.5.0 / 1.4.10 additions at any version ≥ 6, §5.6).
 - **v7:** asymmetric recipient shape (§9.2). **v8:** cascade fields (§4.1).
   **v9–v11:** as v8; `xor_mode` first appears at v6-shaped writers as
   `"sequential"` for 8/10 and `"independent"` for ≥ 11, absent for 9.

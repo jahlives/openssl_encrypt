@@ -95,8 +95,15 @@ openssl-encrypt encrypt --hsm yubikey \
 1. **Challenge-Response Protocol**:
    - Uses HMAC-SHA1 internally
    - Salt (16 bytes) → Challenge
-   - HMAC-SHA1 Response (20 bytes) → hsm_pepper
+   - HMAC-SHA1 Response (20 bytes) → HKDF-SHA256 (salted with the challenge,
+     fixed domain-separation label) → 32-byte hsm_pepper. Files written before
+     1.5.0 / 1.4.10 used the raw response; the file records which
+     (`hsm_config.pepper_derivation`) and both keep decrypting
    - Deterministic: Same challenge always produces same response
+   - The YubiKey serial is recorded (`hsm_config.device_serial`) and that
+     device is challenged on decryption; with several devices connected and
+     none matching, the tool refuses instead of picking one (OnlyKey exposes
+     no serial, so exactly one OnlyKey may be connected)
 
 2. **Slot Detection**:
    - Scans slot 1 and slot 2

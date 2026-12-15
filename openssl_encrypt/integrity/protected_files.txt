@@ -11,10 +11,12 @@
 #   - openssl_encrypt/version.py.template
 #   - openssl_encrypt/integrity/*.py    (the verifier cannot protect itself)
 #   - threefish_native/Cargo.lock       (gitignored, not tracked)
-#   - tests, plugins, data, schemas, templates
+#   - tests, data, schemas, templates, and plugins other than the HSM
+#     plugins listed below (gitlab#324)
 
-# --- Core cryptographic / security modules (41) ---
+# --- Core cryptographic / security modules (43) ---
 openssl_encrypt/modules/piv_backend.py
+openssl_encrypt/modules/hsm_cr_pepper.py
 openssl_encrypt/modules/crypt_core.py
 openssl_encrypt/modules/hidden_header.py
 openssl_encrypt/modules/envelope.py
@@ -57,7 +59,7 @@ openssl_encrypt/modules/streaming.py
 openssl_encrypt/modules/crypt_cli.py
 openssl_encrypt/modules/crypt_cli_subparser.py
 
-# --- Top-level package entry / orchestration (8) ---
+# --- Top-level package entry / orchestration (10) ---
 openssl_encrypt/__init__.py
 openssl_encrypt/__main__.py
 openssl_encrypt/cli.py
@@ -66,6 +68,8 @@ openssl_encrypt/crypt_gui.py
 openssl_encrypt/versions.py
 openssl_encrypt/post_install.py
 openssl_encrypt/plugins/hsm/piv_card/__init__.py
+openssl_encrypt/plugins/hsm/onlykey_challenge_response/__init__.py
+openssl_encrypt/plugins/hsm/yubikey_challenge_response/__init__.py
 
 # --- Dependency / requirements files (6) ---
 requirements.txt

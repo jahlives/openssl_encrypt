@@ -4081,6 +4081,12 @@ def handle_hsm_command(args):
         )
         if slot_override:
             context.config["slot"] = slot_override
+        # gitlab#324: the self-test uses the legacy raw derivation on purpose
+        # (file encryption requests the HKDF-normalised pepper). Only the
+        # response LENGTH is ever printed.
+        from .hsm_cr_pepper import CR_PEPPER_DERIVATION_RAW
+
+        context.config["pepper_derivation"] = CR_PEPPER_DERIVATION_RAW
 
         result = ok_plugin.get_hsm_pepper(test_salt, context)
 
@@ -8269,6 +8275,12 @@ def main_with_args(args=None):
             )
             if getattr(args, "hsm_slot", None):
                 hsm_ctx.config["slot"] = args.hsm_slot
+            # gitlab#324: derived passwords must stay reproducible, so derive-key
+            # keeps the raw challenge-response (file encryption uses the
+            # HKDF-normalised pepper and records that in the file).
+            from .hsm_cr_pepper import CR_PEPPER_DERIVATION_RAW
+
+            hsm_ctx.config["pepper_derivation"] = CR_PEPPER_DERIVATION_RAW
             if hsm_value == "piv":
                 if getattr(args, "hsm_pkcs11_lib", None):
                     hsm_ctx.config["pkcs11_lib_path"] = args.hsm_pkcs11_lib
