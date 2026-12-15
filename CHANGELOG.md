@@ -768,6 +768,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   otherwise) is the only consumer. Tests:
   `test_keystore_embedded_key_bypass_357.py`.
 
+- **PQC adapter refuses an unknown data cipher instead of falling back to
+  AES-GCM** (gitlab#356, hardening). `ExtendedPQCipher` (the liboqs path used
+  for the HQC, MAYO and CROSS hybrids) ended its cipher dispatch in a
+  warning-and-AES-GCM fallback, so a label it did not know — a typo on
+  encryption, a removed cipher or a crafted header on decryption — was
+  processed as AES-GCM and the file carried a label that did not describe its
+  contents. The label is now validated at construction and the dispatch fails
+  closed in both directions, matching the native ML-KEM implementation
+  (gitlab#295). Tests: `test_pqc_adapter_unknown_cipher_356.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

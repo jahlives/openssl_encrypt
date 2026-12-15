@@ -17,7 +17,7 @@ from .algorithm_warnings import (
     is_deprecated,
     warn_deprecated_algorithm,
 )
-from .crypt_utils import eprint
+from .crypt_utils import eprint, sanitize_for_display
 from .pqc import PQCAlgorithm as CorePQCAlgorithm
 from .pqc import PQCipher, normalize_algorithm_name
 from .pqc_liboqs import (
@@ -146,6 +146,25 @@ SECURITY_LEVEL_MAP = {
 }
 
 
+# gitlab#356: the data ciphers this adapter can dispatch. Anything else is refused at
+# construction and in encrypt/decrypt — never silently substituted with AES-GCM.
+SUPPORTED_DATA_CIPHERS = (
+    "aes-gcm",
+    "chacha20-poly1305",
+    "xchacha20-poly1305",
+    "aes-gcm-siv",
+    "aes-siv",
+    "aes-ocb3",
+)
+
+# Labels that 1.4.x PQC writers could record while actually encrypting with AES-GCM
+# (WRITER_SPEC_RESOLUTION.md W-24). Refused like any unknown label, but with a
+# pointed message: those files are recoverable with openssl-encrypt 1.4.9.
+_MISLABELLED_14X_DATA_CIPHERS = frozenset(
+    {"threefish-512", "threefish-1024", "fernet", "camellia", "aes-ocb3"}
+) - frozenset(SUPPORTED_DATA_CIPHERS)
+
+
 class ExtendedPQCipher(PQCipher):
     """
     Extended Post-Quantum Cipher implementation that supports both our native
@@ -179,6 +198,28 @@ class ExtendedPQCipher(PQCipher):
             ValueError: If algorithm not supported
             ImportError: If required dependencies are missing
         """
+        # gitlab#356: cipher dispatch fails closed. An unknown label is refused
+        # here, before any key material exists, instead of silently becoming
+        # AES-GCM in encrypt()/decrypt(). The label may come from a file header.
+        if not isinstance(encryption_data, str) or encryption_data not in SUPPORTED_DATA_CIPHERS:
+            shown = sanitize_for_display(str(encryption_data))[:40]
+            if (
+                isinstance(encryption_data, str)
+                and encryption_data in _MISLABELLED_14X_DATA_CIPHERS
+            ):
+                hint = (
+                    f"'{shown}' is not a PQC data cipher of this version; files written by "
+                    "openssl-encrypt 1.4.x under this label contain AES-GCM (W-24) — "
+                    "decrypt them with openssl-encrypt 1.4.9 (or an earlier 1.4.x release) and re-encrypt"
+                )
+                if not quiet:
+                    eprint(hint)
+                raise ValueError(hint)
+            raise ValueError(
+                f"Unsupported encryption_data cipher '{shown}' for PQC hybrid encryption; "
+                f"supported: {', '.join(SUPPORTED_DATA_CIPHERS)}"
+            )
+
         # Convert algorithm to string if it's an enum
         if isinstance(algorithm, (PQAlgorithm, CorePQCAlgorithm)):
             algorithm_str = algorithm.value
@@ -321,12 +362,10 @@ class ExtendedPQCipher(PQCipher):
                     from .crypt_core import XChaCha20Poly1305
 
                     cipher = XChaCha20Poly1305(symmetric_key)
-                except ImportError:
-                    if not self.quiet:
-                        logger.warning(
-                            "XChaCha20Poly1305 not available, falling back to ChaCha20Poly1305"
-                        )
-                    cipher = self.ChaCha20Poly1305(symmetric_key)
+                except ImportError as e:
+                    # gitlab#356: never substitute another cipher under this label
+                    secure_memzero(symmetric_key)
+                    raise ValueError("XChaCha20Poly1305 implementation is unavailable") from e
             elif self.encryption_data == "aes-gcm-siv":
                 cipher = self.AESGCMSIV(symmetric_key)
             elif self.encryption_data == "aes-siv":
@@ -334,12 +373,13 @@ class ExtendedPQCipher(PQCipher):
             elif self.encryption_data == "aes-ocb3":
                 cipher = self.AESOCB3(symmetric_key)
             else:
-                # Default to AES-GCM for unknown algorithms
-                if not self.quiet:
-                    logger.warning(
-                        f"Unknown encryption algorithm {self.encryption_data}, falling back to aes-gcm"
-                    )
-                cipher = self.AESGCM(symmetric_key)
+                # gitlab#356: fail closed — never substitute AES-GCM for a label
+                # this adapter does not know (cf. gitlab#295 in pqc.py).
+                raise ValueError(
+                    "Unsupported encryption_data cipher "
+                    f"'{sanitize_for_display(str(self.encryption_data))[:40]}' for PQC "
+                    f"hybrid operation; supported: {', '.join(SUPPORTED_DATA_CIPHERS)}"
+                )
 
             # Generate nonce
             nonce = secrets.token_bytes(12)  # 96 bits for AES-GCM
@@ -462,12 +502,12 @@ class ExtendedPQCipher(PQCipher):
                             from .crypt_core import XChaCha20Poly1305
 
                             cipher = XChaCha20Poly1305(symmetric_key)
-                        except ImportError:
-                            if not self.quiet:
-                                logger.warning(
-                                    "XChaCha20Poly1305 not available, falling back to ChaCha20Poly1305"
-                                )
-                            cipher = self.ChaCha20Poly1305(symmetric_key)
+                        except ImportError as e:
+                            # gitlab#356: never substitute another cipher under this label
+                            secure_memzero(symmetric_key)
+                            raise ValueError(
+                                "XChaCha20Poly1305 implementation is unavailable"
+                            ) from e
                     elif self.encryption_data == "aes-gcm-siv":
                         cipher = self.AESGCMSIV(symmetric_key)
                     elif self.encryption_data == "aes-siv":
@@ -475,12 +515,14 @@ class ExtendedPQCipher(PQCipher):
                     elif self.encryption_data == "aes-ocb3":
                         cipher = self.AESOCB3(symmetric_key)
                     else:
-                        # Default to AES-GCM for unknown algorithms
-                        if not self.quiet:
-                            logger.warning(
-                                f"Unknown encryption algorithm {self.encryption_data}, falling back to aes-gcm"
-                            )
-                        cipher = self.AESGCM(symmetric_key)
+                        # gitlab#356: fail closed — never substitute AES-GCM for a label
+                        # this adapter does not know (cf. gitlab#295 in pqc.py).
+                        secure_memzero(symmetric_key)
+                        raise ValueError(
+                            "Unsupported encryption_data cipher "
+                            f"'{sanitize_for_display(str(self.encryption_data))[:40]}' for PQC "
+                            f"hybrid operation; supported: {', '.join(SUPPORTED_DATA_CIPHERS)}"
+                        )
 
                     # Decrypt data using secure memory
                     with SecureBytes() as secure_plaintext:

@@ -912,7 +912,8 @@ def setup_encrypt_parser(subparser):
     )
     keystore_group.add_argument(
         "--encryption-data",
-        help="Additional data to be encrypted alongside the file",
+        choices=["aes-gcm", "aes-gcm-siv", "aes-siv", "chacha20-poly1305", "xchacha20-poly1305"],
+        help="Symmetric data cipher for post-quantum hybrid modes (default: aes-gcm)",
     )
 
     # Steganography options

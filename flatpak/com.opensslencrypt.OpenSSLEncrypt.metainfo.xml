@@ -53,6 +53,7 @@
         <p>Security (gitlab#323, ADVISORY 2026-50): keyserver certificate pinning is now enforced on the TLS connection itself (the previous implementation could not work), and a key fetched from a keyserver must belong to the identity that was asked for; look-alike results and ambiguous cache entries are refused.</p>
         <p>Hardening (gitlab#324): the YubiKey/OnlyKey hardware pepper is HKDF-SHA256-normalised with a domain-separation label and the file records the derivation and the device serial, so decryption challenges the device that encrypted (another connected device holding the same secret still works) and several connected devices with no match are refused instead of silently using the first; files written before keep decrypting unchanged. OnlyKey slot auto-detection no longer aborts when the first slot holds no secret.</p>
         <p>Hardening (gitlab#357): the keystore decrypt path no longer returns a file's embedded PQC private key as an explicit key (a latent bypass of the gitlab#229 gate, unreachable in shipped releases).</p>
+        <p>Hardening (gitlab#356): the PQC adapter refuses an unknown data cipher label instead of silently encrypting or decrypting with AES-GCM.</p>
 </description>
     </release>
     <release version="1.4.9" date="2026-08-12" type="stable" urgency="high">
