@@ -467,6 +467,54 @@ def safe_open_file(file_path, mode, secure_mode=False, allow_special_files=True)
         raise
 
 
+def password_to_bytes(text: str) -> bytes:
+    """Encode a password as the CLI does everywhere (gitlab#360).
+
+    ``surrogateescape`` round-trips bytes that os.environ / argv decoded the
+    same way, so an undecodable terminal or environment byte stays the same
+    password byte. A lone HIGH surrogate cannot be encoded at all; a strict
+    ``str.encode`` would raise a ``UnicodeEncodeError`` whose text embeds the
+    character and its position -- replaced here by a fixed message.
+
+    Args:
+        text: The password as entered.
+
+    Returns:
+        The password bytes.
+
+    Raises:
+        ValueError: If the text cannot be encoded.
+    """
+    try:
+        return text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        raise ValueError(
+            "The password contains a character that cannot be encoded (unpaired "
+            "surrogate); check the terminal or environment encoding"
+        ) from None
+
+
+def _unlink_symlink(path, quiet):
+    """Remove a symbolic link itself (never its target) during a directory shred.
+
+    Args:
+        path: The link.
+        quiet: Suppress the progress message.
+
+    Returns:
+        True if the link is gone, False otherwise.
+    """
+    try:
+        os.unlink(path)
+    except OSError as e:
+        if not quiet:
+            eprint(f"Could not remove symbolic link {sanitize_for_display(str(path))}: {e}")
+        return False
+    if not quiet:
+        eprint(f"Removed symbolic link (target untouched): {sanitize_for_display(str(path))}")
+    return True
+
+
 def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
     """
     Securely delete a file by overwriting its contents multiple times with random data

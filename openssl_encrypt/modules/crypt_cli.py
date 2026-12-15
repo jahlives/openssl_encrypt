@@ -54,6 +54,7 @@ from .crypt_utils import (
     eprint,
     expand_glob_patterns,
     generate_strong_password,
+    password_to_bytes,
     prompt_and_read,
     request_confirmation,
     sanitize_for_display,
@@ -8925,7 +8926,13 @@ def main_with_args(args=None):
                             eprint("Use --force-password to bypass validation (not recommended)")
                             _exit_policy_refusal(args)
 
-                    password_secure.extend(env_password.encode())
+                    # gitlab#360: surrogateescape + fixed message, never a
+                    # UnicodeEncodeError that embeds a password byte
+                    try:
+                        password_secure.extend(password_to_bytes(env_password))
+                    except ValueError as e:
+                        eprint(f"ERROR: {e}")
+                        sys.exit(1)
 
                 # If password provided as argument
                 elif args.password:
@@ -8976,7 +8983,11 @@ def main_with_args(args=None):
                             eprint("Use --force-password to bypass validation (not recommended)")
                             _exit_policy_refusal(args)
 
-                    password_secure.extend(args.password.encode())
+                    try:
+                        password_secure.extend(password_to_bytes(args.password))
+                    except ValueError as e:
+                        eprint(f"ERROR: {e}")
+                        sys.exit(1)
 
                 # If no password provided yet, prompt the user
                 else:
@@ -8989,8 +9000,21 @@ def main_with_args(args=None):
                             # use. The transient str returned by getpass (and its
                             # encoding) is immutable and cannot be wiped — an
                             # inherent Python limitation (#81/#89).
-                            pwd1 = bytearray(getpass.getpass("Enter password: ").encode())
-                            pwd2 = bytearray(getpass.getpass("Confirm password: ").encode())
+                            # gitlab#360: never a strict encode that could echo a byte
+                            pwd1 = pwd2 = None
+                            try:
+                                pwd1 = bytearray(
+                                    password_to_bytes(getpass.getpass("Enter password: "))
+                                )
+                                pwd2 = bytearray(
+                                    password_to_bytes(getpass.getpass("Confirm password: "))
+                                )
+                            except ValueError as e:
+                                for _buf in (pwd1, pwd2):
+                                    if _buf is not None:
+                                        secure_memzero(_buf)
+                                eprint(f"ERROR: {e}")
+                                sys.exit(1)
 
                             if pwd1 == pwd2:
                                 # Validate password if policy is enabled, not forced, and not in test mode
@@ -9032,7 +9056,7 @@ def main_with_args(args=None):
                                             **policy_params,
                                         )
                                         _raise_policy_refusal(
-                                            policy, pwd1.decode("utf-8", errors="ignore")
+                                            policy, pwd1.decode("utf-8", "surrogateescape")
                                         )
 
                                     except crypt_errors.ValidationError:
@@ -9076,7 +9100,11 @@ def main_with_args(args=None):
                             del pwd
                             _exit_policy_refusal(args)
 
-                        password_secure.extend(pwd.encode("utf-8"))
+                        try:
+                            password_secure.extend(password_to_bytes(pwd))
+                        except ValueError as e:
+                            eprint(f"ERROR: {e}")
+                            sys.exit(1)
                         # 'pwd' is an immutable str from getpass and cannot be
                         # overwritten in place (#81/#89); rebinding it to zeros
                         # would only pretend to wipe. Drop the reference instead.
@@ -9183,8 +9211,20 @@ def main_with_args(args=None):
                     while not match:
                         # Mutable buffers so they can be wiped in place (#89);
                         # the transient getpass str itself cannot be (#81).
-                        pwd1 = bytearray(getpass.getpass("Enter new password: ").encode())
-                        pwd2 = bytearray(getpass.getpass("Confirm new password: ").encode())
+                        pwd1 = pwd2 = None
+                        try:
+                            pwd1 = bytearray(
+                                password_to_bytes(getpass.getpass("Enter new password: "))
+                            )
+                            pwd2 = bytearray(
+                                password_to_bytes(getpass.getpass("Confirm new password: "))
+                            )
+                        except ValueError as e:
+                            for _buf in (pwd1, pwd2):
+                                if _buf is not None:
+                                    secure_memzero(_buf)
+                            eprint(f"ERROR: {e}")
+                            sys.exit(1)
 
                         if pwd1 == pwd2:
                             # gitlab#322: validate the NEW password before it

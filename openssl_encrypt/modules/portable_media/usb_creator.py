@@ -27,6 +27,8 @@ import platform
 import secrets
 import shutil
 import stat
+
+from ..crypt_utils import password_to_bytes
 import tempfile
 import time
 from enum import Enum
@@ -231,7 +233,7 @@ class USBDriveCreator:
                     raise USBCreationError(f"{option} does not exist: {candidate}")
 
             # Create secure password key
-            secure_password = SecureBytes(password.encode("utf-8"))
+            secure_password = SecureBytes(password_to_bytes(password))  # gitlab#360
 
             # Create directory structure
             portable_root = usb_path / self.PORTABLE_DIR
@@ -384,7 +386,7 @@ class USBDriveCreator:
                     # Continue with None hash_config (will use PBKDF2 fallback)
 
             # Create secure password key
-            secure_password = SecureBytes(password.encode("utf-8"))
+            secure_password = SecureBytes(password_to_bytes(password))  # gitlab#360
             encryption_key = None
             try:
                 # Load this drive's salt (legacy fixed salt for pre-fix drives).
@@ -1372,7 +1374,7 @@ fi
                 return None
 
             # Try to decrypt with PBKDF2 (fallback method)
-            secure_password = SecureBytes(password.encode("utf-8"))
+            secure_password = SecureBytes(password_to_bytes(password))  # gitlab#360
             pbkdf2_key = None
             try:
                 salt = self._load_or_create_salt(portable_root, create=False)
@@ -1519,7 +1521,15 @@ def _load_workspace_key(script_dir):
     except Exception:
         hash_config = None
 
-    secure_pw = SecureBytes(password.encode("utf-8"))
+    # surrogateescape: the same bytes the CLI derives; never a strict encode whose
+    # error would echo a password byte (gitlab#360)
+    from openssl_encrypt.modules.crypt_utils import password_to_bytes
+
+    try:
+        secure_pw = SecureBytes(password_to_bytes(password))
+    except ValueError as e:
+        eprint(str(e))
+        sys.exit(1)
     try:
         key = creator._derive_encryption_key(secure_pw, hash_config, salt)
     finally:
@@ -1945,7 +1955,7 @@ if __name__ == "__main__":
                     success = encrypt_file(
                         input_file=temp_input_path,
                         output_file=temp_output_path,
-                        password=actual_manifest_password.encode("utf-8"),
+                        password=password_to_bytes(actual_manifest_password),  # gitlab#360
                         hash_config=actual_manifest_hash_config,
                         algorithm=algo_enum,
                         quiet=True,
@@ -1986,7 +1996,9 @@ if __name__ == "__main__":
                 # which would otherwise defeat precomputation resistance for the
                 # manifest key on every drive that hits this fallback path.
                 manifest_salt = self._load_or_create_salt(portable_root, create=True)
-                secure_password = SecureBytes(actual_manifest_password.encode("utf-8"))
+                secure_password = SecureBytes(
+                    password_to_bytes(actual_manifest_password)
+                )  # gitlab#360
                 manifest_key = None
                 try:
                     manifest_key = self._derive_encryption_key(

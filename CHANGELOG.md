@@ -792,6 +792,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused, and a shred that did not complete is reported as a failure instead
   of a success. Tests: `test_shred_symlink_358.py`.
 
+- **encrypt never echoes an unencodable password character** (gitlab#360,
+  hardening). A password from `CRYPT_PASSWORD` or `--password` containing a
+  lone surrogate (what Python produces for an undecodable byte in the
+  environment) made the strict UTF-8 encode raise a `UnicodeEncodeError`
+  whose text embeds the character and its position, printed by the generic
+  error handler. The encode now uses `surrogateescape` (the byte round-trips
+  as the same password byte, as rekey already did) and fails with a fixed
+  message for the one shape that cannot be encoded; the interactive prompts and
+  the portable USB helper encode the same way. Tests:
+  `test_encrypt_password_encoding_360.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message
