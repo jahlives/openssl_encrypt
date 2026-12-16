@@ -327,19 +327,24 @@ class PQEncapsulator:
             )
             # Create a new KEM instance with the secret key for decapsulation
             # Use a completely isolated approach to prevent segfaults
+            kem_with_secret = None
+            freed = False
             try:
                 kem_with_secret = oqs.KeyEncapsulation(self.liboqs_algorithm, secret_key)
                 shared_secret = kem_with_secret.decap_secret(ciphertext)
+                freed = True
                 kem_with_secret.free()
                 return shared_secret
-            except Exception as original_error:
+            except Exception:
                 # Clean up and raise a completely new exception without any references
-                # to the original oqs objects that might cause segfaults
-                error_msg = str(original_error)
-                try:
-                    kem_with_secret.free()
-                except Exception:
-                    pass
+                # to the original oqs objects that might cause segfaults.
+                # OQS_KEM_free is not idempotent: never free twice (gitlab#369 review)
+                if kem_with_secret is not None and not freed:
+                    freed = True
+                    try:
+                        kem_with_secret.free()
+                    except Exception:  # nosec B110 - cleanup on the error path
+                        pass
                 # Create a clean RuntimeError without chaining to avoid oqs object references
                 raise RuntimeError("Can not decapsulate secret")
         else:

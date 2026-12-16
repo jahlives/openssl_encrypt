@@ -148,11 +148,14 @@ class PQCSigner:
             for secure memory handling.
         """
         try:
+            # gitlab#369: the binding keeps the raw secret key in its own
+            # buffer until free() -- it has no __del__, so free explicitly
             signer = oqs.Signature(self.liboqs_name)
-
-            # Generate keypair
-            public_key = signer.generate_keypair()
-            private_key = signer.export_secret_key()
+            try:
+                public_key = signer.generate_keypair()
+                private_key = signer.export_secret_key()
+            finally:
+                signer.free()
 
             if not self.quiet:
                 logger.debug(
@@ -270,7 +273,10 @@ class PQCSigner:
         """
         try:
             signer = oqs.Signature(self.liboqs_name)
-            return signer.details["length_signature"]
+            try:
+                return signer.details["length_signature"]
+            finally:
+                signer.free()
         except Exception:
             # Approximate sizes if details not available
             sizes = {
@@ -289,7 +295,10 @@ class PQCSigner:
         """
         try:
             signer = oqs.Signature(self.liboqs_name)
-            return signer.details["length_public_key"]
+            try:
+                return signer.details["length_public_key"]
+            finally:
+                signer.free()
         except Exception:
             # Approximate sizes if details not available
             sizes = {
@@ -308,7 +317,10 @@ class PQCSigner:
         """
         try:
             signer = oqs.Signature(self.liboqs_name)
-            return signer.details["length_secret_key"]
+            try:
+                return signer.details["length_secret_key"]
+            finally:
+                signer.free()
         except Exception:
             # Approximate sizes if details not available
             sizes = {

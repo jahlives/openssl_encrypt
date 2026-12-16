@@ -113,6 +113,7 @@
                                 <strong>Hardening (gitlab#329):</strong> Argon2-derived keys, the PQC keystore master key and key cache, identity encryption keys and KEM shared secrets are held in bytearrays that are really wiped (the old secure_memzero calls on bytes were no-ops); the secure heap zeroes before unlocking.
                                 <strong>Fix (gitlab#380, github#225):</strong> the W-24 PQC data-cipher labels (threefish-512, fernet, camellia) that the 1.4.x writer records over AES-GCM bytes decrypt again; the gitlab#356 dispatch keeps refusing unknown labels.
                                 Tooling (gitlab#348): the CI runner script skips baseline jobs whose junit artifact is missing, oversized or not XML, falls back to older or failed jobs (with a warning), and accepts --baseline-job.
+                                <strong>Hardening (gitlab#369):</strong> liboqs signer objects that hold a secret key are freed after keypair generation and size queries; the registry's sign path no longer claims a wipe it cannot perform.
                                 <strong>Hardening (gitlab#356):</strong> the PQC adapter refuses an unknown data cipher label instead of silently encrypting or decrypting with AES-GCM.
                                 <strong>Hardening (gitlab#357):</strong> the keystore decrypt path no longer returns a file's embedded PQC private key as an explicit key (a latent bypass of the gitlab#229 gate, unreachable in shipped releases).
               </div>

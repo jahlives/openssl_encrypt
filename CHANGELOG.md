@@ -958,6 +958,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   positive ids only), lists the still-failing tests, and writes the after
   junit 0600.
 
+- **liboqs signer objects holding a secret key are freed** (gitlab#369,
+  hardening). `PQCSigner.generate_keypair` and the fourteen registry signature
+  classes created an `oqs.Signature`, exported the secret key and never
+  `free()`d it, so the binding's buffer with the raw private key stayed in
+  memory for the process lifetime; the registry's sign path also "wiped" a
+  throwaway copy of the key. Keypairs are now generated on a throwaway object
+  that is freed (the long-lived registry object only verifies), size queries
+  free their object too, the long-lived verifier objects can be closed
+  (guarded, exactly once), the dead wipe is replaced by an honest comment, and the
+  declared MAYO-5 public key size is corrected (5008 bytes).
+  Tests: `test_liboqs_signer_lifetime_369.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

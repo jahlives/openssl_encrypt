@@ -26,17 +26,13 @@ from .base import (
 
 # Import SecureBytes for secure memory handling of secret keys
 try:
-    from ..secure_memory import SecureBytes, secure_memzero
+    from ..secure_memory import SecureBytes
 
     SECURE_MEMORY_AVAILABLE = True
 except ImportError:
     # Fallback if secure_memory module not available
     SecureBytes = bytes
     SECURE_MEMORY_AVAILABLE = False
-
-    def secure_memzero(data):
-        """Fallback no-op if secure_memory not available."""
-        pass
 
 
 # Import existing PQC implementation
@@ -50,6 +46,16 @@ except ImportError:
     PQAlgorithm = None
     check_liboqs_support = None
     oqs = None
+
+
+class _ClosedSigner:
+    """Stands in for a freed verifier: every use is a clear error, never a UAF."""
+
+    def verify(self, *args, **kwargs):
+        raise RuntimeError("signature object is closed")
+
+    def free(self) -> None:  # pragma: no cover - nothing to free
+        return None
 
 
 class SignatureBase(AlgorithmBase):
@@ -88,7 +94,9 @@ class SignatureBase(AlgorithmBase):
             bytes: The signature
 
         Security:
-            - If secret_key is SecureBytes, a temporary copy is made and zeroed
+            - liboqs needs an immutable ``bytes`` copy of a SecureBytes key; that
+              copy cannot be wiped (gitlab#369) -- the reference is dropped and
+              the binding's own copy is cleansed by ``free()``
             - The original secret_key is never modified
         """
         pass
@@ -107,6 +115,40 @@ class SignatureBase(AlgorithmBase):
             bool: True if signature is valid, False otherwise
         """
         pass
+
+    # The long-lived liboqs verifier object, set by every subclass; it never
+    # holds a secret key (gitlab#369) but is a native allocation.
+    _signer = None
+    _signer_freed = False
+
+    def close(self) -> None:
+        """Free the native verifier object exactly once (gitlab#369 review).
+
+        ``oqs.Signature.free()`` is not idempotent, hence the guard; the
+        attribute is replaced by a sentinel whose ``verify`` raises a clear
+        error instead of using freed memory.
+        """
+        signer = self._signer
+        if signer is None or self._signer_freed:
+            return
+        self._signer_freed = True
+        self._signer = _ClosedSigner()
+        try:
+            signer.free()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "SignatureBase":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def get_public_key_size(self) -> int:
         """Get the signature public key size in bytes."""
@@ -164,28 +206,40 @@ class MLDSA44(SignatureBase):
                 "ML-DSA-44 requires liboqs-python. Install with: pip install liboqs"
             )
         # Use oqs library directly
-        self._signer = oqs.Signature("ML-DSA-44")
+        self._alg_name = "ML-DSA-44"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("ML-DSA-44", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -225,28 +279,40 @@ class MLDSA65(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "ML-DSA-65 requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("ML-DSA-65")
+        self._alg_name = "ML-DSA-65"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("ML-DSA-65", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -286,28 +352,40 @@ class MLDSA87(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "ML-DSA-87 requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("ML-DSA-87")
+        self._alg_name = "ML-DSA-87"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("ML-DSA-87", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -352,28 +430,40 @@ class SLHDSASHA2128F(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "SLH-DSA-SHA2-128F requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("SPHINCS+-SHA2-128f-simple")
+        self._alg_name = "SPHINCS+-SHA2-128f-simple"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("SPHINCS+-SHA2-128f-simple", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -413,28 +503,40 @@ class SLHDSASHA2192F(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "SLH-DSA-SHA2-192F requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("SPHINCS+-SHA2-192f-simple")
+        self._alg_name = "SPHINCS+-SHA2-192f-simple"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("SPHINCS+-SHA2-192f-simple", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -474,28 +576,40 @@ class SLHDSASHA2256F(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "SLH-DSA-SHA2-256F requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("SPHINCS+-SHA2-256f-simple")
+        self._alg_name = "SPHINCS+-SHA2-256f-simple"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("SPHINCS+-SHA2-256f-simple", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -540,28 +654,40 @@ class FNDSA512(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "FN-DSA-512 requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("Falcon-512")
+        self._alg_name = "Falcon-512"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("Falcon-512", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -607,28 +733,40 @@ class FNDSA1024(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "FN-DSA-1024 requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("Falcon-1024")
+        self._alg_name = "Falcon-1024"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("Falcon-1024", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -673,28 +811,40 @@ class MAYO1(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "MAYO-1 requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("MAYO-1")
+        self._alg_name = "MAYO-1"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("MAYO-1", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -734,28 +884,40 @@ class MAYO3(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "MAYO-3 requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("MAYO-3")
+        self._alg_name = "MAYO-3"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("MAYO-3", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -780,7 +942,7 @@ class MAYO5(SignatureBase):
             security_level=SecurityLevel.PARANOID,
             description="Multivariate signature scheme (Level 5)",
             nist_standard="NIST Round 2 candidate",
-            public_key_size=5488,
+            public_key_size=5008,  # MAYO round-2 parameter update; liboqs reports 5008
             secret_key_size=40,
             signature_size=838,
             aliases=("mayo_5", "mayo5"),
@@ -795,28 +957,40 @@ class MAYO5(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "MAYO-5 requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("MAYO-5")
+        self._alg_name = "MAYO-5"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("MAYO-5", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -861,28 +1035,40 @@ class CROSS128(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "CROSS-128 requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("cross-rsdp-128-balanced")
+        self._alg_name = "cross-rsdp-128-balanced"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("cross-rsdp-128-balanced", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -922,28 +1108,40 @@ class CROSS192(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "CROSS-192 requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("cross-rsdp-192-balanced")
+        self._alg_name = "cross-rsdp-192-balanced"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("cross-rsdp-192-balanced", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
@@ -983,28 +1181,40 @@ class CROSS256(SignatureBase):
             raise AlgorithmNotAvailableError(
                 "CROSS-256 requires liboqs-python. Install with: pip install liboqs"
             )
-        self._signer = oqs.Signature("cross-rsdp-256-balanced")
+        self._alg_name = "cross-rsdp-256-balanced"
+        self._signer = oqs.Signature(self._alg_name)
 
     def generate_keypair(self) -> Tuple[bytes, SecureBytes]:
-        public_key = self._signer.generate_keypair()
-        secret_key = self._signer.export_secret_key()
-        # Wrap secret key in SecureBytes for automatic cleanup
-        return public_key, SecureBytes(secret_key)
+        # gitlab#369: generate on a throwaway binding object and free it -- the
+        # long-lived self._signer (verify only) must never hold a secret key
+        keygen = oqs.Signature(self._alg_name)
+        try:
+            public_key = keygen.generate_keypair()
+            secret_key = keygen.export_secret_key()
+        finally:
+            keygen.free()
+        # Wrap secret key in SecureBytes for automatic cleanup and drop the
+        # immutable export at once (gitlab#369 review B4)
+        wrapped = SecureBytes(secret_key)
+        del secret_key
+        return public_key, wrapped
 
     def sign(self, message: bytes, secret_key: Union[bytes, SecureBytes]) -> bytes:
         # Convert SecureBytes to bytes for library
         secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
 
         try:
-            signer = oqs.Signature("cross-rsdp-256-balanced", secret_key_bytes)
+            signer = oqs.Signature(self._alg_name, secret_key_bytes)
             try:
                 return signer.sign(message)
             finally:
                 signer.free()  # gitlab#365: cleanse the binding's key copy
         finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+            # liboqs needs an immutable bytes copy of a SecureBytes key; it cannot
+            # be wiped (gitlab#369: the former bytearray(...) wipe zeroed a
+            # throwaway copy). Drop the reference; the binding's own copy was
+            # cleansed by free() above.
+            del secret_key_bytes
 
     def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
         return self._signer.verify(message, signature, public_key)
