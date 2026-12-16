@@ -2268,28 +2268,18 @@ def output_available_algorithms_json(args):
     # probes and install hints that ``list-algorithms`` prints. Keys and the
     # available/version/required_for fields are unchanged for the GUI; the
     # package and install fields are additive.
-    from .registry.dependencies import dependency_report
+    from .registry.dependencies import dependency_for_algorithm, dependency_report
 
     libraries = dependency_report()["libraries"]
 
     result["libraries"] = libraries
 
-    # Helper function to determine required library for an algorithm
+    # gitlab#341: the per-algorithm required_library is resolved from the
+    # same table as the libraries block above, so every non-null value is a
+    # key of that block (the former hand-written mapping missed whirlpool).
     def get_required_library(name: str, category: str) -> Optional[str]:
-        if category == "cipher":
-            if name.startswith("threefish"):
-                return "threefish_native"
-        elif category == "hash":
-            if name == "blake3":
-                return "blake3"
-        elif category == "kdf":
-            if name.startswith("argon2"):
-                return "argon2-cffi"
-            elif name == "randomx":
-                return "randomx"
-        elif category in ("kem", "signature"):
-            return "liboqs"
-        return None
+        dep = dependency_for_algorithm(name, category)
+        return dep.key if dep is not None else None
 
     # Get algorithm info from registries
     try:
@@ -8134,10 +8124,13 @@ def main_with_args(args=None):
                 eprint(f"\n✗ Post-quantum encryption functionality test: FAILED with error: {e}")
         else:
             eprint("✗ Post-quantum cryptography is NOT AVAILABLE")
-            eprint(
-                "\nTo enable post-quantum cryptography support, install the liboqs-python package:"
-            )
-            eprint("    pip install liboqs-python")
+            # gitlab#341: the install step comes from the dependency table --
+            # the same one list-algorithms and check-argon2 print.
+            from .registry.dependencies import dependency_by_key
+
+            _liboqs = dependency_by_key("liboqs")
+            eprint(f"\nTo enable post-quantum cryptography support, install {_liboqs.package}:")
+            eprint(f"    {_liboqs.install}")
 
         eprint("\nUsage examples:")
         eprint("  Encrypt with Kyber-768 (NIST Level 3):")

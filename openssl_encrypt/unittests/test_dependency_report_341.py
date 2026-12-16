@@ -274,5 +274,70 @@ class TestCheckArgon2(unittest.TestCase):
         self.assertEqual(data["available"], crypt_core.ARGON2_AVAILABLE)
 
 
+# --------------------------------------------------------------------------- #
+# 6. The check-* commands and list-available-algorithms read the SAME table
+# --------------------------------------------------------------------------- #
+class TestSingleSourceOfTruth(unittest.TestCase):
+    def test_check_argon2_regression_metadata_path(self):
+        """Pre-fix, ``argon2`` was imported only in the metadata-fallback
+        branch; a successful importlib.metadata lookup therefore raised
+        NameError at ``argon2.low_level`` and the blanket handler returned
+        ``(False, None, [])`` for a working Argon2. Pin the metadata path."""
+        from openssl_encrypt.modules import crypt_core
+
+        if not crypt_core.ARGON2_AVAILABLE:
+            self.skipTest("argon2-cffi not installed")
+        with mock.patch("importlib.metadata.version", return_value="9.9.9"):
+            available, version, variants = crypt_core.check_argon2_support()
+        self.assertTrue(available)
+        self.assertEqual(version, "9.9.9")
+        self.assertIn("id", variants)
+
+    def test_check_pqc_hint_comes_from_table(self):
+        liboqs = deps.dependency_by_key("liboqs")
+        with mock.patch(
+            "openssl_encrypt.modules.pqc.check_pqc_support", return_value=(False, None, [])
+        ):
+            out, err, code = _run_cli(["check-pqc"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "", "human output stays off stdout")
+        self.assertIn("NOT AVAILABLE", err)
+        self.assertIn(liboqs.install, err)
+        self.assertIn(liboqs.package, err)
+        self.assertNotIn("pip install liboqs-python", err)
+
+    def test_check_argon2_hint_comes_from_table(self):
+        argon2 = deps.dependency_by_key("argon2-cffi")
+        with mock.patch(
+            "openssl_encrypt.modules.crypt_cli.check_argon2_support",
+            return_value=(False, None, []),
+        ):
+            out, err, code = _run_cli(["check-argon2"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertIn("NOT AVAILABLE", err)
+        self.assertIn(argon2.install, err)
+
+    def test_list_available_algorithms_required_library_matches_table(self):
+        """Every non-null ``required_library`` is a key of ``libraries`` and
+        equals the table's verdict (the hand-written mapping used to miss
+        whirlpool on 1.4.x: a listed library nothing pointed at)."""
+        out, _, code = _run_cli(["list-available-algorithms"])
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        libraries = set(doc["libraries"])
+        checked = 0
+        for cat in ("ciphers", "hashes", "kdfs", "kems", "signatures"):
+            for name, entry in doc[cat].items():
+                with self.subTest(category=cat, algorithm=name):
+                    dep = deps.dependency_for_algorithm(name, cat)
+                    expected = dep.key if dep is not None else None
+                    self.assertEqual(entry["required_library"], expected)
+                    if expected is not None:
+                        self.assertIn(expected, libraries)
+                        checked += 1
+        self.assertGreater(checked, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

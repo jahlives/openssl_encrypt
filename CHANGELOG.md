@@ -163,9 +163,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its five name lists and adds `algorithms` (per-algorithm `available` +
   `missing_dependency`), `libraries`, `hsm_backends` and `summary`;
   `list-available-algorithms` reads from the same table (adds `package` and
-  `install` per library). One table in `registry/dependencies.py` feeds all
-  of them. File-independent by design: nothing here runs on the encrypt or
-  decrypt path, which keeps its full-chain, generic-error behaviour.
+  `install` per library, and resolves each algorithm's `required_library`
+  from it -- the hand-written mapping had left `whirlpool` at `null` on
+  1.4.x while listing the library); `check-pqc`'s install hint comes from
+  the table as well instead of a hard-coded `pip install liboqs-python`.
+  One table in `registry/dependencies.py` feeds all of them.
+  File-independent by design: nothing here runs on the encrypt or decrypt
+  path, which keeps its full-chain, generic-error behaviour.
 
 - **FORMAT.md 1.4.3: asymmetric `key_id` is the identity fingerprint**
   (gitlab#312, github#190; `FORMAT_1_4_3_RECIPIENT_KEY_ID.md`). The Rust
