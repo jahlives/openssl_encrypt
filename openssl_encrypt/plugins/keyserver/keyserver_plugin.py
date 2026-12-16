@@ -25,6 +25,7 @@ import hashlib
 import logging
 import ssl
 from typing import List, Optional, Set
+from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -314,22 +315,34 @@ class KeyserverPlugin(BasePlugin):
         """
         return PluginResult.success_result("Keyserver plugin active")
 
-    def _refresh_access_token(self) -> Optional[str]:
-        """
-        Refresh the access token using the stored refresh token.
+    def _refresh_tokens(
+        self, server_url: Optional[str] = None, expected_client_id: Optional[str] = None
+    ) -> Optional[dict]:
+        """Exchange the stored refresh token for new tokens.
 
-        Calls POST /api/v1/keys/refresh with the refresh token.
-        On success, saves the new access and refresh tokens.
+        Calls POST /api/v1/keys/refresh with the refresh token. On success the
+        server's response is returned; the new access (and refresh) tokens are
+        saved only when ``expected_client_id`` is None or matches the account
+        the server names -- a login attempt for account B must never renew and
+        rotate account A's session on disk as a side effect.
+
+        Args:
+            server_url: Only contact this server (gitlab#374 review F2: a
+                refresh token must not be offered to every configured server
+                when the caller selected one). None = every configured server.
+            expected_client_id: The account the caller is logging in as; the
+                refreshed tokens are persisted only if the server confirms it.
 
         Returns:
-            New access token string, or None if refresh failed
+            The decoded response dict, or None if the refresh failed everywhere.
         """
         refresh_token = self.config.load_refresh_token()
         if not refresh_token:
             logger.debug("No refresh token available")
             return None
 
-        for server in self.config.servers:
+        servers = [server_url] if server_url else list(self.config.servers)
+        for server in servers:
             refresh_url = f"{server}/api/v1/keys/refresh"
             try:
                 response = self.session.post(
@@ -343,18 +356,28 @@ class KeyserverPlugin(BasePlugin):
 
                 if response.status_code == 200:
                     data = response.json()
+                    if not isinstance(data, dict):
+                        logger.warning("Token refresh on %s returned a non-object body", server)
+                        continue
                     new_access = data.get("access_token") or data.get("token")
                     new_refresh = data.get("refresh_token")
+                    if not new_access:
+                        return None
+                    if (
+                        expected_client_id is not None
+                        and data.get("client_id") != expected_client_id
+                    ):
+                        # another account's (or an unidentified) session: do not
+                        # touch what is on disk; the caller decides what to do
+                        return data
 
-                    if new_access:
-                        self.config.save_api_token(new_access)
-                        logger.info("Access token refreshed successfully")
-
+                    self.config.save_api_token(new_access)
+                    logger.info("Access token refreshed successfully")
                     if new_refresh:
                         self.config.save_refresh_token(new_refresh)
                         logger.info("Refresh token updated")
 
-                    return new_access
+                    return data
                 else:
                     logger.warning(
                         f"Token refresh failed on {server}: status {response.status_code}"
@@ -366,6 +389,21 @@ class KeyserverPlugin(BasePlugin):
 
         logger.error("Token refresh failed on all servers")
         return None
+
+    def _refresh_access_token(self, server_url: Optional[str] = None) -> Optional[str]:
+        """Refresh the access token using the stored refresh token.
+
+        Args:
+            server_url: Only contact this server (the one that answered 401);
+                None = every configured server (gitlab#374 review round 4).
+
+        Returns:
+            New access token string, or None if refresh failed
+        """
+        data = self._refresh_tokens(server_url=server_url)
+        if not data:
+            return None
+        return data.get("access_token") or data.get("token")
 
     def _authenticated_request(self, method: str, url: str, **kwargs) -> requests.Response:
         """
@@ -415,7 +453,15 @@ class KeyserverPlugin(BasePlugin):
         # If 401, try refreshing the token and retry once
         if response.status_code == 401:
             logger.info("Access token expired, attempting refresh...")
-            new_token = self._refresh_access_token()
+
+            # the refresh token goes only to the server that issued the 401
+            # (review round 4 F2), and only if it is a configured server
+            def _origin(u: str) -> str:
+                parts = urlsplit(u)
+                return f"{parts.scheme}://{parts.netloc}".lower()
+
+            target = next((s for s in self.config.servers if _origin(s) == _origin(url)), None)
+            new_token = self._refresh_access_token(server_url=target) if target else None
 
             if new_token:
                 kwargs["headers"]["Authorization"] = f"Bearer {new_token}"
@@ -714,6 +760,7 @@ class KeyserverPlugin(BasePlugin):
         client_id: str,
         password: Optional[str] = None,
         server_url: Optional[str] = None,
+        remember_password: bool = False,
     ) -> dict:
         """
         Login with client_id and password to obtain JWT access and refresh tokens.
@@ -721,17 +768,25 @@ class KeyserverPlugin(BasePlugin):
         Use this when you have a client_id (e.g., from the registration
         welcome email) but need JWT tokens for authenticated operations.
 
-        If no password is provided, attempts to load a stored password.
+        gitlab#374: with no password given, a stored refresh token is tried
+        FIRST (no credential leaves the machine); a stored password is only
+        the fallback. The password is persisted only with
+        ``remember_password=True`` -- never silently.
         If the server returns 403 "password_required", raises PasswordRequiredError
         so the caller can prompt the user and retry with a password.
 
         Args:
             client_id: The client identifier from registration
-            password: Account password. If None, uses stored password (if any).
+            password: Account password. If None, tries the refresh token, then the
+                stored password (if any).
+            remember_password: Persist the password (0600 file) for later logins.
             server_url: Optional specific server URL. If None, uses first configured server.
 
         Returns:
-            dict with keys: client_id, access_token, refresh_token, expires_at, token_type
+            dict with keys: client_id, access_token, refresh_token, expires_at,
+            token_type -- the server's login response, or (when the stored refresh
+            token for this client_id was used) the same keys plus ``refreshed=True``
+            (``refresh_token``/``expires_at`` may be None on that path).
 
         Raises:
             AuthenticationError: If credentials are invalid
@@ -748,6 +803,28 @@ class KeyserverPlugin(BasePlugin):
             server_url = self.config.servers[0]
 
         self._validate_server_url(server_url)
+        # gitlab#374: prefer the refresh token over replaying a stored password --
+        # but only when the token belongs to the account the caller named
+        # (review F1: a refresh for account A must not be reported as a login
+        # of account B) and only against the selected server (review F2).
+        if password is None and self.config.load_refresh_token():
+            data = self._refresh_tokens(server_url=server_url, expected_client_id=client_id)
+            if data and data.get("client_id") == client_id:
+                logger.info("Logged in to keyserver via refresh token")
+                return {
+                    "client_id": data["client_id"],
+                    "access_token": data.get("access_token") or data.get("token"),
+                    "refresh_token": data.get("refresh_token"),
+                    "expires_at": data.get("expires_at"),
+                    "token_type": data.get("token_type", "Bearer"),
+                    "refreshed": True,
+                }
+            if data and "client_id" not in data:
+                logger.debug("Refresh response does not identify the account; using credentials")
+            elif data:
+                logger.warning(
+                    "Stored refresh token belongs to another account; logging in with credentials"
+                )
         login_url = f"{server_url}/api/v1/keys/login"
 
         # Build request body
@@ -770,13 +847,15 @@ class KeyserverPlugin(BasePlugin):
                 data = response.json()
                 # Save access token
                 access_token = data.get("access_token") or data.get("token")
-                if access_token:
-                    self.config.save_api_token(access_token)
+                if not access_token:
+                    # a 200 without a token is not a login (review round 5)
+                    raise AuthenticationError("Login response carried no access token")
+                self.config.save_api_token(access_token)
                 # Save refresh token
                 if data.get("refresh_token"):
                     self.config.save_refresh_token(data["refresh_token"])
-                # Save password for future logins
-                if effective_password:
+                # gitlab#374: persist the password only on explicit request
+                if effective_password and remember_password:
                     self.config.save_password(effective_password)
                 # Do NOT log client_id: the login body is
                 # {"client_id": ...} with the password optional, so it
@@ -857,8 +936,10 @@ class KeyserverPlugin(BasePlugin):
                 data = response.json()
                 # Save JWT access token
                 access_token = data.get("access_token") or data.get("token")
-                if access_token:
-                    self.config.save_api_token(access_token)
+                if not access_token:
+                    # a 200 without a token is not a registration (review)
+                    raise AuthenticationError("Registration response carried no access token")
+                self.config.save_api_token(access_token)
                 # Save refresh token if provided
                 if data.get("refresh_token"):
                     self.config.save_refresh_token(data["refresh_token"])

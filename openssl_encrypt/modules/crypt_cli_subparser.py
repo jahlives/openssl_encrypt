@@ -3251,6 +3251,21 @@ def setup_keyserver_parser(subparser):
         "--server",
         help="Specific keyserver URL to login to (default: first configured server)",
     )
+    # gitlab#374: the account password is read from a file or prompted for;
+    # it is never taken from argv and never stored without --remember-password.
+    login_parser.add_argument(
+        "--password-file",
+        dest="keyserver_password_file",
+        metavar="PATH",
+        help="Read the account password from PATH (first line). Without it, the stored "
+        "refresh token is used, then a stored password, then an interactive prompt.",
+    )
+    login_parser.add_argument(
+        "--remember-password",
+        dest="remember_password",
+        action="store_true",
+        help="Store the account password (owner-only file) for later logins. Default: off.",
+    )
 
     # Search subcommand (public, no auth)
     search_parser = keyserver_subparsers.add_parser(

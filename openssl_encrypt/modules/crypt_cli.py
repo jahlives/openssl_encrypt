@@ -4235,6 +4235,37 @@ def handle_hsm_command(args):
         sys.exit(1)
 
 
+def _keyserver_login_password(args) -> Optional[str]:
+    """The account password for ``keyserver login`` from ``--password-file`` (gitlab#374).
+
+    Returns None when no file was given: the plugin then tries the stored
+    refresh token, the stored password, and the caller may prompt.
+    """
+    path = getattr(args, "keyserver_password_file", None)
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            eprint("✗ --password-file must be a regular file")
+            sys.exit(1)
+        if hasattr(os, "getuid") and (st.st_mode & 0o077):
+            eprint(
+                "Warning: the keyserver --password-file is readable by other users; "
+                "restrict it to 0600"
+            )
+        with open(path, "r", encoding="utf-8") as f:
+            value = f.readline(4096).rstrip("\r\n")
+    except OSError as e:
+        eprint(f"✗ Cannot read --password-file: {sanitize_for_display(str(e))}")
+        sys.exit(1)
+    if not value:
+        eprint("✗ --password-file is empty")
+        sys.exit(1)
+    register_consumed_secret("keyserver_account_password", value)
+    return value
+
+
 def handle_keyserver_command(args):
     """
     Handle keyserver management commands.
@@ -4409,14 +4440,41 @@ def handle_keyserver_command(args):
         plugin = _plugin_or_exit(config)
         client_id = args.client_id
         server_url = args.server if hasattr(args, "server") and args.server else None
+        remember = bool(getattr(args, "remember_password", False))
 
         try:
+            from ..plugins.keyserver.keyserver_plugin import PasswordRequiredError
+
+            password = _keyserver_login_password(args)
             eprint("Logging in to keyserver...")
-            result = plugin.login(client_id, server_url=server_url)
+            try:
+                result = plugin.login(
+                    client_id, password=password, server_url=server_url, remember_password=remember
+                )
+            except PasswordRequiredError as e:
+                # gitlab#374: the server wants the account password; ask for it
+                # (never from argv) instead of reporting a generic failure.
+                if password is not None or not _can_prompt_on_tty():
+                    eprint(f"\n✗ Login failed: {sanitize_for_display(e)}")
+                    eprint("  The server requires the account password: pass --password-file")
+                    eprint("  or run interactively to be prompted.")
+                    sys.exit(1)
+                import getpass
+
+                password = getpass.getpass("Keyserver account password: ")
+                if not password:
+                    eprint("\n✗ Login failed: no password entered")
+                    sys.exit(1)
+                register_consumed_secret("keyserver_account_password", password)
+                result = plugin.login(
+                    client_id, password=password, server_url=server_url, remember_password=remember
+                )
 
             eprint("\n✓ Login successful")
             eprint("=" * 60)
-            eprint(f"Client ID:     {sanitize_for_display(result['client_id'])}")
+            # the client id alone yields tokens: it goes through the single
+            # redaction chokepoint (fingerprint unless --debug --unsafe-show-secrets)
+            eprint("Client ID:     " + debug_secret("", str(result.get("client_id", client_id))))
             eprint(f"Token Type:    {sanitize_for_display(result.get('token_type', 'Bearer'))}")
             eprint(f"Token File:    {config.api_token_file}")
             eprint(f"Refresh File:  {config.refresh_token_file}")
@@ -4434,6 +4492,7 @@ def handle_keyserver_command(args):
             eprint(
                 f"  - Server: {server_url or config.servers[0] if config.servers else 'Not configured'}"
             )
+            sys.exit(1)  # gitlab#374 review: a failed login must not report success
 
     elif action == "search":
         # Search for key on keyserver

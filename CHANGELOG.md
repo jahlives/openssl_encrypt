@@ -913,6 +913,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the range `requirements-hsm.txt` declares. `--require-hashes` for the HSM
   extras remains open (no hashed lockfile for them yet).
 
+- **Keyserver login prefers the refresh token and no longer stores the
+  password silently** (gitlab#374, hardening; related to gitlab#354).
+  `keyserver login` replayed the account password from a plaintext (0600)
+  file on every login and re-saved it each time, although a refresh token
+  was available. With no password given, a stored refresh token is used
+  first (only against the selected server, and only when the server confirms
+  it belongs to the named client id), the password is only the fallback,
+  and the password is persisted only on explicit request
+  (`remember_password` / `--remember-password`). The CLI handles the
+  server's "password required" answer by prompting (or `--password-file`)
+  instead of reporting a generic failure. Tests in the plugin's
+  `test_password_login.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

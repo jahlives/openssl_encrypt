@@ -28,7 +28,6 @@ from ...modules.file_permissions import (
     PermissionLevel,
     check_permissions,
     get_posix_mode,
-    set_permissions,
 )
 from ...modules.plugin_system.plugin_config import ensure_plugin_data_dir
 
@@ -321,15 +320,17 @@ class KeyserverConfig:
         token_file = self.api_token_file.expanduser()
 
         try:
-            # Ensure parent directory exists
-            token_file.parent.mkdir(parents=True, exist_ok=True)
+            token_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # gitlab#374 review round 4: a credential file is never created at umask
+            # permissions and never written through a symlink (create_secure_file =
+            # O_NOFOLLOW + fchmod, like every other credential file)
+            from openssl_encrypt.modules.file_permissions import create_secure_file
 
-            # Write token
-            with open(token_file, "w") as f:
-                f.write(token)
-
-            # Set restrictive permissions (owner read/write only)
-            os.chmod(token_file, 0o600)
+            fd = create_secure_file(token_file, PermissionLevel.OWNER_ONLY)
+            with os.fdopen(fd, "wb") as f:  # full write, then fsync (review round 5)
+                f.write(token.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
 
             logger.info(f"Saved API token to {token_file} with secure permissions")
 
@@ -401,12 +402,17 @@ class KeyserverConfig:
         token_file = self.refresh_token_file.expanduser()
 
         try:
-            token_file.parent.mkdir(parents=True, exist_ok=True)
+            token_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # gitlab#374 review round 4: a credential file is never created at umask
+            # permissions and never written through a symlink (create_secure_file =
+            # O_NOFOLLOW + fchmod, like every other credential file)
+            from openssl_encrypt.modules.file_permissions import create_secure_file
 
-            with open(token_file, "w") as f:
-                f.write(token)
-
-            set_permissions(token_file, PermissionLevel.OWNER_ONLY)
+            fd = create_secure_file(token_file, PermissionLevel.OWNER_ONLY)
+            with os.fdopen(fd, "wb") as f:  # full write, then fsync (review round 5)
+                f.write(token.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
 
             logger.info(f"Saved refresh token to {token_file} with secure permissions")
 
@@ -481,12 +487,18 @@ class KeyserverConfig:
         pw_file = self.password_file.expanduser()
 
         try:
-            pw_file.parent.mkdir(parents=True, exist_ok=True)
+            pw_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-            with open(pw_file, "w") as f:
-                f.write(password)
+            # gitlab#374 review: never let the cleartext password exist at umask
+            # permissions, not even between create and chmod; O_NOFOLLOW +
+            # fchmod via the shared helper (like every other credential file)
+            from openssl_encrypt.modules.file_permissions import create_secure_file
 
-            set_permissions(pw_file, PermissionLevel.OWNER_ONLY)
+            fd = create_secure_file(pw_file, PermissionLevel.OWNER_ONLY)
+            with os.fdopen(fd, "wb") as f:  # full write, then fsync (review round 5)
+                f.write(password.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
 
             logger.info(f"Saved password to {pw_file} with secure permissions")
 
