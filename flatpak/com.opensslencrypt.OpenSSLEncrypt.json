@@ -122,8 +122,8 @@
         "pip3 install --prefix=${FLATPAK_DEST} 'pyzbar==0.1.9'",
         "true # liboqs-python pinned by commit SHA (gitlab#252/#286, CWE-494): a mutable tag could be retargeted upstream; keep in sync with LIBOQS_PYTHON_COMMIT in .gitlab-ci.yml.",
         "pip3 install --prefix=${FLATPAK_DEST} 'git+https://github.com/open-quantum-safe/liboqs-python.git@7906e7879a099fa34217035957d977314f99757d'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'yubikey-manager>=5.0.0,<6.0.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'fido2>=2.0.0,<3.0.0'"
+        "pip3 install --prefix=${FLATPAK_DEST} 'yubikey-manager==5.9.2'",
+        "pip3 install --prefix=${FLATPAK_DEST} 'fido2==2.3.0'"
       ],
       "sources": []
     },
@@ -155,7 +155,7 @@
         "append-path": "/usr/lib/sdk/rust-stable/bin"
       },
       "build-commands": [
-        "pip3 install --prefix=${FLATPAK_DEST} 'maturin>=1.4,<2.0'"
+        "pip3 install --prefix=${FLATPAK_DEST} 'maturin==1.16.0'"
       ],
       "sources": []
     },

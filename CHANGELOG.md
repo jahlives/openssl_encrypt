@@ -904,6 +904,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a template that enables no derivation stage at all is refused, and the
   `.yml` twins are removed. Tests: `test_template_schema_372.py`.
 
+- **Flatpak manifest installs exact pins only** (gitlab#373, github#224).
+  `yubikey-manager`, `fido2` and `maturin` were installed from floating
+  version ranges. The ranges are pinned, CI builds the Threefish extension
+  with the same `maturin` pin, and the pin-consistency test parses every
+  `pip install` (quoted or not, several specs per command) and flags any
+  non-exact install, any package declared nowhere and any HSM pin outside
+  the range `requirements-hsm.txt` declares. `--require-hashes` for the HSM
+  extras remains open (no hashed lockfile for them yet).
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

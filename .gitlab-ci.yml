@@ -333,7 +333,8 @@ test:
     # Build Threefish Rust extension; gnupg so the real-gpg integration tests
     # run instead of skipping (gitlab#272)
     - apt-get update && apt-get install -y --no-install-recommends cargo patchelf gnupg g++
-    - pip install maturin --break-system-packages
+    # gitlab#373: same pin as flatpak/com.opensslencrypt.OpenSSLEncrypt.json (checked by test_flatpak_pin_consistency)
+    - pip install maturin==1.16.0 --break-system-packages
     - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && cd ..
     - pip install threefish_native/target/wheels/*.whl --break-system-packages
   script:
@@ -419,7 +420,8 @@ test-fallback:
     # Install liboqs Python bindings from the pinned commit (gitlab#252, F33)
     - pip install --user git+https://github.com/open-quantum-safe/liboqs-python.git@$LIBOQS_PYTHON_COMMIT
     # Build Threefish Rust extension
-    - pip install maturin --break-system-packages
+    # gitlab#373: same pin as flatpak/com.opensslencrypt.OpenSSLEncrypt.json (checked by test_flatpak_pin_consistency)
+    - pip install maturin==1.16.0 --break-system-packages
     - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && cd ..
     - pip install threefish_native/target/wheels/*.whl --break-system-packages
   script:

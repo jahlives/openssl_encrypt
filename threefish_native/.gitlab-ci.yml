@@ -27,7 +27,7 @@ build:linux:
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
     - source $HOME/.cargo/env
     # Install maturin
-    - pip install maturin
+    - pip install maturin==1.16.0  # gitlab#373: same pin as the Flatpak manifest
     # Build for multiple Python versions
     - cd threefish_native
     - for PYVER in cp310 cp311 cp312 cp313; do
@@ -48,7 +48,7 @@ build:macos-x86:
   script:
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
     - source $HOME/.cargo/env
-    - pip3 install maturin
+    - pip3 install maturin==1.16.0  # gitlab#373: same pin as the Flatpak manifest
     - cd threefish_native
     - maturin build --release --strip -o dist
     - ls -la dist/
@@ -70,7 +70,7 @@ build:macos-arm:
   script:
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
     - source $HOME/.cargo/env
-    - pip3 install maturin
+    - pip3 install maturin==1.16.0  # gitlab#373: same pin as the Flatpak manifest
     - cd threefish_native
     - maturin build --release --strip -o dist
     - ls -la dist/
@@ -91,7 +91,7 @@ build:windows:
     - choco install rustup.install -y
     - refreshenv
     - rustup default stable
-    - pip install maturin
+    - pip install maturin==1.16.0  # gitlab#373: same pin as the Flatpak manifest
     - cd threefish_native
     - maturin build --release --strip -o dist
     - dir dist

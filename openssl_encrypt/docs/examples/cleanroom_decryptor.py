@@ -232,6 +232,17 @@ except ImportError:
     pass
 
 
+def _hash_fn(name):
+    """A configured hash stage whose implementation is missing is a hard, explicit stop."""
+    try:
+        return HASHES[name]
+    except KeyError:
+        raise SystemExit(
+            f"hash stage '{name}' is not available in this environment (1.5.x removed whirlpool; "
+            "decrypt such a file with a 1.4.x release or install the missing module)"
+        )
+
+
 def Hb(*args):  # Appendix B
     t = b""
     for a in args:
@@ -312,7 +323,7 @@ def derive_independent(password, salt, hc, kc, v, L, pepper=None):
         cur = x + cs(h)
         note(f"cs.{h}", cs(h))
         for _ in range(r):
-            cur = HASHES[h](cur)
+            cur = _hash_fn(h)(cur)
         comps.append((f"C.{h}", N(cur, L)))
     for k, cfg in kc.items():
         if not (isinstance(cfg, dict) and cfg.get("enabled")):
@@ -385,11 +396,12 @@ def derive_sequential(password, salt, hc, kc, v, L, pepper=None, pbkdf2_variant=
                 continue
             for i in range(r):
                 if h in ("sha256", "sha3_256", "sha512", "sha3_512", "whirlpool"):
-                    out = HASHES[h](bytes(buf))
+                    out = _hash_fn(h)(bytes(buf))
                 elif h == "blake2b":
                     k = sha256(salt + str(i).encode()) if i == 0 or v < 7 else bytes(buf[:32])
                     out = hashlib.blake2b(bytes(buf), key=k[:32], digest_size=64).digest()
                 elif h == "blake3":
+                    _hash_fn(h)  # explicit stop when the blake3 module is missing
                     k = sha256(salt + str(i).encode()) if i == 0 or v < 7 else bytes(buf[:32])
                     out = _b3.blake3(bytes(buf), key=k[:32]).digest(64)
                 elif h == "shake256":
