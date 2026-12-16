@@ -17,6 +17,8 @@ import os
 import struct
 import unittest
 
+from openssl_encrypt.modules.crypt_core import payload_decode
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPEC_DIR = os.path.join(HERE, "testfiles", "format_spec")
 CLEANROOM = os.path.join(os.path.dirname(HERE), "docs", "examples", "cleanroom_decryptor.py")
@@ -33,7 +35,13 @@ def _cr():
 def _meta(path):
     with open(path, "rb") as fh:
         head, payload = fh.read().split(b":", 1)
-    return json.loads(base64.b64decode(head)), base64.b64decode(payload)
+    meta = json.loads(base64.b64decode(head))
+    if meta.get("streaming", {}).get("enabled", False):
+        # FORMAT.md section 3.3: a streaming payload is raw bytes, not Base64 text.
+        return meta, payload
+    # FORMAT.md section 3.3 payload_decode (RF-1, gitlab#346): the production rule, not
+    # the stdlib's version-dependent leniency.
+    return meta, payload_decode(payload)
 
 
 class TestFormat13Regressions(unittest.TestCase):

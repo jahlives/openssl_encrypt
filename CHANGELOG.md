@@ -970,6 +970,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declared MAYO-5 public key size is corrected (5008 bytes).
   Tests: `test_liboqs_signer_lifetime_369.py`.
 
+- **RF-1 payload decoding no longer depends on CPython's lenient base64**
+  (gitlab#346). The non-streaming reader decoded the base64 payload with
+  `base64.b64decode(validate=False)`, whose tolerance for stray bytes after
+  the padded final quantum changed in CPython 3.13.x and made two format
+  tests fail. `crypt_core.payload_decode()` now implements FORMAT.md §3.3
+  explicitly (discard non-alphabet bytes, truncate after the quantum
+  containing the first `=`, require a correctly padded final quantum, then
+  strict decoding) and both decrypt paths use it; every existing format
+  fixture decodes byte-identically. The clean-room decryptor implements the
+  same rule, and FORMAT.md §3.3 carries a dated amendment naming the
+  reference implementation and the (crafted-input-only) behaviour delta. Tests: `test_format_rf1_payload_decode_346.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

@@ -12,6 +12,8 @@ dependencies. See the setup_whirlpool.py module for details on compatibility.
 """
 
 import base64
+import errno
+import binascii
 import datetime
 import functools
 import hashlib
@@ -129,6 +131,81 @@ _UNSAFE_SEQUENTIAL_XOR_VERSIONS = (8, 10)
 # XOR remains a supported opt-in pinned at format_version 13. Any new
 # version-selection code must use this constant instead of a literal.
 LATEST_STABLE_FORMAT_VERSION = 14
+
+
+# Standard Base64 alphabet (RFC 4648 section 4) plus the pad character: the
+# only bytes payload_decode() keeps (FORMAT.md section 3.3, RF-1 step 1).
+_B64_ALPHABET_AND_PAD = frozenset(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+)
+_B64_NON_ALPHABET_DELETE = bytes(b for b in range(256) if b not in _B64_ALPHABET_AND_PAD)
+
+
+def payload_decode(region: bytes) -> bytes:
+    """Decode the Base64 payload of a standard container (FORMAT.md section 3.3, RF-1).
+
+    gitlab#346: the reader used to hand the region to ``base64.b64decode``
+    without ``validate`` and relied on the stdlib decoder's historical
+    leniency for the RF-1 rule. CPython 3.13.x point releases tightened that
+    decoder ("Incorrect padding after the padded final quantum"), so the rule
+    is implemented here explicitly and the final decode is strict. The three
+    steps are exactly the ones the specification states:
+
+    1. every byte that is not one of the 64 alphabet characters and not ``=``
+       is discarded, wherever it occurs (the trailing LF of the older corpora,
+       CR, space, TAB, NUL, punctuation ...);
+    2. the remaining characters are decoded in 4-character quanta and the
+       final quantum must be correctly padded (a missing pad is rejected);
+    3. decoding stops at the quantum containing the FIRST ``=``; that quantum
+       must be complete and padded ``xx==`` / ``xxx=`` (an earlier malformed
+       pad is never skipped); anything after it is ignored. A payload whose
+       length is a multiple of 3 carries no pad, so every alphabet character
+       it contains is decoded.
+
+    Args:
+        region: Every byte after the first ``:`` of a non-streaming standard
+            container (hidden-container bodies and streaming payloads are raw
+            bytes and never pass through here).
+
+    Returns:
+        The decoded ciphertext blob.
+
+    Raises:
+        binascii.Error: The final quantum is incomplete without a pad (a
+            missing pad) or its pad is malformed (a ``=`` anywhere but the
+            last one or two positions of a complete quantum).
+    """
+    # Fast path (review): every writer emits canonical Base64 -- a multiple of
+    # four characters whose only '=' are one or two trailing pads. Only that
+    # shape goes straight to the strict decoder (the stdlib's strict mode is
+    # not identical to the rule for other shapes, e.g. a lone '=' after a
+    # complete quantum), so the fast path never changes a result; a stray
+    # byte inside makes the strict decode fail and falls through to the rule.
+    region = bytes(region)
+    first_pad = region.find(b"=")
+    if len(region) % 4 == 0 and (
+        first_pad == -1 or (first_pad >= len(region) - 2 and region[first_pad:].strip(b"=") == b"")
+    ):
+        try:
+            return base64.b64decode(region, validate=True)
+        except (binascii.Error, ValueError):
+            pass
+    kept = region.translate(None, _B64_NON_ALPHABET_DELETE)
+    first_pad = kept.find(b"=")
+    if first_pad != -1:
+        # Step 3: the quantum holding the first pad is the final one; drop the rest.
+        kept = kept[: (first_pad // 4 + 1) * 4]
+        # Step 2: that quantum must be complete and padded with one or two
+        # TRAILING pads (xx== / xxx=). The stdlib decoders disagree between
+        # CPython versions on a misplaced pad, so the shape is checked here.
+        data_chars = kept[-4:].rstrip(b"=")
+        if len(kept) % 4 or len(data_chars) < 2 or b"=" in data_chars:
+            raise binascii.Error("Incorrect padding")
+    elif len(kept) % 4:
+        # Step 2: no pad at all, but the final quantum is incomplete.
+        raise binascii.Error("Incorrect padding")
+    # ``kept`` is canonical Base64 now; the strict decode is version-independent.
+    return base64.b64decode(kept, validate=True)
 
 
 # Global variable to track telemetry enablement (set by CLI/config)
@@ -6847,8 +6924,9 @@ def decrypt_file_asymmetric(
             if not quiet:
                 eprint("Key derived successfully ✅")
 
-            # Step 6: Decrypt data
-            encrypted_data = base64.b64decode(encrypted_data_b64)
+            # Step 6: Decrypt data (FORMAT.md section 3.3 payload_decode, RF-1:
+            # recipient-mode payloads use the same decoder line; gitlab#346)
+            encrypted_data = payload_decode(encrypted_data_b64)
             nonce = encrypted_data[:12]
             ciphertext = encrypted_data[12:]
 
@@ -12867,7 +12945,9 @@ def decrypt_file(
                 with safe_open_file(input_file, "rb", secure_mode=secure_mode) as f:
                     file_content = f.read()
             _, encrypted_data_b64 = file_content.split(b":", 1)
-            encrypted_data = base64.b64decode(encrypted_data_b64)
+            # FORMAT.md section 3.3 payload_decode (RF-1, gitlab#346): explicit
+            # lenient rule + strict decode, independent of stdlib leniency.
+            encrypted_data = payload_decode(encrypted_data_b64)
     except Exception as e:
         # Keep the original ValueError to maintain compatibility
         # Check if we're in a test environment and pass the exact error type needed for tests

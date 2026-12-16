@@ -114,6 +114,7 @@
                                 <strong>Fix (gitlab#380, github#225):</strong> the W-24 PQC data-cipher labels (threefish-512, fernet, camellia) that the 1.4.x writer records over AES-GCM bytes decrypt again; the gitlab#356 dispatch keeps refusing unknown labels.
                                 Tooling (gitlab#348): the CI runner script skips baseline jobs whose junit artifact is missing, oversized or not XML, falls back to older or failed jobs (with a warning), and accepts --baseline-job.
                                 <strong>Hardening (gitlab#369):</strong> liboqs signer objects that hold a secret key are freed after keypair generation and size queries; the registry's sign path no longer claims a wipe it cannot perform.
+                                <strong>Fixed (gitlab#346):</strong> the RF-1 base64 payload decoder is implemented explicitly per FORMAT.md §3.3 instead of relying on CPython's lenient b64decode, which changed in 3.13.x.
                                 <strong>Hardening (gitlab#356):</strong> the PQC adapter refuses an unknown data cipher label instead of silently encrypting or decrypting with AES-GCM.
                                 <strong>Hardening (gitlab#357):</strong> the keystore decrypt path no longer returns a file's embedded PQC private key as an explicit key (a latent bypass of the gitlab#229 gate, unreachable in shipped releases).
               </div>

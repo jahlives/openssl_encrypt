@@ -13,6 +13,11 @@
 > the device response is HKDF-SHA256-normalised into a 32-byte pepper; absent = the legacy raw 20-byte response)
 > and `device_serial` (the YubiKey the file was encrypted with; selection only, not key material). Both sit inside
 > the bulk AAD like the rest of `hsm_config`. §5.6. Every file written before the amendment keeps decrypting.
+> *Amended 2026-12-16 (gitlab#346, reader rule; spec version unchanged):* §3.3 payload decoding is written out
+> as an explicit three-step rule and the reference (`crypt_core.payload_decode()`, clean-room decryptor) no
+> longer relies on CPython's non-validating `base64` decoder. Behaviour delta for crafted input only: a `=`
+> anywhere but the last one or two positions of the quantum holding the first `=` is now rejected instead of
+> skipped. Every payload a writer produces (canonical Base64, optionally followed by one LF) decodes as before.
 > **Spec version 1.4.3** (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
 > (`FORMAT_1_4_3_RECIPIENT_KEY_ID.md`): `asymmetric.recipients[].key_id` and `asymmetric.sender.key_id` are NOT
 > arbitrary opaque labels — they MUST equal the identity fingerprint, which §9.2 now defines completely
@@ -274,19 +279,26 @@ leniency of §3.3 never applies before the `:`.
 
 **Payload decoding (`payload_decode`, RF-1, [added in 1.3.2]).** The payload
 region is every byte after the first `:` up to end of file. For a
-non-streaming file it is Base64 text, and the reference decodes it with a
-NON-validating standard-Base64 decoder (Python `base64.b64decode` without
-`validate`), identically on 1.4.x and 1.5.x:
+non-streaming file it is Base64 text, and the reference decodes it with the
+rule below, implemented explicitly as `crypt_core.payload_decode()` and
+identical on 1.4.x and 1.5.x. [Until gitlab#346 the reference handed the
+region to Python's NON-validating `base64.b64decode`, whose historical
+tolerance happened to match the rule; CPython 3.13.x narrowed that decoder
+("Incorrect padding after the padded final quantum"), so the rule is now
+written out and the final decode is strict. No file a writer produces
+decodes differently.]
 
 ```
 payload_decode(region):
     1. every byte that is not one of the 64 alphabet characters A–Z a–z 0–9 + / and not '=' is DISCARDED,
        wherever it occurs (leading, embedded or trailing: LF, CR, space, TAB, NUL, punctuation …)
     2. the remaining characters are decoded in 4-character quanta; the final quantum MUST be correctly
-       padded with '=' (a missing pad is rejected: "Incorrect padding")
-    3. decoding stops at the first complete padded quantum; any characters after it (further '=' or
-       alphabet characters) are ignored. A payload whose length is a multiple of 3 has no pad, so every
-       alphabet character it contains is decoded.
+       padded with '=' (a missing pad is rejected: "Incorrect padding"; so is a '=' anywhere but the last
+       one or two positions of a complete quantum [stated explicitly for gitlab#346])
+    3. decoding stops at the quantum containing the FIRST '='; that quantum MUST be complete and padded
+       (`xx==` or `xxx=`, else the payload is rejected -- an earlier malformed pad is never skipped); any
+       characters after it (further '=' or alphabet characters) are ignored. A payload whose length is a
+       multiple of 3 has no pad, so every alphabet character it contains is decoded.
 ```
 
 What writers produce: the current 1.4.x and 1.5.x library and command-line

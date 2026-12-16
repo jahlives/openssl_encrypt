@@ -46,6 +46,30 @@ class FormatError(Exception):
     pass
 
 
+_B64_KEEP = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+_B64_DROP = bytes(b for b in range(256) if b not in _B64_KEEP)
+
+
+def payload_decode(region):
+    """FORMAT.md section 3.3 (RF-1), written out (gitlab#346): drop every
+    non-alphabet byte, stop at the quantum holding the first '=', require that
+    quantum to be complete and padded xx== / xxx=, then decode strictly. The
+    stdlib's non-validating decoder is NOT used: its tolerance differs between
+    CPython versions."""
+    kept = bytes(region).translate(None, _B64_DROP)
+    first_pad = kept.find(b"=")
+    if first_pad != -1:
+        kept = kept[: (first_pad // 4 + 1) * 4]
+        data_chars = kept[-4:].rstrip(b"=")
+        check(
+            len(kept) % 4 == 0 and len(data_chars) >= 2 and b"=" not in data_chars,
+            "payload padding",
+        )
+    else:
+        check(len(kept) % 4 == 0, "payload padding")
+    return base64.b64decode(kept, validate=True)
+
+
 def check(cond, msg):
     if not cond:
         raise FormatError(msg)
@@ -1015,7 +1039,7 @@ def decrypt_recipient(meta, payload, rcpt, allow_unsigned=False):
     salt = base64.b64decode(dc["salt"])
     hc, kc = dc.get("hash_config", {}), dc.get("kdf_config", {})
     v = meta["format_version"]
-    body = base64.b64decode(payload)
+    body = payload_decode(payload)
     last = None
     variants = [None] if kc.get("kdf_flag_variant") or not kc.get("pbkdf2") else ["quiet", "loud"]
     for var in variants:
@@ -1353,7 +1377,7 @@ def decrypt_file(path, password, second_password=None, slot=None, recipient=None
 def _decrypt_with_key(meta, enc, v, key, meta_b64, payload, hidden, dek_ready=False):
     if is_pqc_hybrid(enc.get("algorithm", "")):
         aad = bytes(meta_b64) if meta.get("aead_binding") else None
-        return decrypt_pqc_hybrid(meta, key, base64.b64decode(payload), aad)
+        return decrypt_pqc_hybrid(meta, key, payload_decode(payload), aad)
     if enc.get("wrapped_dek"):
         key = key if dek_ready else unwrap_dek(meta, key)
         aad = envelope_aad(meta)
@@ -1364,7 +1388,7 @@ def _decrypt_with_key(meta, enc, v, key, meta_b64, payload, hidden, dek_ready=Fa
     note("aad_len", None if aad is None else len(aad))
     if meta.get("streaming", {}).get("enabled"):
         return decrypt_stream(payload, key, aad if aad is not None else bytes(meta_b64), meta)
-    blob = payload if hidden else base64.b64decode(payload)
+    blob = payload if hidden else payload_decode(payload)
     if enc.get("cascade"):
         return cascade_decrypt(
             key,
