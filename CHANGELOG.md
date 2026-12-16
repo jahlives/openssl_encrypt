@@ -1509,6 +1509,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OnlyKey challenge-response: private yubikey-manager symbols go through
+  one guarded table** (gitlab#375, monitor). The plugin enumerates and opens
+  the OnlyKey through HID helpers that are not public yubikey-manager API
+  (`ykman.hid.*`, `OtpYubiKeyDevice`, the `PID.YKS_OTP` masquerade value).
+  They are now listed once (`_YKMAN_PRIVATE_SYMBOLS`) and resolved through
+  `_ykman_internal`, which refuses anything outside the table and turns a
+  missing module or attribute into `OnlyKeyUnavailableError` naming the
+  symbol and the install step — instead of an `ImportError` traceback, or of
+  slot detection quietly reporting "no Challenge-Response slot" when the
+  library is absent or incompatible. Identity protection reports it as
+  `HSMNotAvailableError` with the same hint. A dependency bump that renames
+  one of the symbols now fails `test_onlykey_ykman_symbols_375.py` where
+  yubikey-manager is installed. No behaviour change with a working
+  yubikey-manager 5.x.
+
 - **`encrypt --keystore` produced files nothing could decrypt, and
   `--dual-encrypt-key` was silently dropped** (gitlab#325; the embedded-key
   bypass in that issue's title was closed by gitlab#357). On the monolithic

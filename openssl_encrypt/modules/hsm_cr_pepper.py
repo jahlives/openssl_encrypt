@@ -131,6 +131,16 @@ def normalise_cr_pepper(response: bytes, challenge: bytes, derivation: str) -> b
     raise ValueError("unsupported HSM pepper derivation")
 
 
+class HSMBackendUnavailableError(RuntimeError):
+    """The installed backend library no longer ships what an HSM plugin needs.
+
+    gitlab#375: raised by the OnlyKey plugin when a private yubikey-manager
+    symbol it relies on is missing. Callers that fold other failures into
+    "no slot configured" re-raise this one so the install hint reaches the
+    user instead of a misleading slot message.
+    """
+
+
 def select_bound_device(
     entries: Sequence[Tuple[Any, Optional[int]]],
     wanted_serial: Optional[int],

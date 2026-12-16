@@ -35,11 +35,13 @@ Usage:
     encrypt --hsm onlykey --hsm-slot 1 file.txt file.enc
 """
 
+import importlib
 import logging
 import sys
 from typing import Any, Iterable, List, Optional, Set, Tuple
 
 from ....modules.hsm_cr_pepper import (
+    HSMBackendUnavailableError,
     normalise_cr_pepper,
     requested_derivation,
     requested_serial,
@@ -53,6 +55,62 @@ from ....modules.plugin_system.plugin_base import (
 )
 
 logger = logging.getLogger(__name__)
+
+# gitlab#375 (monitor): the symbols below are NOT public yubikey-manager API.
+# They are listed in one place so a dependency bump that renames or removes
+# one fails loudly in CI (test_onlykey_ykman_symbols_375) and at runtime
+# produces a clear "unavailable with this yubikey-manager version" error
+# instead of an ImportError traceback. The symbol-existence test only runs
+# where yubikey-manager is installed (CI installs requirements-prod.txt only).
+# Longer term: enumerate with hidapi.
+_YKMAN_PRIVATE_SYMBOLS = (
+    ("ykman.hid.base", "OtpYubiKeyDevice"),
+    ("ykman.hid.linux", "get_info"),
+    ("ykman.hid.linux", "HidrawConnection"),
+    ("ykman.hid.macos", "list_paths"),
+    ("ykman.hid.macos", "MacHidOtpConnection"),
+    ("ykman.hid.windows", "list_paths"),
+    ("ykman.hid.windows", "WinHidOtpConnection"),
+    ("ykman.hid.freebsd", "list_paths"),
+    ("ykman.hid.freebsd", "FreeBsdHidOtpConnection"),
+    ("yubikit.core", "PID"),
+    ("yubikit.core.otp", "OtpConnection"),
+    ("yubikit.yubiotp", "YubiOtpSession"),
+)
+
+
+class OnlyKeyUnavailableError(HSMBackendUnavailableError):
+    """OnlyKey support cannot run with the installed yubikey-manager/yubikit."""
+
+
+def _ykman_internal(module: str, name: str, member: Optional[str] = None) -> Any:
+    """Import one of the private ykman/yubikit symbols this plugin relies on.
+
+    Only pairs listed in ``_YKMAN_PRIVATE_SYMBOLS`` are importable through
+    here (the table is authoritative at runtime, not just in a test);
+    ``member`` additionally resolves an attribute of the symbol (the
+    ``PID.YKS_OTP`` masquerade value) under the same guard.
+
+    Raises:
+        OnlyKeyUnavailableError: The module, attribute or member is missing --
+            the installed yubikey-manager no longer ships what this plugin
+            needs.
+    """
+    if (module, name) not in _YKMAN_PRIVATE_SYMBOLS:
+        raise OnlyKeyUnavailableError(f"{module}.{name} is not a symbol this plugin may use")
+    try:
+        value = getattr(importlib.import_module(module), name)
+        if member is not None:
+            value = getattr(value, member)
+    except (ImportError, AttributeError) as exc:
+        what = f"{module}.{name}" + (f".{member}" if member else "")
+        raise OnlyKeyUnavailableError(
+            "OnlyKey support is unavailable with the installed yubikey-manager/yubikit "
+            f"version: {what} is missing. Install a compatible yubikey-manager 5.x release "
+            "(see requirements-hsm.txt) or use a YubiKey."
+        ) from exc
+    return value
+
 
 # Error classes of a challenge-response attempt; auto-detect branches on these
 # (not on message text, gitlab#324): only a REJECTED slot means "try the next".
@@ -147,7 +205,7 @@ class OnlykeyHSMPlugin(HSMPlugin):
         if platform == "linux":
             import glob
 
-            from ykman.hid.linux import get_info
+            get_info = _ykman_internal("ykman.hid.linux", "get_info")
 
             for hidraw in glob.glob("/dev/hidraw*"):
                 try:
@@ -157,17 +215,17 @@ class OnlykeyHSMPlugin(HSMPlugin):
                 except Exception:
                     continue
         elif platform == "darwin":
-            from ykman.hid.macos import list_paths  # type: ignore
+            list_paths = _ykman_internal("ykman.hid.macos", "list_paths")
 
             for path, vid, pid in list_paths():
                 yield path, vid, pid
         elif platform == "win32":
-            from ykman.hid.windows import list_paths  # type: ignore
+            list_paths = _ykman_internal("ykman.hid.windows", "list_paths")
 
             for path, vid, pid in list_paths():
                 yield path, vid, pid
         elif platform.startswith("freebsd"):
-            from ykman.hid.freebsd import list_paths  # type: ignore
+            list_paths = _ykman_internal("ykman.hid.freebsd", "list_paths")
 
             for path, vid, pid in list_paths():
                 yield path, vid, pid
@@ -197,35 +255,23 @@ class OnlykeyHSMPlugin(HSMPlugin):
             pid: Real USB product id of the device (unused for device
                 construction, see masquerade note above).
         """
-        from yubikit.core import PID
-
-        masquerade_pid = PID.YKS_OTP
+        masquerade_pid = _ykman_internal("yubikit.core", "PID", "YKS_OTP")
+        OtpYubiKeyDevice = _ykman_internal("ykman.hid.base", "OtpYubiKeyDevice")
 
         platform = sys.platform
         if platform == "linux":
-            from ykman.hid.base import OtpYubiKeyDevice
-            from ykman.hid.linux import HidrawConnection
-
-            return OtpYubiKeyDevice(path, masquerade_pid, HidrawConnection)
+            connection = _ykman_internal("ykman.hid.linux", "HidrawConnection")
         elif platform == "darwin":
-            from ykman.hid.base import OtpYubiKeyDevice
-            from ykman.hid.macos import MacHidOtpConnection  # type: ignore
-
-            return OtpYubiKeyDevice(path, masquerade_pid, MacHidOtpConnection)
+            connection = _ykman_internal("ykman.hid.macos", "MacHidOtpConnection")
         elif platform == "win32":
-            from ykman.hid.base import OtpYubiKeyDevice
-            from ykman.hid.windows import WinHidOtpConnection  # type: ignore
-
-            return OtpYubiKeyDevice(path, masquerade_pid, WinHidOtpConnection)
+            connection = _ykman_internal("ykman.hid.windows", "WinHidOtpConnection")
         elif platform.startswith("freebsd"):
-            from ykman.hid.base import OtpYubiKeyDevice
-            from ykman.hid.freebsd import FreeBsdHidOtpConnection  # type: ignore
-
-            return OtpYubiKeyDevice(path, masquerade_pid, FreeBsdHidOtpConnection)
+            connection = _ykman_internal("ykman.hid.freebsd", "FreeBsdHidOtpConnection")
         else:
             raise NotImplementedError(
                 f"OnlyKey HID device construction not implemented on platform {platform!r}"
             )
+        return OtpYubiKeyDevice(path, masquerade_pid, connection)
 
     def _list_onlykey_devices(self) -> List:
         """Return list of OnlyKey OtpYubiKeyDevice handles currently attached."""
@@ -269,15 +315,17 @@ class OnlykeyHSMPlugin(HSMPlugin):
         Returns:
             Slot number (1..12) or None if no CR-configured slot found.
         """
-        try:
-            from yubikit.core.otp import OtpConnection
-            from yubikit.yubiotp import YubiOtpSession
-        except ImportError:
-            return None
+        # gitlab#375: through the guarded table like every other yubikit/ykman
+        # symbol -- a missing or incompatible yubikey-manager is a clear
+        # OnlyKeyUnavailableError here, not a silent "no slot configured".
+        OtpConnection = _ykman_internal("yubikit.core.otp", "OtpConnection")
+        YubiOtpSession = _ykman_internal("yubikit.yubiotp", "YubiOtpSession")
 
         if device is None:
             try:
                 device = self._select_device()
+            except OnlyKeyUnavailableError:
+                raise  # the clear "install yubikey-manager" message must reach the user
             except RuntimeError as e:
                 logger.error(str(e))
                 return None
@@ -343,13 +391,10 @@ class OnlykeyHSMPlugin(HSMPlugin):
         Raises:
             RuntimeError: if no device attached, device not responsive, etc.
         """
-        try:
-            from yubikit.core.otp import OtpConnection
-            from yubikit.yubiotp import YubiOtpSession
-        except ImportError as e:
-            raise RuntimeError(
-                f"yubikit not installed: {e}. " f"Install with: pip install yubikey-manager"
-            ) from e
+        # gitlab#375: OnlyKeyUnavailableError (a RuntimeError) names the missing
+        # symbol and the install step
+        OtpConnection = _ykman_internal("yubikit.core.otp", "OtpConnection")
+        YubiOtpSession = _ykman_internal("yubikit.yubiotp", "YubiOtpSession")
 
         if device is None:
             try:

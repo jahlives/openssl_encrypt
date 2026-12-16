@@ -29,6 +29,7 @@ from .hsm_cr_pepper import (
     CR_PEPPER_DERIVATION_RAW,
     CR_PEPPER_LENGTH,
     CR_RESPONSE_LENGTH,
+    HSMBackendUnavailableError,
 )
 from .secure_memory import SecureBytes, secure_memzero
 
@@ -425,13 +426,25 @@ class IdentityKeyProtectionService:
         return init_result.success
 
     def detect_hsm_slot(self) -> Optional[int]:
-        """Detect configured HSM slot (1 or 2)."""
+        """Detect configured HSM slot (1 or 2).
+
+        Returns:
+            The slot number, or None when no slot is configured.
+
+        Raises:
+            HSMNotAvailableError: The backend library the plugin needs is
+                missing or incompatible (the message carries the install hint).
+        """
         plugin = self._get_hsm_plugin()
         if plugin is None:
             return None
         # Call the plugin's slot detection
         try:
             return plugin._find_challenge_response_slot()
+        except HSMBackendUnavailableError as e:
+            # gitlab#375: "install yubikey-manager" must not become "no slot";
+            # typed like every other HSM failure of this service, hint kept
+            raise HSMNotAvailableError(str(e)) from None
         except Exception:
             return None
 
@@ -579,6 +592,8 @@ class IdentityKeyProtectionService:
         except Exception as e:
             if isinstance(e, (HSMNotAvailableError, HSMTouchTimeoutError)):
                 raise
+            if isinstance(e, HSMBackendUnavailableError):
+                raise HSMNotAvailableError(str(e))  # gitlab#375: keep the install hint
             raise HSMNotAvailableError(f"HSM operation failed: {e}")
 
     def clear_pepper_cache(self):
