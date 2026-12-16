@@ -1009,6 +1009,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   redirects and client errors. Tests:
   `plugins/keyserver/unittests/test_hardening_354.py`.
 
+- **Asymmetric CLI residuals after gitlab#349** (gitlab#350). With an armored
+  (`.asc`) input the derived output landed in `$TMPDIR` next to the dearmored
+  temp copy and `--shred` shredded that copy instead of the input; `--overwrite`
+  wrote the plaintext into the temp copy that exit cleanup then deleted. The
+  original path is now recorded before the swap and used for the derived
+  output, `--overwrite` and `--shred`. `--shred-passes` must be at least 1 on
+  every parser (the shred helper clamps a smaller library value and warns);
+  a failure in the post-processing after a successful asymmetric encryption
+  is reported as such (the ciphertext is kept) instead of "encryption
+  failed"; `--shred` when decrypting to the screen prints a note and keeps
+  the input; the reserved output file (derived or explicit `-o`) is re-checked
+  through an `O_NOFOLLOW` descriptor (regular, owned, empty) right before
+  the asymmetric decryption writes it, and the core's distinct-destination
+  write itself no longer follows a symbolic link to a regular file (a link
+  to a stream such as `/dev/stdout` still works). `--shred-passes` is
+  bounded to 1..100 and the de-armored temp copy is shredded too. Tests: `test_asymmetric_cli_residuals_350.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

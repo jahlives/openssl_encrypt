@@ -547,6 +547,26 @@ def _non_echoing_float(value: str) -> float:
     return parsed
 
 
+def _shred_passes_type(value: str) -> int:
+    """``type=`` for ``--shred-passes``: an integer between 1 and 100 (gitlab#350).
+
+    ``--shred-passes 0`` (or a negative value) used to be accepted and made
+    ``secure_shred_file`` run zero overwrite passes before truncating and
+    unlinking -- the data stayed recoverable while the run reported success.
+    The upper bound stops a typo from turning the shred into a disk-burning
+    loop (review); the sibling ``_non_echoing_int`` is bounded the same way.
+    """
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "expected an integer between 1 and 100 overwrite passes"
+        ) from None
+    if parsed < 1 or parsed > 100:
+        raise argparse.ArgumentTypeError("must be between 1 and 100 overwrite passes")
+    return parsed
+
+
 def _add_password_policy_arguments(subparser, *, default: str = "standard") -> None:
     """Add the password-policy option group shared by encrypt and rekey.
 
@@ -763,7 +783,7 @@ def setup_encrypt_parser(subparser):
     )
     subparser.add_argument(
         "--shred-passes",
-        type=int,
+        type=_shred_passes_type,
         default=3,
         help="Number of passes for secure deletion (default: 3)",
     )
@@ -1092,7 +1112,7 @@ def setup_decrypt_parser(subparser):
     )
     subparser.add_argument(
         "--shred-passes",
-        type=int,
+        type=_shred_passes_type,
         default=3,
         help="Number of passes for secure deletion (default: 3)",
     )
@@ -1762,7 +1782,7 @@ def setup_shred_parser(subparser):
     )
     subparser.add_argument(
         "--shred-passes",
-        type=int,
+        type=_shred_passes_type,
         default=3,
         help="Number of passes for secure deletion (default: 3)",
     )

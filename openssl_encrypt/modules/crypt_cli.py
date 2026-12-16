@@ -4921,7 +4921,13 @@ def _report_asymmetric_decrypt_success(args, output_file: str) -> None:
     if getattr(args, "json", False):
         from .json_output import emit_json
 
-        emit_json({"action": "decrypt", "input": args.input, "output": output_file})
+        emit_json(
+            {
+                "action": "decrypt",
+                "input": getattr(args, "_original_input", None) or args.input,
+                "output": output_file,
+            }
+        )
 
 
 def _shred_targets_the_result(input_path: str, output_path) -> bool:
@@ -4954,10 +4960,19 @@ def _shred_input_after_success(args, output_path) -> None:
     """
     if not getattr(args, "shred", False):
         return
+    passes = getattr(args, "shred_passes", 3)
+    # gitlab#350: an ASCII-armored input was rebound to its de-armored temp
+    # copy; the file the user asked to shred is the one they named.
+    source_input = getattr(args, "_original_input", None) or args.input
+    if source_input != args.input and os.path.isfile(args.input):
+        # the temp copy holds the same ciphertext; a plain unlink at exit
+        # would leave it in the freed blocks (review)
+        if not secure_shred_file(args.input, passes, True):
+            eprint("WARNING: the de-armored temporary copy could not be shredded.")
     try:
         # os.stat follows symlinks for the type facts; secure_shred_file itself
         # refuses a symlinked input and reports it (gitlab#358)
-        st = os.stat(args.input)
+        st = os.stat(source_input)
     except (OSError, TypeError, ValueError):
         st = None
     if st is not None and not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
@@ -4968,7 +4983,7 @@ def _shred_input_after_success(args, output_path) -> None:
             "Note: --shred skipped: the input is not a regular file, so there is nothing to overwrite."
         )
         return
-    if getattr(args, "overwrite", False) or _shred_targets_the_result(args.input, output_path):
+    if getattr(args, "overwrite", False) or _shred_targets_the_result(source_input, output_path):
         eprint(
             "WARNING: --shred skipped: the input path now holds the result, so there is no "
             "separate original to shred. The previous contents were replaced, not wiped, "
@@ -4977,8 +4992,11 @@ def _shred_input_after_success(args, output_path) -> None:
         return
     if not getattr(args, "quiet", False):
         eprint("Shredding the original file as requested...")
-    if not secure_shred_file(args.input, args.shred_passes, getattr(args, "quiet", False)):
-        eprint(f"WARNING: shredding {sanitize_for_display(args.input)} failed; it may still exist.")
+    if not secure_shred_file(source_input, passes, getattr(args, "quiet", False)):
+        eprint(
+            f"WARNING: shredding {sanitize_for_display(source_input)} did not complete; "
+            "see the messages above for what was left behind."
+        )
 
 
 def _reserve_output_path(path: str) -> Optional[str]:
@@ -4997,6 +5015,84 @@ def _reserve_output_path(path: str) -> Optional[str]:
     except OSError as exc:
         return os.strerror(exc.errno) if exc.errno else exc.__class__.__name__
     return None
+
+
+def _check_reserved_output(path: str) -> Optional[str]:
+    """Re-check a reserved output right before the plaintext write (gitlab#350).
+
+    ``_reserve_output_path`` closes its descriptor and the core re-opens the
+    path with a plain ``open(path, "wb")``, which follows symlinks. In a
+    directory another user can write to, the empty reservation can be swapped
+    for a symlink between the two, redirecting the plaintext. The path is
+    opened again with ``O_NOFOLLOW`` and inspected through the descriptor: it
+    must still be an empty regular file owned by the current user.
+
+    This narrows the window to the write itself; closing it entirely needs
+    the descriptor passed through to the core writer.
+
+    Returns:
+        None when the reservation is intact, otherwise a short reason (no path).
+    """
+    # O_NONBLOCK: a FIFO planted in place of the reservation would otherwise
+    # block this open until a reader appears (review of gitlab#350)
+    flags = (
+        os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return os.strerror(exc.errno) if exc.errno else exc.__class__.__name__
+    try:
+        entry = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(entry.st_mode):
+        return "not a regular file"
+    if hasattr(os, "getuid") and entry.st_uid != os.getuid():
+        return "not owned by the current user"
+    if entry.st_size != 0:
+        return "no longer empty"
+    return None
+
+
+def _claimed_reservation_for(args, path) -> Optional[str]:
+    """The reservation ``_claim_explicit_output`` made for ``-o path``, if any.
+
+    gitlab#350 review: the explicit output is reserved exactly like the
+    derived one (O_EXCL|O_NOFOLLOW) and re-opened by path for the write, so
+    it needs the same swap re-check. The claim is recorded on ``args`` for
+    the helpers; compare by absolute path.
+    """
+    if not path:
+        return None
+    try:
+        target = os.path.abspath(path)
+        for claimed in getattr(args, "_reserved_outputs", None) or []:
+            if os.path.abspath(claimed) == target:
+                return claimed
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _refuse_swapped_reserved_output(args, output_file: str, reason: str) -> None:
+    """Report a reservation that changed between reserve and write (gitlab#350).
+
+    Nothing was decrypted: the check runs before the plaintext write.
+    """
+    eprint(
+        f"ERROR: output file {sanitize_for_display(output_file)} was swapped between "
+        f"reservation and write ({sanitize_for_display(reason)}); refusing to write the "
+        "plaintext"
+    )
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            emit_json_error("output file was replaced before the write (see stderr for details)")
 
 
 # Actions whose explicit -o/--output is a NEW file the user names: recover /
@@ -6191,9 +6287,13 @@ def main_with_args(args=None):
         action="store_true",
         help="Securely delete the original file after encryption/decryption",
     )
+    # gitlab#350: fewer than one pass is refused at parse time (see the
+    # subparser's _shred_passes_type; same type for both parsers).
+    from .crypt_cli_subparser import _shred_passes_type
+
     parser.add_argument(
         "--shred-passes",
-        type=int,
+        type=_shred_passes_type,
         default=3,
         help="Number of passes for secure deletion (default: 3)",
     )
@@ -8855,6 +8955,10 @@ def main_with_args(args=None):
                     dearmored_path = dearmored_file.name
                 os.chmod(dearmored_path, 0o600)  # owner-only
                 temp_files_to_cleanup.append(dearmored_path)
+                # gitlab#350: the derived output name/directory and the
+                # --shred target must follow the file the user named, not
+                # the temp copy (which lives in $TMPDIR and is removed).
+                args._original_input = args.input
                 args.input = dearmored_path
                 if getattr(args, "debug", False):
                     eprint(f"DEBUG: De-armored input to temp file: {args.input}")
@@ -10578,7 +10682,26 @@ def main_with_args(args=None):
                         hidden_header=_hidden_for_encrypt(args, _hidden_second_password),
                         second_password=_hidden_second_password,
                     )
+                    # the ciphertext exists from here on, even if the move or
+                    # the armoring below fails (review of gitlab#350)
+                    _ciphertext_on_disk = True
+                except Exception as e:
+                    # gitlab#350: the message can carry header/identity-supplied
+                    # text, hence sanitize_for_display.
+                    eprint(
+                        "ERROR: Asymmetric encryption failed: "
+                        f"{sanitize_for_display(str(e) or type(e).__name__)}"
+                    )
+                    if args.debug:
+                        import traceback
 
+                        traceback.print_exc()
+                    sys.exit(1)
+
+                # gitlab#350 review: the move into place and the armoring run
+                # after a written ciphertext; their failure is reported as
+                # such, naming where the ciphertext is.
+                try:
                     # Handle temp file if overwrite mode
                     if args.overwrite and temp_output != output_file:
                         import shutil
@@ -10590,7 +10713,35 @@ def main_with_args(args=None):
                         from .armor import armor_file
 
                         armor_file(output_file)
+                except Exception as e:
+                    # under --overwrite the ciphertext is still the temp file and
+                    # output_file is the PLAINTEXT (the move failed) -- decide from
+                    # the operation, not from isfile (review)
+                    if (
+                        args.overwrite
+                        and temp_output != output_file
+                        and os.path.isfile(temp_output)
+                    ):
+                        where = temp_output
+                    else:
+                        where = output_file
+                    eprint(
+                        "WARNING: post-processing after a successful encryption failed: "
+                        f"{sanitize_for_display(str(e) or type(e).__name__)}; the ciphertext "
+                        f"was written to {sanitize_for_display(str(where))} and was kept."
+                    )
+                    sys.exit(1)
 
+                # gitlab#350: the ciphertext is on disk -- commit the result
+                # before post-processing, as the decrypt sites do (gitlab#349).
+                # Defense-in-depth (gitlab#223 review f4): the guard that
+                # refuses --random-password-out for asymmetric runs makes the
+                # orphan NOTE unreachable today, but a relaxed guard must not
+                # turn a post-processing failure after a written ciphertext
+                # into a false orphan NOTE.
+                _ciphertext_on_disk = True
+                _encrypt_completed = True
+                try:
                     if not args.quiet:
                         eprint("\nAsymmetric encryption successful! ✅")
                         eprint(
@@ -10602,22 +10753,15 @@ def main_with_args(args=None):
                     # gitlab#349: never shred the path that now holds the
                     # ciphertext (--overwrite or -o naming the input).
                     _shred_input_after_success(args, output_file)
-
-                    # Defense-in-depth (gitlab#223 review f4): the guard that
-                    # refuses --random-password-out for asymmetric runs makes
-                    # this unreachable with an orphan today, but a relaxed
-                    # guard must not turn every successful asymmetric encrypt
-                    # into a false orphan NOTE.
-                    _encrypt_completed = True
-                    sys.exit(0)
-
                 except Exception as e:
-                    eprint(f"ERROR: Asymmetric encryption failed: {e}", file=sys.stderr)
-                    if args.debug:
-                        import traceback
-
-                        traceback.print_exc()
+                    eprint(
+                        "WARNING: post-processing after a successful encryption "
+                        f"failed: {sanitize_for_display(str(e) or type(e).__name__)}; "
+                        f"the ciphertext was written to "
+                        f"{sanitize_for_display(output_file)} and was kept."
+                    )
                     sys.exit(1)
+                sys.exit(0)
 
             # DEPRECATED: Whirlpool is no longer supported for new encryptions
             if hasattr(args, "whirlpool_rounds") and getattr(args, "whirlpool_rounds", 0) > 0:
@@ -12333,7 +12477,7 @@ def main_with_args(args=None):
                         "encryption_completed",
                         "info",
                         {
-                            "input_file": str(args.input),
+                            "input_file": str(getattr(args, "_original_input", None) or args.input),
                             "output_file": str(output_file),
                             "algorithm": (
                                 args.algorithm.value
@@ -12441,12 +12585,17 @@ def main_with_args(args=None):
                                 # existing file, a dangling symlink or a
                                 # race-planted entry refuses the run up front.
                                 reserved_output = None
+                                # gitlab#350: an armored input was rebound to its
+                                # de-armored temp copy; the user's file decides
+                                # the in-place target and the derived name.
+                                source_input = getattr(args, "_original_input", None) or args.input
                                 if args.overwrite:
-                                    output_file = args.input
+                                    output_file = source_input
                                 elif args.output:
                                     output_file = args.output
+                                    reserved_output = _claimed_reservation_for(args, output_file)
                                 else:
-                                    output_file = _asymmetric_derived_output(args.input)
+                                    output_file = _asymmetric_derived_output(source_input)
                                     reserve_error = _reserve_output_path(output_file)
                                     if reserve_error:
                                         _report_asymmetric_output_error(
@@ -12561,6 +12710,16 @@ def main_with_args(args=None):
                                     # (before the passphrase prompt); ``reserved``
                                     # names a file this run created and must drop
                                     # again if decryption fails.
+
+                                    # gitlab#350: the reservation is re-opened by path
+                                    # for the write; refuse one that was swapped since.
+                                    if reserved_output is not None:
+                                        swap_error = _check_reserved_output(reserved_output)
+                                        if swap_error:
+                                            _refuse_swapped_reserved_output(
+                                                args, reserved_output, swap_error
+                                            )
+                                            sys.exit(1)
 
                                     # Decrypt
                                     try:
@@ -12737,18 +12896,22 @@ def main_with_args(args=None):
                                             sys.exit(1)
 
                             # Determine output file
+                            # gitlab#350: the user's file, not the de-armored temp copy
+                            source_input = getattr(args, "_original_input", None) or args.input
+                            reserved_output = None
                             if args.overwrite:
-                                output_file = args.input
-                                temp_dir = os.path.dirname(os.path.abspath(args.input))
+                                output_file = source_input
+                                temp_dir = os.path.dirname(os.path.abspath(source_input))
                                 temp_suffix = f".{__import__('uuid').uuid4().hex[:12]}.tmp"
                                 temp_output = os.path.join(
-                                    temp_dir, os.path.basename(args.input) + temp_suffix
+                                    temp_dir, os.path.basename(source_input) + temp_suffix
                                 )
                             elif args.output:
                                 output_file = args.output
                                 temp_output = output_file
+                                reserved_output = _claimed_reservation_for(args, output_file)
                             else:
-                                output_file = _asymmetric_derived_output(args.input)
+                                output_file = _asymmetric_derived_output(source_input)
                                 reserve_error = _reserve_output_path(output_file)
                                 if reserve_error:
                                     _report_asymmetric_output_error(
@@ -12756,7 +12919,17 @@ def main_with_args(args=None):
                                     )
                                     sys.exit(1)
                                 temp_files_to_cleanup.append(output_file)
+                                reserved_output = output_file
                                 temp_output = output_file
+
+                            # gitlab#350: refuse a reservation swapped since it was made
+                            if reserved_output is not None:
+                                swap_error = _check_reserved_output(reserved_output)
+                                if swap_error:
+                                    _refuse_swapped_reserved_output(
+                                        args, reserved_output, swap_error
+                                    )
+                                    sys.exit(1)
 
                             # Decrypt
                             try:
@@ -13422,7 +13595,9 @@ def main_with_args(args=None):
                             "decryption_completed",
                             "info",
                             {
-                                "input_file": str(args.input),
+                                "input_file": str(
+                                    getattr(args, "_original_input", None) or args.input
+                                ),
                                 "output_file": str(args.output),
                                 "service": "cli",
                             },
@@ -13435,7 +13610,13 @@ def main_with_args(args=None):
                     if getattr(args, "json", False):
                         from .json_output import emit_json
 
-                        emit_json({"action": "decrypt", "input": args.input, "output": args.output})
+                        emit_json(
+                            {
+                                "action": "decrypt",
+                                "input": getattr(args, "_original_input", None) or args.input,
+                                "output": args.output,
+                            }
+                        )
 
                 # If shredding was requested and decryption was successful
                 if success:
@@ -13610,6 +13791,15 @@ def main_with_args(args=None):
                         eprint(
                             "\nDecrypted successfully, but content is binary and cannot be displayed."
                         )
+                # gitlab#350: the screen is the plaintext's only destination,
+                # so the input is never shredded here -- but silently ignoring
+                # the flag is not acceptable either (printed regardless of
+                # --quiet, like every other --shred skip).
+                if getattr(args, "shred", False):
+                    eprint(
+                        "Note: --shred is ignored when decrypting to the screen; "
+                        "the input was not removed."
+                    )
 
         elif args.action == "rekey":
             # Re-encrypt file with a new password

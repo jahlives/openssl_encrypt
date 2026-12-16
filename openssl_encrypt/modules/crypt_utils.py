@@ -536,6 +536,18 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
     Returns:
         bool: True if file was successfully shredded, False otherwise
     """
+    # gitlab#350: fewer than one pass would truncate and unlink without ever
+    # overwriting -- "shredded" with the data still recoverable. The CLI
+    # refuses such a value at parse time; a library caller gets one pass and
+    # a warning (printed regardless of ``quiet``: a wrong safety parameter is
+    # never silent).
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        eprint(
+            f"WARNING: shred passes must be a positive integer (got {passes!r}); "
+            "using 1 overwrite pass."
+        )
+        passes = 1
+
     # Skip special device files (stdin, stdout, stderr, pipes, etc.)
     if file_path in (
         "/dev/stdin",

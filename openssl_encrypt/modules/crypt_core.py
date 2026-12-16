@@ -6854,6 +6854,8 @@ def decrypt_file_asymmetric(
     # Step 5: NOW it's safe to run expensive KDF
     # (signature has been verified, so we know this is legitimate)
     # SECURITY: Immediately wrap unwrapped password in SecureBytes to protect it in memory
+    derived_key = None
+    plaintext = None
     try:
         with SecureBytes(password_unwrapped) as secure_password:
             # Extract derivation config
@@ -6986,6 +6988,13 @@ def decrypt_file_asymmetric(
         # Ensure password is zeroed
         if password_unwrapped is not None:
             secure_memzero(password_unwrapped)
+        # gitlab#350 review: a refused output write (planted symlink) or any
+        # other failure after the KDF must not leave the key or the plaintext
+        # resident; both are bytearrays and a second wipe is harmless
+        if derived_key is not None:
+            secure_memzero(derived_key)
+        if plaintext is not None:
+            secure_memzero(plaintext)
 
 
 def encrypt_file_asymmetric(
@@ -11941,10 +11950,57 @@ def _write_replacement_bytes(new_payload: bytes, input_file, output_file) -> Non
         )
     else:
         # A genuinely distinct destination -- nothing of the user's is at
-        # risk, so this is the ordinary write.
-        with open(output_file, "wb") as out:
+        # risk, so this is the ordinary write; but never through a planted
+        # symbolic link (gitlab#350 review).
+        with _open_distinct_output(output_file) as out:
             out.write(new_payload)
         set_secure_permissions(output_file)
+
+
+# Destinations that are streams by name: a symlink in /dev or /proc whose
+# target depends on how the process was started, so the O_NOFOLLOW rule below
+# cannot apply to them (the same names safe_open_file and the gitlab#359 gate
+# pass through).
+_PASSTHROUGH_OUTPUT_NAMES = frozenset({"/dev/stdout", "/dev/stderr", "/dev/null"})
+_PASSTHROUGH_OUTPUT_PREFIXES = ("/dev/fd/", "/proc/self/fd/")
+
+
+def _open_distinct_output(output_file):
+    """Open a distinct destination for writing, never through a symbolic link.
+
+    gitlab#350 review: the explicit ``-o`` reservation is not always available
+    (an armored or stdin payload cannot be classified before the claim), so
+    the write itself must not follow a symlink planted in a shared directory
+    -- and must not race on it either: there is no "follow if the target is a
+    stream" step, because the target can change between a check and the
+    open. The stream destinations a user legitimately names are the fixed
+    /dev and /proc pseudo-files, matched by NAME and opened as such.
+
+    Raises:
+        ValidationError: ``output_file`` is a symbolic link (to anything).
+    """
+    name = str(output_file)
+    if name in _PASSTHROUGH_OUTPUT_NAMES or name.startswith(_PASSTHROUGH_OUTPUT_PREFIXES):
+        return open(output_file, "wb")  # the stream the user named
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        fd = os.open(output_file, flags, 0o600)
+    except OSError as exc:
+        if exc.errno != errno.ELOOP:
+            raise
+        eprint(
+            f"Refusing to write {sanitize_for_display(name)}: it is a symbolic link "
+            "(write to its target explicitly if that is intended)"
+        )
+        raise ValidationError("Refusing to write through a symbolic link") from exc
+    return os.fdopen(fd, "wb")
 
 
 def _write_envelope_header(meta: dict, payload: bytes, input_file, output_file):
