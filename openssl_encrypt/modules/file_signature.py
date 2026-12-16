@@ -353,7 +353,6 @@ def sign_file_cli(args) -> None:
     from .crypt_utils import eprint, sanitize_for_display
     from .identity_cli import get_identity_store
     from .identity_protection import ProtectionLevel
-    from .secure_memory import secure_memzero
 
     # Consumed first, before any store lookup or early exit: a value left in
     # the environment is inherited by any child process, and the guarantee
@@ -416,17 +415,19 @@ def sign_file_cli(args) -> None:
         eprint("Aborted.")
         sys.exit(130)
 
-    try:
-        signer = store.get_by_name(signer_name, passphrase=passphrase, load_private_keys=True)
-        if signer is None:
-            eprint(f"ERROR: Signer identity '{sanitize_for_display(signer_name)}' not found ❌")
-            sys.exit(1)
-        file_hash = hash_file(input_file)
-        signed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        sig = build_signature(file_hash, signer, signed_at)
-    finally:
-        if passphrase:
-            secure_memzero(passphrase)
+    # The passphrase is a str (getpass / argparse / environment). Python str
+    # objects are immutable and cannot be zeroed in place, so there is nothing
+    # this function can wipe: the former secure_memzero call on the passphrase
+    # only zeroed a throwaway copy and was removed rather than pretend otherwise
+    # (gitlab#329). The key material derived from it downstream
+    # (identity_protection._derive_key) is held in bytearrays and wiped there.
+    signer = store.get_by_name(signer_name, passphrase=passphrase, load_private_keys=True)
+    if signer is None:
+        eprint(f"ERROR: Signer identity '{sanitize_for_display(signer_name)}' not found ❌")
+        sys.exit(1)
+    file_hash = hash_file(input_file)
+    signed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sig = build_signature(file_hash, signer, signed_at)
 
     blob = serialize_signature(sig, armored=armored)
     with open(output_file, "wb") as f:

@@ -140,18 +140,24 @@ class PQCKeystore:
 
     def close(self):
         """Securely clear master key and cached private keys from memory."""
+        self._wipe_master_key()
+        self.clear_cache()
+
+    def _wipe_master_key(self) -> None:
+        """Zero the master key buffer in place and drop it (gitlab#329).
+
+        _derive_key returns a bytearray, so this is a real in-place wipe; the
+        former wipe of a throwaway bytearray copy left the real key intact.
+        """
         if self.master_key is not None:
-            if isinstance(self.master_key, bytearray):
-                secure_memzero(self.master_key)
-            else:
-                secure_memzero(bytearray(self.master_key))
+            secure_memzero(self.master_key)
             self.master_key = None
-        for key_id, (pub, priv) in self._key_cache.items():
-            if isinstance(priv, bytearray):
-                secure_memzero(priv)
-            elif isinstance(priv, bytes):
-                secure_memzero(bytearray(priv))
-        self._key_cache.clear()
+
+    def _wipe_cached_key(self, key_id: str) -> None:
+        """Zero one cached private key in place and evict it (gitlab#329)."""
+        entry = self._key_cache.pop(key_id, None)
+        if entry is not None:
+            secure_memzero(entry[1])
 
     def __del__(self):
         self.close()
@@ -322,9 +328,7 @@ class PQCKeystore:
                 self._decrypt_data(test_encrypted)
             except Exception:
                 # Clear master key and raise error
-                if self.master_key:
-                    secure_memzero(self.master_key)
-                    self.master_key = None
+                self._wipe_master_key()
                 self.keystore_data = None
                 raise KeystorePasswordError("Incorrect keystore password")
 
@@ -347,8 +351,8 @@ class PQCKeystore:
                 )
             self.save_keystore()
 
-        # Reset key cache
-        self._key_cache = {}
+        # Reset key cache (wiping the previous entries in place - gitlab#329)
+        self.clear_cache()
 
     def migrate_legacy_keystore(self, password: str) -> bool:
         """Explicitly upgrade a legacy/unauthenticated keystore to v2.
@@ -526,21 +530,23 @@ class PQCKeystore:
                 # Use AES-GCM to encrypt the private key with the file key
                 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-                # Generate a nonce for AES-GCM
-                nonce = os.urandom(12)
+                try:
+                    # Generate a nonce for AES-GCM
+                    nonce = os.urandom(12)
 
-                # Create the cipher with the file key
-                cipher = AESGCM(file_encryption_key)
+                    # Create the cipher with the file key
+                    cipher = AESGCM(file_encryption_key)
 
-                # Encrypt the private key with AAD binding to key ID
-                aad = f"keystore:{key_id}:dual".encode("utf-8")
-                ciphertext = cipher.encrypt(nonce, private_key, aad)
+                    # Encrypt the private key with AAD binding to key ID
+                    aad = f"keystore:{key_id}:dual".encode("utf-8")
+                    ciphertext = cipher.encrypt(nonce, private_key, aad)
 
-                # Combine the nonce and ciphertext
-                private_key_to_encrypt = nonce + ciphertext
+                    # Combine the nonce and ciphertext
+                    private_key_to_encrypt = nonce + ciphertext
 
-                # Clean up
-                secure_memzero(file_encryption_key)
+                finally:
+                    # Clean up on every path (gitlab#329 review)
+                    secure_memzero(file_encryption_key)
             except Exception as e:
                 raise KeystoreError(f"Failed to apply dual encryption: {e}")
 
@@ -558,13 +564,14 @@ class PQCKeystore:
             )
             key_encryption_key = self._derive_key(key_password, key_salt, security_level)
 
-            # Encrypt with key-specific encryption key
-            encrypted_private_key = self._encrypt_data_with_key(
-                private_key_to_encrypt, key_encryption_key
-            )
-
-            # Clean up the key
-            secure_memzero(key_encryption_key)
+            try:
+                # Encrypt with key-specific encryption key
+                encrypted_private_key = self._encrypt_data_with_key(
+                    private_key_to_encrypt, key_encryption_key
+                )
+            finally:
+                # Clean up on every path (gitlab#329 review)
+                secure_memzero(key_encryption_key)
 
         # Add to keystore
         self.keystore_data.setdefault("keys", {})
@@ -616,7 +623,13 @@ class PQCKeystore:
         # Check key cache first - skip cache if file_password provided
         # as the cache doesn't store dual-encryption information
         if key_id in self._key_cache and file_password is None:
-            return self._key_cache[key_id]
+            cached_public, cached_private = self._key_cache[key_id]
+            # The cache holds a wipeable bytearray (zeroed by close() /
+            # clear_cache() / eviction). Callers receive an immutable bytes copy
+            # because get_key's contract is bytes and the liboqs binding
+            # (ctypes create_string_buffer) rejects a bytearray; that copy is a
+            # residual the caller owns (gitlab#329).
+            return cached_public, bytes(cached_private)
 
         # Get key from keystore
         if "keys" not in self.keystore_data or key_id not in self.keystore_data["keys"]:
@@ -694,14 +707,15 @@ class PQCKeystore:
 
             # Decrypt with key-specific encryption key
             try:
-                private_key = self._decrypt_data_with_key(encrypted_private_key, key_encryption_key)
-            except Exception:
-                # Clean up and raise error
+                try:
+                    private_key = self._decrypt_data_with_key(
+                        encrypted_private_key, key_encryption_key
+                    )
+                except Exception:
+                    raise KeystorePasswordError("Incorrect key password")
+            finally:
+                # Clean up on every path (gitlab#329 review)
                 secure_memzero(key_encryption_key)
-                raise KeystorePasswordError("Incorrect key password")
-
-            # Clean up
-            secure_memzero(key_encryption_key)
 
         # Handle dual encryption if needed
         if dual_encryption:
@@ -730,32 +744,36 @@ class PQCKeystore:
                 nonce = private_key[:12]
                 ciphertext = private_key[12:]
 
-                # Create the cipher with the file key
-                cipher = AESGCM(file_encryption_key)
-
                 try:
-                    # Decrypt with AAD binding to key ID, fall back to no-AAD for legacy
-                    aad = f"keystore:{key_id}:dual".encode("utf-8")
+                    # Create the cipher with the file key
+                    cipher = AESGCM(file_encryption_key)
                     try:
-                        private_key = cipher.decrypt(nonce, ciphertext, aad)
+                        # Decrypt with AAD binding to key ID, fall back to no-AAD for legacy
+                        aad = f"keystore:{key_id}:dual".encode("utf-8")
+                        try:
+                            private_key = cipher.decrypt(nonce, ciphertext, aad)
+                        except Exception:
+                            # Legacy key encrypted without AAD
+                            private_key = cipher.decrypt(nonce, ciphertext, None)
                     except Exception:
-                        # Legacy key encrypted without AAD
-                        private_key = cipher.decrypt(nonce, ciphertext, None)
-                except Exception:
-                    # Clean up and raise error - this is a file password error
+                        # this is a file password error
+                        raise KeystorePasswordError(
+                            "Incorrect file password for dual-encrypted key"
+                        )
+                finally:
+                    # Clean up on every path (gitlab#329 review)
                     secure_memzero(file_encryption_key)
-                    raise KeystorePasswordError("Incorrect file password for dual-encrypted key")
-
-                # Clean up
-                secure_memzero(file_encryption_key)
             except Exception as e:
                 if isinstance(e, KeystorePasswordError):
                     raise  # Re-raise password errors
                 raise KeystoreError(f"Failed to handle dual encryption: {e}")
 
-        # Cache the key pair if not using dual encryption
+        # Cache the key pair if not using dual encryption. The cached copy is
+        # a bytearray so close()/clear_cache() can really zero it; the bytes
+        # returned to the caller (the AEAD's output) stay a caller-owned
+        # residual (gitlab#329).
         if not dual_encryption:
-            self._key_cache[key_id] = (public_key, private_key)
+            self._key_cache[key_id] = (public_key, bytearray(private_key))
 
         return public_key, private_key
 
@@ -779,9 +797,8 @@ class PQCKeystore:
         if "keys" in self.keystore_data and key_id in self.keystore_data["keys"]:
             del self.keystore_data["keys"][key_id]
 
-            # Remove from cache
-            if key_id in self._key_cache:
-                del self._key_cache[key_id]
+            # Remove from cache (wiping the cached private key - gitlab#329)
+            self._wipe_cached_key(key_id)
 
             return True
         return False
@@ -809,6 +826,12 @@ class PQCKeystore:
             self.keystore_data = old_keystore_data
             self.master_key = old_master_key
             raise KeystorePasswordError("Incorrect old password")
+
+        # load_keystore re-derived the (same) old master key into a new buffer;
+        # the previous buffer would otherwise linger in the heap unwiped
+        # (gitlab#329).
+        if old_master_key is not None and old_master_key is not self.master_key:
+            secure_memzero(old_master_key)
 
         # Generate a new salt
         new_salt = os.urandom(16)
@@ -850,7 +873,7 @@ class PQCKeystore:
             encrypted = self._encrypt_data(test_data)
             self.keystore_data["test_key"] = base64.b64encode(encrypted).decode("utf-8")
 
-        # Clean up
+        # Clean up (real in-place wipe: the master key is a bytearray)
         secure_memzero(old_master_key)
 
         # Save the keystore
@@ -928,11 +951,12 @@ class PQCKeystore:
             # Derive key-specific encryption key
             key_encryption_key = self._derive_key(new_password, key_salt, security_level)
 
-            # Encrypt with key-specific encryption key
-            encrypted_private_key = self._encrypt_data_with_key(private_key, key_encryption_key)
-
-            # Clean up
-            secure_memzero(key_encryption_key)
+            try:
+                # Encrypt with key-specific encryption key
+                encrypted_private_key = self._encrypt_data_with_key(private_key, key_encryption_key)
+            finally:
+                # Clean up on every path (gitlab#329 review)
+                secure_memzero(key_encryption_key)
 
             # Add salt
             key_data["salt"] = base64.b64encode(key_salt).decode("utf-8")
@@ -941,9 +965,8 @@ class PQCKeystore:
         key_data["use_master_password"] = new_uses_master
         key_data["private_key"] = base64.b64encode(encrypted_private_key).decode("utf-8")
 
-        # Remove from cache
-        if key_id in self._key_cache:
-            del self._key_cache[key_id]
+        # Remove from cache (wiping the cached private key - gitlab#329)
+        self._wipe_cached_key(key_id)
 
         # Save the keystore
         self.save_keystore()
@@ -1051,21 +1074,23 @@ class PQCKeystore:
                     # Use AES-GCM to encrypt the private key with the file key
                     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-                    # Generate a nonce for AES-GCM
-                    nonce = os.urandom(12)
+                    try:
+                        # Generate a nonce for AES-GCM
+                        nonce = os.urandom(12)
 
-                    # Create the cipher with the file key
-                    cipher = AESGCM(file_encryption_key)
+                        # Create the cipher with the file key
+                        cipher = AESGCM(file_encryption_key)
 
-                    # Encrypt the private key with AAD binding to key ID
-                    aad = f"keystore:{key_id}:dual".encode("utf-8")
-                    ciphertext = cipher.encrypt(nonce, private_key, aad)
+                        # Encrypt the private key with AAD binding to key ID
+                        aad = f"keystore:{key_id}:dual".encode("utf-8")
+                        ciphertext = cipher.encrypt(nonce, private_key, aad)
 
-                    # Combine the nonce and ciphertext
-                    private_key_to_encrypt = nonce + ciphertext
+                        # Combine the nonce and ciphertext
+                        private_key_to_encrypt = nonce + ciphertext
 
-                    # Clean up
-                    secure_memzero(file_encryption_key)
+                    finally:
+                        # Clean up on every path (gitlab#329 review)
+                        secure_memzero(file_encryption_key)
 
                     # Update dual encryption flag and salt
                     key_data["dual_encryption"] = True
@@ -1081,9 +1106,8 @@ class PQCKeystore:
             # Update the private key
             key_data["private_key"] = base64.b64encode(encrypted_private_key).decode("utf-8")
 
-            # Remove from cache
-            if key_id in self._key_cache:
-                del self._key_cache[key_id]
+            # Remove from cache (wiping the cached private key - gitlab#329)
+            self._wipe_cached_key(key_id)
 
         # Update other fields if provided
         if algorithm is not None:
@@ -1286,10 +1310,17 @@ class PQCKeystore:
         )
 
     def clear_cache(self) -> None:
-        """Clear the key cache for security"""
-        self._key_cache = {}
+        """Wipe every cached private key in place, then empty the cache.
 
-    def _derive_integrity_key(self) -> bytes:
+        Rebinding ``_key_cache = {}`` alone left the old buffers intact in the
+        heap (gitlab#329); the cache holds bytearrays precisely so this wipe
+        is real.
+        """
+        for _key_id, (_public, private) in list(self._key_cache.items()):
+            secure_memzero(private)
+        self._key_cache.clear()
+
+    def _derive_integrity_key(self) -> bytearray:
         """
         Derive the keystore integrity MAC key from the master key
 
@@ -1297,7 +1328,7 @@ class PQCKeystore:
         private-key encryption, so the MAC uses a domain-separated subkey.
 
         Returns:
-            The 32-byte HMAC key
+            The 32-byte HMAC key as a bytearray (the caller wipes it)
 
         Raises:
             KeystoreError: If the master key is not available
@@ -1305,7 +1336,13 @@ class PQCKeystore:
         if not self.master_key:
             raise KeystoreError("Master key not available")
 
-        return hmac.new(bytes(self.master_key), self.INTEGRITY_KEY_LABEL, hashlib.sha256).digest()
+        # hmac accepts the bytearray master key directly - the former
+        # bytes(self.master_key) was another unwiped heap copy of the master
+        # key (gitlab#329). The digest itself is bytes (residual); it is wrapped
+        # so the working copy can be wiped by _compute_integrity_mac.
+        return bytearray(
+            hmac.new(self.master_key, self.INTEGRITY_KEY_LABEL, hashlib.sha256).digest()
+        )
 
     def _compute_integrity_mac(self) -> bytes:
         """
@@ -1319,7 +1356,11 @@ class PQCKeystore:
         """
         payload = {k: v for k, v in self.keystore_data.items() if k != "integrity"}
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hmac.new(self._derive_integrity_key(), canonical, hashlib.sha256).digest()
+        integrity_key = self._derive_integrity_key()
+        try:
+            return hmac.new(integrity_key, canonical, hashlib.sha256).digest()
+        finally:
+            secure_memzero(integrity_key)
 
     def _verify_integrity(self) -> None:
         """
@@ -1353,13 +1394,11 @@ class PQCKeystore:
             try:
                 self._decrypt_data(base64.b64decode(self.keystore_data["test_key"]))
             except Exception:
-                secure_memzero(bytearray(self.master_key))
-                self.master_key = None
+                self._wipe_master_key()
                 self.keystore_data = None
                 raise KeystorePasswordError("Incorrect keystore password")
 
-        secure_memzero(bytearray(self.master_key))
-        self.master_key = None
+        self._wipe_master_key()
         self.keystore_data = None
         raise KeystoreIntegrityError(
             "Keystore integrity verification failed - the file was tampered with or corrupted"
@@ -1367,7 +1406,7 @@ class PQCKeystore:
 
     def _derive_master_key(
         self, password: str, salt: bytes, security_level: KeystoreSecurityLevel
-    ) -> bytes:
+    ) -> bytearray:
         """
         Derive the master key from the password
 
@@ -1383,7 +1422,7 @@ class PQCKeystore:
 
     def _derive_key(
         self, password: str, salt: bytes, security_level: KeystoreSecurityLevel
-    ) -> bytes:
+    ) -> bytearray:
         """
         Derive an encryption key from a password
 
@@ -1393,7 +1432,10 @@ class PQCKeystore:
             security_level: The security level for parameters
 
         Returns:
-            The derived key
+            The derived key as a bytearray, so the caller's secure_memzero()
+            is a real in-place wipe (gitlab#329). The KDF's own bytes output
+            (and the transient password.encode() bytes) are unavoidable
+            residuals.
         """
         # Get parameters for the security level
         params = self.SECURITY_PARAMS[security_level]
@@ -1411,7 +1453,7 @@ class PQCKeystore:
                 hash_len=32,
                 type=low_level.Type.ID,
             )
-            return key
+            return bytearray(key)
         except ImportError:
             # Fall back to PBKDF2 with warning
             import hashlib
@@ -1427,7 +1469,7 @@ class PQCKeystore:
                 params["pbkdf2_iterations"],
                 dklen=32,
             )
-            return key
+            return bytearray(key)
 
     def _encrypt_data(self, data: bytes) -> bytes:
         """

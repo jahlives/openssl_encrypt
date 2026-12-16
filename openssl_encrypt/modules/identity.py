@@ -423,12 +423,16 @@ class Identity:
                 kem_algorithm, enc_public_key, sig_algorithm, sig_public_key
             )
 
-            # Wrap private keys in CryptoKey for secure memory
+            # Wrap private keys in CryptoKey for secure memory. generate_keypair()
+            # returns immutable bytes, which secure_memzero() cannot wipe in
+            # place (the former calls here only zeroed throwaway copies); the
+            # originals are dropped right away and remain an unavoidable
+            # residual until the allocator reuses the block (gitlab#329).
             enc_priv_crypto = CryptoKey(key_data=enc_private_key)
-            secure_memzero(enc_private_key)  # Clean original
+            del enc_private_key
 
             sig_priv_crypto = CryptoKey(key_data=sig_private_key)
-            secure_memzero(sig_private_key)  # Clean original
+            del sig_private_key
 
             # Create protection configuration
             protection = None
@@ -1363,15 +1367,19 @@ def _encrypt_private_key(
     # Generate salt
     salt = secrets.token_bytes(16)
 
-    # Derive key with Argon2id
-    key = argon2.low_level.hash_secret_raw(
-        secret=passphrase.encode("utf-8"),
-        salt=salt,
-        time_cost=3,
-        memory_cost=65536,  # 64 MB
-        parallelism=4,
-        hash_len=32,
-        type=argon2.low_level.Type.ID,
+    # Derive key with Argon2id. The KDF returns immutable bytes (an unavoidable
+    # residual); wrap it in a bytearray at once so the copy we work with can be
+    # wiped in place - secure_memzero(bytes) was a dead wipe (gitlab#329).
+    key = bytearray(
+        argon2.low_level.hash_secret_raw(
+            secret=passphrase.encode("utf-8"),
+            salt=salt,
+            time_cost=3,
+            memory_cost=65536,  # 64 MB
+            parallelism=4,
+            hash_len=32,
+            type=argon2.low_level.Type.ID,
+        )
     )
 
     # Build AAD to bind ciphertext to identity and key purpose
@@ -1381,13 +1389,15 @@ def _encrypt_private_key(
         else None
     )
 
-    # Encrypt with AES-256-GCM
-    nonce = secrets.token_bytes(12)
-    cipher = AESGCM(key)
-    ciphertext = cipher.encrypt(nonce, private_key, aad)
-
-    # Clean sensitive data
-    secure_memzero(key)
+    try:
+        # Encrypt with AES-256-GCM (AESGCM copies the key into its own state;
+        # the bytearray is wiped below - gitlab#329)
+        nonce = secrets.token_bytes(12)
+        cipher = AESGCM(key)
+        ciphertext = cipher.encrypt(nonce, private_key, aad)
+    finally:
+        # Clean sensitive data (real in-place wipe: key is a bytearray)
+        secure_memzero(key)
 
     # Return: salt + nonce + ciphertext (includes tag)
     return salt + nonce + ciphertext
@@ -1445,10 +1455,13 @@ def _decrypt_private_key(
                 identity_name=identity_name,
                 key_purpose=key_purpose,
             )
-            # Wrap in CryptoKey for secure memory
-            crypto_key = CryptoKey(key_data=private_key_bytes)
-            # Clean temporary data
-            secure_memzero(private_key_bytes)
+            # decrypt_private_key hands back a bytearray copy; CryptoKey copies
+            # it into locked memory, then the bytearray is wiped in place
+            # (gitlab#329). The AEAD's own bytes output is the one residual.
+            try:
+                crypto_key = CryptoKey(key_data=private_key_bytes)
+            finally:
+                secure_memzero(private_key_bytes)
             return crypto_key
         except InvalidCredentialsError:
             raise ValueError("Failed to decrypt private key: Invalid password or HSM response")
@@ -1465,15 +1478,19 @@ def _decrypt_private_key(
     nonce = encrypted_data[16:28]
     ciphertext = encrypted_data[28:]
 
-    # Derive key with Argon2id
-    key = argon2.low_level.hash_secret_raw(
-        secret=passphrase.encode("utf-8"),
-        salt=salt,
-        time_cost=3,
-        memory_cost=65536,
-        parallelism=4,
-        hash_len=32,
-        type=argon2.low_level.Type.ID,
+    # Derive key with Argon2id - wrapped in a bytearray immediately so the
+    # wipe below is a real in-place wipe (gitlab#329); the KDF's bytes output
+    # is an unavoidable residual.
+    key = bytearray(
+        argon2.low_level.hash_secret_raw(
+            secret=passphrase.encode("utf-8"),
+            salt=salt,
+            time_cost=3,
+            memory_cost=65536,
+            parallelism=4,
+            hash_len=32,
+            type=argon2.low_level.Type.ID,
+        )
     )
 
     try:
@@ -1490,28 +1507,31 @@ def _decrypt_private_key(
         # Try with AAD first (new format), fall back to no-AAD (legacy)
         try:
             if aad:
-                private_key_bytes = cipher.decrypt(nonce, ciphertext, aad)
+                private_key_bytes = bytearray(cipher.decrypt(nonce, ciphertext, aad))
             else:
-                private_key_bytes = cipher.decrypt(nonce, ciphertext, None)
+                private_key_bytes = bytearray(cipher.decrypt(nonce, ciphertext, None))
         except Exception:
             if aad:
                 # Legacy key encrypted without AAD — fall back
-                private_key_bytes = cipher.decrypt(nonce, ciphertext, None)
+                private_key_bytes = bytearray(cipher.decrypt(nonce, ciphertext, None))
             else:
                 raise
 
-        # Wrap in CryptoKey for secure memory
-        crypto_key = CryptoKey(key_data=private_key_bytes)
-
-        # Clean temporary data
-        secure_memzero(private_key_bytes)
-        secure_memzero(key)
+        # Wrap in CryptoKey for secure memory (it copies into locked memory),
+        # then wipe the bytearray copy in place - a real wipe now (gitlab#329).
+        # AESGCM.decrypt's own bytes output is the one unavoidable residual.
+        try:
+            crypto_key = CryptoKey(key_data=private_key_bytes)
+        finally:
+            secure_memzero(private_key_bytes)
 
         return crypto_key
 
     except Exception as e:
-        secure_memzero(key)
         raise ValueError(f"Failed to decrypt private key: {e}")
+    finally:
+        # Real in-place wipe on every path (key is a bytearray)
+        secure_memzero(key)
 
 
 def resolve_recipients_with_self(recipients: list, sender, enabled: bool = True) -> list:

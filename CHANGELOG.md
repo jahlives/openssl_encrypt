@@ -926,6 +926,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of reporting a generic failure. Tests in the plugin's
   `test_password_login.py`.
 
+- **Key material is held in wipeable buffers where it used to be zeroised in
+  name only** (gitlab#329, hardening). `secure_memzero()` cannot clear an
+  immutable `bytes` object, yet identity protection, the identity helpers, the
+  PQC keystore and the PQC adapter passed `bytes` (or a throwaway
+  `bytearray(bytes)` copy) to it, so Argon2-derived keys, the keystore master
+  key, cached private keys and raw KEM shared secrets stayed in the heap. The
+  KDF outputs, the keystore master key and key cache, the identity encryption
+  keys and the shared-secret containers are now `bytearray`s wiped in
+  `finally` blocks (the cache is wiped on `clear_cache()` and eviction, the
+  master key on every wrong-password path), the secure heap zeroes a block
+  before unlocking it, and the remaining unwipeable copies (library inputs
+  that require `bytes`) are documented at the site. Tests:
+  `test_zeroization_329.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

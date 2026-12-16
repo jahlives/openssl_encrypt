@@ -821,14 +821,16 @@ class SecureMemoryAllocator:
             None,
         )
         if index is not None:
-            # Get container size before unlocking for tracking
+            # Get container size for tracking
             container_size = len(secure_container)
 
-            # Unlock memory
-            unlock_success = self._try_unlock_memory(secure_container)
-
-            # Securely zero memory and verify
+            # Securely zero memory and verify FIRST, while the pages are still
+            # locked: munlock-ing before the wipe opens a window in which the
+            # still-populated buffer may be paged out to swap (gitlab#329).
             zero_success = secure_memzero(secure_container)
+
+            # Unlock memory (the buffer is already zero at this point)
+            unlock_success = self._try_unlock_memory(secure_container)
 
             # Update allocation tracking (remove by index found via identity)
             del self.allocated_blocks[index]
