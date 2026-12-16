@@ -23,9 +23,10 @@ Features:
 import base64
 import hashlib
 import logging
+import re
 import ssl
 from typing import List, Optional, Set
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -46,14 +47,150 @@ from .config import ConfigError, KeyserverConfig, normalise_cert_fingerprint
 logger = logging.getLogger(__name__)
 
 
+# gitlab#354: upper bound for any server response body this plugin PARSES.
+# A key bundle is a few KiB; the largest legitimate body is a search result
+# of _MAX_SEARCH_CANDIDATES bundles, far below 1 MiB. Every request is made
+# with stream=False, so requests has already received the body when the
+# check runs: the cap bounds decoding/charset detection/JSON parsing of a
+# hostile body, not the transfer itself (that needs stream=True; follow-up).
+_MAX_RESPONSE_BYTES = 1024 * 1024
+
+# gitlab#354 review: a token the server hands us is written verbatim into a
+# credential file; bound it and require a string.
+_MAX_TOKEN_CHARS = 8192
+# PoP challenge nonce: 32 random bytes as hex (key_bundle.create_pop_signature)
+_NONCE_RE = re.compile(r"[0-9a-fA-F]{64}")  # used with fullmatch
+_CHALLENGE_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")  # used with fullmatch
+
+# gitlab#354: a registration_id is interpolated into a URL path; the server
+# issues opaque tokens, so anything outside this alphabet is crafted.
+_REGISTRATION_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")  # used with fullmatch
+
+
+def _declared_length(response) -> Optional[int]:
+    """The response's Content-Length header as an int, or None if absent/junk."""
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Content-Length")
+    except Exception:  # not a mapping
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", "replace")
+    if not isinstance(raw, str):
+        return None
+    raw = raw.strip()
+    # len cap: int() of a few thousand digits raises ValueError under
+    # CPython's int_max_str_digits; urllib3 passes the header through
+    # isdigit() is True for non-ASCII digit characters int() rejects
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 19:
+        return None
+    return int(raw)
+
+
+def _materialised_length(response) -> Optional[int]:
+    """Length of the already-downloaded body (bytes), or None if unknown.
+
+    With ``stream=False`` (every request this plugin makes) requests has
+    already read the body into ``response.content``; measuring it costs
+    nothing and, unlike ``.text``, does not run charset detection over it.
+    """
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        return len(content)
+    return None
+
+
+def _check_body_size(response) -> None:
+    """Refuse a response body above ``_MAX_RESPONSE_BYTES`` (gitlab#354).
+
+    Checked BEFORE ``.text`` / ``.json()`` are touched: ``.text`` decodes
+    (and, without a declared charset, charset-detects) the whole body and
+    ``.json()`` parses it -- a hostile server must not get either for free.
+
+    Raises:
+        NetworkError: If the declared or materialised length is too large.
+    """
+    # declared length first: with stream=True (follow-up) reading .content
+    # would download exactly the body this check exists to refuse
+    for probe in (_declared_length, _materialised_length):
+        length = probe(response)
+        if length is not None and length > _MAX_RESPONSE_BYTES:
+            raise NetworkError(
+                f"Keyserver response too large ({length} bytes; limit {_MAX_RESPONSE_BYTES})"
+            )
+
+
+def _bounded_json(response):
+    """``response.json()`` guarded by the body-size cap (gitlab#354).
+
+    Every place that parses server JSON goes through here.
+    """
+    _check_body_size(response)
+    return response.json()
+
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{1,%d}" % _MAX_TOKEN_CHARS)  # fullmatch
+
+
+def _server_token(data: dict, key: str) -> Optional[str]:
+    """A token field from server JSON: None if absent/empty, else a bounded str.
+
+    The shape covers both formats the server issues (JWT, token_urlsafe);
+    whitespace or control characters would poison the stored credential and
+    the Authorization header (review).
+
+    Raises:
+        NetworkError: If the field is present but not a usable token.
+    """
+    token = data.get(key)
+    if token is None or token == "":
+        return None
+    if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
+        raise NetworkError(f"Keyserver returned an invalid {key}")
+    return token
+
+
 def _safe_body(response) -> str:
     """Sanitize + truncate a server response body for an error message.
 
     The body is remote attacker input, unbounded and free-form; it must
     never reach the terminal raw (gitlab#172), and a multi-megabyte error
-    page must not become a multi-megabyte exception message.
+    page must not become a multi-megabyte exception message. gitlab#354:
+    the snippet is cut from the raw bytes -- ``.text`` would first decode
+    (and charset-detect) the entire body -- and an oversized body is not
+    read at all.
     """
-    return sanitize_for_display(response.text[:200])
+    for probe in (_declared_length, _materialised_length):
+        length = probe(response)
+        if length is not None and length > _MAX_RESPONSE_BYTES:
+            return f"[{length}-byte body not shown]"
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        snippet = bytes(content[:200]).decode("utf-8", "replace")
+    else:
+        text = getattr(response, "text", "")
+        snippet = text[:200] if isinstance(text, str) else ""
+    return sanitize_for_display(snippet)
+
+
+def _path_fingerprint(fingerprint) -> str:
+    """Validate + percent-encode a fingerprint for a URL path segment.
+
+    gitlab#354: the value is interpolated into the request path, so it must
+    be a full hex fingerprint as this plugin defines it (``identifier_kind``,
+    gitlab#323) and is encoded with nothing left unescaped -- a crafted value
+    cannot redirect the request to another endpoint.
+
+    Raises:
+        ValueError: If the value is not a full fingerprint.
+    """
+    if not isinstance(fingerprint, str) or identifier_kind(fingerprint) != "fingerprint":
+        raise ValueError("fingerprint must be a full colon-separated hex fingerprint")
+    # safe=":" keeps the wire format byte-identical for the server's path
+    # parameter; the regex above admits nothing else that quote() would touch
+    return quote(fingerprint.lower(), safe=":")
 
 
 _MAX_SEARCH_CANDIDATES = 64
@@ -234,6 +371,9 @@ class KeyserverPlugin(BasePlugin):
         # Configuration
         if config is None:
             config = KeyserverConfig.from_file()
+        # gitlab#354 review: a config mutated after construction (http://
+        # server, relative cache path) must not reach the request loops
+        config.validate()
         self.config = config
 
         # Cache
@@ -355,12 +495,12 @@ class KeyserverPlugin(BasePlugin):
                 )
 
                 if response.status_code == 200:
-                    data = response.json()
+                    data = _bounded_json(response)
                     if not isinstance(data, dict):
                         logger.warning("Token refresh on %s returned a non-object body", server)
                         continue
-                    new_access = data.get("access_token") or data.get("token")
-                    new_refresh = data.get("refresh_token")
+                    new_access = _server_token(data, "access_token") or _server_token(data, "token")
+                    new_refresh = _server_token(data, "refresh_token")
                     if not new_access:
                         return None
                     if (
@@ -383,7 +523,7 @@ class KeyserverPlugin(BasePlugin):
                         f"Token refresh failed on {server}: status {response.status_code}"
                     )
 
-            except requests.exceptions.RequestException as e:
+            except (requests.exceptions.RequestException, NetworkError) as e:
                 logger.warning(f"Token refresh request failed on {server}: {e}")
                 continue
 
@@ -621,7 +761,8 @@ class KeyserverPlugin(BasePlugin):
             # allow_redirects=False: a redirect to http:// would leave the pinned
             # https adapter entirely.
             if is_fingerprint:
-                url = f"{server_url}/api/v1/keys/{identifier.lower()}"
+                # gitlab#354: validated + percent-encoded path segment
+                url = f"{server_url}/api/v1/keys/{_path_fingerprint(identifier)}"
                 response = self.session.get(url, timeout=timeout, allow_redirects=False)
             else:
                 response = self.session.get(
@@ -631,7 +772,7 @@ class KeyserverPlugin(BasePlugin):
                     allow_redirects=False,
                 )
             if response.status_code == 200:
-                return _first_match(response.json())
+                return _first_match(_bounded_json(response))
             if response.status_code == 404:
                 return None
             raise NetworkError(
@@ -693,7 +834,9 @@ class KeyserverPlugin(BasePlugin):
                     )
                     continue
 
-                data = response.json()
+                data = _bounded_json(response)
+                if not isinstance(data, dict):
+                    continue
                 key_list = data.get("keys")
                 if not key_list:
                     continue
@@ -724,6 +867,9 @@ class KeyserverPlugin(BasePlugin):
                 continue
             except requests.exceptions.RequestException as e:
                 logger.warning(f"search_keys: request error on {server}: {e}")
+                continue
+            except NetworkError as e:
+                logger.warning(f"search_keys: refused response from {server}: {e}")
                 continue
             except Exception as e:
                 logger.error(f"search_keys: unexpected error on {server}: {e}")
@@ -844,16 +990,19 @@ class KeyserverPlugin(BasePlugin):
             )
 
             if response.status_code == 200:
-                data = response.json()
+                data = _bounded_json(response)
+                if not isinstance(data, dict):
+                    raise AuthenticationError("Login response is not a JSON object")
                 # Save access token
-                access_token = data.get("access_token") or data.get("token")
+                access_token = _server_token(data, "access_token") or _server_token(data, "token")
+                refresh_token = _server_token(data, "refresh_token")  # before any save
                 if not access_token:
                     # a 200 without a token is not a login (review round 5)
                     raise AuthenticationError("Login response carried no access token")
                 self.config.save_api_token(access_token)
                 # Save refresh token
-                if data.get("refresh_token"):
-                    self.config.save_refresh_token(data["refresh_token"])
+                if refresh_token:
+                    self.config.save_refresh_token(refresh_token)
                 # gitlab#374: persist the password only on explicit request
                 if effective_password and remember_password:
                     self.config.save_password(effective_password)
@@ -866,23 +1015,22 @@ class KeyserverPlugin(BasePlugin):
             elif response.status_code == 403:
                 # Server requires password setup (legacy client)
                 try:
-                    data = response.json()
-                    if data.get("status") == "password_required":
-                        # The message is remote JSON content; a hostile
-                        # server must not own the login terminal (gitlab#172).
-                        raise PasswordRequiredError(
-                            sanitize_for_display(str(data.get("message", ""))[:200])
-                            or "Password setup required."
-                        )
-                except (ValueError, KeyError):
+                    data = _bounded_json(response)
+                    if isinstance(data, dict) and data.get("status") == "password_required":
+                        # gitlab#354 review: the request carried the password, so
+                        # no server text is echoed at all (a hostile server must
+                        # not own the login terminal, gitlab#172); the genuine
+                        # server's message is this constant anyway.
+                        raise PasswordRequiredError("Password setup required.")
+                except (ValueError, KeyError, NetworkError):
                     pass
-                raise AuthenticationError(f"Login forbidden: {_safe_body(response)}")
+                # gitlab#354 review: the request carried the password; a server
+                # that echoes its input must not get it onto the terminal
+                raise AuthenticationError("Login forbidden (status 403)")
             elif response.status_code == 401:
                 raise AuthenticationError("Invalid credentials")
             else:
-                raise NetworkError(
-                    f"Login failed with status {response.status_code}: {_safe_body(response)}"
-                )
+                raise NetworkError(f"Login failed with status {response.status_code}")
 
         except requests.exceptions.Timeout:
             raise NetworkError("Request timeout")
@@ -933,16 +1081,19 @@ class KeyserverPlugin(BasePlugin):
             )
 
             if response.status_code == 200:
-                data = response.json()
+                data = _bounded_json(response)
+                if not isinstance(data, dict):
+                    raise AuthenticationError("Registration response is not a JSON object")
                 # Save JWT access token
-                access_token = data.get("access_token") or data.get("token")
+                access_token = _server_token(data, "access_token") or _server_token(data, "token")
                 if not access_token:
                     # a 200 without a token is not a registration (review)
                     raise AuthenticationError("Registration response carried no access token")
+                refresh_token = _server_token(data, "refresh_token")  # before any save
                 self.config.save_api_token(access_token)
                 # Save refresh token if provided
-                if data.get("refresh_token"):
-                    self.config.save_refresh_token(data["refresh_token"])
+                if refresh_token:
+                    self.config.save_refresh_token(refresh_token)
                 logger.info("Registered with keyserver")
                 return data
             else:
@@ -954,6 +1105,8 @@ class KeyserverPlugin(BasePlugin):
             raise NetworkError("Request timeout")
         except requests.exceptions.ConnectionError as e:
             raise NetworkError(f"Connection failed: {e}")
+        except (AuthenticationError, NetworkError):
+            raise
         except requests.exceptions.RequestException as e:
             raise NetworkError(f"Request failed: {e}")
 
@@ -1013,9 +1166,14 @@ class KeyserverPlugin(BasePlugin):
                 f"Email registration failed with status {response.status_code}: {_safe_body(response)}"
             )
 
-        data = response.json()
-        registration_id = data["registration_id"]
-        status_url = f"{server_url}/api/v1/keys/register/status/{registration_id}"
+        data = _bounded_json(response)
+        registration_id = data.get("registration_id") if isinstance(data, dict) else None
+        # gitlab#354: server-supplied value interpolated into the URL path
+        if not isinstance(registration_id, str) or not _REGISTRATION_ID_RE.fullmatch(
+            registration_id
+        ):
+            raise NetworkError("Email registration response carried a malformed registration_id")
+        status_url = f"{server_url}/api/v1/keys/register/status/{quote(registration_id, safe='')}"
 
         # Step 2: Poll until confirmed or timeout (30 minutes)
         import time
@@ -1033,11 +1191,13 @@ class KeyserverPlugin(BasePlugin):
             try:
                 status_response = self.session.get(
                     status_url,
-                    timeout=(
-                        self.config.connect_timeout_seconds,
-                        self.config.read_timeout_seconds,
-                    ),
+                    timeout=(self.config.connect_timeout_seconds, self.config.read_timeout_seconds),
                 )
+            except requests.exceptions.TooManyRedirects as e:
+                # gitlab#354: the session never follows redirects
+                # (max_redirects=0), so a redirecting status endpoint will
+                # redirect on every poll; retrying for 30 minutes is pointless.
+                raise NetworkError(f"Registration status endpoint redirected; refusing: {e}")
             except requests.exceptions.RequestException:
                 # Transient network error during polling — retry
                 time.sleep(poll_interval)
@@ -1049,18 +1209,35 @@ class KeyserverPlugin(BasePlugin):
             if status_response.status_code == 404:
                 raise NetworkError("Registration not found.")
 
+            if 400 <= status_response.status_code < 500 and status_response.status_code not in (
+                408,
+                429,
+            ):
+                # gitlab#354: a client error other than timeout/throttling
+                # will not change by polling again -- fail now, not in 30 min.
+                raise NetworkError(
+                    f"Registration status check failed with status "
+                    f"{status_response.status_code}: {_safe_body(status_response)}"
+                )
+
             if status_response.status_code != 200:
                 time.sleep(poll_interval)
                 continue
 
-            status_data = status_response.json()
+            status_data = _bounded_json(status_response)
+            if not isinstance(status_data, dict):
+                raise NetworkError("Registration status response is not a JSON object")
 
-            if status_data["status"] == "confirmed":
-                # Save access token
-                self.config.save_api_token(status_data["access_token"])
+            if status_data.get("status") == "confirmed":
+                # Save access token (validated BEFORE any save: gitlab#354 review)
+                access_token = _server_token(status_data, "access_token")
+                refresh_token = _server_token(status_data, "refresh_token")
+                if not access_token:
+                    raise NetworkError("Registration confirmed without an access token")
+                self.config.save_api_token(access_token)
                 # Save refresh token if provided
-                if status_data.get("refresh_token"):
-                    self.config.save_refresh_token(status_data["refresh_token"])
+                if refresh_token:
+                    self.config.save_refresh_token(refresh_token)
                 logger.info("Email registration confirmed")
                 return status_data
 
@@ -1090,7 +1267,18 @@ class KeyserverPlugin(BasePlugin):
             raise NetworkError(
                 f"Challenge request failed with status {response.status_code}: {_safe_body(response)}"
             )
-        return response.json()
+        challenge = _bounded_json(response)
+        # gitlab#354 review: the nonce is signed with the user's key -- only a
+        # well-formed 32-byte hex nonce and an opaque id are accepted
+        if (
+            not isinstance(challenge, dict)
+            or not isinstance(challenge.get("nonce"), str)
+            or not _NONCE_RE.fullmatch(challenge["nonce"])
+            or not isinstance(challenge.get("challenge_id"), str)
+            or not _CHALLENGE_ID_RE.fullmatch(challenge["challenge_id"])
+        ):
+            raise NetworkError("Keyserver returned a malformed PoP challenge")
+        return challenge
 
     def upload_key(self, bundle: PublicKeyBundle, signing_private_key_bytes: bytes = None) -> bool:
         """
@@ -1182,6 +1370,7 @@ class KeyserverPlugin(BasePlugin):
             True if revoked successfully
 
         Raises:
+            ValueError: If ``fingerprint`` is not a full hex fingerprint (gitlab#354)
             AuthenticationError: If JWT token not set or invalid
             NetworkError: If network request fails
         """
@@ -1189,11 +1378,15 @@ class KeyserverPlugin(BasePlugin):
             logger.error("Keyserver plugin disabled")
             return False
 
+        # gitlab#354: the fingerprint is interpolated into the URL path --
+        # validate the format and percent-encode it before any request.
+        path_fingerprint = _path_fingerprint(fingerprint)
+
         # Revoke on all configured servers
         success = False
         for server in self.config.servers:
             try:
-                revoke_url = f"{server}/api/v1/keys/{fingerprint}/revoke"
+                revoke_url = f"{server}/api/v1/keys/{path_fingerprint}/revoke"
                 data = {"signature": signature.hex()}
 
                 response = self._authenticated_request(

@@ -22,11 +22,13 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlsplit
 
 from ...modules.crypt_utils import eprint
 from ...modules.file_permissions import (
     PermissionLevel,
     check_permissions,
+    create_secure_directory,
     get_posix_mode,
 )
 from ...modules.plugin_system.plugin_config import ensure_plugin_data_dir
@@ -108,7 +110,84 @@ class KeyserverConfig:
     enable_cert_pinning: bool = False  # Enable certificate pinning validation
 
     def __post_init__(self):
-        """Validate configuration after initialization."""
+        """Normalise path fields and validate the configuration.
+
+        A dataclass runs this once, at construction; attribute assignment
+        afterwards is not re-checked. ``from_file`` and ``to_file`` therefore
+        call :meth:`validate` explicitly (gitlab#354).
+        """
+        self.validate()
+
+    def validate(self) -> None:
+        """Validate the whole configuration; idempotent.
+
+        gitlab#354: server URLs, timeouts and cache settings are checked
+        BEFORE the credential-file paths. The credential defaults are None on
+        a host where the plugin data directory cannot be secured, and with the
+        former order every configuration error on such a host was reported as
+        "api_token_file is not set".
+
+        Raises:
+            ConfigError: On the first problem found.
+        """
+        # Validate server URLs are HTTPS only
+        if not isinstance(self.servers, list):
+            raise ConfigError("servers must be a list of HTTPS URLs")
+        for server in self.servers:
+            if not isinstance(server, str) or not server.startswith("https://"):
+                raise ConfigError(
+                    f"Invalid server URL: {server}. Only HTTPS URLs are allowed for security."
+                )
+            # gitlab#354 review: a base URL is concatenated with the API path,
+            # so a query, fragment or userinfo in it would land the validated
+            # path segment inside a query string / send credentials
+            try:
+                parts = urlsplit(server)
+            except ValueError as exc:
+                raise ConfigError(f"Invalid server URL: {server} ({exc})") from exc
+            if (
+                parts.scheme != "https"
+                or not parts.netloc
+                or parts.username is not None
+                or parts.password is not None
+                or parts.query
+                or parts.fragment
+            ):
+                raise ConfigError(
+                    f"Invalid server URL: {server}. Use https://host[:port][/base] without "
+                    "credentials, query or fragment."
+                )
+
+        # Validate timeouts and cache settings: real numbers, sane ranges
+        # (gitlab#354 review: bool is an int subclass and must not pass)
+        for name, upper in (
+            ("connect_timeout_seconds", 3600),
+            ("read_timeout_seconds", 3600),
+            ("cache_ttl_seconds", 10 * 365 * 86400),
+            ("cache_max_entries", 1_000_000),
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigError(f"{name} must be a number")
+            if value <= 0:
+                raise ConfigError(f"{name} must be positive")
+            if value > upper:
+                raise ConfigError(f"{name} must not exceed {upper}")
+        # gitlab#323: "pinning on" without pins would silently run unpinned,
+        # and a malformed pin must be a readable configuration error rather
+        # than a traceback from the adapter.
+        if self.cert_fingerprints is not None:
+            if not isinstance(self.cert_fingerprints, list):
+                raise ConfigError("cert_fingerprints must be a list of SHA-256 fingerprints")
+            self.cert_fingerprints = [
+                normalise_cert_fingerprint(fp) for fp in self.cert_fingerprints
+            ]
+        if self.enable_cert_pinning and not self.cert_fingerprints:
+            raise ConfigError(
+                "enable_cert_pinning is set but cert_fingerprints is empty; add the server's "
+                "SHA-256 certificate fingerprint or disable pinning"
+            )
+
         # Convert string paths to Path objects
         if isinstance(self.cache_path, str):
             self.cache_path = Path(self.cache_path).expanduser()
@@ -136,39 +215,6 @@ class KeyserverConfig:
                 )
             if not isinstance(value, Path) or not value.is_absolute():
                 raise ConfigError(f"{attr} must be an absolute path")
-
-        # Validate server URLs are HTTPS only
-        for server in self.servers:
-            if not server.startswith("https://"):
-                raise ConfigError(
-                    f"Invalid server URL: {server}. Only HTTPS URLs are allowed for security."
-                )
-
-        # Validate timeouts
-        if self.connect_timeout_seconds <= 0:
-            raise ConfigError("connect_timeout_seconds must be positive")
-        if self.read_timeout_seconds <= 0:
-            raise ConfigError("read_timeout_seconds must be positive")
-
-        # Validate cache settings
-        if self.cache_ttl_seconds <= 0:
-            raise ConfigError("cache_ttl_seconds must be positive")
-        if self.cache_max_entries <= 0:
-            raise ConfigError("cache_max_entries must be positive")
-        # gitlab#323: "pinning on" without pins would silently run unpinned,
-        # and a malformed pin must be a readable configuration error rather
-        # than a traceback from the adapter.
-        if self.cert_fingerprints is not None:
-            if not isinstance(self.cert_fingerprints, list):
-                raise ConfigError("cert_fingerprints must be a list of SHA-256 fingerprints")
-            self.cert_fingerprints = [
-                normalise_cert_fingerprint(fp) for fp in self.cert_fingerprints
-            ]
-        if self.enable_cert_pinning and not self.cert_fingerprints:
-            raise ConfigError(
-                "enable_cert_pinning is set but cert_fingerprints is empty; add the server's "
-                "SHA-256 certificate fingerprint or disable pinning"
-            )
 
     @classmethod
     def from_file(cls, config_path: Optional[Path] = None) -> "KeyserverConfig":
@@ -209,6 +255,7 @@ class KeyserverConfig:
                 data["password_file"] = Path(data["password_file"]).expanduser()
 
             config = cls(**data)
+            config.validate()  # gitlab#354: explicit, same check as to_file()
             logger.info(f"Loaded keyserver config from {config_path}")
             return config
 
@@ -231,8 +278,13 @@ class KeyserverConfig:
 
         config_path = Path(config_path).expanduser()
 
-        # Ensure parent directory exists
-        config_path.parent.mkdir(parents=True, exist_ok=True)
+        # gitlab#354: __post_init__ does not re-run on attribute assignment;
+        # never persist a configuration that was mutated into an invalid state.
+        self.validate()
+
+        # Ensure parent directory exists -- 0700, it holds the credential files
+        # (gitlab#354 review; the cache refuses a wider directory)
+        create_secure_directory(config_path.parent, PermissionLevel.OWNER_FULL)
 
         # Convert to dictionary (exclude api_token for security)
         data = {
@@ -532,7 +584,7 @@ def _get_default_config_path() -> Path:
     """Get default configuration file path."""
     # Use plugins/keyserver/ as base directory
     config_dir = Path.home() / ".openssl_encrypt" / "plugins" / "keyserver"
-    config_dir.mkdir(parents=True, exist_ok=True)
+    create_secure_directory(config_dir, PermissionLevel.OWNER_FULL)  # gitlab#354 review
     return config_dir / "config.json"
 
 

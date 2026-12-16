@@ -19,12 +19,19 @@ Features:
 
 import json
 import logging
+import os
 import sqlite3
+import stat
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from ...modules.crypt_utils import eprint, sanitize_for_display
+from ...modules.file_permissions import (
+    PermissionLevel,
+    create_secure_directory,
+    create_secure_file,
+)
 from ...modules.key_bundle import PublicKeyBundle, identifier_kind
 
 logger = logging.getLogger(__name__)
@@ -73,8 +80,11 @@ class KeyserverCache:
         self.max_entries = max_entries
         self.ttl_seconds = ttl_seconds
 
-        # Ensure parent directory exists
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        # gitlab#354: the cache directory must be 0700 and the database file
+        # 0600 BEFORE sqlite3 touches them -- sqlite3.connect() creates the
+        # file at the umask (0644), and the -journal/-wal sidecars take the
+        # mode of the database file and live in its directory.
+        self._secure_cache_location()
 
         # Initialize database
         self._init_database()
@@ -84,8 +94,97 @@ class KeyserverCache:
             f"(max={max_entries}, ttl={ttl_seconds}s)"
         )
 
+    def _secure_cache_location(self) -> None:
+        """Create the cache directory (0700) and file (0600) with pinned modes.
+
+        gitlab#354: ``sqlite3.connect`` creates a missing database at the
+        process umask, typically 0644, although the guide promises 0600; and
+        the ``-journal`` / ``-wal`` sidecars inherit the database file's mode
+        and the directory's listing permissions. The directory and an empty
+        database file are therefore created through the shared secure-file
+        helpers first (no umask dependence, O_NOFOLLOW, fchmod), and a
+        pre-existing wider file or directory is tightened with a warning.
+
+        Raises:
+            CacheError: If the location cannot be created or secured.
+        """
+        parent = self.cache_path.parent
+        try:
+            if parent.is_dir():
+                # gitlab#354 review: the parent is operator-named (cache_path
+                # is configurable) -- $HOME or /tmp must not be chmod'ed by a
+                # cache initialiser. A pre-existing directory is CHECKED: it
+                # must be owned by us and not group/world-accessible.
+                st = os.stat(parent)
+                if os.name == "posix" and st.st_uid != os.geteuid():
+                    raise CacheError(
+                        f"Keyserver cache directory {parent} is not owned by the current user"
+                    )
+                if os.name == "posix" and stat.S_IMODE(st.st_mode) & 0o077:
+                    raise CacheError(
+                        f"Keyserver cache directory {parent} is accessible to other users "
+                        f"(mode {oct(stat.S_IMODE(st.st_mode))}); use a private directory "
+                        "or chmod 700 it"
+                    )
+            elif parent.exists() or parent.is_symlink():
+                raise CacheError(f"Keyserver cache directory {parent} is not a directory")
+            else:
+                # creates each missing component at 0700
+                create_secure_directory(parent, PermissionLevel.OWNER_FULL)
+        except OSError as e:
+            raise CacheError(f"Cannot secure keyserver cache directory {parent}: {e}") from e
+
+        try:
+            # O_EXCL: never truncate an existing database; FileExistsError
+            # means "already there" and we only check/tighten its mode below.
+            fd = create_secure_file(self.cache_path, PermissionLevel.OWNER_ONLY, exclusive=True)
+            os.close(fd)
+            return
+        except FileExistsError:
+            pass
+        except OSError as e:
+            raise CacheError(f"Cannot create keyserver cache file {self.cache_path}: {e}") from e
+
+        # gitlab#354 review: O_EXCL reports EEXIST for a planted symlink too,
+        # so the existing entry is inspected and tightened through an
+        # O_NOFOLLOW descriptor -- never by path, which would chmod and then
+        # open whatever the link points at.
+        try:
+            fd = os.open(
+                str(self.cache_path),
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+        except OSError as e:
+            raise CacheError(
+                f"Cannot open keyserver cache file {self.cache_path} "
+                f"(symbolic link or unreadable): {e}"
+            ) from e
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise CacheError(f"Keyserver cache file {self.cache_path} is not a regular file")
+            if os.name == "posix" and st.st_uid != os.geteuid():
+                raise CacheError(
+                    f"Keyserver cache file {self.cache_path} is not owned by the current user"
+                )
+            if os.name == "posix" and stat.S_IMODE(st.st_mode) & 0o077:
+                logger.warning(
+                    "Keyserver cache file %s has insecure permissions %s; tightening to 0600",
+                    self.cache_path,
+                    oct(stat.S_IMODE(st.st_mode)),
+                )
+                os.fchmod(fd, 0o600)
+        except OSError as e:
+            raise CacheError(f"Cannot secure keyserver cache file {self.cache_path}: {e}") from e
+        finally:
+            os.close(fd)
+
     def _init_database(self) -> None:
         """Initialize SQLite database with schema."""
+        # sqlite3.connect() opens by path and follows links; refuse a link
+        # swapped in after _secure_cache_location() (gitlab#354 review)
+        if os.path.islink(self.cache_path):
+            raise CacheError(f"Keyserver cache file {self.cache_path} is a symbolic link")
         with sqlite3.connect(self.cache_path) as conn:
             cursor = conn.cursor()
 

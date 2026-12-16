@@ -992,6 +992,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of being probed from the plugins directory at run time. Tests:
   `test_plugin_builtin_allowlist_376.py`.
 
+- **Keyserver plugin hardening residuals** (gitlab#354). The on-disk cache
+  database and its directory are created 0600/0700, a pre-existing cache
+  directory must be private (it is checked, never chmod'ed) and an existing
+  file is inspected and tightened through a non-following descriptor (a
+  planted symlink or a foreign-owned file is refused); `KeyserverConfig.validate()`
+  checks server URLs (HTTPS, no credentials, query or fragment), numeric
+  settings (type and range), pinning and paths in a sensible order, runs on
+  load, before save and when the plugin starts; every server response body
+  is bounded before it is parsed; tokens handed out by the server are validated (shape and length) before
+  anything is persisted and the proof-of-possession challenge is validated
+  before it is signed; fingerprints and
+  registration ids are validated before they become URL path segments (wire
+  format unchanged); login errors never echo the server body (the request
+  carried the password); the registration polling loop fails fast on
+  redirects and client errors. Tests:
+  `plugins/keyserver/unittests/test_hardening_354.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

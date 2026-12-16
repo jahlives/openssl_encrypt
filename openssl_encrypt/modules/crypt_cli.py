@@ -4278,6 +4278,7 @@ def handle_keyserver_command(args):
     # Import keyserver components
     try:
         from ..plugins.keyserver import KeyserverConfig, KeyserverPlugin
+        from ..plugins.keyserver.cache import CacheError as _KsCacheError
         from ..plugins.keyserver.config import ConfigError as _KsConfigError
 
         def _plugin_or_exit(cfg):
@@ -4288,6 +4289,9 @@ def handle_keyserver_command(args):
                 return KeyserverPlugin(cfg)
             except _KsConfigError as exc:
                 eprint(f"✗ Keyserver configuration error: {sanitize_for_display(str(exc))}")
+                sys.exit(1)
+            except _KsCacheError as exc:  # gitlab#354: unsecurable cache location
+                eprint(f"✗ Keyserver cache error: {sanitize_for_display(str(exc))}")
                 sys.exit(1)
 
         from .identity import IdentityStore
