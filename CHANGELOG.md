@@ -947,6 +947,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by this line could not be decrypted by it. Those labels are now explicit
   aliases of AES-GCM here (with a note); unknown labels stay refused.
 
+- **CI runner script: baseline selection survives expired artifacts**
+  (gitlab#348). `scripts/ci_test_run.py` picked the newest successful `test`
+  job and crashed when its junit artifact had expired, and once saved a JSON
+  error body as a baseline. It now walks the candidates lazily newest-first
+  (successful jobs, then failed ones that still carry a complete junit) and
+  warns loudly when the baseline is a failed job, skips artifacts that are
+  missing, oversized or not XML, validates `--baseline-file` and `--compare`
+  inputs, accepts `--baseline-job <id>` (one baseline source at a time,
+  positive ids only), lists the still-failing tests, and writes the after
+  junit 0600.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message
