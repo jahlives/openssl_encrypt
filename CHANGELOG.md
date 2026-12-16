@@ -1505,6 +1505,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`encrypt --keystore` produced files nothing could decrypt, and
+  `--dual-encrypt-key` was silently dropped** (gitlab#325; the embedded-key
+  bypass in that issue's title was closed by gitlab#357). On the monolithic
+  parser (`-i FILE ... --keystore K encrypt`, the only one that exposes
+  `--keystore`) both encrypt sites discarded the key pair returned by
+  `auto_generate_pqc_key` and never loaded an explicit `--key-id`: a key was
+  added to the keystore and its id recorded in the file, but the file was
+  encrypted to the throw-away pair generated earlier, whose private key was
+  stored nowhere. The run exited 0 and the file could not be decrypted, with
+  or without the keystore. The file is now encrypted to the keystore entry it
+  names (auto-generated, reused, or `--key-id`; the entry's algorithm and
+  dual-encryption status must match the request), and decrypts through the
+  keystore. Fail-closed changes that come with a working keystore path:
+  `--dual-encrypt-key` used to be disabled with a warning whenever
+  `args.password` was unset (always, when the password came from the
+  environment or the prompt) while the file was still flagged dual — it is
+  now applied with the real file password, or refused; an unusable keystore
+  aborts instead of falling back to a throw-away key; `--pqc-store-key`
+  (would embed the shared, long-lived keystore key in every file under that
+  file's password alone), `--pqc-keyfile`, `--key-id` with
+  `--auto-generate-key`, `--key-id` with a keystore file that does not
+  exist, output to stdout, and every algorithm other than `ml-kem-*-hybrid`
+  among the PQC ones (hqc, mayo, cross, `ml-kem-*-chacha20`) are refused
+  together with `--keystore`, before a key file is written or the keystore
+  is created; these aborts and "keystore not found" now exit 1 with
+  the reason on stderr regardless of `--quiet` and leave no empty output file
+  (they used to `return 1` into a discarded value, i.e. exit 0). The helper
+  no longer writes the raw private key and `pqc_private_key_embedded` into
+  `hash_config` (latent: the metadata builder dropped it). On decrypt,
+  `get_pqc_key_for_decryption` reads the dual-encryption flag for every
+  format >= 4 (it stopped at v6, so the gitlab#131 F18 mismatch gate was not
+  reached for current files) and it and `extract_key_id_from_metadata` read
+  `derivation_config.keystore_id` for every format >= 6 instead of taking the
+  first UUID-shaped string in the header. `PQCKeystore.list_keys` reports
+  `dual_encryption`; key selection skips entries that do not open (own key
+  password, another file password) and adds a key instead. Note, unchanged
+  by design: without `--dual-encrypt-key` the file password is not needed to
+  decrypt a keystore-encrypted ML-KEM file — the keystore and its password
+  are; encrypt now says so. Tests: `test_keystore_autogen_key_325.py`.
+  On 1.4.x the monolithic parser is reached when an option only it knows
+  (`--quick`, `--auto-create-keystore`, `--dual-encrypt-key`, ...) directly
+  precedes `encrypt`; ML-KEM names arrive there rewritten to the legacy
+  `kyberNNN-hybrid` spelling, which the keystore helpers treat as the same
+  key type as an `ML-KEM-NNN` entry (same parameter set only).
+
 - **Asymmetric CLI: `--overwrite --shred` destroyed the result, asymmetric
   `encrypt --shred` raised ImportError, and the default decrypt output name
   split the whole path** (gitlab#349, github#205). `decrypt --with-key ID

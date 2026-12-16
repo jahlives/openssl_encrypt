@@ -48,7 +48,7 @@ from .crypt_core import (
     extract_file_metadata,
     get_file_permissions,
 )
-from .crypt_errors import set_debug_mode
+from .crypt_errors import KeystoreError, set_debug_mode
 from .crypt_utils import (
     display_password_with_timeout,
     eprint,
@@ -84,7 +84,11 @@ from .config_analyzer import ConfigurationAnalyzer
 from .config_wizard import generate_cli_arguments, run_configuration_wizard
 from .credential_env import CredentialError, consume_env, resolve_credential
 from .credential_env import validated as credential_validated
-from .keystore_utils import auto_generate_pqc_key
+from .keystore_utils import (
+    auto_generate_pqc_key,
+    check_keystore_encrypt_options,
+    load_keystore_keypair_for_encryption,
+)
 
 # Import keystore-related modules
 from .keystore_wrapper import decrypt_file_with_keystore, encrypt_file_with_keystore
@@ -5247,6 +5251,80 @@ def _claim_explicit_output(args, second_password=None) -> Optional[str]:
             eprint(f"Error: {message}")
         sys.exit(1)
     return out_s
+
+
+def _abort_keystore_encrypt(error: Exception) -> None:
+    """Abort an ``encrypt --keystore`` run that cannot use its keystore key.
+
+    Prints the reason regardless of ``--quiet`` (a bare exit status would not
+    say why nothing was written) and exits 1. ``sys.exit`` rather than a
+    ``return`` from the handler: a bare return reads as success to the
+    dispatch tail (exit status 0, reserved output kept). Only the static
+    ``details`` text of the error is shown, never ``str()`` of a wrapped
+    exception (gitlab#325).
+
+    Args:
+        error: The ``KeystoreError`` raised by the keystore helpers.
+    """
+    reason = getattr(error, "details", None) or "the keystore key is not available"
+    eprint(f"Encryption aborted: {reason}")
+    sys.exit(1)
+
+
+def _keystore_keypair_for_encrypt(args, hash_config, password, pqc_keypair):
+    """Pick the key pair an ``encrypt --keystore`` run must encrypt to.
+
+    gitlab#325: the file records a keystore key id, so it has to be encrypted
+    to that entry's key. Both the explicit ``--key-id`` and the auto-generated
+    case used to leave the throw-away pair in place, producing a file nothing
+    could decrypt.
+
+    Args:
+        args: Parsed command-line arguments.
+        hash_config: Hash configuration; receives the key id when a key is
+            auto-generated.
+        password: The file password (needed for dual encryption).
+        pqc_keypair: The pair selected so far (kept when the keystore does
+            not apply to this algorithm).
+
+    Returns:
+        tuple: ``(pqc_keypair, key_id)``.
+    """
+    key_id = getattr(args, "key_id", None)
+    # 1.4.x: ml_kem_patch rewrites ML-KEM names to the legacy kyber ones
+    is_ml_kem = str(args.algorithm).startswith(("ml-kem", "kyber"))
+    from_keystore = False
+    try:
+        if key_id is not None and is_ml_kem:
+            pqc_keypair = load_keystore_keypair_for_encryption(args, key_id, file_password=password)
+            from_keystore = True
+        elif (key_id is None and is_ml_kem) or getattr(args, "auto_generate_key", False):
+            # Always auto-generate a key if we're using a keystore with a PQC
+            # algorithm and no key_id is provided, or explicitly requested
+            # with --auto-generate-key
+            if not getattr(args, "auto_generate_key", False):
+                if not args.quiet:
+                    eprint("Auto-generating key for keystore")
+                setattr(args, "auto_generate_key", True)
+            # Updates hash_config with the key id and returns the keystore pair
+            keystore_keypair, _ = auto_generate_pqc_key(args, hash_config, file_password=password)
+            if keystore_keypair is not None:
+                pqc_keypair = keystore_keypair
+                key_id = hash_config.get("pqc_keystore_key_id")
+                from_keystore = True
+    except KeystoreError as e:
+        _abort_keystore_encrypt(e)
+    if from_keystore:
+        if not args.quiet:
+            eprint("Encrypting to the keystore key pair")
+        if not getattr(args, "dual_encrypt_key", False):
+            # Not gated on --quiet: this is what the file's protection rests on.
+            eprint(
+                "Note: this file is protected by the keystore key. Without "
+                "--dual-encrypt-key the file password is not needed to decrypt it; "
+                "whoever holds the keystore and its password can."
+            )
+    return pqc_keypair, key_id
 
 
 def _discard_reserved_outputs(paths) -> None:
@@ -10878,6 +10956,14 @@ def main_with_args(args=None):
             # reported after the input had already been replaced (gitlab#157).
             # Handle PQC key operations (for non-overwriting case)
             pqc_keypair = None
+            # gitlab#325: options that contradict encrypting to a keystore key
+            # are refused here, before a key file is generated, read or
+            # unwrapped and before the keystore is created, opened or changed.
+            if getattr(args, "keystore", None):
+                try:
+                    check_keystore_encrypt_options(args)
+                except KeystoreError as e:
+                    _abort_keystore_encrypt(e)
             if args.algorithm in [
                 "kyber512-hybrid",
                 "kyber768-hybrid",
@@ -11494,12 +11580,14 @@ def main_with_args(args=None):
                                 if not args.quiet:
                                     eprint(f"Created new keystore at {args.keystore}")
                             else:
-                                # Abort
-                                if not args.quiet:
-                                    eprint(
-                                        f"Encryption aborted: Keystore not found at {args.keystore}"
+                                # Abort (gitlab#325: with exit status 1 -- the bare `return 1`
+                                # here was discarded and the run ended as a success)
+                                _abort_keystore_encrypt(
+                                    KeystoreError(
+                                        "the keystore file does not exist (use "
+                                        "--auto-create-keystore to create it)"
                                     )
-                                return 1
+                                )
 
                         # Get keystore password if needed
                         keystore_password = None
@@ -11520,21 +11608,14 @@ def main_with_args(args=None):
                         else:
                             keystore_password = getpass.getpass("Enter keystore password: ")
 
-                        # Check if we should auto-generate a key
-                        key_id = getattr(args, "key_id", None)
-                        # Always auto-generate a key if we're using a keystore with PQC algorithm
-                        # and no key_id is provided, or explicitly requested with --auto-generate-key
-                        if (key_id is None and args.algorithm.startswith("kyber")) or getattr(
-                            args, "auto_generate_key", False
-                        ):
-                            # Set the auto_generate_key flag for the auto_generate_pqc_key function
-                            if not hasattr(args, "auto_generate_key") or not args.auto_generate_key:
-                                if not args.quiet:
-                                    eprint("Auto-generating key for keystore")
-                                setattr(args, "auto_generate_key", True)
-                            # Auto-generate key
-                            # This will update hash_config with key_id
-                            auto_generate_pqc_key(args, hash_config)
+                        # The key pair the file is encrypted to comes from the keystore
+                        # (gitlab#325); aborts with exit 1 when it is not available.
+                        pqc_keypair, key_id = _keystore_keypair_for_encrypt(
+                            args,
+                            hash_config,
+                            password,
+                            pqc_keypair if "pqc_keypair" in locals() else None,
+                        )
 
                         # Encrypt using keystore integration
                         success = encrypt_file_with_keystore(
@@ -11860,6 +11941,15 @@ def main_with_args(args=None):
 
             # Handle stdout output for stdin input
             if output_file is None:
+                if getattr(args, "keystore", None):
+                    # gitlab#325: this path has no keystore handling; it would
+                    # encrypt to a throw-away key and still exit 0.
+                    _abort_keystore_encrypt(
+                        KeystoreError(
+                            "--keystore is not supported when encrypting to standard "
+                            "output; give an output file with -o"
+                        )
+                    )
                 # Encrypt stdin to stdout - create temporary output file first
                 import tempfile
 
@@ -12154,10 +12244,14 @@ def main_with_args(args=None):
                             if not args.quiet:
                                 eprint(f"Created new keystore at {args.keystore}")
                         else:
-                            # Abort
-                            if not args.quiet:
-                                eprint(f"Encryption aborted: Keystore not found at {args.keystore}")
-                            return 1
+                            # Abort (gitlab#325: with exit status 1 -- the bare `return 1`
+                            # here was discarded and the run ended as a success)
+                            _abort_keystore_encrypt(
+                                KeystoreError(
+                                    "the keystore file does not exist (use "
+                                    "--auto-create-keystore to create it)"
+                                )
+                            )
 
                     # Get keystore password if needed
                     keystore_password = None
@@ -12174,21 +12268,14 @@ def main_with_args(args=None):
                     else:
                         keystore_password = getpass.getpass("Enter keystore password: ")
 
-                    # Check if we should auto-generate a key
-                    key_id = getattr(args, "key_id", None)
-                    # Always auto-generate a key if we're using a keystore with PQC algorithm
-                    # and no key_id is provided, or explicitly requested with --auto-generate-key
-                    if (key_id is None and args.algorithm.startswith("kyber")) or getattr(
-                        args, "auto_generate_key", False
-                    ):
-                        # Set the auto_generate_key flag for the auto_generate_pqc_key function
-                        if not hasattr(args, "auto_generate_key") or not args.auto_generate_key:
-                            if not args.quiet:
-                                eprint("Auto-generating key for keystore")
-                            setattr(args, "auto_generate_key", True)
-                        # Auto-generate key
-                        # This will update hash_config with key_id
-                        auto_generate_pqc_key(args, hash_config)
+                    # The key pair the file is encrypted to comes from the keystore
+                    # (gitlab#325); aborts with exit 1 when it is not available.
+                    pqc_keypair, key_id = _keystore_keypair_for_encrypt(
+                        args,
+                        hash_config,
+                        password,
+                        pqc_keypair if "pqc_keypair" in locals() else None,
+                    )
 
                     # Encrypt using keystore integration
                     success = encrypt_file_with_keystore(

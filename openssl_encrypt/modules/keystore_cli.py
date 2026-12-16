@@ -452,6 +452,13 @@ class PQCKeystore:
                 "description": key_data.get("description", ""),
                 "tags": key_data.get("tags", []),
                 "use_master_password": key_data.get("use_master_password", True),
+                # Same test get_key applies. Callers that pick a key by its
+                # dual-encryption status (auto_generate_pqc_key) filtered on
+                # this field while it was never reported (gitlab#325).
+                "dual_encryption": bool(
+                    key_data.get("dual_encryption", False)
+                    or key_data.get("from_dual_encrypted_file", False)
+                ),
             }
             keys.append(key_info)
 

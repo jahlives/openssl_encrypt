@@ -10,7 +10,7 @@ import logging
 import os
 from typing import Any, Dict, Optional, Tuple
 
-from .crypt_errors import ValidationError
+from .crypt_errors import KeystoreError, ValidationError
 from .crypt_utils import eprint, sanitize_for_display
 
 # Set up module-level logger
@@ -71,17 +71,22 @@ def extract_key_id_from_metadata(encrypted_file: str, verbose: bool = False) -> 
                     metadata = json.loads(metadata_json)
                     format_version = metadata.get("format_version", 1)
 
-                    # Handle format_version 6
-                    if format_version == 6:
-                        # Format version 6 uses derivation_config.keystore_id
+                    # Handle format_version 6 and later (gitlab#325: every
+                    # later format records the id in the same place; they used
+                    # to fall through to the first-UUID regex below)
+                    if isinstance(format_version, int) and format_version >= 6:
+                        # derivation_config.keystore_id
                         if (
                             "derivation_config" in metadata
                             and "keystore_id" in metadata["derivation_config"]
                         ):
                             key_id = metadata["derivation_config"]["keystore_id"]
+                            if not isinstance(key_id, str):
+                                # untrusted metadata: a key id is a string or nothing
+                                return None
                             if verbose:
                                 logger.info(
-                                    f"Found key ID in format version 6 metadata derivation_config: {sanitize_for_display(str(key_id))[:120]}"
+                                    f"Found key ID in format version 6+ metadata derivation_config: {sanitize_for_display(str(key_id))[:120]}"
                                 )
                             return key_id
                         # Also check old location for backward compatibility (dual encryption migration)
@@ -374,14 +379,20 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
         format_version = _coerce_format_version(metadata, 3)
 
     # Check if we have a key ID in the hash_config or metadata
-    if format_version == 6 and metadata:
-        # Check for key ID in format version 6 structure
-        if "derivation_config" in metadata and "keystore_id" in metadata["derivation_config"]:
-            key_id = metadata["derivation_config"]["keystore_id"]
-            if not getattr(args, "quiet", False):
-                eprint(
-                    f"Found key ID in metadata derivation_config (v6): {sanitize_for_display(str(key_id))[:120]}"
-                )
+    if (
+        format_version >= 6
+        and metadata
+        and isinstance(metadata.get("derivation_config"), dict)
+        and "keystore_id" in metadata["derivation_config"]
+    ):
+        # v6 and every later format record the id as derivation_config.keystore_id.
+        # gitlab#325: this used to be read for v6 only, leaving current files to
+        # the first-UUID-in-the-header regex fallback below.
+        key_id = metadata["derivation_config"]["keystore_id"]
+        if not getattr(args, "quiet", False):
+            eprint(
+                f"Found key ID in metadata derivation_config (v{format_version}): {sanitize_for_display(str(key_id))[:120]}"
+            )
     elif format_version >= 4 and metadata:
         # Check for key ID in the v4+ structure (all use the same kdf_config
         # layout; v6 is handled by the dedicated branch above)
@@ -426,36 +437,19 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
     # Check for dual encryption flag in metadata
     dual_encryption = False
 
-    if format_version == 6 and metadata:
-        # Check for dual encryption flag in format version 6 structure (same as v4/v5)
-        if (
-            "derivation_config" in metadata
-            and "kdf_config" in metadata["derivation_config"]
-            and "dual_encryption" in metadata["derivation_config"]["kdf_config"]
-        ):
-            dual_encryption = metadata["derivation_config"]["kdf_config"]["dual_encryption"]
+    if format_version >= 4 and metadata:
+        # Every v4+ format keeps the flag in derivation_config.kdf_config.
+        # gitlab#325: this used to stop at v6, so a newer file's flag was
+        # ignored here and the keystore's dual-encryption mismatch gate
+        # (gitlab#131 F18) was never reached for it.
+        derivation_config = metadata.get("derivation_config")
+        kdf_config = (
+            derivation_config.get("kdf_config") if isinstance(derivation_config, dict) else None
+        )
+        if isinstance(kdf_config, dict) and "dual_encryption" in kdf_config:
+            dual_encryption = bool(kdf_config["dual_encryption"])
             if not getattr(args, "quiet", False) and dual_encryption:
-                eprint("Dual encryption is enabled for this file (format v6)")
-    elif format_version == 5 and metadata:
-        # Check for dual encryption flag in format version 5 structure (same as v4)
-        if (
-            "derivation_config" in metadata
-            and "kdf_config" in metadata["derivation_config"]
-            and "dual_encryption" in metadata["derivation_config"]["kdf_config"]
-        ):
-            dual_encryption = metadata["derivation_config"]["kdf_config"]["dual_encryption"]
-            if not getattr(args, "quiet", False) and dual_encryption:
-                eprint("Dual encryption is enabled for this file (format v5)")
-    elif format_version == 4 and metadata:
-        # Check for dual encryption flag in format version 4 structure
-        if (
-            "derivation_config" in metadata
-            and "kdf_config" in metadata["derivation_config"]
-            and "dual_encryption" in metadata["derivation_config"]["kdf_config"]
-        ):
-            dual_encryption = metadata["derivation_config"]["kdf_config"]["dual_encryption"]
-            if not getattr(args, "quiet", False) and dual_encryption:
-                eprint("Dual encryption is enabled for this file (format v4)")
+                eprint(f"Dual encryption is enabled for this file (format v{format_version})")
     elif hash_config and "dual_encryption" in hash_config:
         # Legacy format (v1-3)
         dual_encryption = hash_config["dual_encryption"]
@@ -475,7 +469,8 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
             file_password = None
             if dual_encryption and hasattr(args, "password"):
                 # For dual encryption, we need both the keystore password and the file password
-                file_password = args.password
+                # same form the encrypt side used (gitlab#325)
+                file_password = _dual_encryption_file_password(args.password)
                 if not getattr(args, "quiet", False):
                     eprint("Using file password for dual-encrypted key")
 
@@ -802,32 +797,216 @@ def store_pqc_key_in_keystore(metadata, keystore_path, keystore_password, key_id
             encrypted_private_key = None
 
 
-def auto_generate_pqc_key(args, hash_config, format_version=3):
+def _dual_encryption_file_password(file_password):
+    """Normalise a file password for the keystore's dual-encryption layer.
+
+    The decrypt side (``keystore_wrapper.decrypt_file_with_keystore``) hands
+    the keystore a ``str`` when the password is valid UTF-8 and the raw bytes
+    otherwise; the encrypt side must use the same form or the key could not
+    be unwrapped again.
+
+    Args:
+        file_password: ``str``, bytes-like or ``None``.
+
+    Returns:
+        ``str`` or ``bytes``; ``None`` when no (or an empty) password was given.
+        The keystore's key derivation accepts ``str`` only, so a password that
+        is not valid UTF-8 is refused by the keystore on both sides.
+    """
+    if not file_password:
+        return None
+    if isinstance(file_password, str):
+        return file_password
+    raw = bytes(file_password)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+
+
+def _keystore_algorithm_key(name) -> str:
+    """Comparable form of a KEM algorithm name for matching keystore entries.
+
+    ``kyber768-hybrid``, ``kyber768``, ``ML-KEM-768`` and ``ml-kem-768-hybrid``
+    all name the same key type on this line (``ml_kem_patch`` rewrites the
+    ML-KEM spelling to the legacy one before ``main`` runs, while entries may
+    carry either). The parameter-set digits are kept, so 512/768/1024 never
+    match each other.
+
+    Args:
+        name: Algorithm name from the command line or a keystore entry.
+
+    Returns:
+        The normalised name, e.g. ``mlkem768``.
+    """
+    return (
+        str(name)
+        .lower()
+        .replace("-hybrid", "")
+        .replace("-", "")
+        .replace("_", "")
+        .replace("kyber", "mlkem")
+    )
+
+
+def check_keystore_encrypt_options(args) -> None:
+    """Refuse option combinations that contradict encrypting to a keystore key.
+
+    Called before any keystore work (gitlab#325).
+
+    Args:
+        args: Parsed command-line arguments of an ``encrypt`` run with
+            ``--keystore``.
+
+    Raises:
+        KeystoreError: with a user-presentable reason in ``details``.
+    """
+    algorithm = str(getattr(args, "algorithm", "") or "")
+    if algorithm.startswith(("hqc-", "mayo-", "cross-")):
+        # Only ML-KEM keys are ever taken from (or added to) the keystore. For
+        # these the file would record a keystore key id while being encrypted
+        # to a throw-away pair.
+        raise KeystoreError(
+            "--keystore supports the ml-kem algorithms only; use --pqc-keyfile "
+            "or --pqc-store-key for this algorithm"
+        )
+    # 1.4.x: ml_kem_patch rewrites ML-KEM names to the legacy kyber ones
+    if not algorithm.startswith(("ml-kem", "kyber")):
+        return
+    if not algorithm.endswith("-hybrid"):
+        # e.g. ml-kem-768-chacha20: no keystore key can be derived for it
+        raise KeystoreError("--keystore supports the ml-kem-*-hybrid algorithms only")
+    if getattr(args, "key_id", None) and not os.path.exists(str(getattr(args, "keystore", ""))):
+        # nothing to look the id up in; do not create an empty keystore first
+        raise KeystoreError("--key-id was given but the keystore file does not exist")
+    if getattr(args, "pqc_store_key", False):
+        # A keystore key is long-lived and shared by every file encrypted to
+        # it. Embedding it (wrapped under ONE file's password) would let that
+        # single password open every other file of the same key, and would
+        # make the keystore password optional.
+        raise KeystoreError(
+            "--pqc-store-key cannot be combined with --keystore: the keystore "
+            "key would be embedded in the file under the file password alone"
+        )
+    if getattr(args, "pqc_keyfile", None):
+        raise KeystoreError(
+            "--pqc-keyfile cannot be combined with --keystore: the file can be "
+            "encrypted to one key only"
+        )
+    if getattr(args, "key_id", None) and getattr(args, "auto_generate_key", False):
+        raise KeystoreError("--key-id cannot be combined with --auto-generate-key")
+
+
+def load_keystore_keypair_for_encryption(args, key_id, file_password=None):
+    """Load the key pair of an explicit ``--key-id`` for an encrypt run.
+
+    The file records ``key_id``; it must be encrypted to exactly that entry's
+    key or nothing can decrypt it (gitlab#325: the entry used to be ignored
+    and the file went to a throw-away pair).
+
+    Args:
+        args: Parsed command-line arguments (``keystore``, ``algorithm``,
+            ``dual_encrypt_key`` and the keystore password sources).
+        key_id: The keystore entry to encrypt to.
+        file_password: The file password; required when the entry is
+            dual-encrypted.
+
+    Returns:
+        tuple: ``(public_key, private_key)``.
+
+    Raises:
+        KeystoreError: the keystore or the entry cannot be opened, the entry
+            is for another algorithm, or its dual-encryption status does not
+            match ``--dual-encrypt-key`` (the file's flag and the entry must
+            agree, see gitlab#131 F18). ``details`` carries the reason.
+    """
+    from .keystore_cli import PQCKeystore
+
+    wanted_dual = bool(getattr(args, "dual_encrypt_key", False))
+    file_password = _dual_encryption_file_password(file_password)
+    keystore = PQCKeystore(args.keystore)
+    try:
+        try:
+            keystore.load_keystore(get_keystore_password(args))
+            entries = {k["key_id"]: k for k in keystore.list_keys()}
+        except Exception:
+            raise KeystoreError(
+                "the keystore could not be opened (wrong keystore password?)"
+            ) from None
+        entry = entries.get(key_id) if isinstance(key_id, str) else None
+        if entry is None:
+            raise KeystoreError("the requested --key-id is not in the keystore")
+
+        if _keystore_algorithm_key(entry["algorithm"]) != _keystore_algorithm_key(args.algorithm):
+            raise KeystoreError("the requested --key-id holds a key for another algorithm")
+        if bool(entry.get("dual_encryption")) != wanted_dual:
+            raise KeystoreError(
+                "the requested --key-id is a dual-encrypted key: add --dual-encrypt-key"
+                if not wanted_dual
+                else "--dual-encrypt-key was given but the requested --key-id is not a "
+                "dual-encrypted key"
+            )
+        if wanted_dual and file_password is None:
+            raise KeystoreError("dual encryption was requested but no file password is available")
+        try:
+            return keystore.get_key(key_id, None, file_password if wanted_dual else None)
+        except Exception as e:
+            raise KeystoreError(
+                "the requested --key-id could not be unlocked"
+                + (" with this file password" if wanted_dual else "")
+            ) from None
+    finally:
+        # wipes the master key and the cached private keys
+        keystore.close()
+
+
+def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=None):
     """
     Auto-generate PQC key and add to keystore if needed
+
+    The returned key pair is the one the caller MUST encrypt to: with a
+    keystore it is the key whose id this function records in ``hash_config``,
+    and encrypting to any other key yields a file the keystore cannot open
+    (gitlab#325).
+
+    A private key is never written into ``hash_config``. Embedding it in the
+    file is the core's job (``pqc_store_private_key``), which stores it
+    encrypted under the file password; a raw key in the structure that
+    becomes the file header is exactly what the gitlab#229 gate refuses.
 
     Args:
         args: Command-line arguments
         hash_config: Hash configuration to update with key ID
         format_version: The format version being used (default: 3)
+        file_password: The file password, needed only for dual encryption
+            (``args.dual_encrypt_key``). Defaults to ``args.password``.
 
     Returns:
-        tuple: (pqc_keypair, pqc_private_key)
+        tuple: (pqc_keypair, pqc_private_key); (None, None) when the algorithm
+        is not an ML-KEM one.
+
+    Raises:
+        KeystoreError: a keystore was requested but could not be opened,
+            read or updated (there is no fallback to a throw-away key: its
+            private key would be stored nowhere and the file would be lost),
+            or dual encryption was requested without a file password (it is
+            never silently dropped: the file would claim a second factor the
+            keystore entry does not enforce).
     """
-    if not hasattr(args, "algorithm") or not args.algorithm.startswith("kyber"):
+    if not hasattr(args, "algorithm") or not args.algorithm.startswith(("kyber", "ml-kem")):
         return None, None
 
     # Check for dual encryption flag
     dual_encryption = False
+    file_password = _dual_encryption_file_password(
+        file_password if file_password is not None else getattr(args, "password", None)
+    )
     if hasattr(args, "dual_encrypt_key") and args.dual_encrypt_key:
         dual_encryption = True
-        # Make sure the file password is available for dual encryption
-        if not hasattr(args, "password") or not args.password:
-            if not getattr(args, "quiet", False):
-                eprint(
-                    "Warning: Dual encryption requested but no file password provided. Disabling dual encryption."
-                )
-            dual_encryption = False
+        # gitlab#325: dual encryption without a file password is refused, not
+        # silently disabled.
+        if file_password is None:
+            raise KeystoreError("dual encryption was requested but no file password is available")
         else:
             # Set the dual encryption flag in the appropriate location based on format version
             if format_version == 4:
@@ -856,6 +1035,7 @@ def auto_generate_pqc_key(args, hash_config, format_version=3):
 
     # Check if we have a keystore
     if hasattr(args, "keystore") and args.keystore:
+        keystore = None
         try:
             # Get keystore password
             keystore_password = get_keystore_password(args)
@@ -884,23 +1064,37 @@ def auto_generate_pqc_key(args, hash_config, format_version=3):
             matching_keys = [
                 k
                 for k in keys
-                if k["algorithm"].lower().replace("-", "") == pqc_algorithm.lower().replace("-", "")
+                if _keystore_algorithm_key(k["algorithm"]) == _keystore_algorithm_key(pqc_algorithm)
                 and k.get("dual_encryption", False) == dual_encryption
             ]
 
-            if matching_keys:
-                # Use existing key
-                key_id = matching_keys[0]["key_id"]
-                if dual_encryption and hasattr(args, "password"):
-                    public_key, private_key = keystore.get_key(key_id, None, args.password)
-                else:
-                    public_key, private_key = keystore.get_key(key_id)
-
+            # gitlab#325: take the newest matching entry that actually opens
+            # with what we hold. An entry with its own key password, a dual
+            # entry sealed under another file password or one without a salt
+            # is skipped (a new key is generated below) instead of blocking
+            # every later encryption.
+            public_key = private_key = key_id = None
+            for candidate in matching_keys:
+                if not candidate.get("use_master_password", True):
+                    continue
+                try:
+                    if dual_encryption:
+                        public_key, private_key = keystore.get_key(
+                            candidate["key_id"], None, file_password
+                        )
+                    else:
+                        public_key, private_key = keystore.get_key(candidate["key_id"])
+                except KeystoreError:
+                    public_key = private_key = None
+                    continue
+                key_id = candidate["key_id"]
                 if not getattr(args, "quiet", False):
-                    eprint(f"Using existing {matching_keys[0]['algorithm']} key from keystore")
+                    eprint(f"Using existing {candidate['algorithm']} key from keystore")
                     if dual_encryption:
                         eprint("This key uses dual encryption (keystore password + file password)")
-            else:
+                break
+
+            if key_id is None:
                 # Generate new key
                 if not getattr(args, "quiet", False):
                     eprint(f"Generating new {pqc_algorithm} key for keystore")
@@ -914,12 +1108,7 @@ def auto_generate_pqc_key(args, hash_config, format_version=3):
                 cipher = PQCipher(base_algo, quiet=getattr(args, "quiet", False))
                 public_key, private_key = cipher.generate_keypair()
 
-                # Get file password if we're using dual encryption
-                file_password = None
-                if dual_encryption and hasattr(args, "password"):
-                    file_password = args.password
-
-                # Add to keystore
+                # Add to keystore (the file password only for dual encryption)
                 key_id = keystore.add_key(
                     algorithm=pqc_algorithm,
                     public_key=public_key,
@@ -927,7 +1116,7 @@ def auto_generate_pqc_key(args, hash_config, format_version=3):
                     use_master_password=True,
                     description=f"Auto-generated {pqc_algorithm} key{' with dual encryption' if dual_encryption else ''}",
                     dual_encryption=dual_encryption,
-                    file_password=file_password,
+                    file_password=file_password if dual_encryption else None,
                 )
 
                 # Save keystore
@@ -1022,40 +1211,27 @@ def auto_generate_pqc_key(args, hash_config, format_version=3):
                     # Legacy format
                     hash_config["dual_encryption"] = True
 
-            # If requested, also store the private key in metadata for self-decryption
-            if hasattr(args, "pqc_store_key") and args.pqc_store_key:
-                encoded_private_key = base64.b64encode(private_key).decode("utf-8")
-                if format_version == 6 or format_version == 5:
-                    # Store in format version 6/5 structure (same as v4)
-                    if "encryption" not in hash_config:
-                        hash_config["encryption"] = {}
+            # gitlab#325: --pqc-store-key is honoured by the core, which embeds
+            # the private key ENCRYPTED under the file password. Nothing is
+            # written here.
 
-                    hash_config["encryption"]["pqc_private_key"] = encoded_private_key
-                    hash_config["encryption"]["pqc_private_key_embedded"] = True
-                elif format_version == 4:
-                    # Store in format version 4 structure
-                    if "encryption" not in hash_config:
-                        hash_config["encryption"] = {}
-
-                    hash_config["encryption"]["pqc_private_key"] = encoded_private_key
-                    hash_config["encryption"]["pqc_private_key_embedded"] = True
-                else:
-                    # Legacy format
-                    hash_config["pqc_private_key"] = encoded_private_key
-                    hash_config["pqc_private_key_embedded"] = True
-
-                if not getattr(args, "quiet", False):
-                    eprint("Storing private key in metadata for self-decryption")
-
-            # Important: clear the keystore cache for security
-            keystore.clear_cache()
+            # Wipe the master key and the cached private keys
+            keystore.close()
 
             return (public_key, private_key), private_key
         except Exception as e:
+            # gitlab#325: fail closed. Falling back to a throw-away key here
+            # produced a file encrypted to a key that was stored nowhere.
             if getattr(args, "verbose", False):
-                logger.info(f"Error with keystore: {e}, falling back to ephemeral key")
+                logger.info(f"Error with keystore: {type(e).__name__}")
+            if keystore is not None:
+                keystore.close()
+            raise KeystoreError(
+                "the keystore could not be opened or updated; refusing to "
+                "encrypt to a key that would not be stored"
+            ) from None
 
-    # Fall back to ephemeral key
+    # No keystore requested: ephemeral key
     if not getattr(args, "quiet", False):
         eprint(f"Using ephemeral key for {args.algorithm}")
 
@@ -1068,45 +1244,17 @@ def auto_generate_pqc_key(args, hash_config, format_version=3):
     cipher = PQCipher(base_algo, quiet=getattr(args, "quiet", False))
     public_key, private_key = cipher.generate_keypair()
 
-    # If requested, store the private key in metadata for self-decryption
-    if hasattr(args, "pqc_store_key") and args.pqc_store_key:
-        encoded_private_key = base64.b64encode(private_key).decode("utf-8")
-        encoded_public_key = base64.b64encode(public_key).decode("utf-8")
+    # Only the public key is recorded (gitlab#325: never the private key, with
+    # or without --pqc-store-key; the core embeds it encrypted when asked to).
+    encoded_public_key = base64.b64encode(public_key).decode("utf-8")
 
-        if format_version == 4:
-            # Store in format version 4 structure
-            if "encryption" not in hash_config:
-                hash_config["encryption"] = {}
+    if format_version in (4, 5, 6):
+        if "encryption" not in hash_config:
+            hash_config["encryption"] = {}
 
-            hash_config["encryption"]["pqc_private_key"] = encoded_private_key
-            hash_config["encryption"]["pqc_private_key_embedded"] = True
-            hash_config["encryption"]["pqc_public_key"] = encoded_public_key
-        else:
-            # Legacy format
-            hash_config["pqc_private_key"] = encoded_private_key
-            hash_config["pqc_private_key_embedded"] = True
-            hash_config["pqc_public_key"] = encoded_public_key
-
-        if not getattr(args, "quiet", False):
-            eprint("Storing private key in metadata for self-decryption")
+        hash_config["encryption"]["pqc_public_key"] = encoded_public_key
     else:
-        # Store just the public key for verification
-        encoded_public_key = base64.b64encode(public_key).decode("utf-8")
-
-        if format_version == 6 or format_version == 5:
-            # Store in format version 6/5 structure (same as v4)
-            if "encryption" not in hash_config:
-                hash_config["encryption"] = {}
-
-            hash_config["encryption"]["pqc_public_key"] = encoded_public_key
-        elif format_version == 4:
-            # Store in format version 4 structure
-            if "encryption" not in hash_config:
-                hash_config["encryption"] = {}
-
-            hash_config["encryption"]["pqc_public_key"] = encoded_public_key
-        else:
-            # Legacy format
-            hash_config["pqc_public_key"] = encoded_public_key
+        # Legacy format
+        hash_config["pqc_public_key"] = encoded_public_key
 
     return (public_key, private_key), private_key
