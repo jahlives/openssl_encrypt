@@ -882,6 +882,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   input before reading it), and asymmetric ciphertext is written owner-only
   (0600) like every other output. Tests: `test_output_overwrite_gate_359.py`.
 
+- **Remote pepper names are random per encryption** (gitlab#370, hardening).
+  The server-side name was `sha256(abspath(input))`: encrypting a second file
+  at the same path replaced the first blob through `update_pepper`, making
+  the first ciphertext undecryptable, the server learned a stable hash of the
+  client's path, and the description carried the file name. Each encryption
+  now stores a fresh random name (recorded in the file as before), the
+  description is generic, and an existing name is refused instead of
+  replaced. Tests: `test_remote_pepper_random_id_370.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

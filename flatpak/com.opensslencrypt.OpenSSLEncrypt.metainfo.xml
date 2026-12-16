@@ -60,6 +60,7 @@
         <p>Hardening (gitlab#366): the telemetry server URL must be https (plain http only for localhost); the API key is never sent to anything else.</p>
         <p>Hardening (gitlab#367): plugin configuration refuses to store a credential value in its plaintext JSON (secrets belong in owner-only files referenced by *_file keys).</p>
         <p>Fix (gitlab#359, github#212): encrypt, decrypt and rekey refuse an existing explicit --output path instead of silently replacing it and reserve a new one atomically before any password is consumed; a large file encrypted onto its own path no longer streams onto itself, and asymmetric ciphertext is written 0600.</p>
+        <p>Hardening (gitlab#370): remote pepper names are random per encryption; a second file at the same path no longer replaces the first blob, and the server learns neither the path hash nor the file name.</p>
         <p>Hardening (gitlab#357): the keystore decrypt path no longer returns a file's embedded PQC private key as an explicit key (a latent bypass of the gitlab#229 gate, unreachable in shipped releases).</p>
         <p>Hardening (gitlab#356): the PQC adapter refuses an unknown data cipher label instead of silently encrypting or decrypting with AES-GCM.</p>
 </description>

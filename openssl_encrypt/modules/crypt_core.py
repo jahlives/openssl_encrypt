@@ -8119,7 +8119,9 @@ def encrypt_file(
 
                 else:
                     # Auto-generate mode: create new pepper
-                    # Auto-generate requires a file path for generating file_id
+                    # Auto-generated peppers are a file-encryption feature: bytes input
+                    # (rekey/API callers) passes an explicit pepper_name instead. The id
+                    # itself is random since gitlab#370 and no longer needs the path.
                     if input_is_bytes:
                         raise ValidationError(
                             "Auto-generated pepper requires a file path. "
@@ -8135,9 +8137,13 @@ def encrypt_file(
 
                     # file_id is the server-side pepper name; compute it BEFORE
                     # wrapping so it can be bound as AEAD AAD (gitlab#244, F2).
-                    file_id = hashlib.sha256(
-                        os.path.abspath(input_file).encode("utf-8")
-                    ).hexdigest()[:32]
+                    # gitlab#370: a fresh random name per encryption. The old
+                    # sha256(abspath(input)) collided for a re-created file -- the
+                    # second run replaced the first blob through update_pepper and
+                    # made the first ciphertext undecryptable -- and told the server
+                    # a stable hash of the client's path. The description no longer
+                    # carries the file name either.
+                    file_id = secrets.token_hex(16)
 
                     # Seal with the v2 wrap (Argon2id + fresh per-blob salt +
                     # name-AAD) so a hostile keyserver cannot precompute a
@@ -8148,37 +8154,17 @@ def encrypt_file(
                         pepper_plugin.store_pepper(
                             name=file_id,
                             pepper_encrypted=encrypted_pepper_data,
-                            description=f"Auto-generated pepper for {os.path.basename(input_file)}",
+                            description="openssl-encrypt remote pepper",
                         )
                         remote_pepper_name = file_id
 
                         if not quiet:
                             eprint(f"Pepper stored on remote server (id: {file_id[:16]}...)")
                     except Exception as e:
-                        # If pepper already exists, try to update it instead
-                        if "already exists" in str(e):
-                            try:
-                                if not quiet:
-                                    eprint(f"Pepper {file_id[:16]}... already exists, updating...")
-                                pepper_plugin.update_pepper(
-                                    name=file_id,
-                                    pepper_encrypted=encrypted_pepper_data,
-                                    description=f"Auto-generated pepper for {os.path.basename(input_file)} (updated)",
-                                )
-                                remote_pepper_name = file_id
-
-                                if not quiet:
-                                    eprint(
-                                        f"Pepper updated on remote server (id: {file_id[:16]}...)"
-                                    )
-                            except Exception as update_e:
-                                raise KeyDerivationError(
-                                    f"Failed to update existing pepper on remote server: {update_e}"
-                                )
-                        else:
-                            raise KeyDerivationError(
-                                f"Failed to store pepper on remote server: {e}"
-                            )
+                        # gitlab#370: never update an existing blob from here -- a
+                        # name clash on a random id means something is wrong, and
+                        # replacing it would destroy another file's pepper.
+                        raise KeyDerivationError(f"Failed to store pepper on remote server: {e}")
 
                     # Sealed with the v2 wrap and stored/updated above (every
                     # failure path raised), so the server holds v2 (gitlab#274).
