@@ -1509,6 +1509,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`keyserver logout`: remove the stored account password and refresh
+  token, not only the access token** (gitlab#377). `clear-token` deleted the
+  access token alone; a password stored with `--remember-password` and the
+  refresh token stayed on disk with no command to remove them. New
+  `keyserver logout` removes all three (`--keep-password` keeps the
+  password): purely local, works with the plugin disabled, without
+  `requests`, and with a configuration that can no longer be loaded (it then
+  removes the files at the default locations). Each file is overwritten
+  before it is unlinked; a symbolic link (dangling or not) is refused and
+  its target kept; one failing step is exit 1 while the others still run;
+  `--json` gives one document. `login` without `--remember-password` now
+  removes a previously stored password (also one left in cleartext by a
+  pre-gitlab#374 build) and says so. Credential paths in `config.json` must
+  lie inside the plugin data directory (real paths, so no symlinked parent),
+  be three different files and not name `config.json` or the cache — a
+  tampered configuration can no longer aim `save_password`/`logout` at
+  arbitrary files — and a group/world-writable `config.json` is warned
+  about. When a refused configuration names credential files elsewhere
+  (custom paths written by an older build), `logout` never touches them,
+  lists each one that still exists and exits 1 instead of reporting
+  success; an unparseable `config.json` yields a warning that custom
+  locations could not be checked. Actions that need the network stack exit
+  1 (JSON error in `--json` mode) when it is unavailable instead of
+  returning silently. Tests: `test_keyserver_logout_377.py`.
+
 - **OnlyKey challenge-response: private yubikey-manager symbols go through
   one guarded table** (gitlab#375, monitor). The plugin enumerates and opens
   the OnlyKey through HID helpers that are not public yubikey-manager API

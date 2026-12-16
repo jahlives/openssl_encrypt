@@ -33,3 +33,36 @@ def _reset_debug_mode():
     set_debug_mode(False)
     set_show_secrets(False)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _keyserver_data_dir_is_the_temp_root(request):
+    """gitlab#377 test seam, keyserver test modules only.
+
+    ``KeyserverConfig.validate()`` and the ``clear_*`` helpers refuse a
+    credential path outside the keyserver data directory; the keyserver CLI
+    tests build their configs under ``tempfile.mkdtemp()``, so for those tests
+    any path under the system temp root is accepted. Scoped by module name so the
+    keyserver package (and ``requests``) is not imported for unrelated tests.
+    """
+    if "test_keyserver" not in request.node.nodeid:
+        yield
+        return
+    import os
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+
+    from openssl_encrypt.plugins.keyserver import config as ks_config
+
+    strict = ks_config._require_inside_data_dir
+    temp_root = os.path.realpath(tempfile.gettempdir())
+
+    def _relaxed(path, attr):
+        parent = os.path.realpath(Path(path).expanduser().parent)
+        if os.path.commonpath([temp_root, parent]) == temp_root:
+            return
+        strict(path, attr)  # default (HOME-based) paths still take the real check
+
+    with mock.patch.object(ks_config, "_require_inside_data_dir", _relaxed):
+        yield

@@ -195,6 +195,7 @@ Client ID:     cd94f345a0067203e01212fb4fa9ff8b
 Token Type:    Bearer
 Token File:    /home/alice/.openssl_encrypt/plugins/keyserver/token
 Refresh File:  /home/alice/.openssl_encrypt/plugins/keyserver/refresh_token
+Password:      not stored
 ============================================================
 
 API tokens have been securely saved.
@@ -205,6 +206,16 @@ With a specific server:
 ```bash
 openssl-encrypt keyserver login cd94f345a0067203e01212fb4fa9ff8b --server https://keyserver.example.com
 ```
+
+If the server requires the account password, pass it with `--password-file PATH`
+(first line of the file) or run interactively to be prompted; it is never taken
+from the command line. The password is stored (owner-only file) **only** with
+`--remember-password`, and that choice is made anew on every login: a login
+without the flag removes any previously stored password after it succeeds, even
+when that login used the stored password as its credential. The one exception
+is a login served from the stored refresh token -- it verifies no password, so
+it leaves a stored password unchanged. To drop every stored credential at once,
+run `openssl-encrypt keyserver logout`.
 
 ---
 
@@ -295,6 +306,49 @@ openssl-encrypt keyserver login <client_id> --server https://keyserver.example.c
 |----------|----------|-------------|
 | `client_id` | Yes | Client ID from registration |
 | `--server` | No | Specific keyserver URL |
+| `--password-file PATH` | No | Read the account password from the first line of `PATH` (never from argv) |
+| `--remember-password` | No | Store the password (0600 file) for later logins. Default: off |
+
+**Remember/forget rule.** `--remember-password` is decided on every login. Without
+it, a successful password login removes any previously stored password (including
+one left behind by an older release), even if this login used it. With it, the
+password used for this login is (re)stored. A login served from the stored
+refresh token verifies no password and leaves a stored one unchanged either way.
+
+#### `keyserver logout`
+
+Remove every locally stored credential: the access token, the refresh token
+and, by default, the stored account password. Purely local -- nothing is sent to
+the server, the plugin does not need to be enabled (nor does `requests` need to
+be installed), and running it with nothing stored is not an error. If
+`config.json` cannot be loaded, the credentials at the default locations are
+removed and a note says so.
+
+Each file is overwritten once and then deleted. Only regular files inside
+`~/.openssl_encrypt/plugins/keyserver/` are touched: a credential path that a
+`config.json` points elsewhere is refused when the configuration is loaded, and
+a symbolic link in place of a credential file is reported as an error and never
+followed.
+
+```bash
+openssl-encrypt keyserver logout                  # tokens + stored password
+openssl-encrypt keyserver logout --keep-password  # tokens only
+openssl-encrypt keyserver logout --json
+```
+
+Output:
+
+```
+✓ Logged out of keyserver
+  Access token: removed
+  Refresh token: removed
+  Password: removed
+```
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `--keep-password` | No | Keep the stored account password; remove only the tokens |
+| `--json` | No | One stdout document: `{"status": "ok", "data": {"access_token": "removed"\|"absent", "refresh_token": ..., "password": "removed"\|"absent"\|"kept"}}` |
 
 ### Key Operations
 
@@ -393,7 +447,9 @@ Token file: /home/alice/.openssl_encrypt/plugins/keyserver/token
 
 #### `keyserver clear-token`
 
-Delete the stored API token.
+Delete the stored API **access** token only. The refresh token and any stored
+account password remain; use [`keyserver logout`](#keyserver-logout) to remove
+everything.
 
 ```bash
 openssl-encrypt keyserver clear-token
@@ -508,6 +564,14 @@ When an authenticated request receives a `401 Unauthorized`:
 | Lost client_id | Cannot recover | Re-register with email |
 
 **Keep your client_id safe.** It's the only way to re-authenticate if both tokens expire.
+
+### Logging Out
+
+`openssl-encrypt keyserver logout` deletes the access token, the refresh token
+and (unless `--keep-password`) the stored account password from disk. It does
+not contact the server: tokens stay valid until they expire, but nothing on
+this machine can use or renew them any more. Use it before handing over a
+machine or account, or to get rid of a password stored by an older release.
 
 ---
 
@@ -647,7 +711,12 @@ Example:
 | Config | `~/.openssl_encrypt/plugins/keyserver/config.json` | 0600 | JSON settings |
 | Access token | `~/.openssl_encrypt/plugins/keyserver/token` | 0600 | JWT access token |
 | Refresh token | `~/.openssl_encrypt/plugins/keyserver/refresh_token` | 0600 | JWT refresh token |
-| Password | `~/.openssl_encrypt/plugins/keyserver/password` | 0600 | Stored login password |
+| Password | `~/.openssl_encrypt/plugins/keyserver/password` | 0600 | Stored login password (only with `--remember-password`) |
+
+The three credential files must live inside `~/.openssl_encrypt/plugins/keyserver/`
+(checked on real paths when the configuration is loaded); `config.json` entries
+pointing elsewhere are refused. A `config.json` writable by other users produces
+a warning.
 | Cache | `~/.openssl_encrypt/plugins/keyserver/cache.db` | 0600 | SQLite database |
 
 ---
@@ -798,9 +867,11 @@ refresh_token = config.load_refresh_token()
 config.save_api_token("eyJ...")
 config.save_refresh_token("eyJ...")
 
-# Clear tokens
+# Clear tokens (what `keyserver logout` does; clear_password() is skipped
+# with --keep-password)
 config.clear_api_token()
 config.clear_refresh_token()
+config.clear_password()
 ```
 
 ### Cache Management
@@ -842,6 +913,8 @@ print(f"Cleared {cleared} entries")
 - Tokens stored in files with `0600` permissions (owner only)
 - API token excluded from config JSON file
 - Refresh token stored separately
+- Account password stored only on explicit `--remember-password`, re-decided
+  on every login; `keyserver logout` removes it together with both tokens
 - Automatic refresh prevents token exposure in error messages
 - Constant-time comparison on server side prevents timing attacks
 

@@ -3284,7 +3284,13 @@ def setup_keyserver_parser(subparser):
         "--remember-password",
         dest="remember_password",
         action="store_true",
-        help="Store the account password (owner-only file) for later logins. Default: off.",
+        # gitlab#377: the flag is re-decided on every login; its absence means
+        # "forget", so a password left behind by an older build does not
+        # outlive the next login.
+        help="Store the account password (owner-only file) for later logins. Default: off. "
+        "Decided anew on every login: without this flag a previously stored password is "
+        "removed after a successful password login, even when this login used it. A login "
+        "served from the stored refresh token verifies no password and leaves it unchanged.",
     )
 
     # Search subcommand (public, no auth)
@@ -3325,7 +3331,25 @@ def setup_keyserver_parser(subparser):
 
     keyserver_subparsers.add_parser("show-token", help="Show current API token (masked)")
 
-    keyserver_subparsers.add_parser("clear-token", help="Delete API token")
+    keyserver_subparsers.add_parser(
+        "clear-token",
+        help="Delete the API access token only (use 'logout' to remove everything)",
+    )
+
+    # gitlab#377: a real logout -- access token, refresh token and (by
+    # default) the stored account password; the only CLI path that reaches
+    # clear_refresh_token() / clear_password().
+    logout_parser = keyserver_subparsers.add_parser(
+        "logout",
+        help="Remove the stored access token, refresh token and account password",
+    )
+    logout_parser.add_argument(
+        "--keep-password",
+        dest="keep_password",
+        action="store_true",
+        help="Keep the stored account password (if any); remove only the tokens.",
+    )
+    _add_json_flag(logout_parser)
 
     # Cache management
     cache_clear_parser = keyserver_subparsers.add_parser(

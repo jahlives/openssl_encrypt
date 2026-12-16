@@ -4269,11 +4269,31 @@ def handle_keyserver_command(args):
     """
     import json
 
-    # Import keyserver components
+    # gitlab#377: the action and --json mode are needed before the imports --
+    # an unavailable plugin stack is an error (exit 1, JSON envelope in --json
+    # mode), never a silent success, and `logout` needs only the configuration
+    # module (the package exposes the network plugin lazily).
+    action = args.keyserver_action
+    want_json = bool(getattr(args, "json", False))
+
+    def _unavailable(message):
+        if want_json:
+            from .json_output import emit_json_error
+
+            emit_json_error(message)
+        eprint(f"Error: {message}")
+        sys.exit(1)
+
     try:
-        from ..plugins.keyserver import KeyserverConfig, KeyserverPlugin
-        from ..plugins.keyserver.cache import CacheError as _KsCacheError
         from ..plugins.keyserver.config import ConfigError as _KsConfigError
+        from ..plugins.keyserver.config import KeyserverConfig
+    except ImportError as e:
+        _unavailable(f"Keyserver plugin not available: {sanitize_for_display(str(e))}")
+
+    # gitlab#377: the network plugin (needs `requests`) is imported separately
+    try:
+        from ..plugins.keyserver import KeyserverPlugin
+        from ..plugins.keyserver.cache import CacheError as _KsCacheError
 
         def _plugin_or_exit(cfg):
             """Construct the plugin; a configuration refusal (gitlab#323: pinning
@@ -4290,20 +4310,61 @@ def handle_keyserver_command(args):
 
         from .identity import IdentityStore
     except ImportError as e:
-        eprint(f"Error: Keyserver plugin not available: {e}")
-        return
+        # gitlab#377: logout never touches the network stack, so a missing
+        # dependency must not keep stored credentials on disk
+        if action != "logout":
+            _unavailable(f"Keyserver plugin not available: {sanitize_for_display(str(e))}")
 
     # Get configuration
+    # gitlab#377: filled by the logout fallback below -- credential files the
+    # refused configuration names that logout will NOT remove
+    _logout_leftovers = []
+    _logout_config_unreadable = False
     try:
         config = KeyserverConfig.from_file()
     except Exception as e:
-        # gitlab#323: a refused configuration (pinning enabled without pins,
-        # relative credential paths) is an error, not a silent success.
-        eprint(f"Error: Failed to load keyserver configuration: {sanitize_for_display(str(e))}")
-        sys.exit(1)
+        if action == "logout":
+            # gitlab#377: an unloadable config.json must not keep credentials
+            # on disk -- fall back to the default paths in the data directory
+            eprint(
+                "Note: keyserver configuration could not be loaded "
+                f"({sanitize_for_display(str(e))}); removing credentials at the default locations"
+            )
+            try:
+                config = KeyserverConfig()
+            except Exception as e2:
+                _unavailable(
+                    f"Keyserver data directory unavailable: {sanitize_for_display(str(e2))}"
+                )
+            # A refused configuration may point at credential files elsewhere
+            # (e.g. custom paths written by an older build). They are never
+            # touched; logout must not report success while they exist.
+            from ..plugins.keyserver.config import configured_credential_paths
+
+            _configured = configured_credential_paths()
+            if _configured is None:
+                _logout_config_unreadable = True
+            else:
+                for _attr, _label in (
+                    ("api_token_file", "Access token"),
+                    ("refresh_token_file", "Refresh token"),
+                    ("password_file", "Password"),
+                ):
+                    _path = _configured.get(_attr)
+                    if _path is None:
+                        continue
+                    _default = os.path.expanduser(str(getattr(config, _attr)))
+                    if os.path.abspath(_path) != os.path.abspath(_default) and os.path.lexists(
+                        _path
+                    ):
+                        _logout_leftovers.append((_label, str(_path)))
+        else:
+            # gitlab#323: a refused configuration (pinning enabled without pins,
+            # relative credential paths) is an error, not a silent success.
+            eprint(f"Error: Failed to load keyserver configuration: {sanitize_for_display(str(e))}")
+            sys.exit(1)
 
     # Handle subcommands
-    action = args.keyserver_action
 
     if action == "enable":
         # Enable keyserver
@@ -4468,6 +4529,26 @@ def handle_keyserver_command(args):
                     client_id, password=password, server_url=server_url, remember_password=remember
                 )
 
+            # gitlab#377: --remember-password is decided anew on every login.
+            # Without it a stored password -- including one left in cleartext
+            # by a pre-gitlab#374 build -- is removed, even when this login
+            # used it as its credential. A failure here must not turn a
+            # successful login into "Login failed" (outer except), so it is
+            # caught locally and reported as a warning.
+            # A login served from the stored refresh token verified no
+            # password, so it neither stores nor forgets one (gitlab#377 review).
+            refreshed = result.get("refreshed") is True
+            password_removed = False
+            if not remember and not refreshed:
+                try:
+                    password_removed = config.clear_password()
+                except Exception as exc:  # gitlab#377: never fail a successful login here
+                    eprint(
+                        "Warning: could not remove the stored account password: "
+                        f"{sanitize_for_display(str(exc))}"
+                    )
+            password_stored = os.path.exists(os.path.expanduser(str(config.password_file)))
+
             eprint("\n✓ Login successful")
             eprint("=" * 60)
             # the client id alone yields tokens: it goes through the single
@@ -4476,6 +4557,16 @@ def handle_keyserver_command(args):
             eprint(f"Token Type:    {sanitize_for_display(result.get('token_type', 'Bearer'))}")
             eprint(f"Token File:    {config.api_token_file}")
             eprint(f"Refresh File:  {config.refresh_token_file}")
+            # gitlab#377: say what happened to the account password
+            if password_removed:
+                eprint("Password:      stored password removed (no --remember-password)")
+            elif password_stored:
+                # gitlab#377 review: display-sanitized like every other path
+                eprint(
+                    f"Password:      stored at {sanitize_for_display(str(config.password_file))}"
+                )
+            else:
+                eprint("Password:      not stored")
             eprint("=" * 60)
             eprint("\nAPI tokens have been securely saved.")
             eprint("You can now upload and revoke keys using:")
@@ -4646,14 +4737,93 @@ def handle_keyserver_command(args):
             eprint("  Use: openssl-encrypt keyserver set-token <token>")
 
     elif action == "clear-token":
-        # Delete API token
+        # Delete API token (access token only; gitlab#377: `logout` removes all)
         try:
             if config.clear_api_token():
                 eprint("✓ API token deleted")
             else:
                 eprint("No API token to delete")
+            # gitlab#377: clear-token keeps its narrow meaning; point at logout
+            eprint("  (the refresh token and any stored password remain; use 'logout')")
         except Exception as e:
-            eprint(f"✗ Failed to delete API token: {e}")
+            # gitlab#377 review: sanitized, and a real failure exit like logout
+            eprint(f"✗ Failed to delete API token: {sanitize_for_display(str(e))}")
+            sys.exit(1)
+
+    elif action == "logout":
+        # gitlab#377: remove every stored credential -- access token, refresh
+        # token and (unless --keep-password) the account password. Purely
+        # local: no plugin instance, no network, and it works with the plugin
+        # disabled, so a user can always get rid of stored secrets.
+        keep_password = bool(getattr(args, "keep_password", False))
+        steps = [
+            ("access_token", "Access token", config.clear_api_token),
+            ("refresh_token", "Refresh token", config.clear_refresh_token),
+        ]
+        if not keep_password:
+            steps.append(("password", "Password", config.clear_password))
+        outcome = {}
+        failures = []
+        for key, label, clear in steps:
+            try:
+                outcome[key] = "removed" if clear() else "absent"
+            except Exception as e:
+                # the exception text names the file, never its content
+                outcome[key] = "error"
+                failures.append((label, sanitize_for_display(str(e))))
+        if keep_password:
+            outcome["password"] = (
+                "kept"
+                if os.path.exists(os.path.expanduser(str(config.password_file)))
+                else "absent"
+            )
+        # gitlab#377: files a refused configuration points at were not removed
+        for label, leftover in _logout_leftovers:
+            if keep_password and label == "Password":
+                continue
+            failures.append(
+                (
+                    label,
+                    "the refused configuration names "
+                    f"{sanitize_for_display(leftover)}, which was NOT removed; delete it manually",
+                )
+            )
+        if _logout_config_unreadable:
+            outcome["warning"] = (
+                "config.json is unreadable: credential files at custom locations, "
+                "if any, were not removed"
+            )
+
+        if getattr(args, "json", False):
+            from .json_output import emit_json, emit_json_error
+
+            if failures:
+                emit_json_error(
+                    "logout incomplete: " + "; ".join(f"{lbl}: {msg}" for lbl, msg in failures)
+                )
+                sys.exit(1)
+            emit_json(outcome)
+            return
+
+        removed = [label for key, label, _ in steps if outcome.get(key) == "removed"]
+        if removed:
+            eprint("✓ Logged out of keyserver")
+            for label in removed:
+                eprint(f"  {label}: removed")
+        elif not failures:
+            eprint(
+                "Nothing to remove: no keyserver tokens"
+                + ("" if keep_password else " or password")
+                + " are stored"
+            )
+        if outcome.get("password") == "kept":
+            eprint("  Password: kept (--keep-password)")
+        if _logout_config_unreadable:
+            eprint(f"Warning: {outcome['warning']}")
+        for label, msg in failures:
+            eprint(f"✗ Failed to remove {label.lower()}: {msg}")
+        if failures:
+            sys.exit(1)
 
     elif action == "cache-clear":
         # Clear cache

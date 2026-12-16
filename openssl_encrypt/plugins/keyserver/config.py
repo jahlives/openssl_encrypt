@@ -19,9 +19,10 @@ import json
 import logging
 import os
 import re
+import stat  # gitlab#377
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 from urllib.parse import urlsplit
 
 from ...modules.crypt_utils import eprint
@@ -215,6 +216,22 @@ class KeyserverConfig:
                 )
             if not isinstance(value, Path) or not value.is_absolute():
                 raise ConfigError(f"{attr} must be an absolute path")
+            # gitlab#377: a credential path outside the plugin data directory
+            # (or reached through a symlinked parent) is refused at load, so a
+            # tampered config.json cannot turn save_password()/logout into a
+            # write/delete primitive on arbitrary files.
+            _require_inside_data_dir(value, attr)
+            # ... and never one of the plugin's own files: `logout` shreds
+            # whatever the credential paths name.
+            reserved = {"config.json", os.path.basename(str(self.cache_path))}
+            if value.name in reserved:
+                raise ConfigError(f"{attr} must not name the plugin's {value.name}")
+        names = [
+            os.path.realpath(getattr(self, a))
+            for a in ("api_token_file", "refresh_token_file", "password_file")
+        ]
+        if len(set(names)) != len(names):
+            raise ConfigError("the credential files must be three different files")
 
     @classmethod
     def from_file(cls, config_path: Optional[Path] = None) -> "KeyserverConfig":
@@ -239,6 +256,20 @@ class KeyserverConfig:
         if not config_path.exists():
             logger.debug(f"Config file not found at {config_path}, using defaults")
             return cls()
+
+        # gitlab#377: a config.json writable by other users lets them redirect
+        # the credential files; warn (validate() still bounds the damage).
+        try:
+            mode = stat.S_IMODE(os.stat(config_path).st_mode)
+        except OSError:
+            mode = 0
+        if mode & 0o022:
+            msg = (
+                f"keyserver config.json is writable by other users (mode {oct(mode)}): "
+                f"{config_path}"
+            )
+            logger.warning(msg)
+            eprint(f"Warning: {msg}")
 
         try:
             with open(config_path, "r") as f:
@@ -392,24 +423,16 @@ class KeyserverConfig:
 
     def clear_api_token(self) -> bool:
         """
-        Delete API token file.
+        Shred and delete the API token file (gitlab#377: regular files inside the
+        data directory only; a symbolic link is refused, never followed).
 
         Returns:
             True if token was deleted, False if it didn't exist
+
+        Raises:
+            ConfigError: If the path is refused or the deletion fails.
         """
-        token_file = self.api_token_file.expanduser()
-
-        if not token_file.exists():
-            return False
-
-        try:
-            token_file.unlink()
-            logger.info(f"Deleted API token file: {token_file}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to delete API token: {e}")
-            raise ConfigError(f"Failed to delete API token: {e}")
+        return _clear_credential_file(self.api_token_file, "API token", "api_token_file")
 
     def load_refresh_token(self) -> Optional[str]:
         """
@@ -474,24 +497,18 @@ class KeyserverConfig:
 
     def clear_refresh_token(self) -> bool:
         """
-        Delete refresh token file.
+        Shred and delete the refresh token file (gitlab#377: regular files inside
+        the data directory only; a symbolic link is refused, never followed).
 
         Returns:
             True if token was deleted, False if it didn't exist
+
+        Raises:
+            ConfigError: If the path is refused or the deletion fails.
         """
-        token_file = self.refresh_token_file.expanduser()
-
-        if not token_file.exists():
-            return False
-
-        try:
-            token_file.unlink()
-            logger.info(f"Deleted refresh token file: {token_file}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to delete refresh token: {e}")
-            raise ConfigError(f"Failed to delete refresh token: {e}")
+        return _clear_credential_file(
+            self.refresh_token_file, "refresh token", "refresh_token_file"
+        )
 
     def load_password(self) -> Optional[str]:
         """
@@ -560,24 +577,141 @@ class KeyserverConfig:
 
     def clear_password(self) -> bool:
         """
-        Delete password file.
+        Shred and delete the password file (gitlab#377: regular files inside the
+        data directory only; a symbolic link is refused, never followed).
 
         Returns:
             True if password was deleted, False if it didn't exist
+
+        Raises:
+            ConfigError: If the path is refused or the deletion fails.
         """
-        pw_file = self.password_file.expanduser()
+        return _clear_credential_file(self.password_file, "password", "password_file")
 
-        if not pw_file.exists():
-            return False
 
-        try:
-            pw_file.unlink()
-            logger.info(f"Deleted password file: {pw_file}")
-            return True
+def keyserver_data_dir() -> Optional[Path]:
+    """The keyserver plugin data directory (``~/.openssl_encrypt/plugins/keyserver``).
 
-        except Exception as e:
-            logger.error(f"Failed to delete password: {e}")
-            raise ConfigError(f"Failed to delete password: {e}")
+    gitlab#377: the single root every credential file must live under; the
+    directory is created with owner-only permissions on first use.
+
+    Returns:
+        The directory, or None if it could not be created and secured.
+    """
+    return ensure_plugin_data_dir("keyserver", "")
+
+
+_CREDENTIAL_PATH_ATTRS = ("api_token_file", "refresh_token_file", "password_file")
+_MAX_LENIENT_CONFIG_BYTES = 1 << 20
+
+
+def configured_credential_paths(config_path: Optional[Path] = None) -> Optional[Dict[str, Path]]:
+    """Read only the credential paths from config.json, without validating it.
+
+    For `keyserver logout` when the configuration is refused by
+    :meth:`KeyserverConfig.from_file` (gitlab#377): the command then removes
+    the files at the default locations, and uses this to tell the user about
+    credential files the refused configuration points at, which it will not
+    touch. Nothing returned from here is ever written to, shredded or deleted.
+
+    Args:
+        config_path: The configuration file (default: the plugin's config.json).
+
+    Returns:
+        ``{attribute: path}`` for the credential attributes that are present
+        as strings; an empty dict when there is no configuration file; None
+        when the file cannot be read or parsed.
+    """
+    try:
+        path = Path(config_path).expanduser() if config_path else _get_default_config_path()
+        if not path.exists():
+            return {}
+        if path.stat().st_size > _MAX_LENIENT_CONFIG_BYTES:
+            return None
+        with open(path, "r") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    found: Dict[str, Path] = {}
+    for attr in _CREDENTIAL_PATH_ATTRS:
+        value = data.get(attr)
+        if isinstance(value, str) and value:
+            found[attr] = Path(value).expanduser()
+    return found
+
+
+def _require_inside_data_dir(path: Path, attr: str) -> None:
+    """Refuse a credential path whose parent does not resolve inside the data directory.
+
+    gitlab#377: compared on real paths, so a symlinked parent directory cannot
+    point the credential file somewhere else.
+
+    Args:
+        path: The credential file path (absolute).
+        attr: The configuration attribute, for the error message.
+
+    Raises:
+        ConfigError: If the data directory is unavailable or ``path`` lies outside it.
+    """
+    data_dir = keyserver_data_dir()
+    if data_dir is None:
+        raise ConfigError(f"{attr}: the keyserver data directory could not be secured")
+    root = os.path.realpath(data_dir)
+    parent = os.path.realpath(Path(path).expanduser().parent)
+    if os.path.commonpath([root, parent]) != root:
+        raise ConfigError(f"{attr} must be inside the keyserver data directory ({root})")
+
+
+def _clear_credential_file(path: Path, label: str, attr: str) -> bool:
+    """Shred and delete one credential file.
+
+    gitlab#377: the path must lie inside the data directory and be a regular
+    file -- a symbolic link (dangling or not) or any special entry is refused
+    with a distinct error and never followed. The content is overwritten once
+    before the unlink (best effort) so a stale token or password does not
+    survive on disk.
+
+    Args:
+        path: The credential file.
+        label: Human-readable name for messages ("API token", ...).
+        attr: The configuration attribute, for the containment error.
+
+    Returns:
+        True if a file was deleted, False if none existed.
+
+    Raises:
+        ConfigError: If the path is refused or the deletion fails.
+    """
+    from openssl_encrypt.modules.crypt_utils import secure_shred_file
+
+    path = Path(path).expanduser()
+    _require_inside_data_dir(path, attr)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        logger.error(f"Failed to inspect {label} file: {e}")
+        raise ConfigError(f"Failed to delete {label}: {e}")
+    if not stat.S_ISREG(st.st_mode):
+        logger.error(f"{label} path is not a regular file: {path}")
+        raise ConfigError(
+            f"Refusing to delete {label}: {path} is not a regular file "
+            "(symbolic link or special entry)"
+        )
+    try:
+        # the shred opens O_NOFOLLOW and unlinks on success; a link swapped in
+        # since the check above is refused by it and only unlinked here
+        secure_shred_file(str(path), 1, quiet=True)
+        if os.path.lexists(path):
+            os.unlink(path)
+        logger.info(f"Deleted {label} file: {path}")
+        return True
+    except OSError as e:
+        logger.error(f"Failed to delete {label}: {e}")
+        raise ConfigError(f"Failed to delete {label}: {e}")
 
 
 def _get_default_config_path() -> Path:

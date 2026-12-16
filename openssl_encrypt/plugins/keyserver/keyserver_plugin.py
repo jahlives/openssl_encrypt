@@ -1011,6 +1011,10 @@ class KeyserverPlugin(BasePlugin):
                 # alone yields access and refresh tokens. A credential
                 # in a log is outside the debug_secret() chokepoint.
                 logger.info("Logged in to keyserver")
+                # gitlab#377: only the refresh-token path above sets
+                # ``refreshed``; a server field must not masquerade as it (the
+                # CLI skips the forget-password step on a refreshed login).
+                data.pop("refreshed", None)
                 return data
             elif response.status_code == 403:
                 # Server requires password setup (legacy client)
