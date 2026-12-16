@@ -982,6 +982,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same rule, and FORMAT.md §3.3 carries a dated amendment naming the
   reference implementation and the (crafted-input-only) behaviour delta. Tests: `test_format_rf1_payload_decode_346.py`.
 
+- **Built-in plugin trust is a per-line code fact** (gitlab#376). The plugin
+  manager's built-in allow-list named `steganography` on both maintenance
+  lines although that package ships on 1.4.x only, so on 1.5.x a directory
+  planted under that name would have inherited built-in trust (no signature,
+  AST or TOCTOU gate). The list now holds exactly the installed packages this line
+  ships (`examples`, which is not a package, is no longer trusted), is matched by exact on-disk name (a variant casing is a different,
+  untrusted directory) and is pinned against the shipped tree by tests
+  instead of being probed from the plugins directory at run time. Tests:
+  `test_plugin_builtin_allowlist_376.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

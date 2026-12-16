@@ -37,7 +37,6 @@ class TestBuiltinTrustScope(unittest.TestCase):
 
     def test_shipped_subdirs_are_builtin(self):
         for sub in (
-            "examples",
             "hsm",
             "keyserver",
             "integrity",
@@ -58,12 +57,13 @@ class TestBuiltinTrustScope(unittest.TestCase):
             )
 
     def test_third_party_dirs_variant_casing_not_builtin(self):
-        # On case-insensitive filesystems "plugins/User" == "plugins/user"; the
-        # exclusion must match case-insensitively (gitlab#130) or it fails open.
+        # Built-in trust is granted by exact on-disk name only (gitlab#376), so a
+        # variant-cased directory is never built-in; third-party names excluded
+        # under gitlab#130 stay excluded in any casing.
         for sub in ("User", "OFFICIAL", "Community", "uSeR"):
             self.assertFalse(
                 self.mgr._is_builtin_plugin(self._make(sub, "p.py")),
-                f"{sub} must NOT be built-in (case-insensitive exclusion)",
+                f"{sub} must NOT be built-in (exact-name allow-list)",
             )
 
     def test_nested_third_party_package_not_builtin(self):
@@ -111,6 +111,8 @@ class TestBuiltinTrustScope(unittest.TestCase):
     def test_no_root_configured_is_never_builtin(self):
         self.mgr.builtin_plugin_root = None
         self.assertFalse(self.mgr._is_builtin_plugin(self._make("examples", "p.py")))
+        # gitlab#376: plugins/examples has no __init__.py and is not installed
+        self.assertFalse(self.mgr._is_builtin_plugin(self._make("examples", "__init__.py")))
 
 
 if __name__ == "__main__":

@@ -52,12 +52,22 @@ logger = logging.getLogger(__name__)
 # the plugin root (top-level plugins/*.py) or inside ANY other subdirectory —
 # the advertised user/community/official third-party drop dirs, or a brand-new
 # directory an attacker creates — must pass the full gate. Matching is
-# case-insensitive (see _BUILTIN_PLUGIN_PACKAGES_CF) so a variant casing
-# (plugins/HSM) resolves the same on a case-insensitive filesystem. A denylist
+# by exact on-disk package name (a variant casing such as plugins/HSM is a
+# different, untrusted directory on a case-sensitive filesystem). A denylist
 # fails open the moment a shipped-looking name that is not on it appears; adding
 # a genuinely new built-in package is a deliberate code change here.
+#
+# gitlab#376: this tuple is a per-line CODE FACT -- exactly the packages this
+# maintenance line ships under openssl_encrypt/plugins. It is deliberately NOT
+# derived from the directory it protects: a probe of the plugins tree would be
+# satisfied by the very directory an attacker plants there (review of
+# gitlab#376). ``steganography`` ships on 1.4.x only and is absent from the
+# 1.5.x tuple; test_plugin_builtin_allowlist_376 pins the tuple to the shipped
+# tree so a drift is a test failure, not a runtime guess.
+# ``examples`` is deliberately NOT listed: it has no __init__.py, is not an
+# installed package and is not auto-discovered, so an example loaded via
+# --plugin-dir is signed like any third-party plugin (review).
 _BUILTIN_PLUGIN_PACKAGES = (
-    "examples",
     "hsm",
     "integrity",
     "keyserver",
@@ -65,7 +75,6 @@ _BUILTIN_PLUGIN_PACKAGES = (
     "steganography",
     "telemetry",
 )
-_BUILTIN_PLUGIN_PACKAGES_CF = frozenset(s.casefold() for s in _BUILTIN_PLUGIN_PACKAGES)
 
 
 class PluginRegistration:
@@ -1170,8 +1179,9 @@ class PluginManager:
         writable-location check).
 
         Trust is an ALLOWLIST (gitlab#231, scan F10): only a file INSIDE one of
-        the shipped built-in package directories (``_BUILTIN_PLUGIN_PACKAGES``)
-        is built-in. Everything else under the root goes through the full
+        the shipped built-in package directories of this line
+        (``_BUILTIN_PLUGIN_PACKAGES``, a per-line code fact; gitlab#376) is
+        built-in. Everything else under the root goes through the full
         signature + AST + TOCTOU gate:
 
         - a file dropped directly in the root (top-level ``plugins/*.py``) — the
@@ -1198,9 +1208,12 @@ class PluginManager:
         parts = rel.split(os.sep, 1)
         if len(parts) < 2:
             return False
-        # Trust ONLY the shipped built-in packages. Case-insensitive so a variant
-        # casing (plugins/HSM) resolves the same on a case-insensitive filesystem.
-        return parts[0].casefold() in _BUILTIN_PLUGIN_PACKAGES_CF
+        # Trust ONLY the shipped built-in packages of this line (gitlab#376),
+        # by exact on-disk name: the loader derives paths from os.listdir, so a
+        # shipped package is always spelled as on disk, while a variant-cased
+        # directory planted next to it (plugins/HSM on a case-sensitive
+        # filesystem) is a different directory and gets the full gate.
+        return parts[0] in _BUILTIN_PLUGIN_PACKAGES
 
     def _validate_plugin_file(self, file_path: str) -> bool:
         """
