@@ -680,13 +680,7 @@ def load_template_file(template_name: str) -> Optional[Dict[str, Any]]:
         eprint("Error: Empty template name after security validation")
         sys.exit(1)
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-
-    # Move up one level from the modules directory to the project root
-    project_root = os.path.dirname(script_dir)
-
-    # Templates are in project root
-    template_dir = os.path.join(project_root, "templates")
+    template_dir = _template_dir()
 
     # SECURITY: this is the path `encrypt --template` uses, and it never
     # constructs a TemplateManager -- so harden the template directory HERE too,
@@ -4273,6 +4267,7 @@ def handle_keyserver_command(args):
             eprint(
                 f"  - Server: {server_url or config.servers[0] if config.servers else 'Not configured'}"
             )
+            sys.exit(1)  # a failed registration must not report success (review)
 
     elif action == "login":
         # Login with client_id to obtain JWT tokens
@@ -4810,9 +4805,181 @@ def _reserve_output_path(path: str) -> Optional[str]:
     return None
 
 
+# Actions whose explicit -o/--output is a NEW file the user names: recover /
+# add-recovery / remove-recovery write plaintext or envelope copies to a
+# required -o through the same plain open(path, "wb") (review round 2, F4).
+_OUTPUT_GATE_ACTIONS = ("encrypt", "decrypt", "rekey", "recover", "add-recovery", "remove-recovery")
+_PASSTHROUGH_OUTPUTS = ("-", "/dev/stdout", "/dev/stderr", "/dev/null")
+_PASSTHROUGH_OUTPUT_PREFIXES = ("/dev/fd/", "/proc/self/fd/")
+
+
+def _output_entry_is_a_stream(path: str) -> bool:
+    """Whether an existing entry at ``path`` is a sink to write into (gitlab#359).
+
+    The rule is the TYPE, not the name. Character and block devices are
+    always sinks (only root can create them). A FIFO or socket is a sink
+    only when the current user owns it: in a shared directory another user
+    could plant a pipe at the victim's intended output and receive the
+    plaintext through the exemption (review round 2, F3). A symlink is
+    judged by its target; one that points at a regular file or directory
+    is not a stream (the target would be replaced through it).
+    """
+    try:
+        st = os.stat(path)  # follows a symlink: the TARGET decides
+    except OSError:
+        return False
+    if stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode):
+        return True
+    if stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+        return not hasattr(os, "getuid") or st.st_uid == os.getuid()
+    return False
+
+
+def _decrypt_input_is_directory_archive(path, second_password=None) -> Optional[bool]:
+    """Whether a decrypt input holds a directory archive (gitlab#359, 1.5.x archives).
+
+    A directory archive is EXTRACTED INTO ``--output`` (a new or existing
+    directory, gitlab#320), so the single-file reservation does not apply.
+
+    Returns:
+        True / False when the header could be read, None when the payload
+        cannot be classified here: a non-regular input (stdin, a pipe --
+        reading its header would drain it before the real read, review round
+        2 F1), an armored file (de-armored only later in the run), or a keyed
+        hidden header whose second password is not available yet. A line
+        without archive support answers False.
+    """
+    try:
+        from .crypt_core import _archive_is_tar
+    except ImportError:
+        return False
+    path_s = str(path)
+    if path_s in ("-", "/dev/stdin") or path_s.startswith(("/dev/", "/proc/")):
+        return None
+    try:
+        if not stat.S_ISREG(os.stat(path_s).st_mode):
+            return None
+    except OSError:
+        return None
+    try:
+        header = extract_file_metadata(path_s, second_password=second_password)
+    except Exception:
+        return None
+    if not isinstance(header, dict):
+        return None
+    return bool(_archive_is_tar(header.get("metadata")))
+
+
+def _claim_explicit_output(args, second_password=None) -> Optional[str]:
+    """Refuse an existing explicit ``-o/--output`` and reserve a new one (gitlab#359).
+
+    Runs before the primary password is consumed or any work is done (the
+    hidden-header second password is resolved earlier, because the archive
+    probe below may need it). An existing entry at the path -- file, directory,
+    dangling or live symlink -- is refused: the core would otherwise open it
+    with a plain ``open(path, "wb")`` and replace it silently. When the payload
+    can be classified, a new path is created atomically
+    (O_CREAT|O_EXCL|O_NOFOLLOW, 0600) so a race-planted entry refuses too and
+    the caller releases the empty reservation if the run fails; for an
+    unclassifiable decrypt payload (stdin, armored, keyed hidden header) only
+    the existence check applies and the core creates the file or directory.
+    ``--overwrite`` (in-place over the input), an output that IS the input,
+    device/stream outputs and actions without an output file are left alone.
+
+    Args:
+        args: The parsed CLI arguments.
+        second_password: The resolved hidden-header second password, needed to
+            read a keyed hidden header when classifying a decrypt payload.
+
+    Returns:
+        The reserved path, or None when nothing was reserved.
+    """
+    if getattr(args, "action", None) not in _OUTPUT_GATE_ACTIONS:
+        return None
+    out = getattr(args, "output", None)
+    if not out or getattr(args, "overwrite", False):
+        return None
+    out_s = str(out)
+    if out_s in _PASSTHROUGH_OUTPUTS or out_s.startswith(_PASSTHROUGH_OUTPUT_PREFIXES):
+        return None
+    inp = getattr(args, "input", None)
+    archive = None
+    if args.action == "decrypt" and inp:
+        archive = _decrypt_input_is_directory_archive(inp, second_password)
+        if archive is True:
+            return None  # extracted into a directory: the core applies the directory rule
+    else:
+        archive = False
+    if inp and os.path.exists(out_s) and os.path.exists(str(inp)):
+        try:
+            if os.path.samefile(str(inp), out_s):
+                # in-place without --overwrite: the core rewrites the file
+                # through _write_replacement_bytes (and never streams onto
+                # its own input, see encrypt_file's streaming decision)
+                return None
+        except OSError:
+            pass
+    if _output_entry_is_a_stream(out_s):
+        return None
+    shown = sanitize_for_display(out_s)
+    if os.path.lexists(out_s):
+        if archive is None and os.path.isdir(out_s) and not os.path.islink(out_s):
+            # an unclassifiable payload may be an archive headed for this
+            # directory: the core applies the directory rule (a symlink to a
+            # directory is refused here and by the core alike; a classified
+            # archive skipped this check earlier -- same outcome, fail closed)
+            return None
+        message = (
+            f"output file already exists: {shown} -- refusing to replace it; "
+            "remove it first or choose another name (--overwrite encrypts the "
+            "input in place)"
+        )
+        if getattr(args, "json", False):
+            from .json_output import emit_json_error
+
+            emit_json_error(message)
+        else:
+            eprint(f"Error: {message}")
+        sys.exit(1)
+    if archive is None:
+        # unclassifiable payload (stdin, armored, keyed hidden header): an
+        # existing file was refused above; the core creates the file or
+        # directory itself -- no reservation that could stand in its way
+        return None
+    error = _reserve_output_path(out_s)
+    if error:
+        message = f"cannot create output file {shown}: {error}"
+        if getattr(args, "json", False):
+            from .json_output import emit_json_error
+
+            emit_json_error(message)
+        else:
+            eprint(f"Error: {message}")
+        sys.exit(1)
+    return out_s
+
+
+def _discard_reserved_outputs(paths) -> None:
+    """Release every still-uncommitted output reservation (gitlab#359).
+
+    Called from the dispatch ``finally`` on failure, from ``atexit`` and from
+    the signal handler, so an exit anywhere between the claim and the end of
+    the run (usage error, policy refusal, foreign-decrypt failure, Ctrl-C
+    during the KDF) never leaves the empty 0600 file that would refuse the
+    retry with "exists". A committed result is removed from ``paths`` by the
+    success site, so this never touches it; a non-empty file is kept anyway.
+    """
+    for path in list(paths):
+        _discard_reserved_output(path)
+    try:
+        paths.clear()
+    except Exception:
+        pass
+
+
 def _discard_reserved_output(path) -> None:
     """Remove a reserved-but-unused output file after a failed decryption."""
-    if not path:
+    if not path or not isinstance(path, str):
         return
     try:
         if os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) == 0:
@@ -4922,6 +5089,9 @@ def _exit_policy_refusal(args) -> None:
 
         if not document_emitted():
             emit_json_error("password does not meet the password policy")
+    # gitlab#359: the explicit -o reservation is released here as well as at
+    # process exit, so an in-process caller sees the retry unblocked too.
+    _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
     sys.exit(1)
 
 
@@ -5429,6 +5599,9 @@ def main_with_args(args=None):
     # Original main function continues below...
     # Global variable to track temporary files that need cleanup
     temp_files_to_cleanup = []
+    # gitlab#359: explicit -o/--output reservations not yet committed by a
+    # success site; released on every exit (finally, atexit, signal).
+    _reserved_outputs = []
 
     def cleanup_temp_files():
         """Clean up any temporary files that were created but not deleted"""
@@ -5444,6 +5617,7 @@ def main_with_args(args=None):
     def cleanup_all():
         """Clean up temporary files and environment variables"""
         cleanup_temp_files()
+        _discard_reserved_outputs(_reserved_outputs)
         clear_password_environment()
 
     # Register cleanup function to run on normal exit
@@ -5462,6 +5636,12 @@ def main_with_args(args=None):
     # Register signal handlers for common termination signals
     def signal_handler(signum, frame):
         cleanup_temp_files()
+        # gitlab#359: Ctrl-C during the KDF must not leave the empty output
+        # reservation behind (the SIG_DFL re-kill below skips atexit).
+        try:
+            _discard_reserved_outputs(_reserved_outputs)
+        except Exception:
+            pass
         # gitlab#223 review f5: a signal death runs neither the dispatch
         # finally nor atexit (SIG_DFL re-kill below), and Ctrl-C during a
         # memory-hard KDF is the most likely incomplete encrypt exit. The
@@ -6816,6 +6996,13 @@ def main_with_args(args=None):
             emit_json_error(f"{args.action} --json requires a file output path (-o/--output)")
             sys.exit(2)
 
+    # gitlab#359: an existing explicit output is refused and a new one reserved
+    # BEFORE password resolution, so a refused run consumes no credential.
+    _claimed_output = _claim_explicit_output(args, _hidden_second_password)
+    if _claimed_output:
+        _reserved_outputs.append(_claimed_output)
+        args._reserved_outputs = _reserved_outputs  # for helpers that exit before the dispatch
+
     # Fail-closed for the monolithic global --json (gitlab#268): an action the
     # monolithic parser routes that has no JSON emitter must refuse the flag
     # instead of silently ignoring it. Subparser-routed commands are exempt -
@@ -7376,8 +7563,13 @@ def main_with_args(args=None):
                 "add-recovery": add_recovery_cli,
                 "remove-recovery": remove_recovery_cli,
             }[args.action](args)
+            _reserved_outputs.clear()  # gitlab#359: the written -o is the result (this dispatch
+            # sits before the main try/finally on this line)
             sys.exit(0)
+        except SystemExit:
+            raise
         except Exception as e:
+            _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: failed run
             # Sanitized like its sibling handlers: these messages interpolate
             # untrusted header fields and filesystem paths, and one of them
             # now carries a data-recovery instruction -- exactly the line an
@@ -8417,6 +8609,7 @@ def main_with_args(args=None):
         "version",
         "show-version-file",
     ]:
+        _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
         parser.error("the following arguments are required: --input/-i")
 
     # Handle stdin input FIRST - convert to temp file to avoid multiple reads
@@ -9295,8 +9488,10 @@ def main_with_args(args=None):
     # Validate random password parameter
     if args.random is not None:
         if args.action != "encrypt":
+            _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
             parser.error("--random can only be used with the encrypt action")
         if args.password:
+            _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
             parser.error("--password and --random cannot be used together")
         if args.random < 12:
             if not args.quiet:
@@ -9641,6 +9836,7 @@ def main_with_args(args=None):
         debug_hash_config(args, hash_config, "Hash configuration after setup")
 
     exit_code = 0
+    _dispatch_failed = False
     try:
         # Initialize plugin system if not disabled
         plugin_manager = None
@@ -12201,6 +12397,7 @@ def main_with_args(args=None):
                                     if reserved_output in temp_files_to_cleanup:
                                         temp_files_to_cleanup.remove(reserved_output)
                                     completed = True
+                                    _reserved_outputs.clear()  # gitlab#359: committed
                                     try:
                                         # gitlab#321: the plaintext was written to
                                         # output_file; it is never echoed to stdout.
@@ -12399,6 +12596,7 @@ def main_with_args(args=None):
                             # gitlab#349: commit the result before post-processing.
                             if output_file in temp_files_to_cleanup:
                                 temp_files_to_cleanup.remove(output_file)
+                            _reserved_outputs.clear()  # gitlab#359: committed
                             try:
                                 # gitlab#321: the plaintext was written to
                                 # output_file; it is never echoed to stdout.
@@ -13023,6 +13221,7 @@ def main_with_args(args=None):
                         second_password=_hidden_second_password,
                     )
                 if success:
+                    _reserved_outputs.clear()  # gitlab#359: the plaintext is committed
                     # Security audit log for successful decryption
                     if security_logger:
                         security_logger.log_event(
@@ -13392,6 +13591,17 @@ def main_with_args(args=None):
                         }
                     )
 
+    except SystemExit as _se:
+        # gitlab#359: a non-zero exit is a failed run for the output reservation
+        if _se.code not in (0, None):
+            _dispatch_failed = True
+        raise
+    except KeyboardInterrupt:
+        # SIGINT normally reaches signal_handler (which releases the
+        # reservation itself); this covers a raise from code that resets
+        # the handler.
+        _dispatch_failed = True
+        raise
     except Exception as e:
         if not args.quiet:
             eprint(f"\nError: {e}")
@@ -13424,6 +13634,14 @@ def main_with_args(args=None):
                 _warn_orphan_random_password(args, ciphertext_maybe_written=_ciphertext_on_disk)
             except Exception:
                 pass
+        # gitlab#359: a reserved explicit output that a FAILED run never filled is
+        # removed (still empty), so the retry is not blocked; a completed run
+        # keeps its output even when the plaintext is legitimately empty.
+        if _reserved_outputs:
+            if _dispatch_failed or exit_code not in (0, None):
+                _discard_reserved_outputs(_reserved_outputs)
+            else:
+                _reserved_outputs.clear()  # committed: atexit must not touch it
 
     # Exit with appropriate code
     # One document per JSON invocation (gitlab#270 F4): a failed operation

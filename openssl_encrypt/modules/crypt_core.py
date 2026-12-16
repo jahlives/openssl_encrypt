@@ -1356,6 +1356,14 @@ def set_secure_permissions(file_path):
         eprint(f"Error canonicalizing path '{file_path}': {e}")
         return
 
+    # gitlab#359 review: only a regular file takes the owner-only mode;
+    # /dev/null, a FIFO or a device node is a sink, not a file to protect.
+    try:
+        if not stat.S_ISREG(os.stat(file_path).st_mode):
+            return
+    except OSError:
+        return
+
     # Set permissions to 0600 (read/write for owner only)
     from openssl_encrypt.modules.file_permissions import PermissionLevel
     from openssl_encrypt.modules.file_permissions import set_permissions as _set_perms
@@ -7180,6 +7188,15 @@ def encrypt_file_asymmetric(
                     )
                 else:
                     f.write(metadata_b64 + b":" + encrypted_data_b64)
+            # gitlab#359 review: owner-only like every other ciphertext this
+            # tool writes (the symmetric paths and the explicit -o reservation
+            # are 0600; the derived .enc name followed the umask before). The
+            # ciphertext is complete at this point: a chmod problem is a
+            # warning, not a failed encryption.
+            try:
+                set_secure_permissions(output_file)
+            except Exception as perm_err:  # pywintypes.error is not an OSError
+                eprint(f"Warning: could not restrict permissions of the output: {perm_err}")
 
             if not quiet:
                 eprint(f"File encrypted successfully: {output_file} ✅")
@@ -8216,6 +8233,16 @@ def encrypt_file(
                 no_streaming=no_streaming,
                 input_is_bytes=input_is_bytes,
             )
+            # gitlab#359 review: an output that IS the input never streams
+            # (the streaming writer truncates its output while reading); decide
+            # it HERE so the sequential-XOR refusal and the format_version force
+            # below see the real decision, exactly like 1.5.x.
+            if _will_stream:
+                try:
+                    if _write_destroys_input(input_file, output_file):
+                        _will_stream = False
+                except OSError:
+                    pass
         # Fail closed BEFORE the streaming force below rewrites format_version:
         # an explicit v14+ request with sequential XOR must be refused regardless
         # of file size (M2 decision: no v14 sequential file may ever exist).
@@ -8450,6 +8477,17 @@ def encrypt_file(
             no_streaming=no_streaming,
             input_is_bytes=input_is_bytes,
         )
+        # gitlab#359 review: the streaming writer opens the output with
+        # open(path, "wb") while it still reads the input, so an output
+        # that IS the input (``-i f -o f`` without --overwrite, or an
+        # alias of it) would be truncated before it is read. The one-shot
+        # path rewrites such a file in place (_write_replacement_bytes).
+        if _use_streaming:
+            try:
+                if _write_destroys_input(input_file, output_file):
+                    _use_streaming = False
+            except OSError:
+                pass  # a missing input is reported by the read below
 
     if _use_streaming:
         # Streaming path: two-pass encryption for large files

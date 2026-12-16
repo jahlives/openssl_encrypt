@@ -864,6 +864,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no new one can be written. Tests:
   `test_plugin_config_credentials_367.py`.
 
+- **An existing explicit `--output` is refused instead of silently replaced**
+  (gitlab#359, github#212). `encrypt`, `decrypt` and `rekey` handed an
+  explicit `-o/--output` straight to the core, which opened it with a plain
+  `open(path, "wb")`; a typo or a reused name destroyed an existing file —
+  possibly the only copy of another ciphertext — without warning. The path is
+  now checked before any password is consumed and reserved atomically
+  (O_CREAT|O_EXCL|O_NOFOLLOW, as the default decrypt name has been since
+  gitlab#349): an existing regular file, directory or symbolic link to one is
+  refused; devices, FIFOs and sockets (by type, not by name) and
+  `--overwrite` (in place) are unaffected; a directory archive is still
+  extracted into `--output` (gitlab#320); an empty reservation is released on
+  every failed exit (usage error, policy refusal, error, Ctrl-C) so the retry
+  is not blocked, while a non-empty partial output is kept and named in the
+  refusal. Two related fixes landed with it: encrypting a large file onto its
+  own path without `--overwrite` no longer streams (streaming truncated the
+  input before reading it), and asymmetric ciphertext is written owner-only
+  (0600) like every other output. Tests: `test_output_overwrite_gate_359.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message
