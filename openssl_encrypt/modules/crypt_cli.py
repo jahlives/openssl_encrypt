@@ -4780,6 +4780,7 @@ def handle_keyserver_command(args):
         # gitlab#377: files a refused configuration points at were not removed
         for label, leftover in _logout_leftovers:
             if keep_password and label == "Password":
+                outcome["password"] = "kept"  # at the refused configuration's path
                 continue
             failures.append(
                 (

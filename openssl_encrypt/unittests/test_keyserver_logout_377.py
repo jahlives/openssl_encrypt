@@ -611,6 +611,12 @@ class TestLogoutWithoutThePluginStack(unittest.TestCase):
         args = build_subparser().parse_args(["keyserver", "logout", "--keep-password"])
         code, err, _ = _run_handler(args)
         self.assertEqual(code, 0, err)
+        # ... and does not report the password as absent while that file exists
+        (self.data_dir / "password").unlink(missing_ok=True)
+        args = build_subparser().parse_args(["keyserver", "logout", "--keep-password", "--json"])
+        code, err, out = _run_handler(args)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["data"]["password"], "kept")
 
     def test_a_configured_path_that_no_longer_exists_is_not_an_error(self):
         custom = self._refused_config_with_a_custom_password_file()
