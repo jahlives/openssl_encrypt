@@ -18,7 +18,7 @@ import hashlib
 import json
 import logging
 import secrets
-from typing import Dict, Tuple
+from typing import Dict, Tuple, Union
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -96,7 +96,7 @@ class PasswordWrapper:
         if not quiet:
             logger.debug(f"Initialized PasswordWrapper with {kem_algorithm}")
 
-    def encapsulate(self, recipient_public_key: bytes) -> Tuple[bytes, bytes]:
+    def encapsulate(self, recipient_public_key: bytes) -> Tuple[bytes, bytearray]:
         """
         Perform KEM encapsulation to generate shared secret.
 
@@ -135,7 +135,7 @@ class PasswordWrapper:
             logger.error(f"KEM encapsulation failed: {e}")
             raise PasswordWrapperError(f"Failed to encapsulate: {e}")
 
-    def decapsulate(self, encapsulated_key: bytes, recipient_private_key: bytes) -> bytes:
+    def decapsulate(self, encapsulated_key: bytes, recipient_private_key: bytes) -> bytearray:
         """
         Perform KEM decapsulation to recover shared secret.
 
@@ -195,7 +195,11 @@ class PasswordWrapper:
         )
 
     def wrap_password(
-        self, password: bytes, shared_secret: bytes, *, encapsulated_key: bytes = None
+        self,
+        password: bytes,
+        shared_secret: Union[bytes, bytearray],
+        *,
+        encapsulated_key: bytes = None,
     ) -> bytes:
         """
         Wrap password using shared secret with AES-256-GCM.
@@ -224,8 +228,10 @@ class PasswordWrapper:
         """
         if not isinstance(password, bytes):
             raise TypeError("Password must be bytes")
-        if not isinstance(shared_secret, bytes):
-            raise TypeError("Shared secret must be bytes")
+        # gitlab#379: the KEM hands back a wipeable bytearray (SecureBytes);
+        # forcing bytes() here would create one more unwipeable copy
+        if not isinstance(shared_secret, (bytes, bytearray)):
+            raise TypeError("Shared secret must be bytes or bytearray")
         if encapsulated_key is not None and not isinstance(encapsulated_key, bytes):
             raise TypeError("Encapsulated key must be bytes")
 
@@ -289,7 +295,7 @@ class PasswordWrapper:
     def unwrap_password(
         self,
         encrypted_password: bytes,
-        shared_secret: bytes,
+        shared_secret: Union[bytes, bytearray],
         *,
         encapsulated_key: bytes = None,
         wrap_version: int = None,
@@ -325,8 +331,8 @@ class PasswordWrapper:
         """
         if not isinstance(encrypted_password, bytes):
             raise TypeError("Encrypted password must be bytes")
-        if not isinstance(shared_secret, bytes):
-            raise TypeError("Shared secret must be bytes")
+        if not isinstance(shared_secret, (bytes, bytearray)):
+            raise TypeError("Shared secret must be bytes or bytearray")
 
         # Validate the wrap_version marker BEFORE touching key material.
         # The marker comes from parsed file metadata, so treat it as

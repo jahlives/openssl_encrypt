@@ -564,10 +564,12 @@ class IdentityKeyProtectionService:
             if pepper is None or len(pepper) != expected_len:
                 raise HSMNotAvailableError("Invalid HSM pepper returned")
 
-            # Cache as bytearray so secure_memzero can operate on actual data
-            # (`pepper` itself is immutable bytes from the plugin result and
-            # cannot be wiped in place - an unavoidable residual, gitlab#329.)
-            self._cached_pepper = bytearray(pepper)
+            # Cache in a SecureBytes so secure_memzero can operate on actual
+            # data AND the container wipes itself when an abandoned instance is
+            # collected without clear_pepper_cache() (gitlab#379). `pepper`
+            # itself is immutable bytes from the plugin result and cannot be
+            # wiped in place - an unavoidable residual, gitlab#329.
+            self._cached_pepper = SecureBytes(pepper)
             return bytearray(self._cached_pepper)
 
         except TimeoutError:

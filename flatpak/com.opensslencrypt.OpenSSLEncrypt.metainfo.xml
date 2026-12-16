@@ -73,6 +73,7 @@
         <p>Hardening (gitlab#354): keyserver cache DB 0600/0700 without following links, stricter config validation, bounded response bodies, validated tokens/challenges/path segments, credential-safe login errors, fail-fast polling.</p>
         <p>Fixed (gitlab#350): armored asymmetric inputs derive their output next to the .asc file and --shred/--overwrite act on it, --shred-passes must be at least 1, encrypt-side post-processing failures are reported honestly, the reserved output is re-checked before the asymmetric write, and no decrypt output is written through a symbolic link to a regular file.</p>
         <p>Security (gitlab#368): the portable USB helper refuses to seal or unlock unless the derived key opens .integrity and uses the profile sealed inside it over a tampered marker; shred messages are escaped and write-only files can be shredded.</p>
+        <p>Hardening (gitlab#379): KEM shared secrets stay in wipeable memory from the liboqs call onward, keystore change-master-password wipes and restores on failure, secure_memzero lets Ctrl-C propagate after finishing the wipe.</p>
         <p>Hardening (gitlab#357): the keystore decrypt path no longer returns a file's embedded PQC private key as an explicit key (a latent bypass of the gitlab#229 gate, unreachable in shipped releases).</p>
         <p>Hardening (gitlab#356): the PQC adapter refuses an unknown data cipher label instead of silently encrypting or decrypting with AES-GCM.</p>
 </description>

@@ -529,7 +529,7 @@ class PQCipher:
 
     def _derive_symmetric_key(
         self,
-        shared_secret: bytes,
+        shared_secret: Union[bytes, bytearray],
         key_length: int = 32,
         kem_ciphertext: bytes = None,
     ) -> bytes:
@@ -560,6 +560,9 @@ class PQCipher:
 
         Args:
             shared_secret: Raw shared secret from KEM encapsulation/decapsulation.
+                HKDF and SHA-256 accept the bytearray-backed SecureBytes
+                container directly, so callers pass it without a bytes() copy
+                (gitlab#379).
             key_length: Desired key length in bytes (default 32 for AES-256).
             kem_ciphertext: The KEM encapsulation ciphertext; required for
                 format_version >= 14, ignored below.
@@ -639,7 +642,7 @@ class PQCipher:
                     eprint(f"Available methods: {dir(kem)}")
             raise
 
-    def encapsulate_only(self, public_key: bytes) -> Tuple[bytes, bytes]:
+    def encapsulate_only(self, public_key: bytes) -> Tuple[bytearray, bytes]:
         """
         Perform KEM encapsulation only (without data encryption).
 
@@ -650,11 +653,13 @@ class PQCipher:
             public_key (bytes): Recipient's public key
 
         Returns:
-            Tuple[bytes, bytes]: (shared_secret, encapsulated_key)
+            Tuple[bytearray, bytes]: (shared_secret, encapsulated_key). The
+            shared secret is a wipeable SecureBytes (bytearray subclass):
+            secure_memzero() on it is a real in-place wipe (gitlab#379).
 
         Note:
-            Caller is responsible for secure memory handling of shared_secret.
-            Use SecureBytes and call secure_memzero() after use.
+            Caller is responsible for secure memory handling of shared_secret:
+            call secure_memzero() on it after use.
         """
         if not self.is_kem:
             raise ValueError("This method is only supported for KEM algorithms")
@@ -663,8 +668,13 @@ class PQCipher:
 
         try:
             with oqs.KeyEncapsulation(self.algorithm_name) as kem:
-                # Encapsulate to get shared secret
-                encapsulated_key, shared_secret = kem.encap_secret(public_key)
+                # Encapsulate to get shared secret. The binding returns it as
+                # immutable bytes - that first object cannot be wiped in place
+                # and is an unavoidable residual (gitlab#329); copy it into a
+                # SecureBytes at once and drop the bytes reference (gitlab#379).
+                encapsulated_key, raw_shared_secret = kem.encap_secret(public_key)
+                shared_secret = SecureBytes(raw_shared_secret)
+                del raw_shared_secret
 
                 if self.debug:
                     logger.debug(
@@ -683,7 +693,7 @@ class PQCipher:
                 secure_memzero(shared_secret)
             raise ValueError(f"KEM encapsulation failed: {e}")
 
-    def decapsulate_only(self, encapsulated_key: bytes, private_key: bytes) -> bytes:
+    def decapsulate_only(self, encapsulated_key: bytes, private_key: bytes) -> bytearray:
         """
         Perform KEM decapsulation only (without data decryption).
 
@@ -695,11 +705,13 @@ class PQCipher:
             private_key (bytes): Recipient's private key
 
         Returns:
-            bytes: Shared secret
+            bytearray: Shared secret as a wipeable SecureBytes (bytearray
+            subclass): secure_memzero() on it is a real in-place wipe
+            (gitlab#379).
 
         Note:
-            Caller is responsible for secure memory handling.
-            Use SecureBytes and call secure_memzero() after use.
+            Caller is responsible for secure memory handling: call
+            secure_memzero() on the result after use.
         """
         if not self.is_kem:
             raise ValueError("This method is only supported for KEM algorithms")
@@ -709,8 +721,13 @@ class PQCipher:
         try:
             # Create KeyEncapsulation with private key
             with oqs.KeyEncapsulation(self.algorithm_name, private_key) as kem:
-                # Decapsulate to recover shared secret (only takes encapsulated_key)
-                shared_secret = kem.decap_secret(encapsulated_key)
+                # Decapsulate to recover shared secret (only takes encapsulated_key).
+                # As in encapsulate_only(): the binding's bytes result is an
+                # unavoidable residual; copy it into SecureBytes at once and drop
+                # the bytes reference (gitlab#379).
+                raw_shared_secret = kem.decap_secret(encapsulated_key)
+                shared_secret = SecureBytes(raw_shared_secret)
+                del raw_shared_secret
 
                 if self.debug:
                     logger.debug(f"KEM decapsulation: shared_secret={len(shared_secret)} bytes")
@@ -755,14 +772,22 @@ class PQCipher:
         try:
             # Use PQC KEM to establish a shared secret
             with oqs.KeyEncapsulation(self.algorithm_name) as kem:
-                # Encapsulate a shared secret with the public key
-                encapsulated_key, shared_secret = kem.encap_secret(public_key)
+                # Encapsulate a shared secret with the public key. The binding
+                # returns the shared secret as immutable bytes: that first
+                # object cannot be wiped in place and is an unavoidable
+                # residual (gitlab#329); copy it into a SecureBytes at once and
+                # drop the bytes reference so the `finally` wipe below is a
+                # real in-place wipe (gitlab#379).
+                encapsulated_key, raw_shared_secret = kem.encap_secret(public_key)
+                shared_secret = SecureBytes(raw_shared_secret)
+                del raw_shared_secret
 
                 # Derive symmetric key from shared secret. M2 [MEM-1]: hold it in
                 # SecureBytes (as the decrypt path already does) so secure_memzero
                 # in `finally` wipes the actual AES key rather than a copy — the
                 # bytes returned by _derive_symmetric_key are immutable and cannot
-                # be wiped in place.
+                # be wiped in place. HKDF / SHA-256 take the bytearray-backed
+                # container directly (gitlab#379).
                 symmetric_key = SecureBytes(
                     self._derive_symmetric_key(shared_secret, kem_ciphertext=encapsulated_key)
                 )
@@ -1066,25 +1091,38 @@ class PQCipher:
                             hashlib.sha256(secure_input).digest()[:shared_secret_len]
                         )
                 else:
-                    # Standard KEM decapsulation (production path)
+                    # Standard KEM decapsulation (production path). The
+                    # binding's bytes result is an unavoidable residual
+                    # (gitlab#329); copy it into a SecureBytes at once and drop
+                    # the bytes reference so every later wipe is a real
+                    # in-place wipe (gitlab#379).
                     try:
-                        shared_secret = kem.decap_secret(encapsulated_key)
+                        raw_shared_secret = kem.decap_secret(encapsulated_key)
+                        shared_secret = SecureBytes(raw_shared_secret)
+                        del raw_shared_secret
                     except Exception as e1:
                         if self.debug:
                             logger.debug(f"decap_secret failed: {e1}")
 
                         # Try decaps_cb if available as alternative API
                         if hasattr(kem, "decaps_cb") and callable(kem.decaps_cb):
+                            shared_secret_buffer = bytearray(shared_secret_len)
                             try:
-                                shared_secret_buffer = bytearray(shared_secret_len)
                                 result = kem.decaps_cb(
                                     shared_secret_buffer, encapsulated_key, private_key
                                 )
                                 if result == 0:  # Success
-                                    shared_secret = bytes(shared_secret_buffer)
+                                    # Keep it wipeable: SecureBytes instead of
+                                    # the former immutable bytes() copy
+                                    # (gitlab#379).
+                                    shared_secret = SecureBytes(shared_secret_buffer)
                             except Exception as e2:
                                 if self.debug:
                                     logger.debug(f"decaps_cb failed: {e2}")
+                            finally:
+                                # the out-parameter may hold the secret even if the
+                                # callback raised (gitlab#379 review)
+                                secure_memzero(shared_secret_buffer)
 
                     # SECURITY (CRIT-3): Do NOT fall back to simulation mode
                     # when real decapsulation fails. Raise an error instead.
@@ -1096,20 +1134,22 @@ class PQCipher:
 
                 # No need to log shared secret details
 
-                # Convert to bytes if still bytearray
-                if isinstance(shared_secret, bytearray):
-                    shared_secret = bytes(shared_secret)
-
-                # Derive the symmetric key using secure memory operations
-                with SecureBytes(shared_secret) as secure_shared_secret:
+                # Derive the symmetric key using secure memory operations. The
+                # shared secret already lives in a SecureBytes (both the
+                # production and the legacy simulation branch above); the
+                # former "convert to bytes" step and the
+                # bytes(secure_shared_secret) copies handed to SHA-256 / HKDF
+                # each left an unwiped copy of the shared secret in the heap
+                # (gitlab#379). Both KDFs take the bytearray-backed container
+                # directly; the `with` wipes it as soon as the key is derived,
+                # and the `finally` below is then an idempotent second wipe.
+                with shared_secret as secure_shared_secret:
                     if legacy_kem_kdf:
-                        symmetric_key = SecureBytes(
-                            hashlib.sha256(bytes(secure_shared_secret)).digest()
-                        )
+                        symmetric_key = SecureBytes(hashlib.sha256(secure_shared_secret).digest())
                     else:
                         symmetric_key = SecureBytes(
                             self._derive_symmetric_key(
-                                bytes(secure_shared_secret),
+                                secure_shared_secret,
                                 kem_ciphertext=encapsulated_key,
                             )
                         )

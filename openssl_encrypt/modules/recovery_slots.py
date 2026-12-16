@@ -474,6 +474,7 @@ def build_pqc_slot(
         wrapped = wrap_dek(bytes(dek), kek)
     finally:
         secure_memzero(shared)
+        secure_memzero(shared_secret)  # gitlab#379: the KEM result is wipeable now
         if kek is not None:
             secure_memzero(kek)
     params = {
@@ -524,6 +525,7 @@ def unlock_pqc_slot(slot: dict, recipient_private_key: bytes) -> bytearray:
         return unwrap_dek(base64.b64decode(slot["wrap"]), kek)
     finally:
         secure_memzero(shared)
+        secure_memzero(shared_secret)  # gitlab#379: the KEM result is wipeable now
         if kek is not None:
             secure_memzero(kek)
 

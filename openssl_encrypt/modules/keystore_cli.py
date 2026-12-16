@@ -812,72 +812,108 @@ class PQCKeystore:
             new_password: New master password
 
         Raises:
-            KeystoreError: If the keystore hasn't been loaded
             KeystorePasswordError: If the old password is incorrect
+            KeystoreIntegrityError, KeystoreCorruptedError, ...: propagated
+                from the re-load of the on-disk keystore. On ANY failure the
+                in-memory state from before the call (keystore data and the
+                original master key -- possibly still unloaded, as when the
+                CLI calls this on a fresh object) is restored, every key
+                derived during the call is wiped, and the private-key cache
+                is wiped and emptied (gitlab#379).
         """
-        # Reload the keystore with the old password to verify it
-        old_keystore_data = self.keystore_data
-        old_master_key = self.master_key
+        # Reload the keystore with the old password to verify it. Keep the
+        # pre-call state so it can be restored on every failure path.
+        original_keystore_data = self.keystore_data
+        original_master_key = self.master_key
+        reloaded_master_key = None
+        new_master_key = None
+        succeeded = False
 
         try:
-            self.load_keystore(old_password)
-        except KeystorePasswordError:
-            # Restore state and raise error
-            self.keystore_data = old_keystore_data
-            self.master_key = old_master_key
-            raise KeystorePasswordError("Incorrect old password")
+            try:
+                self.load_keystore(old_password)
+            except KeystorePasswordError:
+                raise KeystorePasswordError("Incorrect old password")
 
-        # load_keystore re-derived the (same) old master key into a new buffer;
-        # the previous buffer would otherwise linger in the heap unwiped
-        # (gitlab#329).
-        if old_master_key is not None and old_master_key is not self.master_key:
-            secure_memzero(old_master_key)
+            # load_keystore re-derived the (same) old master key into a new
+            # buffer. It is wiped in `finally` once it is provably no longer
+            # referenced by this object (gitlab#329 / gitlab#379).
+            reloaded_master_key = self.master_key
 
-        # Generate a new salt
-        new_salt = os.urandom(16)
+            # Generate a new salt
+            new_salt = os.urandom(16)
 
-        # Get security level
-        security_level = KeystoreSecurityLevel(self.keystore_data.get("security_level", "standard"))
+            # Get security level
+            security_level = KeystoreSecurityLevel(
+                self.keystore_data.get("security_level", "standard")
+            )
 
-        # Derive new master key
-        new_master_key = self._derive_master_key(new_password, new_salt, security_level)
+            # Derive new master key
+            new_master_key = self._derive_master_key(new_password, new_salt, security_level)
 
-        # Reencrypt all keys that use the master password
-        keys_to_reencrypt = []
-        for key_id, key_data in self.keystore_data.get("keys", {}).items():
-            if key_data.get("use_master_password", True):
-                # Get the key
-                public_key, private_key = self.get_key(key_id)
-                keys_to_reencrypt.append((key_id, public_key, private_key))
+            # Reencrypt all keys that use the master password
+            keys_to_reencrypt = []
+            for key_id, key_data in self.keystore_data.get("keys", {}).items():
+                if key_data.get("use_master_password", True):
+                    # Get the key
+                    public_key, private_key = self.get_key(key_id)
+                    keys_to_reencrypt.append((key_id, public_key, private_key))
 
-        # Update encryption parameters
-        self.keystore_data["encryption"]["salt"] = base64.b64encode(new_salt).decode("utf-8")
+            # Update encryption parameters
+            self.keystore_data["encryption"]["salt"] = base64.b64encode(new_salt).decode("utf-8")
 
-        # Switch to new master key
-        old_master_key = self.master_key
-        self.master_key = new_master_key
+            # Switch to new master key
+            self.master_key = new_master_key
 
-        # Reencrypt keys
-        for key_id, public_key, private_key in keys_to_reencrypt:
-            # Encrypt with new master key
-            encrypted_private_key = self._encrypt_data(private_key)
+            # Reencrypt keys
+            for key_id, public_key, private_key in keys_to_reencrypt:
+                # Encrypt with new master key
+                encrypted_private_key = self._encrypt_data(private_key)
 
-            # Update keystore
-            self.keystore_data["keys"][key_id]["private_key"] = base64.b64encode(
-                encrypted_private_key
-            ).decode("utf-8")
+                # Update keystore
+                self.keystore_data["keys"][key_id]["private_key"] = base64.b64encode(
+                    encrypted_private_key
+                ).decode("utf-8")
 
-        # Update the test key
-        if "test_key" in self.keystore_data:
-            test_data = b"Keystore password verification data"
-            encrypted = self._encrypt_data(test_data)
-            self.keystore_data["test_key"] = base64.b64encode(encrypted).decode("utf-8")
+            # Update the test key
+            if "test_key" in self.keystore_data:
+                test_data = b"Keystore password verification data"
+                encrypted = self._encrypt_data(test_data)
+                self.keystore_data["test_key"] = base64.b64encode(encrypted).decode("utf-8")
 
-        # Clean up (real in-place wipe: the master key is a bytearray)
-        secure_memzero(old_master_key)
-
-        # Save the keystore
-        self.save_keystore()
+            # Save the keystore
+            self.save_keystore()
+            succeeded = True
+        finally:
+            if succeeded:
+                # The new master key is installed; the original and the
+                # re-derived old key are no longer referenced by this object.
+                # Real in-place wipes: the master keys are bytearrays.
+                if original_master_key is not None and original_master_key is not self.master_key:
+                    secure_memzero(original_master_key)
+                if reloaded_master_key is not None and reloaded_master_key is not self.master_key:
+                    secure_memzero(reloaded_master_key)
+                # get_key() repopulated the plaintext private-key cache while
+                # re-encrypting; do not keep every key resident (review)
+                self.clear_cache()
+            else:
+                # Failure anywhere (wrong old password, integrity / corruption
+                # error from the re-load, re-encryption or save error): wipe
+                # every key derived during this call, wipe and empty the
+                # private-key cache that get_key() repopulated, and restore the
+                # pre-call in-memory state so the original master key stays
+                # referenced (and usable) rather than lingering unwiped in the
+                # heap (gitlab#379). The on-disk file has not been rewritten.
+                if (
+                    reloaded_master_key is not None
+                    and reloaded_master_key is not original_master_key
+                ):
+                    secure_memzero(reloaded_master_key)
+                if new_master_key is not None and new_master_key is not original_master_key:
+                    secure_memzero(new_master_key)
+                self.clear_cache()
+                self.keystore_data = original_keystore_data
+                self.master_key = original_master_key
 
     def change_key_password(
         self,

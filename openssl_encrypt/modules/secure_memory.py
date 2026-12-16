@@ -221,7 +221,7 @@ def secure_memzero(data, full_verification=True, strict=False):
         try:
             scratch = bytearray(data.encode("utf-8") if isinstance(data, str) else data)
             scratch[:] = bytearray(len(scratch))
-        except BaseException:
+        except Exception:
             pass
         return False
 
@@ -229,12 +229,23 @@ def secure_memzero(data, full_verification=True, strict=False):
     # writable memoryview, and SecureBytes (a bytearray subclass) all land here
     # and are zeroed in the caller's own storage, then verified. A readonly
     # memoryview - or any buffer that rejects slice assignment - raises and is
-    # reported as a FAILED wipe rather than a false success.
+    # reported as a FAILED wipe rather than a false success. Only Exception
+    # (BufferError is one) is swallowed: a KeyboardInterrupt / SystemExit
+    # raised inside the wipe must propagate, not be eaten (gitlab#379) -- but
+    # THIS buffer's wipe is completed first, so a Ctrl-C cannot leave it half
+    # zeroed. The caller's later wipes in the same finally are deliberately
+    # sacrificed so the interrupt is honoured (review; archive.py pattern).
     if isinstance(data, (bytearray, memoryview)):
         try:
             data[:] = bytearray(len(data))
             return verify_memory_zeroed(data, full_check=full_verification)
-        except BaseException:
+        except (KeyboardInterrupt, SystemExit):
+            try:
+                data[:] = bytearray(len(data))
+            except Exception:
+                pass
+            raise
+        except Exception:
             return False
 
     # #79/#80: anything still here is not None, not bytes/str, and not a
@@ -255,7 +266,7 @@ def secure_memzero(data, full_verification=True, strict=False):
     try:
         scratch = bytearray(bytes(data))
         scratch[:] = bytearray(len(scratch))
-    except BaseException:
+    except Exception:
         pass
     return False
 

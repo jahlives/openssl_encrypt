@@ -1041,6 +1041,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0000 file fail-closed. Tests: `test_usb_seal_profile_368.py`,
   `test_shred_edge_cases_368.py`.
 
+- **Zeroization residuals after gitlab#329** (gitlab#379, hardening). The
+  liboqs KEM shared secret was wrapped in `SecureBytes` only after the
+  immutable copy had already been handed to the KDF, so the later "wipe"
+  zeroed a throwaway; `PQCipher` now keeps the secret in a wipeable container
+  from the moment liboqs returns it (also in the `decaps_cb` fallback, wiped
+  even when the callback raises) and `PasswordWrapper` accepts that
+  container instead of forcing another copy. `change-master-password` on the
+  PQC keystore wipes every key it derived and restores the previous in-memory
+  state when the re-load, re-encryption or save fails, and clears the
+  plaintext key cache afterwards. `secure_memzero` no longer swallows
+  `KeyboardInterrupt` (it finishes the wipe first), and the cached HSM pepper
+  is a `SecureBytes`. Tests: `test_zeroization_379.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message
