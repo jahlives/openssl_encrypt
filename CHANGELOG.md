@@ -891,6 +891,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   description is generic, and an existing name is refused instead of
   replaced. Tests: `test_remote_pepper_random_id_370.py`.
 
+- **Configuration templates: YAML validated like JSON, `--template quick`
+  works again, schema bounds for every KDF stage** (gitlab#372, github#223).
+  A YAML template was applied after a bare `yaml.safe_load` with no schema
+  and no size limit while JSON templates were validated; the schema required
+  `pbkdf2_iterations`, which the shipped `quick.json` dropped on purpose
+  (gitlab#271), so `encrypt --template quick` exited 1; the schema had no
+  bounds for balloon, HKDF, RandomX or the other hash stages; and weaker,
+  unshipped `.yml` twins of the shipped templates sat in the package tree.
+  Both formats now go through the same structure limits and schema,
+  `pbkdf2_iterations` is optional, every stage the core honours is bounded,
+  a template that enables no derivation stage at all is refused, and the
+  `.yml` twins are removed. Tests: `test_template_schema_372.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

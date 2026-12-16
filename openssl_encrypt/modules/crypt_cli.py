@@ -644,6 +644,89 @@ def show_version_info():
     return "\n".join(version_info)
 
 
+_MAX_TEMPLATE_BYTES = 1024 * 1024  # same ceiling as the JSON validator (gitlab#372)
+
+
+def _template_dir() -> str:
+    """The shipped template directory (``<package>/templates``); a seam for tests."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "templates")
+
+
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """SafeLoader that refuses anchors/aliases (gitlab#372 review).
+
+    ``safe_load`` resolves aliases by reference, so a small document can be a
+    DAG that the structure validator would expand into an astronomically
+    large tree (an alias bomb). Templates have no use for aliases.
+    """
+
+    def compose_node(self, parent, index):  # type: ignore[override]
+        if self.check_event(yaml.events.AliasEvent):
+            raise yaml.YAMLError("YAML anchors/aliases are not allowed in templates")
+        return super().compose_node(parent, index)
+
+
+# hash_config keys that configure a key-derivation stage; a template that
+# enables none of them derives the key from a single unstretched hash
+# (crypt_core warns but proceeds) -- refused at the template boundary. The
+# hash list comes from the core so it cannot drift from what is applied.
+try:
+    from .crypt_core import APPLIED_HASH_STAGES as _TEMPLATE_HASH_ROUND_KEYS
+except ImportError:  # pragma: no cover - older core without the registry
+    _TEMPLATE_HASH_ROUND_KEYS = (
+        "sha512",
+        "sha384",
+        "sha256",
+        "sha224",
+        "sha3_512",
+        "sha3_384",
+        "sha3_256",
+        "sha3_224",
+        "blake2b",
+        "blake3",
+        "shake256",
+        "shake128",
+        "whirlpool",
+    )
+_TEMPLATE_KDF_KEYS = ("argon2", "scrypt", "balloon", "hkdf", "randomx")
+# keys the core reads from hash_config that must never come from a template:
+# they override or bypass everything the gate and the weak-KDF warning inspect
+# (gitlab#372 review: derivation_config takes precedence over the top-level
+# stages; _is_from_decryption_metadata switches the core into trust-the-header
+# mode; the nested pbkdf dict is an unapplied legacy form)
+_TEMPLATE_FORBIDDEN_KEYS = ("derivation_config", "pbkdf2", "kdf_config")
+
+
+def _template_forbidden_keys(hash_config) -> list:
+    """Return the hash_config keys a template may not carry (see _TEMPLATE_FORBIDDEN_KEYS)."""
+    if not isinstance(hash_config, dict):
+        return []
+    return sorted(
+        key
+        for key in hash_config
+        if isinstance(key, str) and (key.startswith("_") or key in _TEMPLATE_FORBIDDEN_KEYS)
+    )
+
+
+def _template_configures_a_kdf_stage(hash_config) -> bool:
+    """Whether a template's hash_config enables at least one derivation stage (gitlab#372)."""
+    if not isinstance(hash_config, dict):
+        return False
+
+    def _num(value):
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    if _num(hash_config.get("pbkdf2_iterations")) > 0:
+        return True
+    if any(_num(hash_config.get(key)) > 0 for key in _TEMPLATE_HASH_ROUND_KEYS):
+        return True
+    for key in _TEMPLATE_KDF_KEYS:
+        entry = hash_config.get(key)
+        if isinstance(entry, dict) and entry.get("enabled") is True:
+            return True
+    return False
+
+
 def load_template_file(template_name: str) -> Optional[Dict[str, Any]]:
     """
     Load a template file from the ./template directory.
@@ -718,7 +801,12 @@ def load_template_file(template_name: str) -> Optional[Dict[str, Any]]:
                 with open(template_path, "r") as f:
                     if ext == ".json":
                         # MED-8 Security fix: Use secure JSON validation for template loading
-                        json_content = f.read()
+                        json_content = f.read(_MAX_TEMPLATE_BYTES + 1)
+                        if len(json_content) > _MAX_TEMPLATE_BYTES:
+                            eprint(
+                                f"Error: template {template_path} exceeds {_MAX_TEMPLATE_BYTES} bytes"
+                            )
+                            sys.exit(1)
                         try:
                             from .json_validator import (
                                 JSONSecurityError,
@@ -738,7 +826,33 @@ def load_template_file(template_name: str) -> Optional[Dict[str, Any]]:
                                 eprint(f"Error: Invalid JSON in template {template_path}: {e}")
                                 sys.exit(1)
                     else:
-                        return yaml.safe_load(f)
+                        # gitlab#372: YAML used to be a bare safe_load with no
+                        # schema and no size/structure limits, while the .json
+                        # branch validated. One rule for both formats.
+                        yaml_content = f.read(_MAX_TEMPLATE_BYTES + 1)
+                        if len(yaml_content) > _MAX_TEMPLATE_BYTES:
+                            eprint(
+                                f"Error: template {template_path} exceeds {_MAX_TEMPLATE_BYTES} bytes"
+                            )
+                            sys.exit(1)
+                        try:
+                            from .json_validator import (
+                                JSONSecurityError,
+                                JSONValidationError,
+                                secure_template_validate,
+                            )
+
+                            return secure_template_validate(
+                                yaml.load(yaml_content, Loader=_NoAliasSafeLoader)
+                            )
+                        except (JSONSecurityError, JSONValidationError) as e:
+                            eprint(f"Error: Invalid template YAML in {template_path}: {e}")
+                            sys.exit(1)
+                        except yaml.YAMLError as e:
+                            eprint(f"Error: Invalid YAML in template {template_path}: {e}")
+                            sys.exit(1)
+            except SystemExit:
+                raise
             except Exception as e:
                 eprint(f"Error loading template {template_path}: {e}")
                 sys.exit(1)
@@ -910,6 +1024,23 @@ def get_template_config(template: str or SecurityTemplate) -> Dict[str, Any]:
                     # A template file is untrusted (any local process could drop
                     # one in); surface a KDF downgrade instead of applying it
                     # silently (gitlab#169).
+                    forbidden = _template_forbidden_keys(custom_template["hash_config"])
+                    if forbidden:
+                        eprint(
+                            f"Error: template '{sanitize_for_display(template)}' carries hash_config "
+                            f"keys a template may not set: {', '.join(forbidden)}"
+                        )
+                        sys.exit(1)
+                    if not _template_configures_a_kdf_stage(custom_template["hash_config"]):
+                        # gitlab#372: no stage at all is not "weak", it is no
+                        # key stretching; the schema cannot express "at least
+                        # one of", so the rule lives here.
+                        eprint(
+                            f"Error: template '{sanitize_for_display(template)}' enables no key "
+                            "derivation stage (no hash rounds, no KDF, no pbkdf2_iterations); "
+                            "refusing to encrypt with an unstretched key."
+                        )
+                        sys.exit(1)
                     _warn_if_weak_template_kdf(custom_template["hash_config"], template)
                     return custom_template
                 else:
