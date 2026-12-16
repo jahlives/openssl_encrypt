@@ -65,6 +65,7 @@
         <p>Packaging (gitlab#373, github#224): the Flatpak manifest installs exact pins only (yubikey-manager, fido2, maturin pinned), CI uses the same maturin pin, and the pin test flags floating, undeclared or out-of-range installs.</p>
         <p>Hardening (gitlab#374): keyserver login uses a stored refresh token (bound to the named client id and the selected server) before replaying a stored password, persists the password only on explicit request (--remember-password), and prompts when the server requires a password.</p>
         <p>Hardening (gitlab#329): Argon2-derived keys, the PQC keystore master key and key cache, identity encryption keys and KEM shared secrets are held in bytearrays that are really wiped (the old secure_memzero calls on bytes were no-ops); the secure heap zeroes before unlocking.</p>
+        <p>Fix (gitlab#380, github#225): the W-24 PQC data-cipher labels (threefish-512, fernet, camellia) that the 1.4.x writer records over AES-GCM bytes decrypt again; the gitlab#356 dispatch keeps refusing unknown labels.</p>
         <p>Hardening (gitlab#357): the keystore decrypt path no longer returns a file's embedded PQC private key as an explicit key (a latent bypass of the gitlab#229 gate, unreachable in shipped releases).</p>
         <p>Hardening (gitlab#356): the PQC adapter refuses an unknown data cipher label instead of silently encrypting or decrypting with AES-GCM.</p>
 </description>

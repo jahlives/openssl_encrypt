@@ -940,6 +940,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that require `bytes`) are documented at the site. Tests:
   `test_zeroization_329.py`.
 
+- **W-24 PQC data-cipher labels decrypt again on 1.4.x** (gitlab#380,
+  github#225). The gitlab#356 fail-closed cipher dispatch refused the
+  `threefish-512`/`threefish-1024`/`fernet`/`camellia` labels that the 1.4.x
+  PQC writer itself still records over AES-GCM bytes (W-24), so files written
+  by this line could not be decrypted by it. Those labels are now explicit
+  aliases of AES-GCM here (with a note); unknown labels stay refused.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message

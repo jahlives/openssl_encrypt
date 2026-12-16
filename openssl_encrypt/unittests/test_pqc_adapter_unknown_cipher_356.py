@@ -79,35 +79,15 @@ class TestUnknownDataCipherRefused(unittest.TestCase):
                 cipher.encrypt(b"data", self.pub)
         self.assertFalse(any("falling back" in r.getMessage() for r in logs.records))
 
-    def test_mislabelled_14x_label_gets_a_pointed_hint(self):
-        for label in ("fernet", "camellia"):
-            with self.subTest(label=label):
-                with self.assertRaises(ValueError) as ctx:
-                    ExtendedPQCipher(self.KEM, quiet=True, encryption_data=label)
-                self.assertIn("1.4.9", str(ctx.exception))
-                self.assertIn("AES-GCM", str(ctx.exception))
-
-    def test_constructor_refuses_non_string_labels(self):
-        for bad in (None, 1, b"aes-gcm", ["aes-gcm"]):
-            with self.subTest(value=bad):
-                with self.assertRaises(ValueError):
-                    ExtendedPQCipher(self.KEM, quiet=True, encryption_data=bad)
-
-    def test_native_ml_kem_round_trips_every_supported_label(self):
-        pub, priv = ExtendedPQCipher(self.KEM, quiet=True).generate_keypair()
-        for label in SUPPORTED:
+    def test_mislabelled_14x_label_is_an_aes_gcm_alias_on_this_line(self):
+        # gitlab#380: the 1.4.x writer still records these labels over AES-GCM bytes
+        # (W-24); refusing them here made the line's own files undecryptable
+        aes = ExtendedPQCipher(self.KEM, quiet=True, encryption_data="aes-gcm")
+        blob = aes.encrypt(b"payload", self.pub)
+        for label in ("fernet", "camellia", "threefish-512"):
             with self.subTest(label=label):
                 cipher = ExtendedPQCipher(self.KEM, quiet=True, encryption_data=label)
-                blob = cipher.encrypt(b"payload " + label.encode(), pub)
-                self.assertEqual(cipher.decrypt(blob, priv), b"payload " + label.encode())
-
-    def test_mislabelled_14x_label_gets_a_pointed_hint(self):
-        for label in ("fernet", "camellia"):
-            with self.subTest(label=label):
-                with self.assertRaises(ValueError) as ctx:
-                    ExtendedPQCipher(self.KEM, quiet=True, encryption_data=label)
-                self.assertIn("1.4.9", str(ctx.exception))
-                self.assertIn("AES-GCM", str(ctx.exception))
+                self.assertEqual(cipher.decrypt(blob, self.priv), b"payload")
 
     def test_constructor_refuses_non_string_labels(self):
         for bad in (None, 1, b"aes-gcm", ["aes-gcm"]):

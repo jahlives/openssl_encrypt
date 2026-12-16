@@ -66,7 +66,7 @@ class TestTheAdapterUsesTheAesSivApi(unittest.TestCase):
 
         source = inspect.getsource(pqc_adapter)
         self.assertEqual(
-            source.count('self.encryption_data == "aes-siv"'),
+            source.count('self._dispatch_cipher == "aes-siv"'),
             4,
             "expected four aes-siv branches: cipher construction and call "
             "shape, on each of encrypt and decrypt",
