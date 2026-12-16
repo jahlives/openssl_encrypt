@@ -555,7 +555,9 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
         "/dev/stderr",
     ) or file_path.startswith("/dev/fd/"):
         if not quiet:
-            eprint(f"Skipping shred for special device file: {file_path}")
+            eprint(
+                "Skipping shred for special device file: " f"{sanitize_for_display(str(file_path))}"
+            )
         return False
 
     # gitlab#358: never follow a symbolic link. The old realpath()
@@ -575,13 +577,13 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
 
     if not os.path.exists(file_path):
         if not quiet:
-            eprint(f"File not found: {file_path}")
+            eprint(f"File not found: {sanitize_for_display(str(file_path))}")
         return False
 
     # Handle directory recursively
     if os.path.isdir(file_path):
         if not quiet:
-            eprint(f"\nRecursively shredding directory: {file_path}")
+            eprint(f"\nRecursively shredding directory: {sanitize_for_display(str(file_path))}")
 
         success = True
         # First, process all files and subdirectories (bottom-up)
@@ -608,21 +610,21 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
                 try:
                     os.rmdir(dir_path)
                     if not quiet:
-                        eprint(f"Removed directory: {dir_path}")
+                        eprint(f"Removed directory: {sanitize_for_display(str(dir_path))}")
                 except OSError:
                     # Directory might not be empty yet due to failed deletions
                     if not quiet:
-                        eprint(f"Could not remove directory: {dir_path}")
+                        eprint(f"Could not remove directory: {sanitize_for_display(str(dir_path))}")
                     success = False
 
         # Finally remove the root directory
         try:
             os.rmdir(file_path)
             if not quiet:
-                eprint(f"Removed directory: {file_path}")
+                eprint(f"Removed directory: {sanitize_for_display(str(file_path))}")
         except OSError:
             if not quiet:
-                eprint(f"Could not remove directory: {file_path}")
+                eprint(f"Could not remove directory: {sanitize_for_display(str(file_path))}")
             success = False
 
         return success
@@ -641,6 +643,22 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
         )
         try:
             fd = os.open(file_path, flags)
+        except PermissionError:
+            # gitlab#369: a file without owner-read permission (mode 0200) can
+            # still be inspected and overwritten through a write-only
+            # descriptor; the same O_NOFOLLOW discipline applies. A file with
+            # no owner permission at all (0000) fails both opens and is
+            # refused -- changing its mode by path would reintroduce the
+            # link race gitlab#358 closed.
+            try:
+                fd = os.open(file_path, (flags & ~getattr(os, "O_ACCMODE", 0o3)) | os.O_WRONLY)
+            except OSError:
+                if not quiet:
+                    eprint(
+                        "Refusing to shred: no read or write permission on "
+                        f"{sanitize_for_display(str(file_path))}"
+                    )
+                return False
         except OSError:
             if not quiet:
                 eprint(f"Refusing to shred: cannot open {sanitize_for_display(str(file_path))}")
@@ -655,18 +673,22 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
                     )
                 return False
             file_size = entry.st_size
-            # Make a read-only file writable for the overwrite (on the descriptor)
-            if not entry.st_mode & stat.S_IWUSR:
+            # Make the file owner-readable and -writable for the overwrite (on
+            # the descriptor): the overwrite below opens it read-write
+            _needed = stat.S_IRUSR | stat.S_IWUSR
+            mode_widened = False
+            if (entry.st_mode & _needed) != _needed:
+                mode_widened = True
                 try:
                     if hasattr(os, "fchmod"):
-                        os.fchmod(fd, stat.S_IMODE(entry.st_mode) | stat.S_IWUSR)
+                        os.fchmod(fd, stat.S_IMODE(entry.st_mode) | _needed)
                     else:  # Windows: no fchmod (and no O_NOFOLLOW guarantee anyway)
-                        os.chmod(file_path, stat.S_IMODE(entry.st_mode) | stat.S_IWUSR)
+                        os.chmod(file_path, stat.S_IMODE(entry.st_mode) | _needed)
                 except Exception as e:
                     if not quiet:
                         eprint(
                             "Could not change permissions for "
-                            f"{sanitize_for_display(str(file_path))}: {e}"
+                            f"{sanitize_for_display(str(file_path))}: {sanitize_for_display(str(e))}"
                         )
         finally:
             os.close(fd)
@@ -678,11 +700,14 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
                 return True
             except Exception as e:
                 if not quiet:
-                    eprint(f"Could not remove file {sanitize_for_display(str(file_path))}: {e}")
+                    eprint(
+                        f"Could not remove file {sanitize_for_display(str(file_path))}: "
+                        f"{sanitize_for_display(str(e))}"
+                    )
                 return False
 
         if not quiet:
-            eprint(f"\nSecurely shredding file: {file_path}")
+            eprint(f"\nSecurely shredding file: {sanitize_for_display(str(file_path))}")
             eprint(f"File size: {file_size} bytes")
             eprint(f"Performing {passes} overwrite passes...")
 
@@ -740,7 +765,18 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
         except Exception as e:
             # If overwriting fails, we'll still try to remove the file
             if not quiet:
-                eprint(f"Error during file overwrite: {e}")
+                eprint(f"Error during file overwrite: {sanitize_for_display(str(e))}")
+
+        if not overwritten and mode_widened:
+            # review: the file was protected (no owner read/write) and the
+            # overwrite still failed -- deleting it now would turn a refusal
+            # into "removed without a completed overwrite"; leave it in place
+            if not quiet:
+                eprint(
+                    "Overwrite failed; the file was left in place: "
+                    f"{sanitize_for_display(str(file_path))}"
+                )
+            return False
 
         # Attempt to remove the file
         try:
@@ -748,7 +784,10 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
         except Exception as e:
             # Removal failed — report honestly
             if not quiet:
-                eprint(f"Could not remove file {sanitize_for_display(str(file_path))}: {e}")
+                eprint(
+                    f"Could not remove file {sanitize_for_display(str(file_path))}: "
+                    f"{sanitize_for_display(str(e))}"
+                )
             return False
         if not overwritten:
             # gitlab#358: the content is still in the freed blocks -- a plain
@@ -764,7 +803,7 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
     except Exception as e:
         # Unexpected error during shredding
         if not quiet:
-            eprint(f"\nError during secure deletion: {e}")
+            eprint(f"\nError during secure deletion: {sanitize_for_display(str(e))}")
         return False
 
 

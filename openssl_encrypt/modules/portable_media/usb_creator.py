@@ -1136,6 +1136,38 @@ fi
         except Exception as e:
             raise USBCreationError(f"Failed to create integrity file: {e}")
 
+    def _authenticated_security_profile(
+        self, portable_root: Path, key: bytes
+    ) -> Optional["USBSecurityProfile"]:
+        """Decrypt ``.integrity`` with ``key`` and return the profile it records (gitlab#368).
+
+        The file is AES-GCM sealed under the real workspace key, so a key derived
+        from a tampered (lowered) profile fails to authenticate here. Returns
+        None for a legacy integrity file without the field.
+
+        Raises:
+            Exception: Any read/decrypt/parse failure (the caller refuses).
+        """
+        integrity_path = portable_root / self.INTEGRITY_FILE
+        fd = os.open(
+            str(integrity_path),
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        # buffered: os.read(fd, n) would allocate n bytes up front and may
+        # return short; f.read(n) does neither
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ValueError(".integrity is not a regular file")
+            encrypted_data = f.read(self._MAX_INTEGRITY_BYTES)
+        nonce = encrypted_data[: self.NONCE_LENGTH]
+        ciphertext = encrypted_data[self.NONCE_LENGTH :]
+        decrypted = AESGCM(bytes(key)).decrypt(nonce, ciphertext, None)
+        integrity_data = json.loads(decrypted.decode("utf-8"))
+        value = integrity_data.get("security_profile") if isinstance(integrity_data, dict) else None
+        if value is None:
+            return None
+        return USBSecurityProfile(value)
+
     def _verify_integrity_file(
         self, portable_root: Path, key: bytes, usb_root: Optional[Path] = None
     ) -> Dict:
@@ -1538,6 +1570,50 @@ def _load_workspace_key(script_dir):
         key = creator._derive_encryption_key(secure_pw, hash_config, salt)
     finally:
         del secure_pw
+    # gitlab#368: this helper never runs the integrity verifier, and the
+    # profile marker data/.workspace sits in the integrity-excluded subtree.
+    # An evil maid who lowers the recorded profile and removes
+    # config/hash_config.json (which IS in the manifest, but is not checked
+    # here) makes the next seal derive at the weaker PBKDF2 fallback. So the
+    # derived key must open .integrity, which was sealed under the real key.
+    try:
+        sealed_profile = creator._authenticated_security_profile(script_dir, key)
+    except (FileNotFoundError, IsADirectoryError):
+        try:
+            secure_memzero(key)
+        except Exception:
+            pass
+        eprint(
+            "Refusing: this drive has no .integrity file, so the workspace key cannot be "
+            "verified. Restore .integrity from a trusted copy of the drive."
+        )
+        sys.exit(1)
+    except Exception as e:
+        try:
+            secure_memzero(key)
+        except Exception:
+            pass
+        eprint(
+            "Refusing: the derived key does not open .integrity. Check the password first; "
+            "if it is right, the drive's recorded profile or hash_config were tampered "
+            "with (%s)." % type(e).__name__
+        )
+        sys.exit(1)
+    if sealed_profile is not None and sealed_profile != profile:
+        # The key is proven, so the profile sealed inside .integrity is the
+        # trustworthy one; the unauthenticated marker is merely wrong (lost,
+        # restored from an old copy, edited). Adopt the sealed profile and say
+        # so -- refusing here would lock a legitimate user out of a vault
+        # whose key already authenticated (review of gitlab#368).
+        eprint(
+            "WARNING: data/.workspace records the '%s' profile but the drive was sealed "
+            "with '%s'; the sealed value is authoritative (the key itself came from the "
+            "stored hash_config). Restore data/.workspace from a trusted copy."
+            % (profile.value, sealed_profile.value)
+        )
+        # NOTE: the key is already derived; creator.security_profile must not
+        # feed another derivation in this helper's lifetime
+        creator = USBDriveCreator(sealed_profile)
     return creator, key
 
 

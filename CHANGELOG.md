@@ -1026,6 +1026,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to a stream such as `/dev/stdout` still works). `--shred-passes` is
   bounded to 1..100 and the de-armored temp copy is shredded too. Tests: `test_asymmetric_cli_residuals_350.py`.
 
+- **Portable USB seal/unlock refuses a downgraded drive; shred edge cases**
+  (gitlab#368, gitlab#369 item 3). The generated `crypt.py` derived the
+  vault key from the security profile recorded in `data/.workspace`, a file
+  outside the integrity manifest, so an evil maid could lower the recorded
+  profile (and drop `config/hash_config.json`) to make the next `seal`
+  derive at a weaker KDF setting. The helper now proves the derived key by
+  opening `.integrity`; a wrong password or a missing/unreadable integrity
+  file is refused before the vault is touched, and when the authenticated
+  profile sealed inside disagrees with the marker the sealed one is used
+  with a loud warning. `secure_shred_file` escapes every
+  path and OS error it prints, can shred a file without owner-read
+  permission (write-only descriptor, never a by-path chmod) and refuses a
+  0000 file fail-closed. Tests: `test_usb_seal_profile_368.py`,
+  `test_shred_edge_cases_368.py`.
+
 - **`DEBUG=1` in the environment no longer switches on detailed errors and
   raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
   fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message
