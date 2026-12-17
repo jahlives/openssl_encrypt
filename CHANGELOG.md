@@ -933,9 +933,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hash-checked build tools instead of ones pip would download unhashed. The
   runtime lockfile is resolved for the Flatpak runtime's Python (3.12) and
   constrained to `requirements-prod.txt`, so shared packages carry identical
-  pins. Not covered: the Rust crates cargo fetches for
-  `openssl-encrypt-randomx` and `threefish_native` are still resolved at
-  build time. A review marker tied to the digest of `requirements-hsm.txt`
+  pins. The Rust crates of `openssl-encrypt-randomx` and `threefish_native`
+  were locked separately (gitlab#388, next entry). A review marker tied to the digest of `requirements-hsm.txt`
   forces a re-review of the HSM pins whenever that file changes (it does not
   detect new upstream releases or advisories), and a stricter pin test (exact
   install set and options, every command list scanned, included module
@@ -948,6 +947,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `python-pkcs11` (PIV backend; unchanged, now documented). No
   flatpak-builder run backs this change yet; the install steps were
   exercised with pip on Python 3.12.
+
+- **Rust crates of the native extensions are locked, and the Flatpak
+  lockfiles are re-derived in CI** (gitlab#388, residuals of gitlab#378).
+  `threefish_native/Cargo.lock` was git-ignored and every build ran plain
+  `maturin build`, so a clean build compiled the newest semver-compatible
+  release of the Threefish cipher's dependencies (pyo3, threefish, poly1305,
+  subtle, zeroize, rand) - unreviewed and not reproducible. The lockfile is
+  now tracked, on the integrity-protected file list, and enforced:
+  `locked = true` in the crate's `pyproject.toml` covers every maturin
+  build (`pip install ./threefish_native` included) and the scripted builds
+  in CI and the Flatpak manifest pass `--locked` as well (cargo refuses a
+  missing or outdated lockfile and verifies each crate against the recorded
+  checksum). The Flatpak's `openssl-encrypt-randomx` source build uses the
+  `Cargo.lock` shipped in its hash-checked sdist
+  (`MATURIN_PEP517_ARGS=--locked`). The Flatpak lockfiles are now resolved
+  with a recorded upload cut-off, which makes them reproducible: the new CI
+  job `flatpak-lock-check` re-derives both with a hash-pinned resolver
+  (`scripts/check_flatpak_locks.py`) and fails when a package, version or
+  hash differs from what the inputs resolve to; the informational job
+  `flatpak-lock-freshness` reports when a regeneration would pick up new
+  releases. `build-flatpak.sh` works from its own directory, and the pin test
+  additionally pins the project module's commands, the build options of
+  every module and the runtime version CI installs. Still open: crates are
+  downloaded at build time (not vendored), no vulnerability audit of the
+  Rust or Flatpak dependencies, build tools remain in the app image, and no
+  flatpak-builder run has validated the manifest yet.
 
 - **Keyserver login prefers the refresh token and no longer stores the
   password silently** (gitlab#374, hardening; related to gitlab#354).

@@ -99,13 +99,14 @@
         "append-path": "/usr/lib/sdk/rust-stable/bin",
         "env": {
           "CARGO_HOME": "/run/build/python3-dependencies/cargo",
-          "PYTHONPATH": "/app/lib/python3.12/site-packages"
+          "PYTHONPATH": "/app/lib/python3.12/site-packages",
+          "MATURIN_PEP517_ARGS": "--locked"
         }
       },
       "build-commands": [
         "true # gitlab#378 (CWE-494): every Python package is installed from a hash-pinned lockfile with --require-hashes --no-deps --ignore-installed. The manifest carries no versions of its own and pip resolves nothing at build time. Step 1: the build tools (maturin, setuptools, wheel, swig, packaging) from requirements-flatpak-build.txt, wheels only (--only-binary), so this step never builds from source. PYTHONPATH (build-options.env) puts them on the import path for step 2.",
         "pip3 install --prefix=${FLATPAK_DEST} --require-hashes --no-deps --ignore-installed --only-binary :all: -r requirements-flatpak-build.txt",
-        "true # Step 2: the runtime closure from requirements-flatpak.txt - the production set of requirements-prod.in re-resolved for this runtime's Python and constrained to the pins of requirements-prod.txt, plus the HSM libraries (see flatpak/requirements-flatpak.in). Wheels only, except the named source builds (--no-binary), which run with --no-build-isolation --check-build-dependencies against the hash-checked build tools of step 1 instead of ones pip would download unhashed into an isolated build environment. Not covered by any hash here: the Rust crates cargo fetches for the openssl-encrypt-randomx source build (and for threefish_native in the next module).",
+        "true # Step 2: the runtime closure from requirements-flatpak.txt - the production set of requirements-prod.in re-resolved for this runtime's Python and constrained to the pins of requirements-prod.txt, plus the HSM libraries (see flatpak/requirements-flatpak.in). Wheels only, except the named source builds (--no-binary), which run with --no-build-isolation --check-build-dependencies against the hash-checked build tools of step 1 instead of ones pip would download unhashed into an isolated build environment. Rust crates (gitlab#388): MATURIN_PEP517_ARGS=--locked makes cargo use exactly the Cargo.lock inside the hash-checked openssl-encrypt-randomx sdist (crate versions and crates.io checksums); threefish_native in the next module builds with --locked against the lockfile committed in this repository.",
         "pip3 install --prefix=${FLATPAK_DEST} --require-hashes --no-deps --ignore-installed --only-binary :all: --no-binary openssl-encrypt-randomx,pyscard,whirlpool-py311 --no-build-isolation --check-build-dependencies -r requirements-flatpak.txt",
         "true # liboqs-python pinned by commit SHA (gitlab#252/#286, CWE-494): a mutable tag could be retargeted upstream; keep in sync with LIBOQS_PYTHON_COMMIT in .gitlab-ci.yml. A git source cannot be hash-checked by pip; the full commit id is the pin. --no-deps (gitlab#378): its only declared dependency is the nose2 test runner, which the oqs module never imports. Built with the setuptools/wheel of step 1.",
         "pip3 install --prefix=${FLATPAK_DEST} --no-deps --ignore-installed --no-build-isolation --check-build-dependencies 'git+https://github.com/open-quantum-safe/liboqs-python.git@7906e7879a099fa34217035957d977314f99757d'"
@@ -136,7 +137,7 @@
       },
       "build-commands": [
         "echo '🦀 Building Threefish Rust extension...'",
-        "if [ -d threefish_native ]; then echo '✅ Found threefish_native directory' && cd threefish_native && rm -rf target/wheels/*.whl && maturin build --release --strip --manylinux off && pip3 install --prefix=${FLATPAK_DEST} --no-deps target/wheels/*.whl && cd .. && echo '✅ Threefish extension built and installed'; else echo '⚠️  No threefish_native directory found, skipping Threefish build'; fi",
+        "if [ -d threefish_native ]; then echo '✅ Found threefish_native directory' && cd threefish_native && rm -rf target/wheels/*.whl && maturin build --release --strip --manylinux off --locked && pip3 install --prefix=${FLATPAK_DEST} --no-deps target/wheels/*.whl && cd .. && echo '✅ Threefish extension built and installed'; else echo '⚠️  No threefish_native directory found, skipping Threefish build'; fi",
         "pip3 install --verbose --exists-action=i --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} --no-deps . --no-build-isolation"
       ],
       "post-install": [

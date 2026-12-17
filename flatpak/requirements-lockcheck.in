@@ -1,0 +1,9 @@
+# The resolver that generates and re-derives the Flatpak lockfiles (gitlab#388).
+# Installed hash-checked by the CI job flatpak-lock-check; use the same version when
+# regenerating flatpak/requirements-flatpak.txt / requirements-flatpak-build.txt.
+# The hash pin fixes the artifact, not its quality: bump only to a release that has
+# been public for at least a week.
+# Regenerate from the repository root:
+#   uv pip compile --generate-hashes --output-file flatpak/requirements-lockcheck.txt \
+#       flatpak/requirements-lockcheck.in
+uv==0.13.17

@@ -2,6 +2,9 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# gitlab#388: everything below (manifest, build-dir, repo, the cleanup of --force) is
+# relative to this directory - never to wherever the script was called from.
+cd "$SCRIPT_DIR"
 
 echo "🚀 Building OpenSSL Encrypt Flatpak package..."
 

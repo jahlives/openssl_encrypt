@@ -20,9 +20,15 @@
 # Build backends live in requirements-flatpak-build.in and are installed first.
 #
 # Regenerate from the repository root (Python 3.12 = org.freedesktop.Platform 24.08):
-#   uv pip compile --generate-hashes --python-version 3.12 --python-platform linux \
+#   uv pip compile --no-config --generate-hashes --python-version 3.12 \
+#       --python-platform linux --exclude-newer 2026-12-17T12:00:00Z \
 #       --constraint requirements-prod.txt \
 #       --output-file flatpak/requirements-flatpak.txt flatpak/requirements-flatpak.in
+# The cut-off below makes the resolution reproducible: the resolver ignores every file
+# uploaded to the index after it, so the same command yields the same lockfile later and
+# scripts/check_flatpak_locks.py (CI job flatpak-lock-check) can re-derive and compare.
+# When regenerating, set it to the current UTC time here AND in the command:
+# resolved-before: 2026-12-17T12:00:00Z
 # (Use uv: test_flatpak_pin_consistency.py parses uv's "# via" annotations.)
 #
 # After ANY change to ../requirements-hsm.txt, ../requirements-prod.in or a prod pin:

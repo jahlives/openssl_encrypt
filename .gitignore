@@ -245,6 +245,8 @@ openssl_encrypt/plugins/*.json
 # Rust
 target/
 Cargo.lock
+# gitlab#388: the Threefish extension's lockfile IS tracked (maturin builds are locked)
+!threefish_native/Cargo.lock
 **/*.rs.bk
 
 # Secrets / credentials (never commit)

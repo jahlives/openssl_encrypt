@@ -70,6 +70,8 @@ flatpak-pin-check:
   script:
     # Run by path: importing the package would require the full dependency set
     - python openssl_encrypt/unittests/test_flatpak_pin_consistency.py -v
+    # gitlab#388: the native extensions' Rust crates are locked
+    - python openssl_encrypt/unittests/test_rust_crates_locked_388.py -v
   rules:
     - if: $CI_COMMIT_BRANCH == "dev" && $DOCS_ONLY != "true"
     - if: $CI_COMMIT_BRANCH == "testing" && $DOCS_ONLY != "true"
@@ -79,6 +81,54 @@ flatpak-pin-check:
     - if: $CI_COMMIT_BRANCH =~ /^feature\/.*/ && $DOCS_ONLY != "true"
     - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $DOCS_ONLY != "true"
+
+# gitlab#388: the Flatpak lockfiles are what their inputs resolve to on the package
+# index. The resolver (uv, hash-pinned) re-derives both files at the cut-off recorded
+# in the .in files; a package, version or hash that differs fails the job. On feature
+# and merge-request pipelines it runs only when one of its inputs changed (it needs
+# the index, so an outage must not block unrelated work).
+flatpak-lock-check:
+  stage: security
+  image: python:3.13-alpine
+  script:
+    - pip install --require-hashes --no-deps -r flatpak/requirements-lockcheck.txt
+    - python scripts/check_flatpak_locks.py
+  rules:
+    - if: $CI_COMMIT_BRANCH == "dev" && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH == "testing" && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH == "main" && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH == "release" && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH =~ /^releases\/.*/ && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH =~ /^feature\/.*/ && $DOCS_ONLY != "true"
+      changes:
+        - flatpak/requirements-*
+        - requirements-prod.*
+        - requirements-hsm.txt
+        - scripts/check_flatpak_locks.py
+        - .gitlab-ci.yml
+    - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $DOCS_ONLY != "true"
+      changes:
+        - flatpak/requirements-*
+        - requirements-prod.*
+        - requirements-hsm.txt
+        - scripts/check_flatpak_locks.py
+        - .gitlab-ci.yml
+
+# gitlab#388: staleness signal for both Flatpak lockfiles (runtime set incl. the HSM
+# libraries, and the build tools). Resolves without the recorded cut-off and reports
+# what a regeneration today would change. Informational: it never blocks a pipeline.
+flatpak-lock-freshness:
+  stage: security
+  image: python:3.13-alpine
+  allow_failure: true
+  script:
+    - pip install --require-hashes --no-deps -r flatpak/requirements-lockcheck.txt
+    - python scripts/check_flatpak_locks.py --fresh
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^releases\/.*/ && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH =~ /^feature\/.*/ && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
 
 # Source-code integrity manifest verification (signature + protected-file hashes).
 # Verify-only: holds NO private key (signing happens locally, decision D3).
@@ -335,7 +385,7 @@ test:
     - apt-get update && apt-get install -y --no-install-recommends cargo patchelf gnupg g++
     # gitlab#373/#378: same pin as flatpak/requirements-flatpak-build.txt (checked by test_flatpak_pin_consistency)
     - pip install maturin==1.16.0 --break-system-packages
-    - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && cd ..
+    - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release --locked && cd ..
     - pip install threefish_native/target/wheels/*.whl --break-system-packages
   script:
     - python3 -m pytest openssl_encrypt/unittests/ -n auto --dist=worksteal -v --durations=20 --junitxml=junit.xml --cov=openssl_encrypt --cov-report=term --cov-report=html --cov-report=xml
@@ -422,7 +472,7 @@ test-fallback:
     # Build Threefish Rust extension
     # gitlab#373/#378: same pin as flatpak/requirements-flatpak-build.txt (checked by test_flatpak_pin_consistency)
     - pip install maturin==1.16.0 --break-system-packages
-    - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && cd ..
+    - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release --locked && cd ..
     - pip install threefish_native/target/wheels/*.whl --break-system-packages
   script:
     - python3 -m pytest openssl_encrypt/unittests/ -n auto --dist=worksteal -v --durations=20 --cov=openssl_encrypt --cov-report=term --cov-report=html --cov-report=xml

@@ -652,10 +652,19 @@ EXPECTED_NO_BINARY = "openssl-encrypt-randomx,pyscard,whirlpool-py311"
 _HIDDEN_INSTALLER_RE = re.compile(
     r"(sh|bash)\s+-c\b|\beval\b|`|\$\(|/pip|-mpip|easy_install|setup\.py\s+install"
     r"|\buv\b|\bcurl\b|\bwget\b|cargo\s+install|pip3?(\.\d+)?\s+(?!install\b)\S"
+    # gitlab#388: no manifest command passes an option to an interpreter
+    # (``python -I -m pip``, ``python -c``), names it by path, or puts a variable in
+    # front of ``install`` (``$P install``)
+    r"|\bpython[0-9.]*\s+-|/python|\$\{?\w+[^}\s]*\}?\s+install\b"
 )
+# sha256 over json.dumps([build-commands, post-install]) of the ``openssl-encrypt``
+# module (gitlab#388): its commands are pinned as a whole. A change there is legitimate
+# only after review - then update this digest (the failing test prints the new one).
+EXPECTED_PROJECT_MODULE_DIGEST = "7698a620edc8e69e4179eade4af7450fff7c753042cb296ed091594276ec331f"
+_ALLOWED_BUILD_OPTION_KEYS = {"build-args", "append-path", "env"}
 # build-options.env keys a module may set (anything PIP_* / CARGO_* else could redirect
 # or reconfigure an installer behind the tested command lines)
-_ALLOWED_ENV = {"CARGO_HOME", "PYTHONPATH", "RUST_BACKTRACE"}
+_ALLOWED_ENV = {"CARGO_HOME", "PYTHONPATH", "RUST_BACKTRACE", "MATURIN_PEP517_ARGS"}
 # The review marker in flatpak/requirements-flatpak.in. The digest is the first 16 hex
 # digits of sha256(requirements-hsm.txt): any range bump there fails the test until the
 # HSM pins are re-reviewed (lock regenerated) and the marker is refreshed.
@@ -933,8 +942,48 @@ class TestManifestInstallsOnlyHashLockedPackages(unittest.TestCase):
         for path in (FLATPAK_BUILD_LOCK, FLATPAK_LOCK):
             self.assertNotIn("pip", lock_entries(path.read_text()), path.name)
 
+    def test_project_module_commands_are_pinned(self):
+        """The module that builds threefish_native and installs the project, as a whole."""
+        module = next(
+            m
+            for m in _iter_modules(json.loads(self.manifest)["modules"])
+            if m["name"] == "openssl-encrypt"
+        )
+        payload = json.dumps([module["build-commands"], module["post-install"]], ensure_ascii=False)
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        self.assertEqual(
+            digest,
+            EXPECTED_PROJECT_MODULE_DIGEST,
+            "the openssl-encrypt module's commands changed: review them, then set "
+            f"EXPECTED_PROJECT_MODULE_DIGEST = {digest!r}",
+        )
+        self.assertEqual(module["sources"], [{"type": "dir", "path": ".."}])
+        for key in ("cleanup-commands", "test-commands"):
+            self.assertNotIn(key, module)
+
+    def test_build_options_carry_nothing_unexpected(self):
+        """No per-arch environment, no path put in front of the hash-checked tools."""
+        manifest = json.loads(self.manifest)
+        holders = [("<top level>", manifest)] + [
+            (m["name"], m) for m in _iter_modules(manifest["modules"])
+        ]
+        for name, holder in holders:
+            options = holder.get("build-options", {})
+            self.assertLessEqual(set(options), _ALLOWED_BUILD_OPTION_KEYS, f"{name}: {options}")
+            if "append-path" in options:
+                self.assertEqual(options["append-path"], "/usr/lib/sdk/rust-stable/bin", name)
+            self.assertLessEqual(set(options.get("build-args", [])), {"--share=network"}, name)
+            self.assertLessEqual(set(options.get("env", {})), _ALLOWED_ENV, name)
+            if "MATURIN_PEP517_ARGS" in options.get("env", {}):
+                self.assertEqual(options["env"]["MATURIN_PEP517_ARGS"], "--locked", name)
+
     def test_guard_regex_has_teeth(self):
         for command in (
+            "python3 -I -m pip install foo",
+            "/usr/bin/python3 -m pip install foo",
+            "python3 -c 'import subprocess'",
+            "P=pip3; $P install foo",
+            "${PIP:-pip3} install foo",
             "sh -c 'pip3 install foo'",
             "/usr/bin/pip3 install foo",
             "python3 -mpip install foo",
@@ -1068,6 +1117,22 @@ class TestRuntimeVersion(unittest.TestCase):
         )
         self.assertIn(EXPECTED_RUNTIME_VERSION, FLATPAK_IN.read_text())
         self.assertIn(f"--python-version {EXPECTED_RUNTIME_PYTHON}", FLATPAK_IN.read_text())
+
+    def test_ci_installs_the_manifest_runtime(self):
+        """Every runtime the CI file installs is the one the manifest builds against."""
+        refs = re.findall(r"org\.freedesktop\.[A-Za-z.\-]+//(\S+)", CI_FILE.read_text())
+        self.assertGreaterEqual(len(refs), 3)
+        self.assertEqual(set(refs), {EXPECTED_RUNTIME_VERSION})
+
+    def test_build_script_runs_from_its_own_directory(self):
+        """Manifest, build-dir and the --force cleanup are relative to the script (gitlab#388)."""
+        lines = BUILD_SCRIPT.read_text().splitlines()
+        cd = lines.index('cd "$SCRIPT_DIR"')
+        first_use = min(
+            i for i, line in enumerate(lines) if "flatpak-builder " in line or "rm -rf " in line
+        )
+        self.assertLess(cd, first_use)
+        self.assertLess(cd, 12, "the cd belongs right after SCRIPT_DIR is set")
 
     def test_build_script_installs_the_manifest_runtime(self):
         """build-flatpak.sh derives the runtime from the manifest (it once hardcoded another)."""
@@ -1257,6 +1322,130 @@ class TestFido2InstallHints(unittest.TestCase):
             offenders, [], f"install hints disagree with requirements-hsm.txt ({expected})"
         )
         self.assertGreaterEqual(hits, 3, "expected the CLI, plugin and guide hints to be found")
+
+
+class TestLockRegenerationCheck(unittest.TestCase):
+    """scripts/check_flatpak_locks.py and its CI jobs (gitlab#388)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+
+        path = REPO_ROOT / "scripts" / "check_flatpak_locks.py"
+        spec = importlib.util.spec_from_file_location("check_flatpak_locks", path)
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def test_parser_agrees_with_this_module(self):
+        for path in (FLATPAK_LOCK, FLATPAK_BUILD_LOCK):
+            text = path.read_text()
+            theirs = self.mod.lock_entries(text)
+            ours = lock_entries(text)
+            self.assertEqual(set(theirs), set(ours))
+            for name, (version, hashes) in theirs.items():
+                self.assertEqual(version, ours[name]["version"])
+                self.assertEqual(len(hashes), len(ours[name]["hashes"]))
+
+    def test_differences(self):
+        h1, h2 = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+        base = {"a": ("1.0", frozenset({h1}))}
+        diff = self.mod.differences
+        self.assertEqual(diff(base, base), [])
+        self.assertEqual(len(diff(base, {})), 1)  # entry the resolver does not produce
+        self.assertEqual(len(diff({}, base)), 1)  # entry missing from the lock
+        self.assertEqual(len(diff(base, {"a": ("1.1", frozenset({h1}))})), 1)  # version
+        self.assertEqual(len(diff(base, {"a": ("1.0", frozenset({h2}))})), 1)  # foreign hash
+        self.assertEqual(len(diff(base, {"a": ("1.0", frozenset({h1, h2}))})), 1)  # hash set
+
+    def test_cutoff_marker(self):
+        """Both inputs record one resolution cut-off, not in the future, also in the command."""
+        cutoffs = set()
+        for path in (FLATPAK_IN, FLATPAK_BUILD_IN):
+            text = path.read_text()
+            cutoff = self.mod.recorded_cutoff(text)
+            cutoffs.add(cutoff)
+            self.assertIn(f"--exclude-newer {cutoff}", text, f"{path.name}: command and marker")
+        self.assertEqual(len(cutoffs), 1, "both lockfiles are resolved at the same cut-off")
+        with self.assertRaises(ValueError):
+            self.mod.recorded_cutoff("# no marker here\n")
+        with self.assertRaises(ValueError):  # a future cut-off excludes nothing
+            self.mod.recorded_cutoff("# resolved-before: 2999-01-01T00:00:00Z\n")
+        with self.assertRaises(ValueError):
+            self.mod.lock_entries("a==1 \\\n    --hash=sha256:" + "1" * 64 + "\na==2\n")
+        with self.assertRaises(ValueError):
+            self.mod.recorded_cutoff(
+                "# resolved-before: 2026-01-01T00:00:00Z\n# resolved-before: 2026-01-02T00:00:00Z\n"
+            )
+
+    def test_resolver_cannot_be_redirected(self):
+        """No configuration file, a fixed index, no UV_* / PIP_* environment."""
+        argv = self.mod.compile_command("x.in", (), "x.txt", "2026-01-01T00:00:00Z")
+        self.assertIn("--no-config", argv)
+        self.assertEqual(argv[argv.index("--default-index") + 1], "https://pypi.org/simple")
+        self.assertEqual(argv[argv.index("--exclude-newer") + 1], "2026-01-01T00:00:00Z")
+        self.assertNotIn("--exclude-newer", self.mod.compile_command("x.in", (), "x.txt"))
+        env = self.mod.resolver_environment(
+            {"PATH": "/bin", "UV_INDEX_URL": "x", "uv_constraint": "y", "PIP_INDEX_URL": "z"}
+        )
+        self.assertEqual(env, {"PATH": "/bin"})
+        for name in ("uv.toml", ".uv.toml"):
+            self.assertFalse((REPO_ROOT / name).exists(), f"{name} would configure the resolver")
+
+    def test_commands_match_the_documented_ones(self):
+        self.assertEqual(self.mod.RUNTIME_PYTHON, EXPECTED_RUNTIME_PYTHON)
+        locks = {lock: (source, constraints) for lock, source, constraints in self.mod.LOCKS}
+        self.assertEqual(
+            locks,
+            {
+                "flatpak/requirements-flatpak.txt": (
+                    "flatpak/requirements-flatpak.in",
+                    ("requirements-prod.txt",),
+                ),
+                "flatpak/requirements-flatpak-build.txt": (
+                    "flatpak/requirements-flatpak-build.in",
+                    (),
+                ),
+            },
+        )
+        for lock, (source, constraints) in locks.items():
+            cutoff = self.mod.recorded_cutoff((REPO_ROOT / source).read_text())
+            argv = self.mod.compile_command(source, constraints, lock, cutoff)
+            self.assertEqual(argv[:3], ["uv", "pip", "compile"])
+            skip = {"--quiet", "--refresh", "--default-index", self.mod.INDEX_URL}
+            documented = " ".join(a for a in argv if a not in skip)
+            header = (REPO_ROOT / lock).read_text().split("\n", 2)[1]
+            self.assertEqual(header, f"#    {documented}", f"{lock}: header vs check script")
+
+    def test_resolver_is_hash_pinned_and_ci_runs_the_check(self):
+        resolver = lock_entries((REPO_ROOT / "flatpak" / "requirements-lockcheck.txt").read_text())
+        self.assertEqual(set(resolver), {"uv"})
+        self.assertTrue(resolver["uv"]["hashes"])
+        ci = CI_FILE.read_text()
+        for job, command in (
+            ("flatpak-lock-check", "python scripts/check_flatpak_locks.py"),
+            ("flatpak-lock-freshness", "python scripts/check_flatpak_locks.py --fresh"),
+        ):
+            block = ci.split(f"\n{job}:\n", 1)[1].split("\n\n", 1)[0]
+            self.assertIn(
+                "pip install --require-hashes --no-deps -r flatpak/requirements-lockcheck.txt",
+                block,
+            )
+            self.assertIn(f"    - {command}\n", block)
+        blocking = ci.split("\nflatpak-lock-check:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertNotIn("allow_failure", blocking, "the integrity check must block")
+        # unconditional on the long-lived and release refs; `changes:` only narrows
+        # feature-branch and merge-request pipelines
+        rules = re.findall(
+            r"    - if: ([^\n]+)\n((?:      [^\n]+\n|        [^\n]+\n)*)", blocking + "\n"
+        )
+        conditional = {cond for cond, extra in rules if "changes:" in extra}
+        self.assertEqual(len(rules), 8)
+        self.assertEqual(len(conditional), 2)
+        for cond, extra in rules:
+            if "changes:" not in extra:
+                self.assertEqual(extra, "", f"{cond}: must stay unconditional")
+        for cond in conditional:
+            self.assertTrue("feature" in cond or "merge_request_event" in cond, cond)
 
 
 if __name__ == "__main__":

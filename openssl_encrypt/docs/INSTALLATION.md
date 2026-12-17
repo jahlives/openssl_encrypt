@@ -307,7 +307,7 @@ pip install maturin
 maturin develop --release
 
 # Or build wheel for distribution
-maturin build --release
+maturin build --release --locked
 pip install target/wheels/openssl_encrypt_threefish-*.whl
 
 cd ../..

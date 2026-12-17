@@ -10,7 +10,6 @@
 #   - openssl_encrypt/version.py        (auto-generated, embeds the git commit)
 #   - openssl_encrypt/version.py.template
 #   - openssl_encrypt/integrity/*.py    (the verifier cannot protect itself)
-#   - threefish_native/Cargo.lock       (gitignored, not tracked)
 #   - tests, data, schemas, templates, and plugins other than the HSM
 #     plugins listed below (gitlab#324)
 
@@ -81,8 +80,9 @@ requirements-hsm.txt
 requirements-prod.in
 requirements-dev.in
 
-# --- Native Threefish crate (4) ---
+# --- Native Threefish crate (5) ---
 threefish_native/Cargo.toml
+threefish_native/Cargo.lock
 threefish_native/pyproject.toml
 threefish_native/src/lib.rs
 threefish_native/src/threefish_aead.rs
