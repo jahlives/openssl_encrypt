@@ -1003,6 +1003,135 @@ class EncryptionAlgorithm(Enum):
         return None
 
 
+# gitlab#337: KDF stages whose `rounds` member the independent-XOR derivation
+# never reads. compute_kdf_independent runs scrypt (one hashlib.scrypt call),
+# balloon (one _balloon instance) and hkdf (one HKDF derive) exactly once per
+# file whatever the recorded value; only argon2 and randomx loop. A recorded
+# rounds > 1 is therefore a work factor the derived key never received — the
+# KDF analogue of UNAPPLIED_HASH_STAGES (gitlab#294). New independent-path
+# encryption refuses it (``_reject_unapplied_kdf_rounds``); every decrypt path
+# keeps ignoring the member for compatibility (real files carry rounds 10: the
+# §14.17 writer vectors, the pre-fix CLI default), and the sequential path
+# still applies it as a genuine round loop.
+UNAPPLIED_ROUNDS_KDF_STAGES = frozenset({"scrypt", "balloon", "hkdf"})
+
+# gitlab#337: the CLI option that sets each stage's rounds, for the error text.
+_KDF_ROUNDS_CLI_FLAG = {
+    "scrypt": "--scrypt-rounds",
+    "balloon": "--balloon-rounds",
+    "hkdf": "--hkdf-rounds",
+}
+
+
+def _routes_independent_xor(format_version, xor_mode) -> bool:
+    """gitlab#337: encrypt_file's topology resolution, factored out.
+
+    An explicit ``xor_mode`` wins; otherwise format_version >= 11 derives on
+    the independent-XOR path (v11/12/13 independent, v8/9/10 sequential) —
+    the same rule encrypt_file applies before key derivation, so the
+    pre-artifact gate and the derivation-site backstop agree.
+
+    Args:
+        format_version: The resolved on-disk format version to be written.
+        xor_mode: ``"independent"``, ``"sequential"`` or None (infer).
+
+    Returns:
+        bool: True when the file will derive its key on the independent path.
+    """
+    if xor_mode == "independent":
+        return True
+    if xor_mode == "sequential":
+        return False
+    return (
+        isinstance(format_version, int)
+        and not isinstance(format_version, bool)
+        and format_version >= 11
+    )
+
+
+def _rekey_inherited_format_version(original_format_version: int) -> int:
+    """The format a rekeyed file gets when it inherits the source's version.
+
+    One definition for ``rekey_file`` and for the CLI's pre-flight topology
+    decision (gitlab#337), so the two cannot drift: the cancelling
+    sequential-XOR versions 8 / 10 are never re-emitted (written as 9), and a
+    read-only legacy version below 7 (gitlab#304) becomes the latest format.
+
+    Args:
+        original_format_version: ``format_version`` as ``extract_file_metadata``
+            reports it at the top level of its result.
+
+    Returns:
+        int: The version the re-encrypted file is written with.
+    """
+    if original_format_version in _UNSAFE_SEQUENTIAL_XOR_VERSIONS:
+        return 9
+    if original_format_version < 7:
+        return LATEST_STABLE_FORMAT_VERSION
+    return original_format_version
+
+
+def _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode) -> None:
+    """Refuse new independent-path encryption claiming KDF rounds nothing runs.
+
+    gitlab#337: on the independent-XOR topology (format_version 14 default;
+    11-13 independent) ``compute_kdf_independent`` executes scrypt, balloon
+    and hkdf exactly once and never reads their ``rounds`` member, while
+    ``create_metadata_v8``/``v6`` copy the whole KDF sub-dict into the file.
+    Recording ``rounds: 10`` thus claims strength the key does not have (the
+    gitlab#294 class). Same policy as ``_reject_unapplied_hash_rounds``:
+    refuse at encrypt time with an error naming the flag rather than silently
+    normalise; ``rounds`` 0 / 1 / absent stay accepted (one call is what runs
+    and what the CLI records). The sequential path is untouched — there the
+    value is a real round loop — and so is every decrypt path.
+
+    Args:
+        hash_config: The caller-supplied hash/KDF configuration, flat
+            (``{"scrypt": {...}}``) or nested under ``derivation_config``.
+        format_version: The resolved format version the file will carry.
+        xor_mode: Explicit ``"independent"`` / ``"sequential"`` or None.
+
+    Raises:
+        ValueError: If an enabled scrypt/balloon/hkdf entry carries a
+            ``rounds`` that is not an integer <= 1 (or absent / None) on the
+            independent topology.
+    """
+    if not isinstance(hash_config, dict):
+        return
+    if not _routes_independent_xor(format_version, xor_mode):
+        return
+    # Both shapes are checked when both are present: the derivation reads one
+    # and the metadata builders copy the other, so neither may carry a claim.
+    sections = [hash_config]
+    derivation = hash_config.get("derivation_config")
+    if isinstance(derivation, dict) and isinstance(derivation.get("kdf_config"), dict):
+        sections.append(derivation["kdf_config"])
+    for section, name in ((s, n) for s in sections for n in sorted(UNAPPLIED_ROUNDS_KDF_STAGES)):
+        cfg = section.get(name)
+        # Same test as the derivation: compute_kdf_independent runs the stage
+        # for any TRUTHY `enabled`, so the gate must not be stricter than that.
+        if not isinstance(cfg, dict) or not cfg.get("enabled", False):
+            continue
+        rounds = cfg.get("rounds")
+        if rounds is None:
+            continue
+        # Only a real int <= 1 is a truthful record; 10.0, "10" or True would
+        # be copied into the metadata just the same while one pass runs.
+        if not isinstance(rounds, bool) and isinstance(rounds, int) and rounds <= 1:
+            continue
+        flag = _KDF_ROUNDS_CLI_FLAG[name]
+        raise ValueError(
+            f"Refusing to encrypt with {name} rounds={rounds!r}: the independent-XOR "
+            f"derivation (format_version {format_version}) runs the {name} stage "
+            f"exactly once and never reads its rounds (gitlab#337), so the value "
+            f"would be recorded in metadata as a work factor that was never "
+            f"applied. Use `{flag} 1` (or omit the flag; in a template set rounds "
+            f"to 1) and raise the stage's own cost parameters instead; for "
+            f"iterated KDF rounds use argon2 (--argon2-rounds) or randomx "
+            f"(--randomx-rounds)."
+        )
+
+
 def is_aead_algorithm(algorithm):
     """Check if algorithm supports native AEAD with AAD.
 
@@ -7695,6 +7824,7 @@ def encrypt_file(
     second_password=None,
     xor_mode=None,
     allow_insecure_legacy_xor=False,
+    allow_unapplied_kdf_rounds=False,  # gitlab#337: test-only (§14.17 KAT harness)
 ):
     """
     Encrypt a file (or in-memory bytes) with a password using the specified algorithm.
@@ -7778,6 +7908,14 @@ def encrypt_file(
     # recording their rounds would claim work the derived key never received.
     # Raised before any archiving/temp files, like the refusals above.
     _reject_unapplied_hash_rounds(hash_config)
+
+    # gitlab#337: same fail-closed policy for scrypt/balloon/hkdf rounds > 1
+    # on the independent-XOR topology, which runs each of them exactly once.
+    # `allow_unapplied_kdf_rounds` is the test-only override that lets the
+    # FORMAT.md §14.17 writer-KAT harness keep reproducing its frozen vectors
+    # (recorded with scrypt rounds 10 before this refusal existed).
+    if not allow_unapplied_kdf_rounds:
+        _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode)
 
     # Post-v14 review INFO-1: an explicit legacy version is still honored for
     # API backward compatibility, but new files below the latest format lack
@@ -8004,7 +8142,15 @@ def encrypt_file(
                 "blake2b": 0,
                 "shake256": 0,
                 "whirlpool": 0,
-                "scrypt": {"enabled": True, "n": 128, "r": 8, "p": 1, "rounds": 10},
+                # gitlab#337: one scrypt pass is what the independent path runs;
+                # the sequential chain keeps its 10-round loop
+                "scrypt": {
+                    "enabled": True,
+                    "n": 128,
+                    "r": 8,
+                    "p": 1,
+                    "rounds": 1 if _routes_independent_xor(format_version, xor_mode) else 10,
+                },
                 "argon2": {
                     "enabled": True,
                     "time_cost": 3,
@@ -8386,6 +8532,14 @@ def encrypt_file(
                 f"derivation; use format_version 13 for sequential XOR "
                 f"(--use-xor-composition)"
             )
+
+        # gitlab#337 backstop at the FINAL topology decision: the streaming
+        # upgrade just above may have moved a sequential request onto the
+        # independent topology after the pre-artifact gate ran. (On this line
+        # the streaming decision sits after the remote-pepper step, so unlike
+        # 1.5.x this refusal cannot precede it.)
+        if is_independent_xor and not allow_unapplied_kdf_rounds:
+            _reject_unapplied_kdf_rounds(hash_config, format_version, "independent")
 
         # Generate key (now with combined pepper)
         # Independent XOR (robust XOR-combiner) vs sequential/chained derivation.
@@ -10615,10 +10769,30 @@ def _reconstruct_cli_from_metadata(
     derivation = metadata.get("derivation_config") or {}
     kdf_config = derivation.get("kdf_config") or {}
     _append_argon2_flags(lines, kdf_config.get("argon2") or {})
-    _append_scrypt_flags(lines, kdf_config.get("scrypt") or {})
-    _append_balloon_flags(lines, kdf_config.get("balloon") or {})
-    _append_hkdf_flags(lines, kdf_config.get("hkdf") or {})
+    # gitlab#337: on the independent path scrypt/balloon/hkdf run once and the
+    # encrypt CLI now refuses rounds > 1, so a reconstructed command records 1
+    # (what was applied) and a comment carries the recorded value.
+    _fv = metadata.get("format_version", 1)
+    _routes_independent = metadata.get("xor_mode", "sequential") == "independent" or (
+        isinstance(_fv, int) and (_fv in (11, 12) or _fv >= 14)
+    )
+    _append_scrypt_flags(lines, kdf_config.get("scrypt") or {}, independent=_routes_independent)
+    _append_balloon_flags(lines, kdf_config.get("balloon") or {}, independent=_routes_independent)
+    _append_hkdf_flags(lines, kdf_config.get("hkdf") or {}, independent=_routes_independent)
     _append_randomx_flags(lines, kdf_config.get("randomx") or {})
+    # gitlab#337: a sequential format_version 13 file is what the CLI writes
+    # with --use-xor-composition; without the flag the reconstructed command
+    # would select the independent path (and now be refused for rounds > 1).
+    # Older sequential files with looped rounds get the flag for that reason
+    # too: it is the CLI's only sequential write mode.
+    _claims_loop = any(
+        isinstance((kdf_config.get(_n) or {}).get("rounds"), int)
+        and (kdf_config.get(_n) or {}).get("enabled")
+        and (kdf_config.get(_n) or {}).get("rounds") > 1
+        for _n in ("scrypt", "balloon", "hkdf")
+    )
+    if not _routes_independent and (_fv == 13 or _claims_loop):
+        lines.append("  --use-xor-composition")
     _append_pbkdf2_flags(lines, kdf_config.get("pbkdf2") or {})
 
     hash_config = derivation.get("hash_config") or {}
@@ -10634,6 +10808,12 @@ def _reconstruct_cli_from_metadata(
     elif hidden:
         lines.append("  --hidden-header")
 
+    # gitlab#337: comment lines (removed-flag hints, recorded-rounds notes) go
+    # LAST — a `# ...` line inside the continuation chain would end the shell
+    # command there and strand every flag after it.
+    lines = [l for l in lines if not l.lstrip().startswith("#")] + [
+        l for l in lines if l.lstrip().startswith("#")
+    ]
     return " \\\n".join(lines)
 
 
@@ -10702,13 +10882,35 @@ def _append_argon2_flags(lines: list, cfg: dict) -> None:
         lines.append(f"  --argon2-type {_shq(type_str)}")
 
 
-def _append_scrypt_flags(lines: list, cfg: dict) -> None:
+def _append_single_pass_rounds_flag(lines: list, name: str, cfg: dict, independent: bool) -> None:
+    """gitlab#337: emit ``--<name>-rounds`` for a stage the independent path runs once.
+
+    Args:
+        lines: The command lines being built.
+        name: ``scrypt`` / ``balloon`` / ``hkdf``.
+        cfg: The stage's recorded kdf_config entry.
+        independent: True when the file's key derived on the independent-XOR
+            path, where ``rounds`` was never read and > 1 is now refused.
+    """
+    if "rounds" not in cfg:
+        return
+    rounds = cfg["rounds"]
+    if independent and isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 1:
+        lines.append(f"  --{name}-rounds 1")
+        lines.append(
+            f"  # metadata recorded {name} rounds {rounds}, never applied on the "
+            f"independent-XOR path (one pass; gitlab#337) — 1 is what the key received"
+        )
+        return
+    lines.append(f"  --{name}-rounds {_shq(rounds)}")
+
+
+def _append_scrypt_flags(lines: list, cfg: dict, independent: bool = False) -> None:
     """Append --enable-scrypt + --scrypt-* flags when scrypt is enabled."""
     if not cfg.get("enabled"):
         return
     lines.append("  --enable-scrypt")
-    if "rounds" in cfg:
-        lines.append(f"  --scrypt-rounds {_shq(cfg['rounds'])}")
+    _append_single_pass_rounds_flag(lines, "scrypt", cfg, independent)  # gitlab#337
     if "n" in cfg:
         lines.append(f"  --scrypt-n {_shq(cfg['n'])}")
     if "r" in cfg:
@@ -10717,13 +10919,12 @@ def _append_scrypt_flags(lines: list, cfg: dict) -> None:
         lines.append(f"  --scrypt-p {_shq(cfg['p'])}")
 
 
-def _append_balloon_flags(lines: list, cfg: dict) -> None:
+def _append_balloon_flags(lines: list, cfg: dict, independent: bool = False) -> None:
     """Append --enable-balloon + --balloon-* flags when balloon is enabled."""
     if not cfg.get("enabled"):
         return
     lines.append("  --enable-balloon")
-    if "rounds" in cfg:
-        lines.append(f"  --balloon-rounds {_shq(cfg['rounds'])}")
+    _append_single_pass_rounds_flag(lines, "balloon", cfg, independent)  # gitlab#337
     if "time_cost" in cfg:
         lines.append(f"  --balloon-time-cost {_shq(cfg['time_cost'])}")
     if "space_cost" in cfg:
@@ -10732,13 +10933,12 @@ def _append_balloon_flags(lines: list, cfg: dict) -> None:
         lines.append(f"  --balloon-parallelism {_shq(cfg['parallelism'])}")
 
 
-def _append_hkdf_flags(lines: list, cfg: dict) -> None:
+def _append_hkdf_flags(lines: list, cfg: dict, independent: bool = False) -> None:
     """Append --enable-hkdf + --hkdf-* flags when hkdf is enabled."""
     if not cfg.get("enabled"):
         return
     lines.append("  --enable-hkdf")
-    if "rounds" in cfg:
-        lines.append(f"  --hkdf-rounds {_shq(cfg['rounds'])}")
+    _append_single_pass_rounds_flag(lines, "hkdf", cfg, independent)  # gitlab#337
     if "algorithm" in cfg:
         lines.append(f"  --hkdf-algorithm {_shq(cfg['algorithm'])}")
     if "info" in cfg:
@@ -12443,13 +12643,11 @@ def rekey_file(
         # Never re-emit the cancelling sequential-XOR versions (v8/v10) on rekey:
         # transparently upgrade an inherited legacy version to the safe default
         # so rekey remains the migration path off a weak v10 file (audit #3).
-        if new_format_version is None and format_version in _UNSAFE_SEQUENTIAL_XOR_VERSIONS:
-            format_version = 9
         # Legacy formats (< 7) are read-only (gitlab#304): a rekeyed file is a
         # NEW file, so it gets the current write format instead of inheriting
         # the pre-1.3.5 version (which encrypt_file would refuse anyway).
-        if new_format_version is None and format_version < 7:
-            format_version = LATEST_STABLE_FORMAT_VERSION
+        if new_format_version is None:
+            format_version = _rekey_inherited_format_version(format_version)
 
         # Save original file permissions for in-place rekey
         if in_place:

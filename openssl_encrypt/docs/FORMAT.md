@@ -18,6 +18,13 @@
 > longer relies on CPython's non-validating `base64` decoder. Behaviour delta for crafted input only: a `=`
 > anywhere but the last one or two positions of the quantum holding the first `=` is now rejected instead of
 > skipped. Every payload a writer produces (canonical Base64, optionally followed by one LF) decodes as before.
+> *Amended 2026-12-16 (gitlab#337, hardening; spec version unchanged):* on the independent-XOR path the
+> `rounds` member of `scrypt`, `balloon` and `hkdf` is never consulted (one call each — §5.2), so a recorded
+> value above 1 claimed a work factor the key never received. A writer MUST NOT emit `rounds` > 1 for these
+> three on that path (§14.4, §14.16); the reference refuses it at encrypt time (CLI: `--scrypt-rounds`,
+> `--balloon-rounds`, `--hkdf-rounds` above 1 without `--use-xor-composition`) and its implicit defaults and
+> built-in templates record 1. Reader rule unchanged: §5.1 / §5.2 still ignore the member and every existing
+> file keeps decrypting (e.g. the §13.1, §13.2, §13.5 and §14.17 files carry `rounds: 10`).
 > **Spec version 1.4.3** (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
 > (`FORMAT_1_4_3_RECIPIENT_KEY_ID.md`): `asymmetric.recipients[].key_id` and `asymmetric.sender.key_id` are NOT
 > arbitrary opaque labels — they MUST equal the identity fingerprint, which §9.2 now defines completely
@@ -542,7 +549,11 @@ of `scrypt`, `balloon` and `hkdf` is NOT consulted on the independent path
 value), so a reader MUST accept `scrypt` / `balloon` entries with `rounds:
 0` — the reference writers emit them when asked and the reference reads
 them (verified by round trip on both lines; spec 1.1–1.3.2 wrongly said the
-reference rejects them). §14.4 states what a writer emits.
+reference rejects them). §14.4 states what a writer emits. **[amended
+2026-12-16, gitlab#337]** A reader MUST equally accept `rounds` > 1 for
+these three on the independent path — the member is inert, and many §13
+and §14.17 files carry `rounds: 10`; §14.4 now forbids a WRITER to
+emit it (the reference refuses at encrypt time and records 1).
 
 ### 5.2 Independent-XOR derivation (format_version 14, 13 with `xor_mode: "independent"`, 12, 11)
 
@@ -1612,6 +1623,7 @@ Five levels of evidence are distinguished per row: **normatively specified** by 
 | PQC hybrid data ciphers aes-siv (S2V over the nonce), xchacha20-poly1305 (plain 12-byte) [1.4] | yes | yes | yes | §14.17 wk22, wk23 (frozen production ciphertext) | yes |
 | PQC hybrid Threefish data cipher, 1.5.x form [1.4] | yes | 1.5.x | yes | §14.17 wk24 | yes |
 | Independent-path `scrypt` / `balloon` entry with `rounds: 0` [1.4] | yes | yes | no | none (writer KATs use rounds 10) | no |
+| Independent-path `scrypt` / `balloon` / `hkdf` entry with `rounds` > 1 (gitlab#337): reader accepts, writer MUST NOT emit | yes | reader yes; writer refuses since 2026-12-16 (test-only override for the frozen vectors) | n/a | the deterministic §14.17 vectors carry `rounds: 10` (pre-rule) | n/a |
 | 1.5.x sparse `hash_config` / `kdf_config` shape (F-8) | yes | 1.5.x | yes | 13.21 | yes |
 | Canonical JSON with non-integer numbers (A-5) | prohibited; MUST reject | never written (schemas fv ≥ 3 declare integers; fv 1–2 are not schema-checked and were never written) | rejects | none exist | n/a |
 
@@ -5750,9 +5762,21 @@ published vectors pin it: §13.43 (`key` `18beca25…`, `envelope.wrap_key`
 **Writer refusals on the derivation (both lines, verified):**
 
 - `argon2` or `randomx` with `rounds < 1` on the independent path
-  ("rounds must be an integer ≥ 1"). `scrypt` and `balloon` accept any
-  `rounds` because the independent derivation ignores it — the reader too
-  (§5.1, corrected in 1.4) — and `hkdf` has no round loop;
+  ("rounds must be an integer ≥ 1");
+- **[added 2026-12-16, gitlab#337]** `scrypt`, `balloon` or `hkdf` with
+  `rounds > 1` on the independent path: the derivation runs each exactly
+  once and never reads the member (§5.2), so a larger value would record a
+  work factor never applied — the KDF analogue of the unapplied hash stages
+  below. `rounds` 0, 1 or absent are accepted and the reference CLI records 1
+  (its CLI fills 1 implicitly — also under `--kdf-rounds` — and refuses an
+  explicit `--scrypt-rounds` / `--balloon-rounds` / `--hkdf-rounds` above 1
+  unless `--use-xor-composition` selects the sequential path, where the
+  value is a real loop; a template's larger value is recorded as 1 on the
+  independent path and kept for the sequential one; `rekey` follows the
+  topology of the file it writes). The
+  reader still accepts any value (§5.1); the §14.17 vectors predate this
+  rule and keep `rounds: 10`, reproduced by the reference only through its
+  test-only `encrypt_file(allow_unapplied_kdf_rounds=True)` override;
 - an unapplied stage with rounds > 0 (`sha384`, `sha224`, `sha3_384`,
   `sha3_224`, `blake2s`, `shake128`; on 1.5.x also `whirlpool`);
 - HKDF as the only KDF ("HKDF does not stretch passwords"): at least one of
@@ -6317,7 +6341,8 @@ reject:
 2. an unknown or removed `algorithm` (`camellia`, `aes-ocb3`, `kyber*`,
    `hqc-*`, `mayo-*`, `cross-*`) and an unknown cascade member;
 3. a derivation configuration that violates §14.4 (unapplied stages,
-   `pbkdf2`, `whirlpool`, `argon2`/`randomx` rounds < 1, HKDF only, empty,
+   `pbkdf2`, `whirlpool`, `argon2`/`randomx` rounds < 1, `scrypt`/`balloon`/
+   `hkdf` rounds > 1 on the independent path (gitlab#337), HKDF only, empty,
    Balloon without `space_cost`, scrypt parameters the primitive rejects — n
    a power of two ≥ 2, r ≥ 1, p ≥ 1, memory within the platform limit);
 4. a sequential no-KDF configuration with `xchacha20-poly1305`,
@@ -6357,6 +6382,16 @@ A production writer draws its random values (§14.3), so exact-byte tests of
 an independent encryptor require **injected** values. The methodology is
 test-only: nothing in it changes the format, and a production writer MUST
 NOT derive its random values from any seed.
+
+**Derivation of the deterministic vectors [note added 2026-12-16,
+gitlab#337].** Every deterministic vector derives with `sha256 × 2` and
+`scrypt(64, 1, 1)` recorded as `rounds: 10` — written before §14.4 forbade
+`rounds` > 1 for scrypt on the independent path. The vectors stay frozen
+(their bytes are the contract and a reader ignores the member), so an
+independent writer reproducing them emits `rounds: 10` FOR THE VECTORS ONLY
+and MUST emit `rounds: 1` in production; the reference writer reproduces
+them through its test-only `encrypt_file(allow_unapplied_kdf_rounds=True)`
+override (`scripts/format_spec_writer_kat.py`, `test_format_writer_kats.py`).
 
 **Count [clarified in 1.4.2].** The writer KAT corpus contains **25
 deterministic vectors**: twenty-four (wk01–wk20, wk26–wk29) exercise the

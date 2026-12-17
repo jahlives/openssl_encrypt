@@ -2034,6 +2034,16 @@ if __name__ == "__main__":
             # Serialize to JSON
             manifest_json = json.dumps(manifest_data, indent=2)
 
+            # gitlab#337: a configuration encrypt_file refuses for claiming KDF
+            # rounds it never runs must stop the run HERE - outside the broad
+            # handler below, whose fallback derives the manifest key from the
+            # hash stages alone (no Argon2 / scrypt at all).
+            from ..crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_rounds
+
+            _reject_unapplied_kdf_rounds(
+                actual_manifest_hash_config, LATEST_STABLE_FORMAT_VERSION, None
+            )
+
             # Use the same encryption format as main CLI
             try:
                 import os

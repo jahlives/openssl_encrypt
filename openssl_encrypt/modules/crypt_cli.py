@@ -6058,6 +6058,126 @@ def _resolve_second_password_with_fallback(args, explicit_second_password):
     return entered.encode("utf-8") if entered else None
 
 
+def _rekey_target_single_pass(args) -> bool:
+    """gitlab#337: whether a ``rekey`` run writes the independent-XOR derivation.
+
+    Mirrors what the rekey branch and ``rekey_file`` do: ``--independent-xor``
+    (also set by the built-in templates) selects the latest format, and
+    ``--use-xor-composition`` selects format 13 — which ``rekey_file`` writes
+    WITHOUT a sequential ``xor_mode``, i.e. on the independent path too.
+    Otherwise the target inherits the source file's version (8 / 10 become 9,
+    anything below 7 becomes the latest), and versions 7-10 derive on the
+    sequential chain where rounds are a real loop. The header read here is
+    not trusted for anything else: the rekey itself authenticates it, and the
+    core refusal in ``encrypt_file`` stays the backstop.
+
+    Args:
+        args: The parsed command-line namespace of a ``rekey`` run.
+
+    Returns:
+        bool: True when the rekeyed file derives on the independent path
+        (also when the source header cannot be read).
+    """
+    cached = getattr(args, "_rekey_single_pass", None)
+    if cached is not None and not (
+        getattr(args, "independent_xor", False) or getattr(args, "use_xor_composition", False)
+    ):
+        return cached
+    if getattr(args, "independent_xor", False) or getattr(args, "use_xor_composition", False):
+        return True
+    from .crypt_core import (
+        _rekey_inherited_format_version,
+        _routes_independent_xor,
+        extract_file_metadata,
+    )
+
+    result = True
+    try:
+        source = getattr(args, "input", None)
+        # a FIFO or device would block the header read; rekey_file refuses
+        # anything but a regular file on its own, so stay strict here
+        if not isinstance(source, str) or not os.path.isfile(source):
+            raise ValueError("rekey source is not a regular file")
+        info = extract_file_metadata(source)
+        if isinstance(info, dict):
+            # exactly what rekey_file reads: the TOP-LEVEL member, which
+            # extract_file_metadata fills (1 for a header without one)
+            version = info.get("format_version", 9)
+            if isinstance(version, int) and not isinstance(version, bool):
+                result = _routes_independent_xor(_rekey_inherited_format_version(version), None)
+    except Exception:  # unreadable source: rekey fails on its own; stay strict
+        result = True
+    try:
+        setattr(args, "_rekey_single_pass", result)
+    except Exception:  # nosec B110 - cache only
+        pass
+    return result
+
+
+def _cli_single_pass_kdf_rounds(args) -> bool:
+    """gitlab#337: whether this run records one pass for scrypt / balloon / hkdf.
+
+    The CLI writes the independent-XOR derivation — which runs these three
+    stages exactly once and refuses ``rounds`` above 1 — unless
+    ``--use-xor-composition`` selects the sequential chain. ``encrypt --for``
+    is excluded too: the asymmetric path derives on the sequential v7 chain,
+    where the value is a real loop. ``rekey`` follows the topology of the file
+    it will write (``_rekey_target_single_pass``).
+
+    Args:
+        args: The parsed command-line namespace.
+
+    Returns:
+        bool: True when rounds of the three single-pass stages must be 1.
+    """
+    action = getattr(args, "action", None)
+    if action == "rekey":
+        return _rekey_target_single_pass(args)
+    # Same order as the encrypt dispatch: `--for` is handled first (sequential
+    # v7 chain), then `--keystore`, which never passes a topology to
+    # encrypt_file and so always writes the latest (independent) format,
+    # whatever --use-xor-composition says.
+    if action == "encrypt" and getattr(args, "for_identity", None):
+        return False
+    if action == "encrypt" and getattr(args, "keystore", None):
+        return True
+    if getattr(args, "use_xor_composition", False):
+        return False
+    return True
+
+
+def _record_single_pass_template_rounds(hash_config, args) -> None:
+    """gitlab#337: a template's scrypt / balloon / hkdf rounds on the independent path.
+
+    Templates carry rounds that are a real loop on the sequential chain
+    (``--use-xor-composition``) and stay untouched there. On the independent
+    path one pass is what runs, so an integer above 1 is recorded as 1 — the
+    template is not an explicit request the way ``--scrypt-rounds N`` is, which
+    is refused instead. Anything that is not an integer is left for the core
+    refusal.
+
+    Args:
+        hash_config: The template's inner ``hash_config`` dict (modified in place).
+        args: The parsed command-line namespace.
+    """
+    if not isinstance(hash_config, dict) or not _cli_single_pass_kdf_rounds(args):
+        return
+    for name in ("scrypt", "balloon", "hkdf"):
+        cfg = hash_config.get(name)
+        # a disabled entry is no claim (the core gate skips it too)
+        if not isinstance(cfg, dict) or not cfg.get("enabled", False):
+            continue
+        rounds = cfg.get("rounds")
+        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 1:
+            cfg["rounds"] = 1
+            if not getattr(args, "quiet", False):
+                eprint(
+                    f"Note: template {name} rounds {rounds} recorded as 1 - the independent-XOR "
+                    f"derivation runs {name} once (use --use-xor-composition on encrypt for "
+                    f"the sequential chain)"
+                )
+
+
 def main_with_args(args=None):
     """Main logic with pre-parsed arguments (or None to parse from command line)"""
     from .json_output import reset_emitted
@@ -6499,7 +6619,11 @@ def main_with_args(args=None):
         "--kdf-rounds",
         type=int,
         default=0,
-        help="Default number of rounds for all KDFs when enabled without specific rounds (overrides the default of 10)",
+        help=(
+            "Default number of rounds for all KDFs when enabled without specific rounds (overrides the default of 10). Scrypt and Balloon "
+            "take it only on the sequential chain: the default independent-XOR derivation runs "
+            "them once (gitlab#337)"
+        ),
     )
 
     # SHA family arguments - updated to match the template naming
@@ -6628,7 +6752,11 @@ def main_with_args(args=None):
         "--scrypt-rounds",
         type=int,
         default=0,  # Changed from 1 to 0 to make the implicit setting work
-        help="Use scrypt rounds for iterating (default when enabled: 10)",
+        help=(
+            "Scrypt rounds. The independent-XOR derivation (the default) runs scrypt once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--scrypt-n instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     scrypt_group.add_argument(
         "--scrypt-n",
@@ -6671,7 +6799,10 @@ def main_with_args(args=None):
         "--hkdf-rounds",
         type=int,
         default=1,
-        help="Number of HKDF chained rounds (default: 1)",
+        help=(
+            "HKDF rounds (default: 1). The independent-XOR derivation (the default) runs HKDF "
+            "once and refuses a value above 1 (gitlab#337); only the sequential chain iterates it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-algorithm",
@@ -6856,7 +6987,11 @@ def main_with_args(args=None):
         "--balloon-rounds",
         type=int,
         default=0,  # Changed from 2 to 0 to make the implicit setting work
-        help="Number of rounds for Balloon hashing (default when enabled: 10). More rounds increase security but also processing time.",
+        help=(
+            "Balloon rounds. The independent-XOR derivation (the default) runs Balloon once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--balloon-time-cost instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     balloon_group.add_argument(
         "--balloon-hash-len",
@@ -10040,6 +10175,14 @@ def main_with_args(args=None):
 
     # Determine default rounds value to use - either from --kdf-rounds or default of 10
     default_rounds = args.kdf_rounds if args.kdf_rounds > 0 else 10
+    # gitlab#337: without --use-xor-composition the CLI writes the independent-
+    # XOR topology, where scrypt and balloon run exactly once and never read
+    # `rounds` (encrypt_file refuses rounds > 1 there). The IMPLICIT fill
+    # therefore records 1 — what the key actually receives — instead of the
+    # argon2/randomx default; an EXPLICIT --scrypt-rounds/--balloon-rounds N > 1
+    # is passed through untouched so the core refusal can name it.
+    _single_pass_default = 1 if _cli_single_pass_kdf_rounds(args) else default_rounds
+    _single_pass_src = "independent-XOR path runs the stage once, gitlab#337"
 
     # Implicitly set --enable-XXX if --XXX-rounds is provided
     # Scrypt
@@ -10054,10 +10197,12 @@ def main_with_args(args=None):
             rounds_src = (
                 f"--kdf-rounds={default_rounds}" if args.kdf_rounds > 0 else "default of 10"
             )
+            if _single_pass_default != default_rounds:  # gitlab#337
+                rounds_src = _single_pass_src
             logger.debug(
-                f"Setting --scrypt-rounds={default_rounds} ({rounds_src}) since --enable-scrypt was provided without rounds"
+                f"Setting --scrypt-rounds={_single_pass_default} ({rounds_src}) since --enable-scrypt was provided without rounds"
             )
-        args.scrypt_rounds = default_rounds
+        args.scrypt_rounds = _single_pass_default  # gitlab#337
 
     # Argon2
     if args.argon2_rounds > 0 and not args.enable_argon2:
@@ -10088,10 +10233,12 @@ def main_with_args(args=None):
             rounds_src = (
                 f"--kdf-rounds={default_rounds}" if args.kdf_rounds > 0 else "default of 10"
             )
+            if _single_pass_default != default_rounds:  # gitlab#337
+                rounds_src = _single_pass_src
             logger.debug(
-                f"Setting --balloon-rounds={default_rounds} ({rounds_src}) since --enable-balloon was provided without rounds"
+                f"Setting --balloon-rounds={_single_pass_default} ({rounds_src}) since --enable-balloon was provided without rounds"
             )
-        args.balloon_rounds = default_rounds
+        args.balloon_rounds = _single_pass_default  # gitlab#337
 
     # RandomX implicit enable from parameters
     if (
@@ -10197,6 +10344,8 @@ def main_with_args(args=None):
         # unless user explicitly chose --use-xor-composition
         if (args.standard or args.paranoid) and not getattr(args, "use_xor_composition", False):
             setattr(args, "independent_xor", True)
+        # gitlab#337: after the topology flag above (rekey reads it)
+        _record_single_pass_template_rounds(hash_config, args)
     elif args.template:
         hash_config = get_template_config(args.template)
         # Only apply template's algorithm if user didn't explicitly provide one
@@ -10207,6 +10356,7 @@ def main_with_args(args=None):
                 hash_config["hash_config"]["algorithm"] = "fernet"
                 setattr(args, "algorithm", "fernet")
         hash_config = hash_config["hash_config"]
+        _record_single_pass_template_rounds(hash_config, args)  # gitlab#337
     else:
         # Check if all values are at their defaults (no arguments provided)
         all_hash_rounds_zero = (
@@ -10247,6 +10397,8 @@ def main_with_args(args=None):
             # Enable independent XOR (v11) by default with standard template
             if not getattr(args, "use_xor_composition", False):
                 setattr(args, "independent_xor", True)
+            # gitlab#337: after the topology flag above (rekey reads it)
+            _record_single_pass_template_rounds(hash_config, args)
         else:
             # User provided specific arguments, build custom configuration
             hash_config = {
@@ -10304,6 +10456,38 @@ def main_with_args(args=None):
                 },
                 "pbkdf2_iterations": getattr(args, "pbkdf2_iterations", 0),
             }
+
+    # gitlab#337: surface the independent-path KDF-rounds refusal WITH its
+    # reason. encrypt_file raises the same refusal (its pre-artifact gate), but
+    # the secure error wrapper reduces a ValueError to "Security validation
+    # check failed" outside --debug — a configuration error carrying no secret
+    # deserves the flag name and the fix. Same topology rule as encrypt_file:
+    # the CLI writes the independent path unless --use-xor-composition, and
+    # `encrypt --for` derives on the sequential v7 chain (not gated). `rekey`
+    # is gated by the topology of the file it will write, so the refusal comes
+    # before the decrypt (and any hardware-token touch) instead of after it.
+    if (
+        args.action in ("encrypt", "rekey")
+        and isinstance(hash_config, dict)
+        and _cli_single_pass_kdf_rounds(args)
+    ):
+        from .crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_rounds
+
+        try:
+            _reject_unapplied_kdf_rounds(
+                hash_config,
+                LATEST_STABLE_FORMAT_VERSION,
+                None,
+            )
+        except ValueError as exc:
+            eprint(f"Error: {exc}")
+            if getattr(args, "json", False):
+                from .json_output import document_emitted, emit_json_error
+
+                if not document_emitted():
+                    emit_json_error(str(exc))
+            _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
+            sys.exit(1)
 
     # Debug the hash configuration if debug mode is enabled
     if args.debug:

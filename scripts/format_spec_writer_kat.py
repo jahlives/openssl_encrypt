@@ -74,6 +74,10 @@ PASSPHRASE = "golden fixture recovery passphrase"
 FROZEN_UTC = datetime.datetime(2026, 9, 19, 12, 0, 0)
 FROZEN_EPOCH = 1789819200  # 2026-09-19T12:00:00Z as int(time.time())
 KDF_CONFIG = {"sha256": 2, "scrypt": {"enabled": True, "n": 64, "r": 1, "p": 1, "rounds": 10}}
+# gitlab#337: the frozen vectors predate the refusal of scrypt rounds > 1 on
+# the independent path; the production writer reproduces them only through
+# this test-only override (FORMAT.md §14.17).
+KAT_OVERRIDES = {"allow_unapplied_kdf_rounds": True}
 
 # Semantic names for the reference writer's random draws, keyed by the
 # function that draws them (FORMAT.md §14.3 names the same values).
@@ -280,6 +284,7 @@ def _sym(algorithm, **extra):
         from openssl_encrypt.modules.crypt_core import encrypt_file
 
         kw = dict(algorithm=algorithm, hash_config=json.loads(json.dumps(KDF_CONFIG)), quiet=True)
+        kw.update(KAT_OVERRIDES)  # gitlab#337
         kw.update(extra)
         encrypt_file(ctx["in"], ctx["out"], PASSWORD, **kw)
         opts = {k: (v if not isinstance(v, bytes) else v.decode()) for k, v in extra.items()}
@@ -305,6 +310,7 @@ def _pqc(encryption_data, kem="ML-KEM-768", algorithm="ml-kem-768-hybrid"):
             algorithm=algorithm,
             encryption_data=encryption_data,
             hash_config=json.loads(json.dumps(KDF_CONFIG)),
+            **KAT_OVERRIDES,  # gitlab#337
             pqc_keypair=keypair,
             pqc_store_private_key=True,
             quiet=True,
@@ -371,6 +377,7 @@ def _shamir(ctx):
         PASSWORD,
         algorithm="aes-gcm",
         hash_config=json.loads(json.dumps(KDF_CONFIG)),
+        **KAT_OVERRIDES,  # gitlab#337
         envelope=True,
         recovery_credentials=[
             {
@@ -407,6 +414,7 @@ def _slots(creds_factory, label):
             PASSWORD,
             algorithm="aes-gcm",
             hash_config=json.loads(json.dumps(KDF_CONFIG)),
+            **KAT_OVERRIDES,  # gitlab#337
             envelope=True,
             recovery_credentials=creds,
             quiet=True,
@@ -441,6 +449,7 @@ def _armor(ctx):
         PASSWORD,
         algorithm="aes-gcm",
         hash_config=json.loads(json.dumps(KDF_CONFIG)),
+        **KAT_OVERRIDES,  # gitlab#337
         quiet=True,
     )
     with open(ctx["out"], "rb") as fh:

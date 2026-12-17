@@ -1532,6 +1532,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keyfile marked encrypted but lacking its salt is a failed unwrap there
   (its ciphertext used to be returned as the key). `pqc_keyfile.py` is on
   the protected-files list (effective with the next signed manifest).
+- **`rounds` above 1 for scrypt, balloon and hkdf is refused on the
+  independent-XOR key derivation instead of being recorded but never
+  applied** (gitlab#337, the KDF analogue of gitlab#294). The default
+  derivation runs each of these three stages exactly once and never reads
+  `rounds`, yet the value was copied into the file's metadata (the CLI filled
+  in 10, the paranoid template 100 / 5 / 50), claiming a work factor the key
+  never received. `encrypt_file` now refuses an enabled entry with `rounds`
+  above 1 on that path, naming the flag. On that path the CLI's implicit
+  default records 1, an explicit `--scrypt-rounds`, `--balloon-rounds` or
+  `--hkdf-rounds` above 1 is refused before anything is written or
+  decrypted, and a template's larger value is recorded as 1 (with a note).
+  Where the file is written on the sequential chain - `encrypt
+  --use-xor-composition`, `encrypt --for`, and `rekey` of a format 7-10
+  file that keeps its format - the value is a real loop and implicit,
+  explicit and template rounds are applied exactly as before. Raise the
+  stage's own cost parameters, or use `--argon2-rounds` /
+  `--randomx-rounds`, for more work. Decryption is unchanged: every
+  existing file derives the same key as before, and the command
+  reconstructed from a file's metadata shows the one pass that was applied
+  (and `--use-xor-composition` for a sequential file). `keystore
+  create-usb` refuses such a configuration as well, instead of dropping to
+  its hash-only fallback key for the drive manifest. The tk settings GUI no
+  longer passes these three rounds options. The separate defect that the
+  sequential chain's hkdf stage overwrites the cipher name before the final
+  key encoding is NOT changed here (gitlab#386).
 - **`keyserver logout`: remove the stored account password and refresh
   token, not only the access token** (gitlab#377). `clear-token` deleted the
   access token alone; a password stored with `--remember-password` and the

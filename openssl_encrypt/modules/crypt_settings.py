@@ -545,7 +545,9 @@ class SettingsTab:
             width=10,
         )
         rounds_combo.grid(row=row, column=1, sticky=tk.W, padx=5, pady=5)
-        rounds_help = ttk.Label(scrypt_frame, text="(number of times to apply KDF sequentially)")
+        rounds_help = ttk.Label(
+            scrypt_frame, text="(not applied: this stage runs once, gitlab#337)"
+        )
         rounds_help.grid(row=row, column=2, sticky=tk.W, padx=5, pady=5)
 
         # Add tooltip for rounds
@@ -800,7 +802,7 @@ class SettingsTab:
         )
         rounds_combo.grid(row=row, column=1, sticky=tk.W, padx=5, pady=5)
         balloon_rounds_help = ttk.Label(
-            balloon_frame, text="(number of times to apply KDF sequentially)"
+            balloon_frame, text="(not applied: this stage runs once, gitlab#337)"
         )
         balloon_rounds_help.grid(row=row, column=2, sticky=tk.W, padx=5, pady=5)
 
@@ -881,7 +883,9 @@ class SettingsTab:
             width=10,
         )
         rounds_combo.grid(row=row, column=1, sticky=tk.W, padx=5, pady=5)
-        hkdf_rounds_help = ttk.Label(hkdf_frame, text="(number of times to apply KDF sequentially)")
+        hkdf_rounds_help = ttk.Label(
+            hkdf_frame, text="(not applied: this stage runs once, gitlab#337)"
+        )
         hkdf_rounds_help.grid(row=row, column=2, sticky=tk.W, padx=5, pady=5)
 
         # Add tooltip for rounds

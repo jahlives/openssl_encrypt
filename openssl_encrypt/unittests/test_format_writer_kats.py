@@ -87,6 +87,9 @@ def _encrypt(tmp, plaintext=b"x" * 45, **kw):
     out = os.path.join(tmp, "out.enc")
     kw.setdefault("hash_config", json.loads(json.dumps(KDF)))
     kw.setdefault("quiet", True)
+    # gitlab#337: the frozen vectors record scrypt rounds 10 (never applied on
+    # the independent path); the writer now refuses that without this override.
+    kw.setdefault("allow_unapplied_kdf_rounds", True)
     encrypt_file(pin, out, PASSWORD, **kw)
     with open(out, "rb") as fh:
         return out, fh.read()

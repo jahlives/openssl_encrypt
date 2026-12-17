@@ -2601,6 +2601,16 @@ def handle_create_usb_command(args):
         # Build hash configuration from CLI arguments
         hash_config = _build_hash_config_from_args(args)
         if hash_config:
+            # gitlab#337: the drive's manifest is written on the independent-
+            # XOR derivation, which runs scrypt / balloon / hkdf once; refuse a
+            # rounds value above 1 here, with its reason, before any work.
+            from .crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_rounds
+
+            try:
+                _reject_unapplied_kdf_rounds(hash_config, LATEST_STABLE_FORMAT_VERSION, None)
+            except ValueError as exc:
+                eprint(f"Error: {exc}")
+                return 1
             eprint("Using custom hash chaining configuration")
         else:
             eprint("Using default key derivation (Argon2 with PBKDF2 fallback)")

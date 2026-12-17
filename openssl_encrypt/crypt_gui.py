@@ -1546,9 +1546,9 @@ class CryptGUI:
                     ]
                 )
 
-                # Add rounds parameter if present
-                if "rounds" in hash_config["scrypt"] and hash_config["scrypt"]["rounds"] > 1:
-                    cmd.extend(["--scrypt-rounds", str(hash_config["scrypt"]["rounds"])])
+                # gitlab#337: no --scrypt-rounds. The CLI writes the independent-XOR
+                # derivation, which runs scrypt once and refuses a value above 1;
+                # the rounds setting never changed the key and is not passed on.
 
             # Argon2 parameters
             if hash_config["argon2"]["enabled"]:
@@ -1588,9 +1588,9 @@ class CryptGUI:
                 if "parallel_cost" in balloon_config:
                     cmd.extend(["--balloon-parallelism", str(balloon_config["parallel_cost"])])
 
-                # Add rounds parameter if present
-                if "rounds" in balloon_config and balloon_config["rounds"] > 1:
-                    cmd.extend(["--balloon-rounds", str(balloon_config["rounds"])])
+                # gitlab#337: no --balloon-rounds. The CLI writes the independent-XOR
+                # derivation, which runs balloon once and refuses a value above 1;
+                # the rounds setting never changed the key and is not passed on.
 
             # HKDF parameters (if present)
             if "hkdf" in hash_config and hash_config["hkdf"].get("enabled", False):
@@ -1604,9 +1604,9 @@ class CryptGUI:
                 if "info" in hkdf_config:
                     cmd.extend(["--hkdf-info", str(hkdf_config["info"])])
 
-                # Add rounds parameter if present
-                if "rounds" in hkdf_config and hkdf_config["rounds"] > 1:
-                    cmd.extend(["--hkdf-rounds", str(hkdf_config["rounds"])])
+                # gitlab#337: no --hkdf-rounds. The CLI writes the independent-XOR
+                # derivation, which runs hkdf once and refuses a value above 1;
+                # the rounds setting never changed the key and is not passed on.
 
             # RandomX parameters (if present)
             if "randomx" in hash_config and hash_config["randomx"].get("enabled", False):

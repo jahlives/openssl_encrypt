@@ -152,7 +152,11 @@ def _add_hash_kdf_arguments(subparser):
         "--kdf-rounds",
         type=int,
         default=0,
-        help="Default number of rounds for all KDFs when enabled without specific rounds (overrides the default of 10)",
+        help=(
+            "Default number of rounds for all KDFs when enabled without specific rounds (overrides the default of 10). Scrypt and Balloon "
+            "take it only on the sequential chain: the default independent-XOR derivation runs "
+            "them once (gitlab#337)"
+        ),
     )
 
     # SHA family arguments
@@ -262,7 +266,11 @@ def _add_hash_kdf_arguments(subparser):
         "--scrypt-rounds",
         type=int,
         default=0,
-        help="Use scrypt rounds for iterating (default when enabled: 10)",
+        help=(
+            "Scrypt rounds. The independent-XOR derivation (the default) runs scrypt once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--scrypt-n instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     scrypt_group.add_argument("--scrypt-n", type=int, help="Scrypt N parameter (CPU/memory cost)")
     scrypt_group.add_argument(
@@ -401,7 +409,11 @@ def _add_hash_kdf_arguments(subparser):
         "--balloon-rounds",
         type=int,
         default=0,
-        help="Number of rounds for Balloon hashing (default when enabled: 10). More rounds increase security but also processing time.",
+        help=(
+            "Balloon rounds. The independent-XOR derivation (the default) runs Balloon once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--balloon-time-cost instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     balloon_group.add_argument(
         "--balloon-hash-len",
@@ -429,7 +441,10 @@ def _add_hash_kdf_arguments(subparser):
         "--hkdf-rounds",
         type=int,
         default=1,
-        help="Number of HKDF chained rounds (default: 1)",
+        help=(
+            "HKDF rounds (default: 1). The independent-XOR derivation (the default) runs HKDF "
+            "once and refuses a value above 1 (gitlab#337); only the sequential chain iterates it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-algorithm",
@@ -1403,7 +1418,11 @@ def setup_rekey_parser(subparser):
         "--kdf-rounds",
         type=int,
         default=0,
-        help="Default number of rounds for all KDFs when enabled without specific rounds",
+        help=(
+            "Default number of rounds for all KDFs when enabled without specific rounds. Scrypt and Balloon "
+            "take it only on the sequential chain: the default independent-XOR derivation runs "
+            "them once (gitlab#337)"
+        ),
     )
     hash_group.add_argument(
         "--sha512-rounds",
@@ -1511,7 +1530,11 @@ def setup_rekey_parser(subparser):
         "--scrypt-rounds",
         type=int,
         default=0,
-        help="Use scrypt rounds for iterating (default when enabled: 10)",
+        help=(
+            "Scrypt rounds. The independent-XOR derivation (the default) runs scrypt once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--scrypt-n instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     scrypt_group.add_argument("--scrypt-n", type=int, help="Scrypt N parameter (CPU/memory cost)")
     scrypt_group.add_argument(
@@ -1645,7 +1668,11 @@ def setup_rekey_parser(subparser):
         "--balloon-rounds",
         type=int,
         default=0,
-        help="Number of rounds for Balloon hashing (default when enabled: 10)",
+        help=(
+            "Balloon rounds. The independent-XOR derivation (the default) runs Balloon once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--balloon-time-cost instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     balloon_group.add_argument(
         "--balloon-hash-len",
@@ -1673,7 +1700,10 @@ def setup_rekey_parser(subparser):
         "--hkdf-rounds",
         type=int,
         default=1,
-        help="Number of HKDF chained rounds (default: 1)",
+        help=(
+            "HKDF rounds (default: 1). The independent-XOR derivation (the default) runs HKDF "
+            "once and refuses a value above 1 (gitlab#337); only the sequential chain iterates it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-algorithm",
@@ -2403,7 +2433,10 @@ def setup_analyze_security_parser(subparser):
         "--hkdf-rounds",
         type=int,
         default=0,
-        help="HKDF rounds (default: 1)",
+        help=(
+            "HKDF rounds (default: 1). The independent-XOR derivation (the default) runs HKDF "
+            "once and refuses a value above 1 (gitlab#337); only the sequential chain iterates it"
+        ),
     )
     kdf_group.add_argument(
         "--hkdf-hash-algorithm",
