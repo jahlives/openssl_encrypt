@@ -1509,6 +1509,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **PQC keyfile unwrapping and the PQC data-cipher list have one
+  implementation each** (gitlab#363, residuals of the gitlab#356/#357
+  review). `keystore_utils.get_pqc_key_for_decryption` unwrapped a
+  `--pqc-keyfile` with a hard-coded PBKDF2-HMAC-SHA256 (100 000 iterations)
+  and ignored the keyfile's `key_kdf` descriptor: a keyfile written since
+  gitlab#131 (Argon2id) silently yielded no key there. The derivation now
+  lives in `modules/pqc_keyfile.py` and both that function and the CLI
+  keyfile reader/writer use it — descriptor honoured, cost bounds checked
+  before Argon2 runs, keyfiles without a descriptor still unwrap with the
+  legacy KDF; a failed unwrap is reported (without details) instead of
+  being silent. The branch is not reached by the command line (which has
+  used the Argon2id reader since gitlab#131), only by callers of the
+  function. The PQC data-cipher set is defined once
+  (`pqc.PQC_DATA_CIPHERS`); the adapter's list, the refusal texts, both
+  `--encryption-data` parsers and (on 1.5.x) the `info` compatibility gate
+  derive from it (the command-line choices are unchanged). On 1.4.x the native
+  `PQCipher` path additionally refuses an unknown data-cipher label instead
+  of substituting AES-GCM (1.5.x has done so since gitlab#295).
+  `keystore list-keys`, `keystore info` and `keystore set-default` escape
+  terminal control characters in values read from the keystore file. A
+  keyfile marked encrypted but lacking its salt is a failed unwrap there
+  (its ciphertext used to be returned as the key). `pqc_keyfile.py` is on
+  the protected-files list (effective with the next signed manifest).
 - **`keyserver logout`: remove the stored account password and refresh
   token, not only the access token** (gitlab#377). `clear-token` deleted the
   access token alone; a password stored with `--remember-password` and the

@@ -525,25 +525,31 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
 
             if "public_key" in key_data and "private_key" in key_data:
                 # Check if the private key is encrypted
-                if key_data.get("key_encrypted", False) and "key_salt" in key_data:
+                # gitlab#363: a keyfile marked encrypted but lacking its salt
+                # is a failed unwrap, not an unencrypted key (it used to hand
+                # the ciphertext back as the private key).
+                if key_data.get("key_encrypted", False):
                     # Get password for decryption
                     keyfile_password = getpass.getpass(
                         "Enter password to decrypt the private key in keyfile: "
                     ).encode()
 
-                    # Import what we need to decrypt
-                    import hashlib
-
                     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-                    # Key derivation using the same method as when encrypting
-                    key_salt = base64.b64decode(key_data["key_salt"])
-                    key_derivation = hashlib.pbkdf2_hmac(
-                        "sha256", keyfile_password, key_salt, 100000
-                    )
-                    encryption_key = hashlib.sha256(key_derivation).digest()
+                    from .pqc_keyfile import derive_pqc_keyfile_key
 
                     try:
+                        # gitlab#363: the keyfile's own "key_kdf" descriptor
+                        # decides the derivation (Argon2id; a keyfile without a
+                        # descriptor predates gitlab#131 and uses the legacy
+                        # KDF). This used to hard-code the legacy derivation, so
+                        # a current keyfile never unwrapped here. A malformed or
+                        # out-of-range descriptor raises before any KDF runs and
+                        # ends in the same "no key" result as a wrong password.
+                        key_salt = base64.b64decode(key_data["key_salt"])
+                        encryption_key = derive_pqc_keyfile_key(
+                            keyfile_password, key_salt, key_data.get("key_kdf")
+                        )
                         encrypted_private_key = base64.b64decode(key_data["private_key"])
 
                         # Format: nonce (12 bytes) + encrypted_key
@@ -562,13 +568,18 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
 
                         if not getattr(args, "quiet", False):
                             eprint(
-                                f"Successfully decrypted and loaded key from PQC keyfile: {args.pqc_keyfile}"
+                                f"Successfully decrypted and loaded key from PQC keyfile: {sanitize_for_display(str(args.pqc_keyfile))}"
                             )
 
                         return pqc_keypair, pqc_private_key, None
                     except Exception as e:
+                        if not getattr(args, "quiet", False):
+                            eprint(
+                                "Could not unwrap the private key in the PQC keyfile "
+                                "(wrong password, or a damaged or unsupported keyfile)"
+                            )
                         if getattr(args, "verbose", False):
-                            logger.info(f"Failed to decrypt key from file: {e}")
+                            logger.info(f"Failed to decrypt key from file: {type(e).__name__}")
                 else:
                     # Unencrypted private key
                     public_key = base64.b64decode(key_data["public_key"])
@@ -578,7 +589,9 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
                     pqc_private_key = private_key
 
                     if not getattr(args, "quiet", False):
-                        eprint(f"Using key from PQC keyfile: {args.pqc_keyfile}")
+                        eprint(
+                            f"Using key from PQC keyfile: {sanitize_for_display(str(args.pqc_keyfile))}"
+                        )
 
                     return pqc_keypair, pqc_private_key, None
         except Exception as e:

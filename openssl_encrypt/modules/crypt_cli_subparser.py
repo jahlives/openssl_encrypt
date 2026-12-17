@@ -10,6 +10,7 @@ import argparse
 
 from .crypt_cli_helper import add_extended_algorithm_help
 from .crypt_core import EncryptionAlgorithm
+from .pqc import PQC_SUBPARSER_DATA_CIPHERS
 
 # Cascade presets for multi-layer encryption
 CASCADE_PRESETS = {
@@ -932,7 +933,7 @@ def setup_encrypt_parser(subparser):
     )
     keystore_group.add_argument(
         "--encryption-data",
-        choices=["aes-gcm", "aes-gcm-siv", "aes-siv", "chacha20-poly1305", "xchacha20-poly1305"],
+        choices=list(PQC_SUBPARSER_DATA_CIPHERS),  # gitlab#363: single definition in pqc.py
         help="Symmetric data cipher for post-quantum hybrid modes (default: aes-gcm)",
     )
 

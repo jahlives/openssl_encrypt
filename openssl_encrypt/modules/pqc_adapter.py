@@ -18,6 +18,7 @@ from .algorithm_warnings import (
     warn_deprecated_algorithm,
 )
 from .crypt_utils import eprint, sanitize_for_display
+from .pqc import PQC_DATA_CIPHERS, W24_AES_GCM_ALIAS_LABELS
 from .pqc import PQCAlgorithm as CorePQCAlgorithm
 from .pqc import PQCipher, normalize_algorithm_name
 from .pqc_liboqs import (
@@ -148,22 +149,14 @@ SECURITY_LEVEL_MAP = {
 
 # gitlab#356: the data ciphers this adapter can dispatch. Anything else is refused at
 # construction and in encrypt/decrypt — never silently substituted with AES-GCM.
-SUPPORTED_DATA_CIPHERS = (
-    "aes-gcm",
-    "chacha20-poly1305",
-    "xchacha20-poly1305",
-    "aes-gcm-siv",
-    "aes-siv",
-    "aes-ocb3",
-)
+# gitlab#363: defined once in pqc.py; this name is kept for existing importers.
+SUPPORTED_DATA_CIPHERS = PQC_DATA_CIPHERS
 
 # Labels that the 1.4.x PQC writer records while actually encrypting with AES-GCM
 # (WRITER_SPEC_RESOLUTION.md W-24). THIS line still produces such files, so here
 # they are explicit aliases of AES-GCM (gitlab#380); 1.5.x refuses them with a
 # pointed hint instead. Unknown labels stay refused (gitlab#356).
-_MISLABELLED_14X_DATA_CIPHERS = frozenset(
-    {"threefish-512", "threefish-1024", "fernet", "camellia", "aes-ocb3"}
-) - frozenset(SUPPORTED_DATA_CIPHERS)
+_MISLABELLED_14X_DATA_CIPHERS = W24_AES_GCM_ALIAS_LABELS
 
 
 class ExtendedPQCipher(PQCipher):

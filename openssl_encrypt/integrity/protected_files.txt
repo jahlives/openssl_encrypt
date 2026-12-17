@@ -14,7 +14,7 @@
 #   - tests, data, schemas, templates, and plugins other than the HSM
 #     plugins listed below (gitlab#324)
 
-# --- Core cryptographic / security modules (43) ---
+# --- Core cryptographic / security modules (44) ---
 openssl_encrypt/modules/piv_backend.py
 openssl_encrypt/modules/hsm_cr_pepper.py
 openssl_encrypt/modules/crypt_core.py
@@ -35,6 +35,8 @@ openssl_encrypt/modules/file_signature.py
 openssl_encrypt/modules/asymmetric_core.py
 openssl_encrypt/modules/pqc.py
 openssl_encrypt/modules/pqc_adapter.py
+# .pqc keyfile wrapping KDF, moved out of crypt_cli.py (gitlab#363)
+openssl_encrypt/modules/pqc_keyfile.py
 openssl_encrypt/modules/pqc_liboqs.py
 openssl_encrypt/modules/pqc_signing.py
 openssl_encrypt/modules/pqc_keystore.py

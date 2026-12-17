@@ -46,7 +46,31 @@ except ImportError:
             return False
 
 
+from .crypt_utils import sanitize_for_display
 from .secure_memory import SecureBytes, secure_memzero
+
+_SHOWN_MAX = 200
+
+
+def _shown(value: object) -> str:
+    """Escape a value read from a keystore file for terminal display.
+
+    Args:
+        value: Any value taken from the keystore document.
+
+    Returns:
+        The value as text with terminal control sequences escaped. A value
+        longer than 200 characters is cut and the cut is marked with the number
+        of characters left out, so a shortened key ID is recognisable as such.
+        (Two values sharing their first 200 characters and their length still
+        print alike; ``--json`` shows every value in full.)
+    """
+    text = str(value)
+    hidden = len(text) - _SHOWN_MAX
+    if hidden > 0:
+        return f"{sanitize_for_display(text[:_SHOWN_MAX])}...(+{hidden} chars)"
+    return sanitize_for_display(text)
+
 
 # Import portable media modules
 try:
@@ -2000,14 +2024,19 @@ def main():
                     eprint("No keys in keystore")
                 else:
                     eprint(f"Keys in {args.keystore}:")
+                    # gitlab#363: every value below is read from the keystore
+                    # file (possibly one handed over on a foreign drive), so it
+                    # is escaped before it reaches the terminal.
                     for key in keys:
-                        tags = ", ".join(key.get("tags", []))
-                        eprint(f"ID: {key['key_id']}")
-                        eprint(f"  Algorithm: {key.get('algorithm', 'unknown')}")
-                        eprint(f"  Created: {key.get('created', 'unknown')}")
-                        eprint(f"  Description: {key.get('description', '')}")
-                        eprint(f"  Tags: {tags}")
-                        eprint(f"  Uses master password: {key.get('use_master_password', True)}")
+                        tags = ", ".join(str(tag) for tag in key.get("tags", []))
+                        eprint(f"ID: {_shown(key['key_id'])}")
+                        eprint(f"  Algorithm: {_shown(key.get('algorithm', 'unknown'))}")
+                        eprint(f"  Created: {_shown(key.get('created', 'unknown'))}")
+                        eprint(f"  Description: {_shown(key.get('description', ''))}")
+                        eprint(f"  Tags: {_shown(tags)}")
+                        eprint(
+                            f"  Uses master password: {_shown(key.get('use_master_password', True))}"
+                        )
                         eprint()
 
         elif args.command == "remove-key":
@@ -2046,7 +2075,7 @@ def main():
                 key_info = next((k for k in keys if k["key_id"] == args.key_id), None)
                 if key_info:
                     algorithm = key_info.get("algorithm", "unknown")
-                    eprint(f"Key {args.key_id} set as default for algorithm {algorithm}")
+                    eprint(f"Key {args.key_id} set as default for algorithm {_shown(algorithm)}")
                 else:
                     eprint(f"Key {args.key_id} set as default")
 
@@ -2153,10 +2182,11 @@ def main():
 
             # Print info
             eprint(f"Keystore: {args.keystore}")
-            eprint(f"Version: {data.get('version', 'unknown')}")
-            eprint(f"Created: {data.get('created', 'unknown')}")
-            eprint(f"Last modified: {data.get('last_modified', 'unknown')}")
-            eprint(f"Security level: {data.get('security_level', 'standard')}")
+            # gitlab#363: values read from the keystore file are escaped
+            eprint(f"Version: {_shown(data.get('version', 'unknown'))}")
+            eprint(f"Created: {_shown(data.get('created', 'unknown'))}")
+            eprint(f"Last modified: {_shown(data.get('last_modified', 'unknown'))}")
+            eprint(f"Security level: {_shown(data.get('security_level', 'standard'))}")
 
             # Count keys by algorithm
             keys = keystore.list_keys()
@@ -2167,14 +2197,14 @@ def main():
 
             eprint(f"Keys: {len(keys)}")
             for algo, count in algorithms.items():
-                eprint(f"  {algo}: {count}")
+                eprint(f"  {_shown(algo)}: {count}")
 
             # Show default keys
             defaults = data.get("defaults", {})
             if defaults:
                 eprint("Default keys:")
                 for algo, key_id in defaults.items():
-                    eprint(f"  {algo}: {key_id}")
+                    eprint(f"  {_shown(algo)}: {_shown(key_id)}")
 
         elif args.command == "migrate":
             # Explicit opt-in upgrade of a legacy/unauthenticated keystore.

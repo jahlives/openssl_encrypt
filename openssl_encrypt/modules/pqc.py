@@ -23,12 +23,48 @@ from .algorithm_warnings import (
     is_deprecated,
     warn_deprecated_algorithm,
 )
-from .crypt_utils import eprint
+from .crypt_utils import eprint, sanitize_for_display
 from .debug_redaction import debug_secret
 from .secure_memory import SecureBytes, secure_memzero, secure_string
 
 # Set up module-level logger
 logger = logging.getLogger(__name__)
+
+#: gitlab#363: the ONE definition of the symmetric data ciphers the PQC hybrid
+#: path dispatches (``PQCipher.encrypt``/``decrypt`` and the liboqs adapter).
+#: ``pqc_adapter.SUPPORTED_DATA_CIPHERS``, the refusal texts and both
+#: ``--encryption-data`` parsers derive from it.
+#: Adding a name here without a dispatch branch does not enable it: the
+#: dispatch still fails closed (gitlab#295 / gitlab#356).
+PQC_DATA_CIPHERS: Tuple[str, ...] = (
+    "aes-gcm",
+    "chacha20-poly1305",
+    "xchacha20-poly1305",
+    "aes-gcm-siv",
+    "aes-siv",
+    "aes-ocb3",
+)
+
+#: The ``--encryption-data`` choices of the main parser, sorted by name (the
+#: order that parser has always listed them in).
+PQC_CLI_DATA_CIPHERS: Tuple[str, ...] = tuple(sorted(PQC_DATA_CIPHERS))
+
+#: The ``encrypt`` subparser never offered the deprecated aes-ocb3 and still
+#: does not.
+PQC_SUBPARSER_DATA_CIPHERS: Tuple[str, ...] = tuple(
+    cipher for cipher in PQC_CLI_DATA_CIPHERS if cipher != "aes-ocb3"
+)
+
+#: Labels a 1.4.x PQC writer could record while the bytes were AES-GCM
+#: (WRITER_SPEC_RESOLUTION.md W-24).
+W24_MISLABELLED_14X_LABELS = frozenset(
+    {"threefish-512", "threefish-1024", "fernet", "camellia", "aes-ocb3"}
+)
+
+#: The W-24 labels that are NOT a real cipher on this line: they are explicit
+#: aliases of AES-GCM here (gitlab#380), in the adapter and in the native
+#: ``PQCipher`` dispatch alike. (aes-ocb3 is a real cipher on 1.4.x.)
+W24_AES_GCM_ALIAS_LABELS = W24_MISLABELLED_14X_LABELS - frozenset(PQC_DATA_CIPHERS)
 
 
 def public_key_part(private_key: bytes) -> bytes:
@@ -527,6 +563,34 @@ class PQCipher:
         # All Kyber/ML-KEM/HQC algorithms are KEM algorithms
         self.is_kem = any(x in self.algorithm_name.lower() for x in ["kyber", "ml-kem", "hqc"])
 
+    def _aes_gcm_for_w24_alias_or_refuse(self, symmetric_key, operation: str):
+        """Return AES-GCM for a W-24 alias label; refuse every other unknown label.
+
+        The native dispatch used to substitute AES-GCM for ANY label it did not
+        know (gitlab#363, the 1.4.x half of gitlab#295): bytes that disagree
+        with the cipher the metadata records. The W-24 labels are the one
+        documented exception on this line (gitlab#380).
+
+        Args:
+            symmetric_key: The derived symmetric key.
+            operation: "encryption" or "decryption", for the message.
+
+        Returns:
+            An AES-GCM cipher object for a W-24 alias label.
+
+        Raises:
+            ValueError: If the label is not a W-24 alias.
+        """
+        if isinstance(self.encryption_data, str) and (
+            self.encryption_data in W24_AES_GCM_ALIAS_LABELS
+        ):
+            return self.AESGCM(symmetric_key)
+        shown = sanitize_for_display(str(self.encryption_data))[:40]
+        raise ValueError(
+            f"Unsupported encryption_data cipher '{shown}' for PQC hybrid {operation}; "
+            f"supported: {', '.join(PQC_DATA_CIPHERS)}"
+        )
+
     def _derive_symmetric_key(
         self,
         shared_secret: Union[bytes, bytearray],
@@ -814,7 +878,10 @@ class PQCipher:
                 elif self.encryption_data == "aes-ocb3":
                     cipher = self.AESOCB3(symmetric_key)
                 else:
-                    cipher = self.AESGCM(symmetric_key)
+                    # gitlab#363: fail closed. Only the W-24 labels are AES-GCM
+                    # here, and explicitly so (gitlab#380); any other unknown
+                    # label used to be encrypted with AES-GCM silently.
+                    cipher = self._aes_gcm_for_w24_alias_or_refuse(symmetric_key, "encryption")
 
                 # AES-SIV has a different API: encrypt(data, [associated_data])
                 if self.encryption_data == "aes-siv":
@@ -1226,12 +1293,8 @@ class PQCipher:
                 elif self.encryption_data == "aes-ocb3":
                     cipher = self.AESOCB3(symmetric_key)
                 else:
-                    # Default to AES-GCM for unknown algorithms
-                    if not self.quiet:
-                        eprint(
-                            f"Unknown encryption algorithm {self.encryption_data}, falling back to aes-gcm"
-                        )
-                    cipher = self.AESGCM(symmetric_key)
+                    # gitlab#363: fail closed (see encrypt)
+                    cipher = self._aes_gcm_for_w24_alias_or_refuse(symmetric_key, "decryption")
                 # SECURITY (CRIT-1): Empty ciphertext recovery and negative
                 # test pattern detection have been removed from production code.
                 if len(ciphertext) == 0:

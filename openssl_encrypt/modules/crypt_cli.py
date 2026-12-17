@@ -10,7 +10,6 @@ import argparse
 import atexit
 import base64
 import getpass
-import hashlib
 import json
 import logging
 import os
@@ -93,6 +92,16 @@ from .keystore_utils import (
 # Import keystore-related modules
 from .keystore_wrapper import decrypt_file_with_keystore, encrypt_file_with_keystore
 from .password_policy import PasswordPolicy, get_password_strength
+from .pqc_keyfile import (
+    PQC_KEYFILE_ARGON2_MAX_MEMORY,
+    PQC_KEYFILE_ARGON2_MAX_PARALLELISM,
+    PQC_KEYFILE_ARGON2_MAX_TIME,
+    PQC_KEYFILE_ARGON2_MEMORY_KIB,
+    PQC_KEYFILE_ARGON2_PARALLELISM,
+    PQC_KEYFILE_ARGON2_TIME_COST,
+    derive_pqc_keyfile_key,
+    new_pqc_keyfile_kdf,
+)
 from .security_logger import register_consumed_secret
 from .security_scorer import SecurityScorer
 
@@ -112,91 +121,20 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # .pqc keyfile private-key wrapping KDF (gitlab#131 / F16)
 #
-# A --pqc-keyfile stores a long-lived PQC private key wrapped under a
-# password-derived AES-256-GCM key. New keyfiles derive that key with Argon2id
-# and record a self-describing "key_kdf" descriptor. Keyfiles written before
-# this fix carry no "key_kdf" and used PBKDF2-HMAC-SHA256 100k (below the OWASP
-# floor) plus a redundant trailing SHA-256; they still decrypt via the legacy
-# branch below, so the change is backward compatible.
+# gitlab#363: the implementation lives in pqc_keyfile.py so that the
+# keystore_utils unwrapper uses the same derivation; the names below are kept
+# for the call sites in this module and for existing importers. They are
+# read-only copies: the derivation reads pqc_keyfile's own constants, so
+# rebinding a name here changes nothing.
 # ---------------------------------------------------------------------------
-_PQC_KEYFILE_ARGON2_TIME_COST = 3
-_PQC_KEYFILE_ARGON2_MEMORY_KIB = 65536  # 64 MiB
-_PQC_KEYFILE_ARGON2_PARALLELISM = 4
-# Upper bounds for Argon2 cost read from an (untrusted) keyfile: a tampered
-# keyfile could otherwise declare a huge memory_cost and OOM the host on decrypt
-# before the AES-GCM tag authenticates (same class as gitlab#128/#129). Mirrors
-# identity_protection._validate_identity_argon2_params.
-_PQC_KEYFILE_ARGON2_MAX_TIME = 64
-_PQC_KEYFILE_ARGON2_MAX_MEMORY = 2 * 1024 * 1024  # KiB (2 GiB)
-_PQC_KEYFILE_ARGON2_MAX_PARALLELISM = 16
-
-
-def _new_pqc_keyfile_kdf() -> Dict[str, Any]:
-    """Return the KDF descriptor stored in a freshly written .pqc keyfile."""
-    return {
-        "type": "argon2id",
-        "time_cost": _PQC_KEYFILE_ARGON2_TIME_COST,
-        "memory_cost": _PQC_KEYFILE_ARGON2_MEMORY_KIB,
-        "parallelism": _PQC_KEYFILE_ARGON2_PARALLELISM,
-    }
-
-
-def _derive_pqc_keyfile_key(
-    keyfile_password: bytes, key_salt: bytes, kdf: Optional[Dict[str, Any]]
-) -> bytes:
-    """Derive the 32-byte AES-256-GCM key that wraps a .pqc keyfile private key.
-
-    Args:
-        keyfile_password: The keyfile password.
-        key_salt: The per-keyfile random salt.
-        kdf: The keyfile's ``key_kdf`` descriptor, or ``None`` for a legacy
-            keyfile written before gitlab#131 (PBKDF2-SHA256 100k + a redundant
-            trailing SHA-256).
-
-    Returns:
-        A 32-byte wrapping key.
-
-    Raises:
-        ValueError: On an unsupported or out-of-range KDF descriptor.
-    """
-    if kdf is None:
-        # Legacy keyfiles (pre-gitlab#131 F16): PBKDF2-SHA256 100k, then a
-        # redundant SHA-256 kept only so existing keyfiles still decrypt.
-        return hashlib.sha256(
-            hashlib.pbkdf2_hmac("sha256", keyfile_password, key_salt, 100000)
-        ).digest()
-
-    ktype = kdf.get("type") if isinstance(kdf, dict) else None
-    if ktype != "argon2id":
-        raise ValueError(f"Unsupported .pqc keyfile KDF type: {ktype!r}")
-
-    time_cost = kdf.get("time_cost")
-    memory_cost = kdf.get("memory_cost")
-    parallelism = kdf.get("parallelism")
-    for name, value, lo, hi in (
-        ("time_cost", time_cost, 1, _PQC_KEYFILE_ARGON2_MAX_TIME),
-        ("memory_cost", memory_cost, 8, _PQC_KEYFILE_ARGON2_MAX_MEMORY),
-        ("parallelism", parallelism, 1, _PQC_KEYFILE_ARGON2_MAX_PARALLELISM),
-    ):
-        # bool is an int subclass; reject it and any non-int explicitly.
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"Invalid .pqc keyfile Argon2 {name}: {value!r}")
-        if not (lo <= value <= hi):
-            raise ValueError(
-                f".pqc keyfile Argon2 {name} out of allowed range [{lo}, {hi}]: {value}"
-            )
-
-    from argon2.low_level import Type, hash_secret_raw
-
-    return hash_secret_raw(
-        secret=keyfile_password,
-        salt=key_salt,
-        time_cost=time_cost,
-        memory_cost=memory_cost,
-        parallelism=parallelism,
-        hash_len=32,
-        type=Type.ID,
-    )
+_PQC_KEYFILE_ARGON2_TIME_COST = PQC_KEYFILE_ARGON2_TIME_COST
+_PQC_KEYFILE_ARGON2_MEMORY_KIB = PQC_KEYFILE_ARGON2_MEMORY_KIB
+_PQC_KEYFILE_ARGON2_PARALLELISM = PQC_KEYFILE_ARGON2_PARALLELISM
+_PQC_KEYFILE_ARGON2_MAX_TIME = PQC_KEYFILE_ARGON2_MAX_TIME
+_PQC_KEYFILE_ARGON2_MAX_MEMORY = PQC_KEYFILE_ARGON2_MAX_MEMORY
+_PQC_KEYFILE_ARGON2_MAX_PARALLELISM = PQC_KEYFILE_ARGON2_MAX_PARALLELISM
+_new_pqc_keyfile_kdf = new_pqc_keyfile_kdf
+_derive_pqc_keyfile_key = derive_pqc_keyfile_key
 
 
 def resolve_identity_store_path(args):
@@ -6412,14 +6350,10 @@ def main_with_args(args=None):
 
     # Data encryption algorithm to use with Kyber/ML-KEM
     # Build help text with deprecated warnings
-    data_algorithms = [
-        "aes-gcm",
-        "aes-gcm-siv",
-        "aes-ocb3",
-        "aes-siv",
-        "chacha20-poly1305",
-        "xchacha20-poly1305",
-    ]
+    # gitlab#363: the choices derive from the single definition in pqc.py
+    from .pqc import PQC_CLI_DATA_CIPHERS
+
+    data_algorithms = list(PQC_CLI_DATA_CIPHERS)
     data_algo_help = (
         "Symmetric encryption algorithm to use for data encryption when using Kyber/ML-KEM:\n"
     )
