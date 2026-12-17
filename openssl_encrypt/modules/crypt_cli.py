@@ -3836,20 +3836,24 @@ def handle_hsm_command(args):
             if getattr(args, "json", False):
                 from .json_output import emit_json_error
 
-                emit_json_error("FIDO2 library not available (pip install fido2>=1.1.0)")
+                # gitlab#378: install hint matches requirements-hsm.txt
+                emit_json_error("FIDO2 library not available (pip install 'fido2>=2.0.0,<3.0.0')")
                 sys.exit(1)
             eprint("❌ Error: FIDO2 library not available")
-            eprint("Install with: pip install fido2>=1.1.0")
+            # gitlab#378: install hint matches requirements-hsm.txt
+            eprint("Install with: pip install 'fido2>=2.0.0,<3.0.0'")
             sys.exit(1)
 
         if not FIDO2_AVAILABLE:
             if getattr(args, "json", False):
                 from .json_output import emit_json_error
 
-                emit_json_error("FIDO2 library not available (pip install fido2>=1.1.0)")
+                # gitlab#378: install hint matches requirements-hsm.txt
+                emit_json_error("FIDO2 library not available (pip install 'fido2>=2.0.0,<3.0.0')")
                 sys.exit(1)
             eprint("❌ Error: FIDO2 library not available")
-            eprint("Install with: pip install fido2>=1.1.0")
+            # gitlab#378: install hint matches requirements-hsm.txt
+            eprint("Install with: pip install 'fido2>=2.0.0,<3.0.0'")
             sys.exit(1)
 
         # Get optional rp_id
@@ -10640,7 +10644,10 @@ def main_with_args(args=None):
                         "Make sure yubikey-manager is installed: pip install -r requirements-hsm.txt"
                     )
                 elif args.hsm.lower() == "fido2":
-                    eprint("Make sure fido2 library is installed: pip install fido2>=1.1.0")
+                    # gitlab#378: install hint matches requirements-hsm.txt
+                    eprint(
+                        "Make sure fido2 library is installed: pip install 'fido2>=2.0.0,<3.0.0'"
+                    )
                 elif args.hsm.lower() == "piv":
                     eprint(
                         "Make sure python-pkcs11 is installed: pip install -r requirements-hsm.txt"

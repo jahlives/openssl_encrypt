@@ -204,7 +204,7 @@ class FIDO2HSMPlugin(HSMPlugin):
         # Check FIDO2 library availability
         if not FIDO2_AVAILABLE:
             return PluginResult.error_result(
-                "FIDO2 library not available. Install with: pip install fido2>=1.1.0"
+                "FIDO2 library not available. Install with: pip install 'fido2>=2.0.0,<3.0.0'"
             )
 
         # Apply custom configuration if provided

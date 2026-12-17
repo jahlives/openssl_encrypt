@@ -67,7 +67,7 @@ def fido2_register(description: Optional[str], backup: bool, rp_id: Optional[str
     # Check FIDO2 availability
     if not FIDO2_AVAILABLE:
         click.echo("❌ Error: FIDO2 library not available", err=True)
-        click.echo("Install with: pip install fido2>=1.1.0", err=True)
+        click.echo("Install with: pip install 'fido2>=2.0.0,<3.0.0'", err=True)
         sys.exit(1)
 
     # Initialize plugin
@@ -128,7 +128,7 @@ def fido2_status(rp_id: Optional[str]):
     # Check FIDO2 availability
     if not FIDO2_AVAILABLE:
         click.echo("❌ Error: FIDO2 library not available", err=True)
-        click.echo("Install with: pip install fido2>=1.1.0", err=True)
+        click.echo("Install with: pip install 'fido2>=2.0.0,<3.0.0'", err=True)
         sys.exit(1)
 
     # Initialize plugin
@@ -182,7 +182,7 @@ def fido2_test(rp_id: Optional[str]):
     # Check FIDO2 availability
     if not FIDO2_AVAILABLE:
         click.echo("❌ Error: FIDO2 library not available", err=True)
-        click.echo("Install with: pip install fido2>=1.1.0", err=True)
+        click.echo("Install with: pip install 'fido2>=2.0.0,<3.0.0'", err=True)
         sys.exit(1)
 
     # Initialize plugin
@@ -249,7 +249,7 @@ def fido2_list():
     # Check FIDO2 availability
     if not FIDO2_AVAILABLE:
         click.echo("❌ Error: FIDO2 library not available", err=True)
-        click.echo("Install with: pip install fido2>=1.1.0", err=True)
+        click.echo("Install with: pip install 'fido2>=2.0.0,<3.0.0'", err=True)
         sys.exit(1)
 
     # Initialize plugin
@@ -334,7 +334,7 @@ def fido2_unregister(credential_id: Optional[str], remove_all: bool, rp_id: Opti
     # Check FIDO2 availability
     if not FIDO2_AVAILABLE:
         click.echo("❌ Error: FIDO2 library not available", err=True)
-        click.echo("Install with: pip install fido2>=1.1.0", err=True)
+        click.echo("Install with: pip install 'fido2>=2.0.0,<3.0.0'", err=True)
         sys.exit(1)
 
     # Initialize plugin

@@ -915,7 +915,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pip install` (quoted or not, several specs per command) and flags any
   non-exact install, any package declared nowhere and any HSM pin outside
   the range `requirements-hsm.txt` declares. `--require-hashes` for the HSM
-  extras remains open (no hashed lockfile for them yet).
+  extras followed in gitlab#378 (next entry).
+
+- **Flatpak installs Python packages from hash-pinned lockfiles only**
+  (gitlab#378, github#240, follow-up of gitlab#373). The manifest pinned the
+  packages it named but installed them without `--require-hashes` and
+  without `--no-deps`, so their transitive dependencies (the
+  `yubikey-manager` / `fido2` stack in particular) were resolved at build
+  time at whatever version was current, unhashed (CWE-494). The manifest now
+  carries no versions: it installs `flatpak/requirements-flatpak-build.txt`
+  (the build tools maturin, setuptools, wheel, swig) and then
+  `flatpak/requirements-flatpak.txt` (the complete runtime set, HSM
+  libraries included) with `--require-hashes --no-deps --ignore-installed`,
+  wheels only except the named source builds (`openssl-encrypt-randomx`,
+  `pyscard`; on 1.4.x also `whirlpool-py311`); those and `liboqs-python`
+  (pinned by commit) build with `--no-build-isolation` against the
+  hash-checked build tools instead of ones pip would download unhashed. The
+  runtime lockfile is resolved for the Flatpak runtime's Python (3.12) and
+  constrained to `requirements-prod.txt`, so shared packages carry identical
+  pins. Not covered: the Rust crates cargo fetches for
+  `openssl-encrypt-randomx` and `threefish_native` are still resolved at
+  build time. A review marker tied to the digest of `requirements-hsm.txt`
+  forces a re-review of the HSM pins whenever that file changes (it does not
+  detect new upstream releases or advisories), and a stricter pin test (exact
+  install set and options, every command list scanned, included module
+  files and common installer-hiding shell constructs rejected) guards the
+  manifest.
+  `build-flatpak.sh` installs the runtime version the manifest names (it
+  hard-coded a different one). In-app and documentation install hints for
+  FIDO2 now quote the range `requirements-hsm.txt` requires
+  (`fido2>=2.0.0,<3.0.0`, was `>=1.1.0`). The Flatpak does not ship
+  `python-pkcs11` (PIV backend; unchanged, now documented). No
+  flatpak-builder run backs this change yet; the install steps were
+  exercised with pip on Python 3.12.
 
 - **Keyserver login prefers the refresh token and no longer stores the
   password silently** (gitlab#374, hardening; related to gitlab#354).

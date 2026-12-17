@@ -72,7 +72,7 @@ openssl_encrypt hsm fido2-list
 ### 1. Install FIDO2 Library
 
 ```bash
-pip install fido2>=1.1.0
+pip install 'fido2>=2.0.0,<3.0.0'
 ```
 
 ### 2. Verify Installation

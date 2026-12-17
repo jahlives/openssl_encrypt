@@ -95,69 +95,31 @@
       "build-options": {
         "build-args": [
           "--share=network"
-        ]
-      },
-      "build-commands": [
-        "pip3 install --prefix=${FLATPAK_DEST} 'cffi==2.0.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'pycparser==2.22'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'certifi==2026.1.4'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'charset-normalizer==3.4.4'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'idna==3.15'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'urllib3==2.7.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'requests==2.33.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'cryptography==50.0.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'argon2-cffi==23.1.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'argon2-cffi-bindings==21.2.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'attrs==25.4.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'rpds-py==0.30.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'referencing==0.37.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'jsonschema-specifications==2025.9.1'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'jsonschema==4.25.1'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'PyYAML==6.0.2'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'whirlpool-py311==1'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'blake3==1.0.5'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'Pillow==12.3.0'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'numpy==2.3.2'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'qrcode[pil]==8.2'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'pyzbar==0.1.9'",
-        "true # liboqs-python pinned by commit SHA (gitlab#252/#286, CWE-494): a mutable tag could be retargeted upstream; keep in sync with LIBOQS_PYTHON_COMMIT in .gitlab-ci.yml.",
-        "pip3 install --prefix=${FLATPAK_DEST} 'git+https://github.com/open-quantum-safe/liboqs-python.git@7906e7879a099fa34217035957d977314f99757d'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'yubikey-manager==5.9.2'",
-        "pip3 install --prefix=${FLATPAK_DEST} 'fido2==2.3.0'"
-      ],
-      "sources": []
-    },
-    {
-      "name": "python3-randomx",
-      "buildsystem": "simple",
-      "build-options": {
-        "build-args": [
-          "--share=network"
         ],
         "append-path": "/usr/lib/sdk/rust-stable/bin",
         "env": {
-          "CARGO_HOME": "/run/build/python3-randomx/cargo"
+          "CARGO_HOME": "/run/build/python3-dependencies/cargo",
+          "PYTHONPATH": "/app/lib/python3.12/site-packages"
         }
       },
       "build-commands": [
-        "true # Project-owned RandomX binding over the official tevador/RandomX v1.1.10 tree, every arch (gitlab#285, gitlab#293). Replaces the abandoned PyPI RandomX package and the aarch64 fork workaround (gitlab#282, gitlab#284). Where no matching wheel exists, pip builds the sdist with maturin via the rust-stable SDK extension on the path.",
-        "pip3 install --prefix=${FLATPAK_DEST} 'openssl-encrypt-randomx==1.0.0'"
+        "true # gitlab#378 (CWE-494): every Python package is installed from a hash-pinned lockfile with --require-hashes --no-deps --ignore-installed. The manifest carries no versions of its own and pip resolves nothing at build time. Step 1: the build tools (maturin, setuptools, wheel, swig, packaging) from requirements-flatpak-build.txt, wheels only (--only-binary), so this step never builds from source. PYTHONPATH (build-options.env) puts them on the import path for step 2.",
+        "pip3 install --prefix=${FLATPAK_DEST} --require-hashes --no-deps --ignore-installed --only-binary :all: -r requirements-flatpak-build.txt",
+        "true # Step 2: the runtime closure from requirements-flatpak.txt - the production set of requirements-prod.in re-resolved for this runtime's Python and constrained to the pins of requirements-prod.txt, plus the HSM libraries (see flatpak/requirements-flatpak.in). Wheels only, except the named source builds (--no-binary), which run with --no-build-isolation --check-build-dependencies against the hash-checked build tools of step 1 instead of ones pip would download unhashed into an isolated build environment. Not covered by any hash here: the Rust crates cargo fetches for the openssl-encrypt-randomx source build (and for threefish_native in the next module).",
+        "pip3 install --prefix=${FLATPAK_DEST} --require-hashes --no-deps --ignore-installed --only-binary :all: --no-binary openssl-encrypt-randomx,pyscard,whirlpool-py311 --no-build-isolation --check-build-dependencies -r requirements-flatpak.txt",
+        "true # liboqs-python pinned by commit SHA (gitlab#252/#286, CWE-494): a mutable tag could be retargeted upstream; keep in sync with LIBOQS_PYTHON_COMMIT in .gitlab-ci.yml. A git source cannot be hash-checked by pip; the full commit id is the pin. --no-deps (gitlab#378): its only declared dependency is the nose2 test runner, which the oqs module never imports. Built with the setuptools/wheel of step 1.",
+        "pip3 install --prefix=${FLATPAK_DEST} --no-deps --ignore-installed --no-build-isolation --check-build-dependencies 'git+https://github.com/open-quantum-safe/liboqs-python.git@7906e7879a099fa34217035957d977314f99757d'"
       ],
-      "sources": []
-    },
-    {
-      "name": "maturin",
-      "buildsystem": "simple",
-      "build-options": {
-        "build-args": [
-          "--share=network"
-        ],
-        "append-path": "/usr/lib/sdk/rust-stable/bin"
-      },
-      "build-commands": [
-        "pip3 install --prefix=${FLATPAK_DEST} 'maturin==1.16.0'"
-      ],
-      "sources": []
+      "sources": [
+        {
+          "type": "file",
+          "path": "requirements-flatpak-build.txt"
+        },
+        {
+          "type": "file",
+          "path": "requirements-flatpak.txt"
+        }
+      ]
     },
     {
       "name": "openssl-encrypt",
@@ -174,7 +136,7 @@
       },
       "build-commands": [
         "echo '🦀 Building Threefish Rust extension...'",
-        "if [ -d threefish_native ]; then echo '✅ Found threefish_native directory' && cd threefish_native && rm -rf target/wheels/*.whl && maturin build --release --strip --manylinux off && pip3 install --prefix=${FLATPAK_DEST} target/wheels/*.whl && cd .. && echo '✅ Threefish extension built and installed'; else echo '⚠️  No threefish_native directory found, skipping Threefish build'; fi",
+        "if [ -d threefish_native ]; then echo '✅ Found threefish_native directory' && cd threefish_native && rm -rf target/wheels/*.whl && maturin build --release --strip --manylinux off && pip3 install --prefix=${FLATPAK_DEST} --no-deps target/wheels/*.whl && cd .. && echo '✅ Threefish extension built and installed'; else echo '⚠️  No threefish_native directory found, skipping Threefish build'; fi",
         "pip3 install --verbose --exists-action=i --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} --no-deps . --no-build-isolation"
       ],
       "post-install": [

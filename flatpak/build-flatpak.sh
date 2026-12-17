@@ -185,9 +185,17 @@ fi
 echo "📦 Ensuring Flathub repository is available..."
 flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 
-# Install required runtime and SDK
-echo "📥 Installing required runtime and SDK..."
-flatpak install -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
+# Install required runtime and SDK -- the SAME version the manifest builds against
+# (gitlab#378: this used to hardcode 26.08 while the manifest said 24.08; the Python
+# lockfiles in flatpak/ are resolved for that runtime's interpreter, so the two must agree.
+# test_flatpak_pin_consistency.py checks that this line stays derived from the manifest.)
+RUNTIME_VERSION="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["runtime-version"])' "$SCRIPT_DIR/com.opensslencrypt.OpenSSLEncrypt.json")"
+if [[ ! "$RUNTIME_VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
+    echo "❌ Unexpected runtime-version in the manifest: '$RUNTIME_VERSION'" >&2
+    exit 1
+fi
+echo "📥 Installing required runtime and SDK (${RUNTIME_VERSION})..."
+flatpak install -y flathub "org.freedesktop.Platform//${RUNTIME_VERSION}" "org.freedesktop.Sdk//${RUNTIME_VERSION}" "org.freedesktop.Sdk.Extension.rust-stable//${RUNTIME_VERSION}"
 
 # Build Flutter desktop GUI if requested
 if [[ "$BUILD_FLUTTER" == "true" ]]; then

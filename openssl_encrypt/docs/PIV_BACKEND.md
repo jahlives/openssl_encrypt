@@ -97,6 +97,11 @@ trade-off, though:
 pip install -r requirements-hsm.txt   # pulls in python-pkcs11
 ```
 
+> **Flatpak:** the Flatpak build ships the YubiKey/OnlyKey challenge-response and
+> FIDO2 backends (yubikey-manager, fido2) but intentionally **not** python-pkcs11:
+> the PIV backend needs a PKCS#11 module passed via `--hsm-pkcs11-lib` that the
+> Flatpak does not bundle. Use the pip installation for PIV (gitlab#378).
+
 You also need a PKCS#11 module on the system (e.g. OpenSC's `opensc-pkcs11.so`
 or Yubico's `ykcs11`). The path is **always supplied explicitly** via
 `--hsm-pkcs11-lib`; it is never hardcoded.
