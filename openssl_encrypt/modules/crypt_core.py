@@ -1132,6 +1132,136 @@ def _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode) -> None:
         )
 
 
+# gitlab#387: the one HKDF hash the independent-XOR derivation uses.
+# compute_kdf_independent builds HKDF(algorithm=hashes.SHA256(), ...) whatever
+# kdf_config.hkdf.algorithm says (FORMAT.md 5.2: C_hkdf = HKDF-SHA256), while
+# the member is copied into the metadata like the rest of the sub-dict.
+INDEPENDENT_HKDF_ALGORITHM = "sha256"
+# ... and the hashes the sequential chain's hkdf stage implements (generate_key).
+SEQUENTIAL_HKDF_ALGORITHMS = ("sha224", "sha256", "sha384", "sha512")
+
+
+def _reject_unapplied_hkdf_algorithm(hash_config, format_version, xor_mode) -> None:
+    """Refuse new independent-path encryption recording an HKDF hash that is not used.
+
+    gitlab#387 (the gitlab#294 / gitlab#337 class): on the independent-XOR
+    topology the hkdf stage is always HKDF-SHA256; ``hkdf.algorithm`` is never
+    read, yet it is written to the file. ``sha512`` there claims a primitive
+    the key was not derived with. Same policy as the rounds gate: refuse at
+    encrypt time, naming the flag. Absent / None / ``"sha256"`` are accepted.
+    The sequential chain honours the member and is untouched, and so is every
+    decrypt path (existing files recording another name keep decrypting). On
+    the sequential topology only a name that chain does not implement is
+    refused (it would silently run sha256).
+
+    Args:
+        hash_config: The caller-supplied hash/KDF configuration, flat or
+            nested under ``derivation_config`` (both shapes are checked).
+        format_version: The resolved format version the file will carry.
+        xor_mode: Explicit ``"independent"`` / ``"sequential"`` or None.
+
+    Raises:
+        ValueError: If an enabled hkdf entry carries an ``algorithm`` other
+            than ``"sha256"`` on the independent topology, or one the
+            sequential chain does not implement on the sequential topology.
+    """
+    if not isinstance(hash_config, dict):
+        return
+    independent = _routes_independent_xor(format_version, xor_mode)
+    sections = [hash_config]
+    derivation = hash_config.get("derivation_config")
+    if isinstance(derivation, dict) and isinstance(derivation.get("kdf_config"), dict):
+        sections.append(derivation["kdf_config"])
+    for section in sections:
+        cfg = section.get("hkdf")
+        if not isinstance(cfg, dict) or not cfg.get("enabled", False):
+            continue
+        algorithm = cfg.get("algorithm")
+        if algorithm is None or algorithm == INDEPENDENT_HKDF_ALGORITHM:
+            continue
+        if not independent:
+            # The sequential chain implements exactly these; any other name
+            # silently runs SHA-256 there (generate_key's default branch) and
+            # would be recorded just the same.
+            if algorithm in SEQUENTIAL_HKDF_ALGORITHMS:
+                continue
+            raise ValueError(
+                f"Refusing to encrypt with hkdf algorithm={algorithm!r}: the sequential "
+                f"chain implements only {', '.join(SEQUENTIAL_HKDF_ALGORITHMS)} and would "
+                f"silently run sha256 for any other name while recording the value "
+                f"(gitlab#387). Use one of these with `--hkdf-algorithm`."
+            )
+        raise ValueError(
+            f"Refusing to encrypt with hkdf algorithm={algorithm!r}: the independent-XOR "
+            f"derivation (format_version {format_version}) always runs the hkdf stage as "
+            f"HKDF-SHA256 and never reads the algorithm member (gitlab#387), so the value "
+            f"would be recorded in metadata as a hash that was never used. Use "
+            f"`--hkdf-algorithm sha256` (or omit the flag; in a template set algorithm "
+            f"to sha256)."
+        )
+
+
+def _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode) -> None:
+    """Every refusal of a KDF parameter the independent path would record but not apply.
+
+    One entry point for ``encrypt_file`` and its pre-flight callers (CLI,
+    create-usb): scrypt / balloon / hkdf ``rounds`` above 1 (gitlab#337) and an
+    hkdf ``algorithm`` other than sha256 (gitlab#387).
+
+    Args:
+        hash_config: The caller-supplied hash/KDF configuration.
+        format_version: The resolved format version the file will carry.
+        xor_mode: Explicit ``"independent"`` / ``"sequential"`` or None.
+
+    Raises:
+        ValueError: From either refusal.
+    """
+    _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode)
+    _reject_unapplied_hkdf_algorithm(hash_config, format_version, xor_mode)
+
+
+def _rekey_target(
+    original_format_version: int,
+    original_xor_mode,
+    new_format_version=None,
+    new_xor_mode=None,
+) -> tuple:
+    """The format version and XOR mode a rekeyed file is written with.
+
+    One definition for ``rekey_file`` and for the CLI's pre-flight topology
+    decision (gitlab#337 / gitlab#387), so the two cannot drift:
+
+    * an explicit ``new_format_version`` is used as given, with the explicit
+      ``new_xor_mode`` (the CLI passes 13 + ``"sequential"`` for
+      ``--use-xor-composition`` - without the mode ``encrypt_file`` would
+      write format 13 on the independent path);
+    * otherwise the source's version is inherited
+      (:func:`_rekey_inherited_format_version`). Format 13 holds either
+      topology, so an inherited 13 keeps the source's: sequential unless the
+      source says ``xor_mode: "independent"`` - the decrypt router's rule.
+      Without this a sequential source silently became independent.
+
+    Args:
+        original_format_version: ``format_version`` of the source as
+            ``extract_file_metadata`` reports it.
+        original_xor_mode: The source's ``xor_mode`` member, or None.
+        new_format_version: Explicitly requested version, or None to inherit.
+        new_xor_mode: Explicitly requested ``"sequential"`` / ``"independent"``.
+
+    Returns:
+        tuple: ``(format_version, xor_mode)`` to pass to ``encrypt_file``;
+        ``xor_mode`` is None where the version alone decides.
+    """
+    if new_format_version is not None:
+        return new_format_version, new_xor_mode
+    format_version = _rekey_inherited_format_version(original_format_version)
+    if new_xor_mode is not None:
+        return format_version, new_xor_mode
+    if format_version == 13 and original_format_version == 13:
+        return 13, "independent" if original_xor_mode == "independent" else "sequential"
+    return format_version, None
+
+
 def is_aead_algorithm(algorithm):
     """Check if algorithm supports native AEAD with AAD.
 
@@ -7824,7 +7954,7 @@ def encrypt_file(
     second_password=None,
     xor_mode=None,
     allow_insecure_legacy_xor=False,
-    allow_unapplied_kdf_rounds=False,  # gitlab#337: test-only (§14.17 KAT harness)
+    _test_only_allow_unapplied_kdf_params=False,  # gitlab#337: test-only (§14.17 KAT harness)
 ):
     """
     Encrypt a file (or in-memory bytes) with a password using the specified algorithm.
@@ -7911,11 +8041,11 @@ def encrypt_file(
 
     # gitlab#337: same fail-closed policy for scrypt/balloon/hkdf rounds > 1
     # on the independent-XOR topology, which runs each of them exactly once.
-    # `allow_unapplied_kdf_rounds` is the test-only override that lets the
+    # `_test_only_allow_unapplied_kdf_params` is the test-only override that lets the
     # FORMAT.md §14.17 writer-KAT harness keep reproducing its frozen vectors
     # (recorded with scrypt rounds 10 before this refusal existed).
-    if not allow_unapplied_kdf_rounds:
-        _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode)
+    if not _test_only_allow_unapplied_kdf_params:
+        _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode)
 
     # Post-v14 review INFO-1: an explicit legacy version is still honored for
     # API backward compatibility, but new files below the latest format lack
@@ -8538,8 +8668,8 @@ def encrypt_file(
         # independent topology after the pre-artifact gate ran. (On this line
         # the streaming decision sits after the remote-pepper step, so unlike
         # 1.5.x this refusal cannot precede it.)
-        if is_independent_xor and not allow_unapplied_kdf_rounds:
-            _reject_unapplied_kdf_rounds(hash_config, format_version, "independent")
+        if is_independent_xor and not _test_only_allow_unapplied_kdf_params:
+            _reject_unapplied_kdf_parameters(hash_config, format_version, "independent")
 
         # Generate key (now with combined pepper)
         # Independent XOR (robust XOR-combiner) vs sequential/chained derivation.
@@ -10939,8 +11069,21 @@ def _append_hkdf_flags(lines: list, cfg: dict, independent: bool = False) -> Non
         return
     lines.append("  --enable-hkdf")
     _append_single_pass_rounds_flag(lines, "hkdf", cfg, independent)  # gitlab#337
-    if "algorithm" in cfg:
-        lines.append(f"  --hkdf-algorithm {_shq(cfg['algorithm'])}")
+    if cfg.get("algorithm") is not None:
+        if independent and cfg["algorithm"] != INDEPENDENT_HKDF_ALGORITHM:
+            # gitlab#387: what the key was derived with, plus the recorded value
+            lines.append(f"  --hkdf-algorithm {INDEPENDENT_HKDF_ALGORITHM}")
+            # The recorded value is untrusted metadata going into a shell
+            # COMMENT, where quoting does not help: a newline would end the
+            # comment and make the rest a live command line. Keep only a
+            # conservative character set.
+            recorded = re.sub(r"[^A-Za-z0-9_.+-]", "?", str(cfg["algorithm"]))[:32]
+            lines.append(
+                f"  # metadata recorded hkdf algorithm {recorded}, never used "
+                f"on the independent-XOR path (always HKDF-SHA256; gitlab#387)"
+            )
+        else:
+            lines.append(f"  --hkdf-algorithm {_shq(cfg['algorithm'])}")
     if "info" in cfg:
         lines.append(f"  --hkdf-info {_shq(cfg['info'])}")
 
@@ -12515,6 +12658,8 @@ def rekey_file(
     integrity: bool = False,
     hash_config: dict = None,
     pbkdf2_iterations: int = 100000,
+    xor_mode: str = None,
+    expect_independent: bool = None,
 ) -> bool:
     """
     Re-encrypt a file with a new password in a single operation.
@@ -12544,7 +12689,15 @@ def rekey_file(
         parallel_kdf: Use parallel KDF processing.
         kdf_workers: Number of parallel KDF workers.
         new_algorithm: New encryption algorithm (None = inherit from file).
-        new_format_version: New format version (None = use current default).
+        new_format_version: New format version (None = inherit the source's).
+        xor_mode: ``"sequential"`` / ``"independent"`` for the new file (gitlab#387);
+            None lets the version decide - and an inherited format 13 keep the
+            source's topology (see :func:`_rekey_target`).
+        expect_independent: The topology the caller prepared ``hash_config`` for
+            (gitlab#387). When not None and the file about to be written derives
+            on the other topology - the source changed since the caller looked at
+            it - the rekey is refused instead of writing rounds meant for the
+            other path.
         pepper_plugin: Pepper plugin instance for re-encryption.
         pepper_name: Pepper name for re-encryption.
         cascade: Enable cascade encryption for re-encryption.
@@ -12637,17 +12790,28 @@ def rekey_file(
         algorithm = new_algorithm if new_algorithm is not None else original_algorithm
         if isinstance(algorithm, str):
             algorithm = EncryptionAlgorithm.from_string(algorithm)
-        format_version = (
-            new_format_version if new_format_version is not None else original_format_version
-        )
         # Never re-emit the cancelling sequential-XOR versions (v8/v10) on rekey:
         # transparently upgrade an inherited legacy version to the safe default
         # so rekey remains the migration path off a weak v10 file (audit #3).
         # Legacy formats (< 7) are read-only (gitlab#304): a rekeyed file is a
         # NEW file, so it gets the current write format instead of inheriting
         # the pre-1.3.5 version (which encrypt_file would refuse anyway).
-        if new_format_version is None:
-            format_version = _rekey_inherited_format_version(format_version)
+        # gitlab#387: the XOR mode is resolved with the version (an explicit
+        # sequential request, or the topology of an inherited format 13 file).
+        if xor_mode not in (None, "sequential", "independent"):
+            raise RekeyError(f"Refusing to rekey: unknown xor_mode {xor_mode!r}")
+        format_version, target_xor_mode = _rekey_target(
+            original_format_version, file_metadata.get("xor_mode"), new_format_version, xor_mode
+        )
+        if expect_independent is not None and (
+            _routes_independent_xor(format_version, target_xor_mode) != bool(expect_independent)
+        ):
+            raise RekeyError(
+                "Refusing to rekey: the file to be written derives its key on the "
+                + ("independent-XOR" if not expect_independent else "sequential")
+                + " path, but the KDF configuration was prepared for the other one "
+                "(the source file changed while the command was running?)"
+            )
 
         # Save original file permissions for in-place rekey
         if in_place:
@@ -12679,6 +12843,10 @@ def rekey_file(
             and not parallel_kdf
             and pqc_private_key is None
             and hash_config is None
+            # gitlab#387: the fast path re-wraps the DEK and keeps the source's
+            # derivation as it is - an explicitly requested XOR mode needs the
+            # full re-encrypt below.
+            and xor_mode is None
         )
         if _fast_eligible and _rekey_envelope_fast(
             input_file=input_file,
@@ -12770,6 +12938,7 @@ def rekey_file(
             pepper_plugin=pepper_plugin,
             pepper_name=pepper_name,
             format_version=format_version,
+            xor_mode=target_xor_mode,
             parallel_kdf=parallel_kdf,
             kdf_workers=kdf_workers,
         )

@@ -6063,17 +6063,17 @@ def _resolve_second_password_with_fallback(args, explicit_second_password):
 
 
 def _rekey_target_single_pass(args) -> bool:
-    """gitlab#337: whether a ``rekey`` run writes the independent-XOR derivation.
+    """gitlab#337 / gitlab#387: whether a ``rekey`` run writes the independent-XOR derivation.
 
-    Mirrors what the rekey branch and ``rekey_file`` do: ``--independent-xor``
-    (also set by the built-in templates) selects the latest format, and
-    ``--use-xor-composition`` selects format 13 — which ``rekey_file`` writes
-    WITHOUT a sequential ``xor_mode``, i.e. on the independent path too.
-    Otherwise the target inherits the source file's version (8 / 10 become 9,
-    anything below 7 becomes the latest), and versions 7-10 derive on the
-    sequential chain where rounds are a real loop. The header read here is
-    not trusted for anything else: the rekey itself authenticates it, and the
-    core refusal in ``encrypt_file`` stays the backstop.
+    Mirrors what the rekey branch asks ``rekey_file`` for, through the same
+    resolution ``rekey_file`` uses (``crypt_core._rekey_target``):
+    ``--independent-xor`` (also set by the built-in templates) selects the
+    latest format; ``--use-xor-composition`` selects format 13 on the
+    SEQUENTIAL chain; otherwise the target inherits the source file's version
+    (8 / 10 become 9, anything below 7 becomes the latest) and, for format 13,
+    its topology. The header read here only prepares the KDF configuration:
+    the rekey branch hands the decision to ``rekey_file`` as
+    ``expect_independent``, which refuses to write the other topology.
 
     Args:
         args: The parsed command-line namespace of a ``rekey`` run.
@@ -6082,18 +6082,14 @@ def _rekey_target_single_pass(args) -> bool:
         bool: True when the rekeyed file derives on the independent path
         (also when the source header cannot be read).
     """
-    cached = getattr(args, "_rekey_single_pass", None)
-    if cached is not None and not (
-        getattr(args, "independent_xor", False) or getattr(args, "use_xor_composition", False)
-    ):
-        return cached
-    if getattr(args, "independent_xor", False) or getattr(args, "use_xor_composition", False):
+    if getattr(args, "independent_xor", False):
         return True
-    from .crypt_core import (
-        _rekey_inherited_format_version,
-        _routes_independent_xor,
-        extract_file_metadata,
-    )
+    if getattr(args, "use_xor_composition", False):
+        return False
+    cached = getattr(args, "_rekey_single_pass", None)
+    if cached is not None:
+        return cached
+    from .crypt_core import _rekey_target, _routes_independent_xor, extract_file_metadata
 
     result = True
     try:
@@ -6104,11 +6100,11 @@ def _rekey_target_single_pass(args) -> bool:
             raise ValueError("rekey source is not a regular file")
         info = extract_file_metadata(source)
         if isinstance(info, dict):
-            # exactly what rekey_file reads: the TOP-LEVEL member, which
-            # extract_file_metadata fills (1 for a header without one)
+            # exactly what rekey_file reads: the TOP-LEVEL members, which
+            # extract_file_metadata fills (version 1 for a header without one)
             version = info.get("format_version", 9)
             if isinstance(version, int) and not isinstance(version, bool):
-                result = _routes_independent_xor(_rekey_inherited_format_version(version), None)
+                result = _routes_independent_xor(*_rekey_target(version, info.get("xor_mode")))
     except Exception:  # unreadable source: rekey fails on its own; stay strict
         result = True
     try:
@@ -6151,14 +6147,15 @@ def _cli_single_pass_kdf_rounds(args) -> bool:
 
 
 def _record_single_pass_template_rounds(hash_config, args) -> None:
-    """gitlab#337: a template's scrypt / balloon / hkdf rounds on the independent path.
+    """gitlab#337 / gitlab#387: template KDF parameters the independent path does not apply.
 
     Templates carry rounds that are a real loop on the sequential chain
     (``--use-xor-composition``) and stay untouched there. On the independent
     path one pass is what runs, so an integer above 1 is recorded as 1 — the
     template is not an explicit request the way ``--scrypt-rounds N`` is, which
     is refused instead. Anything that is not an integer is left for the core
-    refusal.
+    refusal. Likewise an enabled hkdf entry naming a hash other than sha256 is
+    recorded as sha256, the only hash that path uses (gitlab#387).
 
     Args:
         hash_config: The template's inner ``hash_config`` dict (modified in place).
@@ -6179,6 +6176,16 @@ def _record_single_pass_template_rounds(hash_config, args) -> None:
                     f"Note: template {name} rounds {rounds} recorded as 1 - the independent-XOR "
                     f"derivation runs {name} once (use --use-xor-composition on encrypt for "
                     f"the sequential chain)"
+                )
+        # gitlab#387: the independent path's hkdf stage is always HKDF-SHA256
+        algorithm = cfg.get("algorithm")
+        if name == "hkdf" and isinstance(algorithm, str) and algorithm != "sha256":
+            cfg["algorithm"] = "sha256"
+            if not getattr(args, "quiet", False):
+                eprint(
+                    f"Note: template hkdf algorithm {sanitize_for_display(algorithm)} recorded "
+                    f"as sha256 - the independent-XOR derivation always uses HKDF-SHA256 (use "
+                    f"--use-xor-composition for the sequential chain, which honours it)"
                 )
 
 
@@ -6812,7 +6819,11 @@ def main_with_args(args=None):
         "--hkdf-algorithm",
         choices=["sha224", "sha256", "sha384", "sha512"],
         default="sha256",
-        help="Hash algorithm for HKDF (default: sha256)",
+        help=(
+            "Hash algorithm for HKDF (default: sha256). The independent-XOR derivation (the "
+            "default) always uses HKDF-SHA256 and refuses another value (gitlab#387); only the "
+            "sequential chain honours it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-info",
@@ -7881,6 +7892,14 @@ def main_with_args(args=None):
                         f"    Password: {manifest_info['password_type']}, Profile: {manifest_info.get('security_profile', 'default')}"
                     )
                     eprint("    Manual verification: VERIFY_INTEGRITY.md")
+                else:
+                    # gitlab#387: never silent - there is no weaker fallback manifest
+                    eprint(
+                        "  Hash Manifest: NOT created: "
+                        + sanitize_for_display(
+                            str(result.get("manifest", {}).get("error", "unknown error"))
+                        )
+                    )
                 return 0
             else:
                 eprint("✗ Failed to create portable USB")
@@ -10475,10 +10494,11 @@ def main_with_args(args=None):
         and isinstance(hash_config, dict)
         and _cli_single_pass_kdf_rounds(args)
     ):
-        from .crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_rounds
+        from .crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_parameters
 
         try:
-            _reject_unapplied_kdf_rounds(
+            # gitlab#337 rounds, gitlab#387 hkdf hash name
+            _reject_unapplied_kdf_parameters(
                 hash_config,
                 LATEST_STABLE_FORMAT_VERSION,
                 None,
@@ -14212,13 +14232,15 @@ def main_with_args(args=None):
                 use_xor = getattr(args, "use_xor_composition", False)
                 use_independent_xor = getattr(args, "independent_xor", False)
 
+                rekey_xor_mode = None
                 if use_independent_xor:
                     # Latest independent-XOR-only format (M2 decision 2026-07-10).
                     rekey_format_version = LATEST_STABLE_FORMAT_VERSION
                 elif use_xor:
                     rekey_format_version = 13  # Sequential XOR stays pinned at v13
+                    rekey_xor_mode = "sequential"  # gitlab#387
                 else:
-                    rekey_format_version = None  # Inherit from file
+                    rekey_format_version = None  # Inherit from file (and its topology)
 
                 success = _rekey_file(
                     input_file=args.input,
@@ -14240,6 +14262,13 @@ def main_with_args(args=None):
                     kdf_workers=getattr(args, "kdf_workers", None),
                     new_algorithm="cascade" if rekey_cascade_mode else new_algorithm,
                     new_format_version=rekey_format_version,
+                    # gitlab#387: format 13 alone would be written on the
+                    # independent path; --use-xor-composition means sequential.
+                    xor_mode=rekey_xor_mode,
+                    # ... and the topology the KDF configuration above was
+                    # prepared for, so a source swapped since the pre-flight
+                    # header read cannot get the other topology's rounds.
+                    expect_independent=_cli_single_pass_kdf_rounds(args),
                     cascade=rekey_cascade_mode,
                     cipher_names=rekey_cipher_names,
                     cascade_hash=rekey_cascade_hash,

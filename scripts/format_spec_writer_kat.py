@@ -77,7 +77,7 @@ KDF_CONFIG = {"sha256": 2, "scrypt": {"enabled": True, "n": 64, "r": 1, "p": 1, 
 # gitlab#337: the frozen vectors predate the refusal of scrypt rounds > 1 on
 # the independent path; the production writer reproduces them only through
 # this test-only override (FORMAT.md §14.17).
-KAT_OVERRIDES = {"allow_unapplied_kdf_rounds": True}
+KAT_OVERRIDES = {"_test_only_allow_unapplied_kdf_params": True}
 
 # Semantic names for the reference writer's random draws, keyed by the
 # function that draws them (FORMAT.md §14.3 names the same values).

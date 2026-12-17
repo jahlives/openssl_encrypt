@@ -450,7 +450,11 @@ def _add_hash_kdf_arguments(subparser):
         "--hkdf-algorithm",
         choices=["sha224", "sha256", "sha384", "sha512"],
         default="sha256",
-        help="Hash algorithm for HKDF (default: sha256)",
+        help=(
+            "Hash algorithm for HKDF (default: sha256). The independent-XOR derivation (the "
+            "default) always uses HKDF-SHA256 and refuses another value (gitlab#387); only the "
+            "sequential chain honours it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-info",
@@ -1709,7 +1713,11 @@ def setup_rekey_parser(subparser):
         "--hkdf-algorithm",
         choices=["sha224", "sha256", "sha384", "sha512"],
         default="sha256",
-        help="Hash algorithm for HKDF (default: sha256)",
+        help=(
+            "Hash algorithm for HKDF (default: sha256). The independent-XOR derivation (the "
+            "default) always uses HKDF-SHA256 and refuses another value (gitlab#387); only the "
+            "sequential chain honours it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-info",
@@ -1770,7 +1778,12 @@ def setup_rekey_parser(subparser):
         "--use-xor-composition",
         action="store_true",
         default=False,
-        help="Enable XOR composition key derivation (format v10).",
+        help=(
+            "Write the re-encrypted file on the sequential XOR chain (format 13), where "
+            "scrypt/balloon/hkdf rounds are real loops. Without it a rekey with custom KDF "
+            "options, --quick or --template keeps the source file's format and topology; "
+            "the default, --standard and --paranoid templates write the latest format."
+        ),
     )
     format_group.add_argument(
         "--independent-xor",
@@ -2442,7 +2455,11 @@ def setup_analyze_security_parser(subparser):
         "--hkdf-hash-algorithm",
         choices=["sha256", "sha512", "sha224", "sha384"],
         default="sha256",
-        help="Hash algorithm for HKDF (default: sha256)",
+        help=(
+            "Hash algorithm for HKDF (default: sha256). The independent-XOR derivation (the "
+            "default) always uses HKDF-SHA256 and refuses another value (gitlab#387); only the "
+            "sequential chain honours it"
+        ),
     )
 
     # Encryption algorithm options

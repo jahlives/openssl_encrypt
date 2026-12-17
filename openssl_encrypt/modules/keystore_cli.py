@@ -2604,10 +2604,10 @@ def handle_create_usb_command(args):
             # gitlab#337: the drive's manifest is written on the independent-
             # XOR derivation, which runs scrypt / balloon / hkdf once; refuse a
             # rounds value above 1 here, with its reason, before any work.
-            from .crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_rounds
+            from .crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_parameters
 
             try:
-                _reject_unapplied_kdf_rounds(hash_config, LATEST_STABLE_FORMAT_VERSION, None)
+                _reject_unapplied_kdf_parameters(hash_config, LATEST_STABLE_FORMAT_VERSION, None)
             except ValueError as exc:
                 eprint(f"Error: {exc}")
                 return 1
@@ -2654,6 +2654,13 @@ def handle_create_usb_command(args):
             eprint(
                 f"   Integrity protection: {result['integrity']['files_verified']} files verified"
             )
+            manifest = result.get("manifest") or {}
+            if not manifest.get("created"):
+                # gitlab#387: never silent - there is no weaker fallback manifest
+                eprint(
+                    "   ⚠️  Hash manifest NOT created: "
+                    + sanitize_for_display(str(manifest.get("error", "unknown error")))
+                )
 
             eprint("\n🔒 Security Notes:")
             eprint("   - All workspace files are automatically encrypted")

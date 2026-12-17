@@ -25,6 +25,15 @@
 > `--balloon-rounds`, `--hkdf-rounds` above 1 without `--use-xor-composition`) and its implicit defaults and
 > built-in templates record 1. Reader rule unchanged: §5.1 / §5.2 still ignore the member and every existing
 > file keeps decrypting (e.g. the §13.1, §13.2, §13.5 and §14.17 files carry `rounds: 10`).
+> *Amended 2026-12-17 (gitlab#387, hardening; spec version unchanged):* same class, the `hkdf.algorithm`
+> member. On the independent-XOR path the hkdf stage is always HKDF-SHA256 (§5.2) and the member is never
+> consulted, so a recorded `sha512` named a hash the key was not derived with. A writer MUST NOT emit a value
+> other than `sha256` (or MUST omit the member) for an enabled `hkdf` entry on that path (§14.4, §14.16); the
+> reference refuses it at encrypt time and records `sha256` for a template that names another hash. Reader
+> rule unchanged: the member stays ignored there and files recording another name keep decrypting. The
+> sequential chain honours the member as before (§5.5). Reference note: `rekey --use-xor-composition` now
+> writes the sequential chain it names, and a sequential format 13 file rekeyed with its format inherited
+> stays sequential.
 > **Spec version 1.4.3** (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
 > (`FORMAT_1_4_3_RECIPIENT_KEY_ID.md`): `asymmetric.recipients[].key_id` and `asymmetric.sender.key_id` are NOT
 > arbitrary opaque labels — they MUST equal the identity fingerprint, which §9.2 now defines completely
@@ -553,7 +562,11 @@ reference rejects them). §14.4 states what a writer emits. **[amended
 2026-12-16, gitlab#337]** A reader MUST equally accept `rounds` > 1 for
 these three on the independent path — the member is inert, and many §13
 and §14.17 files carry `rounds: 10`; §14.4 now forbids a WRITER to
-emit it (the reference refuses at encrypt time and records 1).
+emit it (the reference refuses at encrypt time and records 1). **[amended
+2026-12-17, gitlab#387]** The same holds for `hkdf.algorithm` on the
+independent path: the stage is HKDF-SHA256 whatever the member says
+(§5.2), so a reader MUST ignore it there and MUST accept any recorded
+name; §14.4 forbids a writer to emit anything but `sha256`.
 
 ### 5.2 Independent-XOR derivation (format_version 14, 13 with `xor_mode: "independent"`, 12, 11)
 
@@ -1624,6 +1637,7 @@ Five levels of evidence are distinguished per row: **normatively specified** by 
 | PQC hybrid Threefish data cipher, 1.5.x form [1.4] | yes | 1.5.x | yes | §14.17 wk24 | yes |
 | Independent-path `scrypt` / `balloon` entry with `rounds: 0` [1.4] | yes | yes | no | none (writer KATs use rounds 10) | no |
 | Independent-path `scrypt` / `balloon` / `hkdf` entry with `rounds` > 1 (gitlab#337): reader accepts, writer MUST NOT emit | yes | reader yes; writer refuses since 2026-12-16 (test-only override for the frozen vectors) | n/a | the deterministic §14.17 vectors carry `rounds: 10` (pre-rule) | n/a |
+| Independent-path `hkdf` entry with `algorithm` other than `sha256` (gitlab#387): reader ignores the member, writer MUST NOT emit | yes | reader yes; writer refuses since 2026-12-17 | n/a | none | n/a |
 | 1.5.x sparse `hash_config` / `kdf_config` shape (F-8) | yes | 1.5.x | yes | 13.21 | yes |
 | Canonical JSON with non-integer numbers (A-5) | prohibited; MUST reject | never written (schemas fv ≥ 3 declare integers; fv 1–2 are not schema-checked and were never written) | rejects | none exist | n/a |
 
@@ -5776,7 +5790,16 @@ published vectors pin it: §13.43 (`key` `18beca25…`, `envelope.wrap_key`
   topology of the file it writes). The
   reader still accepts any value (§5.1); the §14.17 vectors predate this
   rule and keep `rounds: 10`, reproduced by the reference only through its
-  test-only `encrypt_file(allow_unapplied_kdf_rounds=True)` override;
+  test-only `encrypt_file(_test_only_allow_unapplied_kdf_params=True)` override;
+- **[added 2026-12-17, gitlab#387]** an enabled `hkdf` entry whose
+  `algorithm` is present and not `sha256` on the independent path: the stage
+  is always HKDF-SHA256 there (§5.2). Absent or `sha256` is accepted; the
+  reference CLI refuses an explicit `--hkdf-algorithm` other than sha256
+  and records `sha256` for a template that names another hash. On the
+  sequential path the member selects the hash (§5.5): any of
+  `sha224` / `sha256` / `sha384` / `sha512` may be emitted, and the
+  reference refuses any other name there (its chain would run SHA-256 for
+  it);
 - an unapplied stage with rounds > 0 (`sha384`, `sha224`, `sha3_384`,
   `sha3_224`, `blake2s`, `shake128`; on 1.5.x also `whirlpool`);
 - HKDF as the only KDF ("HKDF does not stretch passwords"): at least one of
@@ -6342,7 +6365,9 @@ reject:
    `hqc-*`, `mayo-*`, `cross-*`) and an unknown cascade member;
 3. a derivation configuration that violates §14.4 (unapplied stages,
    `pbkdf2`, `whirlpool`, `argon2`/`randomx` rounds < 1, `scrypt`/`balloon`/
-   `hkdf` rounds > 1 on the independent path (gitlab#337), HKDF only, empty,
+   `hkdf` rounds > 1 on the independent path (gitlab#337), an `hkdf`
+   `algorithm` other than `sha256` on the independent path (gitlab#387),
+   HKDF only, empty,
    Balloon without `space_cost`, scrypt parameters the primitive rejects — n
    a power of two ≥ 2, r ≥ 1, p ≥ 1, memory within the platform limit);
 4. a sequential no-KDF configuration with `xchacha20-poly1305`,
@@ -6390,7 +6415,7 @@ gitlab#337].** Every deterministic vector derives with `sha256 × 2` and
 (their bytes are the contract and a reader ignores the member), so an
 independent writer reproducing them emits `rounds: 10` FOR THE VECTORS ONLY
 and MUST emit `rounds: 1` in production; the reference writer reproduces
-them through its test-only `encrypt_file(allow_unapplied_kdf_rounds=True)`
+them through its test-only `encrypt_file(_test_only_allow_unapplied_kdf_params=True)`
 override (`scripts/format_spec_writer_kat.py`, `test_format_writer_kats.py`).
 
 **Count [clarified in 1.4.2].** The writer KAT corpus contains **25

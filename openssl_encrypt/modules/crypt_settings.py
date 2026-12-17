@@ -840,7 +840,8 @@ class SettingsTab:
 
         # Algorithm selection
         row += 1
-        ttk.Label(hkdf_frame, text="Hash Algorithm:").grid(
+        # gitlab#387: not applied - the CLI's default derivation always uses HKDF-SHA256
+        ttk.Label(hkdf_frame, text="Hash Algorithm (not applied: always SHA-256):").grid(
             row=row, column=0, sticky=tk.W, padx=5, pady=5
         )
         self.hkdf_vars["algorithm"] = tk.StringVar(value=self.config["hkdf"]["algorithm"])

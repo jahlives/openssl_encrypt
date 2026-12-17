@@ -1962,10 +1962,8 @@ if __name__ == "__main__":
         file integrity without relying on potentially tampered verification code.
         """
         try:
-            import base64
             import hashlib
             import json
-            import secrets
             import time
 
             # Determine manifest password (3-tier approach)
@@ -2038,9 +2036,12 @@ if __name__ == "__main__":
             # rounds it never runs must stop the run HERE - outside the broad
             # handler below, whose fallback derives the manifest key from the
             # hash stages alone (no Argon2 / scrypt at all).
-            from ..crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_rounds
+            from ..crypt_core import (
+                LATEST_STABLE_FORMAT_VERSION,
+                _reject_unapplied_kdf_parameters,
+            )
 
-            _reject_unapplied_kdf_rounds(
+            _reject_unapplied_kdf_parameters(
                 actual_manifest_hash_config, LATEST_STABLE_FORMAT_VERSION, None
             )
 
@@ -2108,40 +2109,16 @@ if __name__ == "__main__":
                     except Exception as e:
                         logger.warning(f"Failed to cleanup temp files: {e}")
 
-            except Exception as e:
-                logger.warning(f"Main CLI encryption failed: {e}, using fallback format")
-
-                # Derive key for manifest encryption. gitlab#132 F19: pass this
-                # drive's unique per-drive salt (salt.bin) instead of letting
-                # _derive_encryption_key fall back to the global fixed salt,
-                # which would otherwise defeat precomputation resistance for the
-                # manifest key on every drive that hits this fallback path.
-                manifest_salt = self._load_or_create_salt(portable_root, create=True)
-                secure_password = SecureBytes(
-                    password_to_bytes(actual_manifest_password)
-                )  # gitlab#360
-                manifest_key = None
-                try:
-                    manifest_key = self._derive_encryption_key(
-                        secure_password, actual_manifest_hash_config, manifest_salt
-                    )
-                    # Encrypt manifest
-                    cipher = AESGCM(manifest_key)
-                    nonce = secrets.token_bytes(self.NONCE_LENGTH)
-                    encrypted_manifest = cipher.encrypt(nonce, manifest_json.encode("utf-8"), None)
-
-                    # Write encrypted manifest (fallback format)
-                    manifest_file = portable_root / "hash_manifest.enc"
-                    with open(manifest_file, "wb") as f:
-                        f.write(nonce + encrypted_manifest)
-                finally:
-                    # gitlab#132: the fallback path derives its own key/password
-                    # and must wipe them on all exits — including if key
-                    # derivation itself raises (the primary encrypt_file path
-                    # handles its own key hygiene).
-                    if manifest_key is not None:
-                        secure_memzero(manifest_key)
-                    secure_memzero(secure_password)
+            except ImportError as e:
+                # gitlab#387: there used to be a second format here for ANY
+                # failure of encrypt_file - AES-GCM under a key derived by
+                # _derive_encryption_key from the hash stages alone (no Argon2,
+                # no scrypt), written as a bare nonce||ciphertext that the
+                # documented `decrypt hash_manifest.enc` cannot even read. A
+                # refused configuration or a transient error silently became a
+                # weaker manifest. A drive without a manifest is reported; a
+                # manifest under a weaker key than requested is never written.
+                raise RuntimeError(f"manifest encryption is unavailable: {e}") from e
 
             # Create verification instructions
             instructions_content = f"""# 🔐 Hash Manifest Verification Instructions
@@ -2215,6 +2192,15 @@ If any verification step fails, assume the USB has been compromised!
 
         except Exception as e:
             logger.error(f"Failed to create hash manifest: {e}")
+            # gitlab#387: a re-created drive must not keep the manifest (and its
+            # instructions) of an earlier run next to "manifest not created".
+            for stale in ("hash_manifest.enc", "VERIFY_INTEGRITY.md"):
+                try:
+                    (portable_root / stale).unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_error:
+                    logger.warning(f"Could not remove stale {stale}: {cleanup_error}")
             return {"created": False, "error": str(e)}
 
     # Never copied onto a drive that is carried around (gitlab#203). The

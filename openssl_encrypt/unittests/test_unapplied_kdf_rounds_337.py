@@ -19,7 +19,7 @@ Policy pinned here (mirrors ``_reject_unapplied_hash_rounds``):
 - every DECRYPT path is untouched: committed fixtures and freshly written
   files carrying ``rounds: 10`` keep decrypting, byte-identically;
 - the writer-KAT harness keeps its frozen vectors through the explicit
-  test-only override ``encrypt_file(allow_unapplied_kdf_rounds=True)``.
+  test-only override ``encrypt_file(_test_only_allow_unapplied_kdf_params=True)``.
 
 Templates keep their rounds (a real loop on the sequential chain) and are
 recorded as one pass only when the run writes the independent path.
@@ -320,7 +320,7 @@ class TestDecryptIsUntouched(_Tmp):
                     hash_config=_stage_config(name, 10),
                     algorithm=EncryptionAlgorithm.AES_GCM,
                     quiet=True,
-                    allow_unapplied_kdf_rounds=True,
+                    _test_only_allow_unapplied_kdf_params=True,
                 )
                 self.assertEqual(_kdf_entry(_meta(out), name)["rounds"], 10)
                 self.assertEqual(self._roundtrip(out), PLAINTEXT)
@@ -610,14 +610,16 @@ class TestCliCallSites(_Tmp):
         self.assertIn("--scrypt-rounds", err)
         rk.assert_not_called()
 
-    def test_rekey_with_use_xor_composition_targets_the_independent_format_13(self):
-        """rekey_file writes format 13 without a sequential xor_mode, i.e. independent."""
+    def test_rekey_with_use_xor_composition_targets_the_sequential_format_13(self):
+        """gitlab#387: the flag asks rekey_file for format 13 on the SEQUENTIAL chain."""
         code, err, rk = self._rekey(
             self._source(9), "--use-xor-composition", "--enable-scrypt", *self.SCRYPT
         )
         self.assertEqual(code, 0, err)
         self.assertEqual(rk.call_args.kwargs["new_format_version"], 13)
-        self.assertEqual(rk.call_args.kwargs["hash_config"]["scrypt"]["rounds"], 1)
+        self.assertEqual(rk.call_args.kwargs["xor_mode"], "sequential")
+        self.assertIs(rk.call_args.kwargs["expect_independent"], False)
+        self.assertEqual(rk.call_args.kwargs["hash_config"]["scrypt"]["rounds"], 10)
 
 
 class TestRekeyTargetTopology(_Tmp):

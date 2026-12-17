@@ -1614,6 +1614,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer passes these three rounds options. The separate defect that the
   sequential chain's hkdf stage overwrites the cipher name before the final
   key encoding is NOT changed here (gitlab#386).
+- **`rekey` writes the topology it is asked for, and the independent-path
+  hkdf hash is recorded truthfully** (gitlab#387, follow-ups of gitlab#337).
+  `rekey --use-xor-composition` asked for format 13 without a sequential
+  mode, which is written on the independent path: the flag never produced
+  the sequential chain, and a sequential format 13 file rekeyed with its
+  format inherited (custom KDF options, `--quick` or `--template`; the
+  default, `--standard` and `--paranoid` templates always write the latest
+  format) silently became independent. `rekey_file` now resolves version
+  and mode together; the flag writes the sequential chain and an inherited
+  format 13 keeps the source's topology. The CLI hands the topology it
+  prepared the KDF settings for to `rekey_file`, which refuses to write the
+  other one (a source file swapped during the run). On the independent path
+  the hkdf stage is always HKDF-SHA256, yet `--hkdf-algorithm` (sha512 in
+  the paranoid template) was written to the file as if it had been used:
+  new independent-path encryption refuses a value other than sha256, the
+  CLI names the flag in its refusal and records sha256 for a template (with
+  a note); the sequential chain honours the option as before - and now
+  refuses a name it does not implement instead of silently running sha256 -
+  and the command reconstructed from a file shows the hash that actually
+  ran. The tk settings GUI no longer passes the option.
+  `keystore create-usb`: when encrypting the drive's hash manifest failed
+  for any reason, a second format took over - AES-GCM under a key derived
+  from the hash stages alone, with no Argon2 or scrypt, in a layout the
+  documented `decrypt hash_manifest.enc` cannot read. That fallback is
+  removed; a drive whose manifest could not be created says so and keeps no
+  manifest of an earlier run. Decryption
+  is unchanged: existing files, whatever hkdf hash they record, derive the
+  same key as before.
 - **`keyserver logout`: remove the stored account password and refresh
   token, not only the access token** (gitlab#377). `clear-token` deleted the
   access token alone; a password stored with `--remember-password` and the

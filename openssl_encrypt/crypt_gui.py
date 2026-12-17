@@ -1598,8 +1598,9 @@ class CryptGUI:
 
                 hkdf_config = hash_config["hkdf"]
 
-                if "algorithm" in hkdf_config:
-                    cmd.extend(["--hkdf-algorithm", str(hkdf_config["algorithm"])])
+                # gitlab#387: no --hkdf-algorithm. The CLI writes the independent-XOR
+                # derivation, which always uses HKDF-SHA256 and refuses another
+                # value; the setting never changed the key and is not passed on.
 
                 if "info" in hkdf_config:
                     cmd.extend(["--hkdf-info", str(hkdf_config["info"])])

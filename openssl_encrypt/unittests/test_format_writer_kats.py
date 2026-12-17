@@ -89,7 +89,7 @@ def _encrypt(tmp, plaintext=b"x" * 45, **kw):
     kw.setdefault("quiet", True)
     # gitlab#337: the frozen vectors record scrypt rounds 10 (never applied on
     # the independent path); the writer now refuses that without this override.
-    kw.setdefault("allow_unapplied_kdf_rounds", True)
+    kw.setdefault("_test_only_allow_unapplied_kdf_params", True)
     encrypt_file(pin, out, PASSWORD, **kw)
     with open(out, "rb") as fh:
         return out, fh.read()
