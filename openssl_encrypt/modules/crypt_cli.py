@@ -10274,7 +10274,9 @@ def main_with_args(args=None):
         if not args.quiet:
             logger.debug("Setting --enable-randomx since RandomX parameters were provided")
         args.enable_randomx = True
-    elif getattr(args, "enable_randomx", False) and getattr(args, "randomx_rounds", 0) <= 0:
+    # `if`, not `elif` (gitlab#394): a stage enabled just above by one of its
+    # parameters needs the rounds fill as well, or it is recorded with 0.
+    if getattr(args, "enable_randomx", False) and getattr(args, "randomx_rounds", 0) <= 0:
         if not args.quiet:
             rounds_src = (
                 f"--kdf-rounds={default_rounds}" if args.kdf_rounds > 0 else "default of 10"
@@ -10295,6 +10297,11 @@ def main_with_args(args=None):
     # Handle Argon2 presets if specified
     if args.argon2_preset and ARGON2_AVAILABLE:
         args.enable_argon2 = True
+        # gitlab#394: the implicit rounds fill above ran before this block
+        # enabled the stage, so a preset on its own recorded Argon2 as enabled
+        # with rounds 0 - and the sequential chain then never ran it.
+        if args.argon2_rounds <= 0:
+            args.argon2_rounds = default_rounds
 
         # Define the presets with increasingly stronger parameters
         argon2_presets = {

@@ -571,6 +571,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **`--argon2-preset` alone never ran Argon2 on the sequential chain**
+  (gitlab#394). The implicit rounds fill ran before the preset enabled the
+  stage, so `--argon2-preset low|medium|high|paranoid` without
+  `--enable-argon2` / `--argon2-rounds` recorded Argon2 as enabled with
+  `rounds: 0`. On the sequential derivation (`--use-xor-composition`; the
+  default derivation of older releases, by inspection of their code - not
+  re-run) the stage's loop then ran zero times: the tool printed "Using
+  Argon2", the header lists Argon2 with the preset's parameters, and the key
+  was derived without it. On the default independent-XOR derivation the same
+  command failed instead. The preset now fills the default rounds (10, or
+  `--kdf-rounds`), as `--enable-argon2` always did - so a preset run now
+  costs ten Argon2 passes unless `--argon2-rounds` says otherwise; RandomX enabled by one
+  of its options (`--randomx-mode`, ...) had the same defect and gets the
+  same fill. Since gitlab#391 the sequential chain also refuses to write an
+  enabled stage with rounds below 1. **Action:** a file encrypted with
+  `--argon2-preset` alone on the sequential derivation is protected by its
+  hash rounds and other KDFs only; re-encrypt it. An affected file's header
+  records `argon2.enabled: true` with `argon2.rounds: 0`.
 - **Decrypt cost ceilings: a crafted header could hide KDF cost from the
   estimate** (gitlab#392, ADVISORY 2026-51, GHSA-rp9p-phcm-pq4x). Before any
   KDF runs, decrypt estimates the cost of the file's key derivation from its
