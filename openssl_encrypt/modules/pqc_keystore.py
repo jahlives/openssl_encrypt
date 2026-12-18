@@ -235,18 +235,34 @@ class PQCKeystore:
             # and consumed BEFORE the AEAD tag is verified, so a tampered header
             # could otherwise OOM the host pre-authentication. This path bypasses
             # the file decryptor's estimator, so it is guarded independently.
-            from .decryption_estimator import enforce_memory_ceiling
+            # gitlab#393: the same goes for TIME - an Argon2 time_cost of 2**31
+            # with a few KiB of memory passed the memory check and pinned a
+            # core before the tag was verified. Both figures now come from the
+            # file decryptor's per-stage model; parameters it cannot cost
+            # (wrong type, negative, missing object) count as over both.
+            from .decryption_estimator import (
+                enforce_memory_ceiling,
+                enforce_time_ceiling,
+                estimate_standalone_kdf,
+            )
 
-            _peak_kb = 0
+            _kdf_seconds, _peak_kb = 0.0, 0
             if method == KeystoreProtectionMethod.ARGON2ID_AES_GCM.value:
-                _peak_kb = params.get("argon2_params", {}).get("memory_cost", 0) or 0
+                _kdf_seconds, _peak_kb = estimate_standalone_kdf(
+                    "argon2", params.get("argon2_params")
+                )
             elif method == KeystoreProtectionMethod.SCRYPT_CHACHA20.value:
-                _sp = params.get("scrypt_params", {})
-                _n = _sp.get("n", 0) or 0
-                _r = _sp.get("r", 8) or 8
-                _p = _sp.get("p", 1) or 1
-                _peak_kb = (128 * _n * _r * _p) // 1024
+                _kdf_seconds, _peak_kb = estimate_standalone_kdf(
+                    "scrypt", params.get("scrypt_params")
+                )
+            elif method == KeystoreProtectionMethod.PBKDF2_AES_GCM.value:
+                # Legacy method for the master header (create_keystore never
+                # selects it): its iteration count had no gate at all.
+                _kdf_seconds, _peak_kb = estimate_standalone_kdf(
+                    "pbkdf2", params.get("pbkdf2_params")
+                )
             enforce_memory_ceiling(_peak_kb, allow_high_kdf_cost=allow_high_kdf_cost)
+            enforce_time_ceiling(_kdf_seconds, allow_high_kdf_cost=allow_high_kdf_cost)
 
             # Derive key from master password
             if method == KeystoreProtectionMethod.ARGON2ID_AES_GCM.value:

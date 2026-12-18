@@ -302,11 +302,9 @@ class TestSequentialBalloonIsCostedAsItRuns(unittest.TestCase):
         four = _sequential({"balloon": dict(base, parallelism=4)}).total_time_seconds
         sixteen = _sequential({"balloon": dict(base, parallelism=16)}).total_time_seconds
         self.assertAlmostEqual(sixteen / four, 4.0, places=1)
-        # Below the benchmark's own 4 instances the figure is not reduced.
-        # (How well the absolute figures match real runtimes is a separate
-        # calibration question, gitlab#393.)
+        # (the factor itself is pinned in test_cost_model_393.py)
         one = _sequential({"balloon": dict(base, parallelism=1)}).total_time_seconds
-        self.assertAlmostEqual(one, four, places=3)
+        self.assertLess(one, four)
 
     def test_absent_members_use_the_chain_defaults(self):
         absent = _sequential({"balloon": {"enabled": True, "rounds": 1}})
@@ -537,7 +535,7 @@ class TestEveryEntryADerivationCanReadIsCosted(unittest.TestCase):
 
 
 class TestOrdinaryHeadersAreEstimatedAsBefore(unittest.TestCase):
-    def test_shipped_templates_stay_below_the_ceilings_on_both_paths(self):
+    def test_shipped_templates_against_the_ceilings_on_both_paths(self):
         import pathlib
 
         from openssl_encrypt.modules import decryption_estimator
@@ -561,8 +559,17 @@ class TestOrdinaryHeadersAreEstimatedAsBefore(unittest.TestCase):
                             "derivation_config": {"hash_config": hashes, "kdf_config": kdf},
                         }
                     )
-                    self.assertFalse(_refused(estimate))
-                    self.assertLess(estimate.total_time_seconds, 0.6 * HARD_TIME_CEILING_SECONDS)
+                    # gitlab#393: with the cost model corrected, the paranoid
+                    # template on the sequential chain (Balloon 65536 / 3 / 4
+                    # x 5 rounds) really runs for minutes and is above the
+                    # ceiling; everything else stays well below.
+                    if (name, mode) == ("paranoid", "sequential"):
+                        self.assertTrue(_refused(estimate))
+                    else:
+                        self.assertFalse(_refused(estimate))
+                        self.assertLess(
+                            estimate.total_time_seconds, 0.75 * HARD_TIME_CEILING_SECONDS
+                        )
 
     def test_valid_rounds(self):
         for name, stage in STAGES.items():

@@ -13971,8 +13971,18 @@ def decrypt_file(
         enforce_memory_ceiling(_peak_kb, allow_high_kdf_cost=allow_high_kdf_cost)
         # F30 (gitlab#247): a crafted file can pass the memory ceiling with tiny
         # memory but huge iteration counts; also refuse an over-ceiling CPU time.
+        # gitlab#393: under --parallel-kdf the pure-Python stages run as
+        # threads that contend for the interpreter; their share costs more.
+        from .decryption_estimator import _routes_independent as _routes_independent_for_estimate
+
         enforce_time_ceiling(
-            _kdf_estimate.total_time_seconds, allow_high_kdf_cost=allow_high_kdf_cost
+            (
+                _kdf_estimate.parallel_time_seconds()
+                # only the independent-XOR route uses the pool
+                if parallel_kdf and _routes_independent_for_estimate(metadata)
+                else _kdf_estimate.total_time_seconds
+            ),
+            allow_high_kdf_cost=allow_high_kdf_cost,
         )
 
     # Display time/memory estimates for decryption

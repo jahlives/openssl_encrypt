@@ -589,6 +589,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--argon2-preset` alone on the sequential derivation is protected by its
   hash rounds and other KDFs only; re-encrypt it. An affected file's header
   records `argon2.enabled: true` with `argon2.rounds: 0`.
+- **Decrypt cost estimate: the cost model now matches the derivation's real
+  runtime** (gitlab#393, part of ADVISORY 2026-51). gitlab#392 made sure every
+  header entry is costed; the figures themselves were still too low for some
+  stages, so a crafted header could run for many times the 120 s ceiling
+  before the password check. Measured against the executors and corrected:
+  a hash round costs the raw digest plus the loop's own per-round work (the
+  estimate was 7 to 15 times too low); Balloon is linear in `space_cost`
+  (not `space ** 0.85`), a block step is `1 + 3 * delta` hash calls, and the
+  sequential chain's `parallelism` instances add up and contend; Argon2 with
+  fewer lanes than the benchmark's four is slower, and every pass pays for
+  starting its lanes (256 lanes with a large `time_cost` and little memory
+  ran far longer than estimated); with `--parallel-kdf` the pure-Python
+  stages contend for the interpreter and are costed accordingly. Hash stages
+  that no derivation path executes no longer count. The keystore's own gate
+  now checks estimated time as well as memory for Argon2, scrypt and the
+  legacy PBKDF2 method (which had no gate), and refuses Argon2 parameters
+  outside what any writer produces (`time_cost` above 64, `parallelism`
+  above 16) or members that are not positive integers.
+  The 120 s ceiling is unchanged (maintainer decision). **Compatibility:**
+  configurations that really take minutes to unlock are now above it and ask
+  for confirmation on a terminal, or need `--allow-high-kdf-cost` when run
+  unattended: sequential-derivation files (`--use-xor-composition`, and files
+  of releases whose default derivation was sequential) with default Balloon
+  settings (65536 / 3 / 4) and more than three Balloon rounds - the CLI's
+  default there is 10 - and the `paranoid` template on the sequential
+  derivation. Files of the default (independent-XOR) derivation are not
+  affected: `paranoid` estimates about 51 s (114 s with `--parallel-kdf`).
+  The constants are ratios to the benchmark table's raw hash speed, measured
+  on one host; `test_cost_model_393.py` re-checks them within a factor of
+  two wherever the tests run.
 - **Decrypt cost ceilings: a crafted header could hide KDF cost from the
   estimate** (gitlab#392, ADVISORY 2026-51, GHSA-rp9p-phcm-pq4x). Before any
   KDF runs, decrypt estimates the cost of the file's key derivation from its
@@ -617,19 +647,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hkdf, models Balloon's `delta` and (relative to the benchmark's 4
   instances) its `parallelism`, and records an entry it cannot cost as over
   BOTH ceilings; the ceiling checks refuse NaN and negative figures.
-  Not part of this fix: the cost model itself is still below real runtimes
-  by a bounded but large factor for some stages (sequential hash loop about
-  45 times, Balloon about 4 times) and the keystore's gate checks memory
-  only (gitlab#393). On the default path the recorded `rounds` of scrypt /
+  The cost model itself and the keystore's gate are corrected separately
+  (gitlab#393, above). On the default path the recorded `rounds` of scrypt /
   balloon / hkdf no longer multiplies the estimate (one pass runs), so files
   written before gitlab#337 with `rounds: 10` there estimate lower than
   before. Compatibility: a file whose header carries a
   negative or non-integer KDF `rounds` (the reference never wrote one,
   except an explicitly negative `--hkdf-rounds` before gitlab#390) now needs
-  `--allow-high-kdf-cost` to decrypt; a sequential-chain file written with
-  `--balloon-parallelism` above 6 and otherwise default Balloon settings now
-  estimates above 120 s and asks for confirmation (or the flag); Balloon
-  entries on the default path estimate about a third higher.
+  `--allow-high-kdf-cost` to decrypt; for what else is above the ceiling since
+  gitlab#393 see that entry.
 - **Plugin sandbox: the child-to-parent result channel no longer unpickles
   plugin output** (gitlab#316, ADVISORY 2026-46, GHSA-m33q-5hq7-4w55). The
   process-isolated executor read the worker's result with

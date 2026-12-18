@@ -27,6 +27,80 @@ except ImportError:
     HARD_TIME_CEILING_SECONDS = 120.0
 
 
+# gitlab#393: how the executors' real cost relates to the raw primitives the
+# benchmark timed. Expressed in units of one raw hash round from the benchmark
+# table (the slowest of four common digests, see _hash_round_seconds), so the
+# figures follow the benchmarked machine's speed; the ratios were measured
+# against the executors themselves (2026-12-18) relative to raw SHA-256 on a
+# host with hardware SHA-256, i.e. against a small unit - which makes them
+# conservative on other hosts. test_cost_model_393.py re-checks them.
+#
+# One round of a hash stage in multi_hash_password / compute_hash_independent
+# costs the raw digest plus per-round memory handling (two secure copies and a
+# progress hook): measured 7.8 - 13.1 units on top of the digest.
+_HASH_LOOP_OVERHEAD_UNITS = 11.0
+# One block step of ONE Balloon instance (per unit of space_cost x time_cost)
+# at delta 3: measured 22 units, exactly linear in space_cost from 16 to
+# 16384. A block step is 1 + 3 * delta hash calls (balloon.py).
+_BALLOON_BLOCK_UNITS = 22.0
+_BALLOON_REF_DELTA = 3
+# The sequential chain runs `parallelism` instances in threads that share the
+# interpreter lock: their work adds up and they contend (measured 2.1x - 3.0x
+# on top of the sum for 2 - 256 instances; a single instance run through the
+# pool about 1.25x a direct call).
+_BALLOON_CONTENTION = 3.0
+_BALLOON_POOL_OVERHEAD = 1.25
+# The same contention for stages that run concurrently as threads under
+# --parallel-kdf (hash loops, Balloon: pure Python; measured 2.8x - 3.2x).
+_THREAD_CONTENTION = 3.0
+# Argon2 was benchmarked with 4 lanes; with fewer the same work takes longer
+# (measured: 1 lane 2.1x, 2 lanes 1.6x the 4-lane time). (4 / lanes) ** 0.7
+# bounds both from above.
+_ARGON2_BENCH_LANES = 4
+_ARGON2_LANE_EXPONENT = 0.7
+# Every pass starts its lanes as threads again: measured 0.14 - 0.2 ms per
+# lane and pass whatever the memory (250 units) - with 256 lanes and a large
+# time_cost that dwarfs the memory work the old formula costed.
+_ARGON2_LANE_PASS_UNITS = 250.0
+# The sequential chain of the 1.4.x line runs its PBKDF2 stage as `rounds`
+# separate one-iteration derivations in a Python loop (measured 8 units per
+# round), not as one call with that many iterations, which is what the
+# benchmark timed (about a third of a unit per iteration).
+_PBKDF2_CHAIN_ROUND_UNITS = 10.0
+
+
+def _hash_round_seconds() -> float:
+    """Seconds for one raw hash round on the benchmarked machine (the model's unit).
+
+    The slowest of SHA-256, SHA-512, SHA3-256 and BLAKE2b: a single digest
+    would tie the whole model to whether the benchmarked CPU happens to
+    accelerate it.
+
+    Returns:
+        float: The per-round figure, or a fallback when the table is empty.
+    """
+    figures = [
+        HASH_BENCHMARK_DATA.get(name, {}).get("time_per_10k_rounds", 0.0)
+        for name in ("sha256", "sha512", "sha3_256", "blake2b")
+    ]
+    return (max(figures) or 0.0075) / 10000.0
+
+
+def _as_count(value, fallback: int) -> int:
+    """An integer >= 1 from header content, or ``fallback`` for anything else.
+
+    Args:
+        value: The recorded member.
+        fallback: What to use when it is no positive integer.
+
+    Returns:
+        int: ``value`` or ``fallback``.
+    """
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return fallback
+
+
 class DecryptionEstimate:
     """Container for estimation results with breakdown and warnings."""
 
@@ -40,9 +114,12 @@ class DecryptionEstimate:
         # peak is the sum (gitlab#128 review).
         self.total_memory_kb = 0
         self.breakdown: List[Tuple[str, float, int]] = []  # (name, time, memory)
+        # Time of the stages that are pure Python (hash loops, Balloon): under
+        # --parallel-kdf they run as threads sharing the interpreter lock.
+        self.interpreter_time_seconds = 0.0
         self.warnings: List[str] = []
 
-    def add_operation(self, name: str, time_sec: float, memory_kb: int):
+    def add_operation(self, name: str, time_sec: float, memory_kb: int, interpreter: bool = False):
         """
         Add an operation to the estimate.
 
@@ -50,11 +127,28 @@ class DecryptionEstimate:
             name: Human-readable operation name
             time_sec: Estimated time in seconds
             memory_kb: Estimated memory in kilobytes
+            interpreter: The stage is pure Python (contends under threads)
         """
         self.total_time_seconds += time_sec
+        if interpreter:
+            self.interpreter_time_seconds += time_sec
         self.peak_memory_kb = max(self.peak_memory_kb, memory_kb)
         self.total_memory_kb += memory_kb
         self.breakdown.append((name, time_sec, memory_kb))
+
+    def parallel_time_seconds(self) -> float:
+        """Total time when the stages run concurrently (``--parallel-kdf``).
+
+        gitlab#393: the pool does not make pure-Python stages faster - they
+        take turns on the interpreter lock and lose time doing so - so their
+        share is scaled by the measured contention. Native stages (Argon2,
+        scrypt) release the lock and are counted as they are; no credit is
+        given for them overlapping.
+
+        Returns:
+            float: Seconds to compare against the time ceiling.
+        """
+        return self.total_time_seconds + (_THREAD_CONTENTION - 1.0) * self.interpreter_time_seconds
 
     def exceeds_thresholds(self) -> bool:
         """
@@ -86,15 +180,26 @@ def estimate_hash_operation(algo_name: str, rounds: int) -> Tuple[float, int]:
     # Normalize algorithm name (handle variations)
     algo_name = algo_name.lower().replace("-", "_").replace("sha3", "sha3")
 
-    if algo_name not in HASH_BENCHMARK_DATA:
-        # Unknown algorithm, return minimal estimate
-        return (0.0, 64)
+    if algo_name in HASH_BENCHMARK_DATA:
+        time_per_10k = HASH_BENCHMARK_DATA[algo_name].get("time_per_10k_rounds", 0.01)
+    else:
+        # gitlab#393: a name the benchmark table lacks used to cost nothing,
+        # but a release line may well execute it (the 1.4.x chain runs
+        # `whirlpool`, which is not in the table) and no schema bounds its
+        # rounds. Cost it as the slowest digest that was benchmarked; names
+        # that are never executed are skipped by the caller.
+        time_per_10k = (
+            max(
+                (entry.get("time_per_10k_rounds", 0.0) for entry in HASH_BENCHMARK_DATA.values()),
+                default=0.0,
+            )
+            or 0.05
+        )
 
-    bench = HASH_BENCHMARK_DATA[algo_name]
-    time_per_10k = bench.get("time_per_10k_rounds", 0.01)
-
-    # Scale from benchmark (per 10k rounds) to actual rounds
+    # Scale from benchmark (per 10k rounds) to actual rounds, plus what the
+    # executors' loops add to every round (gitlab#393).
     estimated_time = (rounds / 10000.0) * time_per_10k
+    estimated_time += rounds * _HASH_LOOP_OVERHEAD_UNITS * _hash_round_seconds()
 
     # Hash operations use minimal memory (just for hash state)
     memory_kb = 64
@@ -159,6 +264,14 @@ def estimate_argon2(config: Dict) -> Tuple[float, int]:
     except (TypeError, ValueError):
         mem_scale = 1.0
     time_per_round = (base_time + max(0, time_cost - 3) * time_per_timecost) * mem_scale
+    # gitlab#393: fewer lanes than the benchmark's 4 run the same work on fewer
+    # threads. A value that is no lane count is costed as a single lane.
+    lanes = _as_count(config.get("parallelism", _ARGON2_BENCH_LANES), 1)
+    if lanes < _ARGON2_BENCH_LANES:
+        time_per_round *= (_ARGON2_BENCH_LANES / lanes) ** _ARGON2_LANE_EXPONENT
+    # ... and every pass starts every lane as a thread again.
+    passes = time_cost if _is_cost(time_cost) else 0
+    time_per_round += passes * lanes * _ARGON2_LANE_PASS_UNITS * _hash_round_seconds()
     time_seconds = rounds * time_per_round
 
     # Memory is directly the memory_cost parameter
@@ -241,28 +354,20 @@ def estimate_balloon(config: Dict) -> Tuple[float, int]:
     except (TypeError, ValueError):
         parallelism = 1
 
-    bench = KDF_BENCHMARK_DATA.get("balloon", {})
-    base_time = bench.get("time_per_round", 0.045)
-
-    # Balloon time complexity is theoretically O(space_cost * time_cost)
-    # However, in practice, large space_cost values exhibit sublinear scaling
-    # due to memory access patterns and caching effects.
-    # Benchmark used: space_cost=16, time_cost=20, parallel_cost=4
-    #
-    # Use power scaling for space_cost: time ∝ space_cost^0.85
-    # This provides accurate estimates for large space_cost values
-    # (empirically validated: 3.7% error for space_cost=65536)
-    space_scale = (space_cost / 16) ** 0.85
-    time_scale = time_cost / 20
-
-    # Total time scales with both space_cost and time_cost
-    time_per_round = base_time * space_scale * time_scale
-    # gitlab#392: the independent-XOR path reads `delta` (mixing blocks per
-    # step, up to 100) from the file; the benchmark ran with 3. The work per
-    # block is 1 + 2 * delta hashes, which delta / 3 bounds from above.
-    delta = config.get("delta")
-    if isinstance(delta, (int, float)) and not isinstance(delta, bool) and delta > 3:
-        time_per_round *= delta / 3.0
+    # gitlab#393: one instance's work is space_cost x time_cost block steps,
+    # each 1 + 3 * delta hash calls - linear in all three (the earlier
+    # space ** 0.85 fit and the benchmark's single 16-block point, which is
+    # dominated by thread start-up, under-costed large values). How many
+    # instances run is the path's business: the caller scales for the
+    # sequential chain; the independent path runs one.
+    delta = _as_count(config.get("delta", _BALLOON_REF_DELTA), _BALLOON_REF_DELTA)
+    per_block = (
+        _BALLOON_BLOCK_UNITS
+        * _hash_round_seconds()
+        * (1 + 3 * delta)
+        / (1 + 3 * _BALLOON_REF_DELTA)
+    )
+    time_per_round = float(space_cost) * float(time_cost) * per_block
     time_seconds = rounds * time_per_round
 
     # Balloon holds a list of `space_cost` 32-byte hash digests (balloon.py
@@ -407,14 +512,27 @@ def _routes_independent(metadata: Dict) -> bool:
 # the sequential chain).
 _ROUTE_DEFAULTS = {
     True: {  # independent-XOR
-        "argon2": {"time_cost": 2, "memory_cost": 102400},
+        "argon2": {"time_cost": 2, "memory_cost": 102400, "parallelism": 8},
         "scrypt": {"n": 32768, "r": 8, "p": 1},
         "balloon": {"space_cost": 16, "time_cost": 20, "delta": 4},
     },
     False: {  # sequential chain
-        "argon2": {"time_cost": 3, "memory_cost": 65536},
+        "argon2": {"time_cost": 3, "memory_cost": 65536, "parallelism": 4},
         "balloon": {"space_cost": 65536, "time_cost": 3, "parallelism": 4},
     },
+}
+
+
+# Keys of a hash_config table that are KDF entries or settings, costed by
+# Phase 2 or not at all - never hash stages.
+_NOT_HASH_STAGES = frozenset(_KDF_NAMES) | {
+    "pbkdf2_iterations",
+    "derivation_config",
+    "kdf_config",
+    "hash_config",
+    "type",
+    "algorithm",
+    "_is_from_decryption_metadata",
 }
 
 
@@ -516,6 +634,56 @@ def _kdf_candidates(metadata: Dict) -> Tuple[Dict, Dict[str, list]]:
     return hash_config, candidates
 
 
+def estimate_standalone_kdf(kdf_name: str, config) -> Tuple[float, int]:
+    """Cost of ONE pass of a KDF whose parameters come from an untrusted header.
+
+    For gates outside the file decryptor (the keystore, gitlab#393): the
+    same per-stage model, and the same rule that parameters which cannot be
+    costed count as over both ceilings.
+
+    Args:
+        kdf_name: ``"argon2"``, ``"scrypt"`` or ``"pbkdf2"`` (``iterations``).
+        config: The header's parameter object for that KDF.
+
+    Returns:
+        tuple: ``(time_seconds, memory_kb)``; ``(inf, ceiling + 1)`` when the
+        parameters are not an object or produce no usable figure.
+    """
+    refused = (float("inf"), HARD_MEMORY_CEILING_KB + 1)
+    estimators = {
+        "argon2": estimate_argon2,
+        "scrypt": estimate_scrypt,
+        "pbkdf2": estimate_pbkdf2,
+    }
+    # member -> largest value the writers produce with room to spare (the
+    # bounds of pqc_keyfile / recovery_slots for Argon2); None = bounded only
+    # by the ceilings.
+    required = {
+        "argon2": {"time_cost": 64, "memory_cost": None, "parallelism": 16},
+        "scrypt": {"n": None, "r": None, "p": None},
+        "pbkdf2": {"iterations": None},
+    }
+    if kdf_name not in estimators or not isinstance(config, dict):
+        return refused
+    # These derivations take every member from the header and need all of
+    # them; a missing one, or one that is no positive integer, is nothing the
+    # writer produced (and the per-stage formulas would clamp it away).
+    for member, upper in required[kdf_name].items():
+        value = _as_count(config.get(member), 0)
+        if value < 1 or (upper is not None and value > upper):
+            return refused
+    entry = dict(config)
+    entry["enabled"] = True
+    entry["rounds"] = entry["iterations"] if kdf_name == "pbkdf2" else 1
+    try:
+        time_sec, memory_kb = estimators[kdf_name](entry)
+    except Exception:
+        return refused
+    if not _is_cost(time_sec) or not _is_cost(memory_kb):
+        return refused
+    return (time_sec, memory_kb)
+
+
 def estimate_decryption_cost(metadata: Dict) -> DecryptionEstimate:
     """
     Calculate time and memory estimates from encrypted file metadata.
@@ -551,6 +719,14 @@ def estimate_decryption_cost(metadata: Dict) -> DecryptionEstimate:
         # Not a table at all: keep the old behaviour of failing the estimate
         # (the callers refuse a failed estimate).
         hash_config.items()
+    # Hash stages no derivation path executes (crypt_core.UNAPPLIED_HASH_STAGES,
+    # gitlab#294) cost nothing: the sequential chain skips them and the
+    # independent path refuses them before any work. The set is the release
+    # line's own, so it is taken from there.
+    try:
+        from .crypt_core import UNAPPLIED_HASH_STAGES as _never_run
+    except Exception:  # pragma: no cover - estimator used without the core
+        _never_run = frozenset()
     for _section in _sections:
         for algo_name, algo_config in _section.items():
             if isinstance(algo_config, dict):
@@ -559,16 +735,23 @@ def estimate_decryption_cost(metadata: Dict) -> DecryptionEstimate:
                     # A `rounds` that is itself an object (or null, a string):
                     # the decrypt flatten replaces the entry by that value, so
                     # it can smuggle a whole nested table past this loop.
+                    # Checked for EVERY key, before the skips below - the
+                    # flatten does this to any name, KDF names included.
                     _over_ceiling(str(algo_name), "invalid rounds", kind="Hash")
                     continue
             else:
                 # Legacy format: direct integer value
                 rounds = algo_config if isinstance(algo_config, int) else 0
+            if algo_name in _never_run or algo_name in _NOT_HASH_STAGES:
+                continue
 
             if rounds > 0:
                 time_sec, memory_kb = estimate_hash_operation(str(algo_name), rounds)
                 estimate.add_operation(
-                    f"Hash: {str(algo_name).upper()} ({rounds:,} rounds)", time_sec, memory_kb
+                    f"Hash: {str(algo_name).upper()} ({rounds:,} rounds)",
+                    time_sec,
+                    memory_kb,
+                    interpreter=True,
                 )
 
     # Phase 2: KDF Operations
@@ -615,13 +798,25 @@ def estimate_decryption_cost(metadata: Dict) -> DecryptionEstimate:
             # Absent members: what the path that will run this file uses.
             for _member, _default in _ROUTE_DEFAULTS[independent].get(kdf_name, {}).items():
                 config.setdefault(_member, _default)
+            if kdf_name == "balloon" and not independent:
+                # The sequential chain never passes the file's delta on.
+                config.pop("delta", None)
             try:
                 time_sec, memory_kb = estimator_func(config)
+                if kdf_name == "pbkdf2" and not independent:
+                    # (only the sequential chain has a PBKDF2 stage; an
+                    # independent-path header merely records the member)
+                    time_sec += (
+                        config.get("rounds", 0) * _PBKDF2_CHAIN_ROUND_UNITS * _hash_round_seconds()
+                    )
                 if kdf_name == "balloon" and not independent:
                     # The sequential chain runs `parallelism` Balloon
-                    # instances (up to 256) whose work adds up; the benchmark
-                    # figure was measured with 4.
-                    time_sec *= max(1.0, float(config["parallelism"]) / 4.0)
+                    # instances (up to 256): their work adds up, and more
+                    # than one contend for the interpreter (gitlab#393).
+                    instances = _as_count(config["parallelism"], 1)
+                    time_sec *= instances * (
+                        _BALLOON_CONTENTION if instances > 1 else _BALLOON_POOL_OVERHEAD
+                    )
             except Exception:
                 _over_ceiling(kdf_name, "estimate failed")
                 continue
@@ -634,7 +829,11 @@ def estimate_decryption_cost(metadata: Dict) -> DecryptionEstimate:
             if time_sec > 0 or memory_kb > 0:
                 rounds = config.get("rounds", 1)
                 estimate.add_operation(
-                    f"KDF: {kdf_name.upper()} ({rounds} rounds)", time_sec, memory_kb
+                    f"KDF: {kdf_name.upper()} ({rounds} rounds)",
+                    time_sec,
+                    memory_kb,
+                    interpreter=kdf_name in ("balloon", "hkdf")
+                    or (kdf_name == "pbkdf2" and not independent),
                 )
 
     # Generate warnings if thresholds exceeded
@@ -649,7 +848,8 @@ def estimate_decryption_cost(metadata: Dict) -> DecryptionEstimate:
         if estimate.total_time_seconds > WARNING_THRESHOLDS["time_seconds"]:
             threshold = WARNING_THRESHOLDS["time_seconds"]
             estimate.warnings.append(
-                f"⚠️  Time: {estimate.total_time_seconds:.1f}s " f"(threshold: {threshold}s)"
+                f"⚠️  Time: {format_time(estimate.total_time_seconds)} "
+                f"(threshold: {threshold}s)"
             )
 
         if estimate.peak_memory_kb > WARNING_THRESHOLDS["memory_kb"]:
