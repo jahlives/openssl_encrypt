@@ -1017,10 +1017,16 @@ UNAPPLIED_ROUNDS_KDF_STAGES = frozenset({"scrypt", "balloon", "hkdf"})
 
 # gitlab#337: the CLI option that sets each stage's rounds, for the error text.
 _KDF_ROUNDS_CLI_FLAG = {
+    "argon2": "--argon2-rounds",
     "scrypt": "--scrypt-rounds",
     "balloon": "--balloon-rounds",
     "hkdf": "--hkdf-rounds",
+    "randomx": "--randomx-rounds",
 }
+
+# gitlab#391: the stages of the sequential chain, each a `for i in range(rounds)`
+# loop in generate_key (FORMAT.md 5.5).
+SEQUENTIAL_ROUND_LOOP_KDF_STAGES = ("argon2", "balloon", "scrypt", "hkdf", "randomx")
 
 
 def _routes_independent_xor(format_version, xor_mode) -> bool:
@@ -1150,6 +1156,70 @@ def _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode) -> None:
         )
 
 
+def _is_positive_round_count(rounds) -> bool:
+    """Whether ``rounds`` makes a ``range(rounds)`` loop run at least once.
+
+    Args:
+        rounds: The recorded member.
+
+    Returns:
+        bool: True for an integer >= 1 (not a boolean).
+    """
+    return not isinstance(rounds, bool) and isinstance(rounds, int) and rounds >= 1
+
+
+def _reject_zero_pass_kdf_rounds(hash_config) -> None:
+    """Refuse new sequential-chain encryption with an enabled stage that would not run.
+
+    gitlab#391 (the gitlab#294 / gitlab#337 class on the sequential path):
+    ``generate_key`` runs each enabled argon2 / balloon / scrypt / hkdf /
+    randomx stage as ``for i in range(rounds)``. With ``rounds`` 0 or negative
+    the loop body never executes, yet the stage is written to the file as
+    enabled - a KDF the header claims and the key never received. A value
+    that is no integer makes ``range()`` fail instead. Refused at encrypt
+    time, naming the flag; an absent member is the default of one round.
+    Decryption is untouched: existing files keep deriving as FORMAT.md 5.5
+    describes.
+
+    Nothing of the value is put into the message (it can come from a
+    template).
+
+    Args:
+        hash_config: The caller-supplied hash/KDF configuration, flat or
+            nested under ``derivation_config`` (both shapes are checked: the
+            chain reads ``enabled`` from one and loop counts from either).
+
+    Raises:
+        ValueError: If an enabled stage carries a ``rounds`` member that is
+            not an integer >= 1.
+    """
+    if not isinstance(hash_config, dict):
+        return
+    sections = [hash_config]
+    derivation = hash_config.get("derivation_config")
+    if isinstance(derivation, dict) and isinstance(derivation.get("kdf_config"), dict):
+        sections.append(derivation["kdf_config"])
+    for name in SEQUENTIAL_ROUND_LOOP_KDF_STAGES:
+        entries = [s.get(name) for s in sections if isinstance(s.get(name), dict)]
+        # The chain reads `enabled` from the nested shape when there is one
+        # and the loop count of balloon / scrypt / hkdf from the flat entry,
+        # so the two are not judged per section: the stage counts as enabled
+        # if either shape says so (any truthy value, as in the derivation),
+        # and then no shape may carry a count that is not >= 1.
+        if not any(cfg.get("enabled", False) for cfg in entries):
+            continue
+        for cfg in entries:
+            if "rounds" not in cfg or _is_positive_round_count(cfg["rounds"]):
+                continue
+            flag = _KDF_ROUNDS_CLI_FLAG[name]
+            raise ValueError(
+                f"Refusing to encrypt with an enabled {name} stage whose rounds is not "
+                f"an integer of at least 1: the sequential chain would run the stage "
+                f"zero times (or fail) while the file records it as enabled "
+                f"(gitlab#391). Use `{flag} 1` or more, or disable the stage."
+            )
+
+
 # gitlab#387: the one HKDF hash the independent-XOR derivation uses.
 # compute_kdf_independent builds HKDF(algorithm=hashes.SHA256(), ...) whatever
 # kdf_config.hkdf.algorithm says (FORMAT.md 5.2: C_hkdf = HKDF-SHA256), while
@@ -1224,7 +1294,9 @@ def _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode) -> N
 
     One entry point for ``encrypt_file`` and its pre-flight callers (CLI,
     create-usb): scrypt / balloon / hkdf ``rounds`` above 1 (gitlab#337) and an
-    hkdf ``algorithm`` other than sha256 (gitlab#387).
+    hkdf ``algorithm`` other than sha256 (gitlab#387). On the sequential
+    topology, where ``rounds`` is a real loop, the opposite claim is refused:
+    an enabled stage that would run zero times (gitlab#391).
 
     Args:
         hash_config: The caller-supplied hash/KDF configuration.
@@ -1236,6 +1308,8 @@ def _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode) -> N
     """
     _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode)
     _reject_unapplied_hkdf_algorithm(hash_config, format_version, xor_mode)
+    if not _routes_independent_xor(format_version, xor_mode):
+        _reject_zero_pass_kdf_rounds(hash_config)
 
 
 def _rekey_target(
@@ -7333,6 +7407,11 @@ def encrypt_file_asymmetric(
     from .pqc_signing import PQCSigner
     from .secure_memory import SecureBytes, secure_memzero
 
+    # gitlab#391: this path derives on the sequential v7 chain and has no
+    # other pre-flight; an enabled stage with no round to run is refused
+    # before anything else happens.
+    _reject_zero_pass_kdf_rounds(hash_config)
+
     # Validate input
     if not recipients or len(recipients) == 0:
         raise ValueError("At least one recipient required")
@@ -8698,6 +8777,9 @@ def encrypt_file(
         # 1.5.x this refusal cannot precede it.)
         if is_independent_xor and not _test_only_allow_unapplied_kdf_params:
             _reject_unapplied_kdf_parameters(hash_config, format_version, "independent")
+        elif not is_independent_xor:
+            # gitlab#391: the same backstop for the sequential chain.
+            _reject_zero_pass_kdf_rounds(hash_config)
 
         # Generate key (now with combined pepper)
         # Independent XOR (robust XOR-combiner) vs sequential/chained derivation.

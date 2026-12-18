@@ -223,6 +223,11 @@
    "second_password": null,
    "written_by": "1.4.x",
    "note": "HF-7: 32-byte K HKDF-expanded to 128"
+  },
+  "v13_seq_hkdf_rounds3": {
+   "second_password": null,
+   "written_by": "1.5.x",
+   "note": "sequential hkdf stage with 3 rounds after scrypt x 2 (5.5 round salts); writable since gitlab#390"
   }
  },
  "corpus_vectors": {

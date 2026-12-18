@@ -10513,6 +10513,24 @@ def main_with_args(args=None):
                     emit_json_error(str(exc))
             _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
             sys.exit(1)
+    elif args.action in ("encrypt", "rekey") and isinstance(hash_config, dict):
+        # gitlab#391: the sequential chain (--use-xor-composition, `--for`, a
+        # rekey that keeps a sequential source) runs `rounds` as a real loop;
+        # an enabled stage with no round to run is refused here, with its
+        # reason, before any decrypt or hardware-token touch.
+        from .crypt_core import _reject_zero_pass_kdf_rounds
+
+        try:
+            _reject_zero_pass_kdf_rounds(hash_config)
+        except ValueError as exc:
+            eprint(f"Error: {exc}")
+            if getattr(args, "json", False):
+                from .json_output import document_emitted, emit_json_error
+
+                if not document_emitted():
+                    emit_json_error(str(exc))
+            _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
+            sys.exit(1)
 
     # Debug the hash configuration if debug mode is enabled
     if args.debug:

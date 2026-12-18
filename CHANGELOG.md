@@ -1733,6 +1733,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (refusing to encrypt; no file was ever written that way). It now runs as
   FORMAT.md 5.5 specifies. Files with one hkdf round derive the same key as
   before.
+- **Residuals of gitlab#390: sequential rounds below 1, drive salt file,
+  junctions, vault extraction** (gitlab#391). Sequential key derivation
+  (`--use-xor-composition`, `encrypt --for`, a rekey that keeps a sequential
+  file): an enabled argon2 / balloon / scrypt / hkdf / randomx stage whose
+  `rounds` is not an integer of at least 1 is refused when encrypting. With 0
+  or a negative value the stage ran zero times while the file recorded it as
+  enabled (for example `--enable-hkdf --hkdf-rounds 0`); existing files
+  decrypt as before, and a rekey that only re-wraps an envelope file's key
+  keeps a sequential source's record as it is. Portable drive: `config/salt.bin`
+  is opened without following links, without blocking, and only as a regular
+  file of at most 4096 bytes - `verify-usb` and the drive's workspace
+  commands refuse anything else (a FIFO there used to hang them, a symbolic
+  link supplied the salt from outside the drive) and `create-usb` replaces it
+  with a fresh salt; an existing regular salt file is still reused on
+  re-creation. Installation directories and entries seen by the integrity
+  scan that are Windows junctions or other link-type reparse points are
+  refused like symbolic links; this check could not be run on Windows here. The workspace
+  vault is unpacked into new owner-only files renamed into place, so a link
+  standing at a member's name is replaced instead of written through, and the
+  sealed vault is no longer chmod-ed by path. FORMAT.md: writer rule for the
+  sequential chain (an enabled stage carries `rounds` >= 1 or omits it) and
+  worked vector 13.66 for an hkdf stage with three rounds, which the
+  clean-room decryptor reads.
 - **`keyserver logout`: remove the stored account password and refresh
   token, not only the access token** (gitlab#377). `clear-token` deleted the
   access token alone; a password stored with `--remember-password` and the

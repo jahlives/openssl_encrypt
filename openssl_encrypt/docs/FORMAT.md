@@ -44,6 +44,14 @@
 > (only 0, 1 or absent are emitted, §14.4). (2) Reference correction: the sequential chain's `hkdf` stage with
 > `rounds` >= 2 (§5.5) failed in the reference at its second round and could not be written; it now runs as
 > §5.5 specifies. No existing file is affected (none could be produced); one-round files are unchanged.
+> *Amended 2026-12-18 (gitlab#391, hardening; spec version unchanged):* (1) writer rule, the mirror of
+> gitlab#337 for the sequential chain: an ENABLED `argon2` / `balloon` / `scrypt` / `hkdf` / `randomx` entry MUST
+> carry `rounds` >= 1 or omit the member. With 0 or a negative value the stage's loop does not run while the
+> header lists the stage as enabled; the reference now refuses to write that (§14.4). Readers are unchanged
+> (§5.5: no round runs, the snapshot is still appended). A rekey that only re-wraps the DEK of a sequential
+> envelope file copies the source's sequential members unchanged, such an entry included (as stated for
+> gitlab#389). (2) New worked vector §13.66: a sequential `hkdf` stage with 3 rounds after a 2-round `scrypt`
+> stage.
 > **Spec version 1.4.3** (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
 > (`FORMAT_1_4_3_RECIPIENT_KEY_ID.md`): `asymmetric.recipients[].key_id` and `asymmetric.sender.key_id` are NOT
 > arbitrary opaque labels — they MUST equal the identity fingerprint, which §9.2 now defines completely
@@ -729,6 +737,15 @@ pbkdf2:   rounds = pbkdf2_rounds (§5.1: object form; boolean true = 1 round; v3
           for i in rounds: p = PBKDF2-HMAC-SHA256(password = p, salt = s_i, iterations = 1, dklen = key_length)
 after each ACTIVE KDF stage (even one whose rounds is 0):  acc.append( N(p) )
 ```
+
+**Zero rounds [amended 2026-12-18, gitlab#391].** A reader MUST treat an
+active stage whose `rounds` is 0 or negative as shown above: no round runs
+and the stage's snapshot is still appended. A writer MUST NOT emit such an
+entry (§14.4) - the header would list a KDF the key never received. (For
+`hkdf` the stage's effect on the final key encoding, tracked as gitlab#386,
+is independent of the round count.) §13.66
+is the worked vector for a stage with several rounds (`hkdf` × 3 after
+`scrypt` × 2: every round after the first takes `p[0:16]` as its salt).
 
 **Dropped stages (HF-14).** The reference reader drops a sequential KDF
 stage when the stage's own code raises a `ValueError` or `TypeError` from the
@@ -1648,6 +1665,8 @@ Five levels of evidence are distinguished per row: **normatively specified** by 
 | Independent-path `scrypt` / `balloon` entry with `rounds: 0` [1.4] | yes | yes | no | none (writer KATs use rounds 10) | no |
 | Independent-path `scrypt` / `balloon` / `hkdf` entry with `rounds` > 1 (gitlab#337): reader accepts, writer MUST NOT emit | yes | reader yes; writer refuses since 2026-12-16 (test-only override for the frozen vectors) | n/a | the deterministic §14.17 vectors carry `rounds: 10` (pre-rule) | n/a |
 | Independent-path `hkdf` entry with `algorithm` other than `sha256` (gitlab#387): reader ignores the member, writer MUST NOT emit | yes | reader yes; writer refuses since 2026-12-17 | n/a | none | n/a |
+| Sequential-path enabled KDF entry with `rounds` < 1 (gitlab#391): reader runs no round and appends the snapshot, writer MUST NOT emit | yes | reader yes; writer refuses since 2026-12-18 | yes (reader) | none | n/a |
+| Sequential `hkdf` stage with `rounds` ≥ 2, after a multi-round `scrypt` stage (§5.5 round salts) | yes | yes (writable since 2026-12-18, gitlab#390) | yes | 13.66 | yes |
 | 1.5.x sparse `hash_config` / `kdf_config` shape (F-8) | yes | 1.5.x | yes | 13.21 | yes |
 | Canonical JSON with non-integer numbers (A-5) | prohibited; MUST reject | never written (schemas fv ≥ 3 declare integers; fv 1–2 are not schema-checked and were never written) | rejects | none exist | n/a |
 
@@ -1677,7 +1696,7 @@ exercised) is §14.18.
 | PBKDF2 boolean form | yes | read | no | none (no writer) | no |
 | Whirlpool SHA-512 substitution (A.7) | yes | 1.4.x read with env var | no | none | no |
 
-Every file below is committed under `openssl_encrypt/unittests/testfiles/format_spec/` — this section's own vectors (45-byte plaintext `plain.txt`; §13.39 uses the 2160-byte `plain_2chunks.txt`), and under `format_spec/corpus/` line-independent snapshots of the cited fixture-corpus files (57-byte `plaintext.bin`) and recovery-slot files, taken from the 1.4.x tree; the per-line corpora `…/testfiles/format_versions/` and `…/testfiles/recovery_slots/` differ between 1.4.x and 1.5.x and are NOT the files whose values are published here. §13.47 cites `…/testfiles/xchacha_legacy/`, identical on both lines. The historical corpora `…/testfiles/v3`, `v4`, `v5`, `v7`, `v12` (the directory is named after the tool version that produced it — every file inside declares `format_version` 9, HF-16), `xchacha_legacy` and `xchacha_v2` are described file by file in `…/testfiles/CORPUS_MANIFEST.json` (credential, on-disk version, algorithm, whether and under which variant the reference decrypts it, plaintext hash); their credential is `1234`. All were produced by openssl_encrypt 1.4.x (13.21 and 13.46 by 1.5.x) and decrypted by an implementation written from this document alone (`openssl_encrypt/docs/examples/cleanroom_decryptor.py`), which also recorded the intermediate values; `scripts/format_spec_section.py` renders a section from a fixture. Every standard-container vector also publishes its literal header (`metadata_b64`), which is the §6.1 AAD and lets the bulk layer be reproduced without the repository. Byte values are hex; `C.*` are the XOR components of §5.2, `acc.*` the accumulator snapshots of §5.3, `K` the combined value and `key` the final cipher key (for Fernet, the 44-byte Base64 text shown as hex).
+Every file below is committed under `openssl_encrypt/unittests/testfiles/format_spec/` — this section's own vectors (45-byte plaintext `plain.txt`; §13.39 uses the 2160-byte `plain_2chunks.txt`), and under `format_spec/corpus/` line-independent snapshots of the cited fixture-corpus files (57-byte `plaintext.bin`) and recovery-slot files, taken from the 1.4.x tree; the per-line corpora `…/testfiles/format_versions/` and `…/testfiles/recovery_slots/` differ between 1.4.x and 1.5.x and are NOT the files whose values are published here. §13.47 cites `…/testfiles/xchacha_legacy/`, identical on both lines. The historical corpora `…/testfiles/v3`, `v4`, `v5`, `v7`, `v12` (the directory is named after the tool version that produced it — every file inside declares `format_version` 9, HF-16), `xchacha_legacy` and `xchacha_v2` are described file by file in `…/testfiles/CORPUS_MANIFEST.json` (credential, on-disk version, algorithm, whether and under which variant the reference decrypts it, plaintext hash); their credential is `1234`. All were produced by openssl_encrypt 1.4.x (13.21, 13.46 and 13.66 by 1.5.x) and decrypted by an implementation written from this document alone (`openssl_encrypt/docs/examples/cleanroom_decryptor.py`), which also recorded the intermediate values; `scripts/format_spec_section.py` renders a section from a fixture. Every standard-container vector also publishes its literal header (`metadata_b64`), which is the §6.1 AAD and lets the bulk layer be reproduced without the repository. Byte values are hex; `C.*` are the XOR components of §5.2, `acc.*` the accumulator snapshots of §5.3, `K` the combined value and `key` the final cipher key (for Fernet, the 44-byte Base64 text shown as hex).
 
 ### 13.1 v14, independent-XOR, AES-256-GCM, sha256×2 + scrypt(64,1,1)
 File: `openssl_encrypt/unittests/testfiles/format_spec/v14_aesgcm_min.enc`; password `spec-vector-password`; size 1605 bytes.
@@ -5451,6 +5470,68 @@ Plaintext (12 bytes): `b'Hello World\n'`; SHA-256 `d2a84f4b8b650937ec8f73cd8be2c
 
 ---
 
+### 13.66 v13 sequential, hkdf stage with 3 rounds after a 2-round scrypt stage (round salts of §5.5)
+File: `openssl_encrypt/unittests/testfiles/format_spec/v13_seq_hkdf_rounds3.enc`; password `spec-vector-password`; size 765 bytes.
+Metadata (decoded; `encrypted_at`, zero-round hash stages and disabled KDF entries omitted for brevity — the file itself contains them and they are part of the AAD bytes):
+
+```json
+{
+ "format_version": 13,
+ "mode": "symmetric",
+ "derivation_config": {
+  "salt": "9qlndCBcEpkD8DY/iSduXw==",
+  "hash_config": {
+   "sha256": {
+    "rounds": 3
+   }
+  },
+  "kdf_config": {
+   "scrypt": {
+    "enabled": true,
+    "n": 1024,
+    "r": 8,
+    "p": 1,
+    "rounds": 2
+   },
+   "hkdf": {
+    "enabled": true,
+    "rounds": 3,
+    "algorithm": "sha256",
+    "info": "openssl_encrypt_hkdf"
+   }
+  }
+ },
+ "hashes": {},
+ "encryption": {
+  "algorithm": "aes-gcm",
+  "encryption_data": "aes-gcm"
+ },
+ "aead_binding": true,
+ "xor_mode": "sequential"
+}
+```
+Literal header (`metadata_b64`, the §6.1 AAD bytes):
+
+```
+eyJmb3JtYXRfdmVyc2lvbiI6IDEzLCAibW9kZSI6ICJzeW1tZXRyaWMiLCAiZGVyaXZhdGlvbl9jb25maWciOiB7InNhbHQiOiAiOXFsbmRDQmNFcGtEOERZL2lTZHVYdz09IiwgImhhc2hfY29uZmlnIjogeyJzaGEyNTYiOiB7InJvdW5kcyI6IDN9fSwgImtkZl9jb25maWciOiB7InNjcnlwdCI6IHsiZW5hYmxlZCI6IHRydWUsICJuIjogMTAyNCwgInIiOiA4LCAicCI6IDEsICJyb3VuZHMiOiAyfSwgImhrZGYiOiB7ImVuYWJsZWQiOiB0cnVlLCAicm91bmRzIjogMywgImFsZ29yaXRobSI6ICJzaGEyNTYiLCAiaW5mbyI6ICJvcGVuc3NsX2VuY3J5cHRfaGtkZiJ9fX0sICJoYXNoZXMiOiB7fSwgImVuY3J5cHRpb24iOiB7ImFsZ29yaXRobSI6ICJhZXMtZ2NtIiwgImVuY3J5cHRpb25fZGF0YSI6ICJhZXMtZ2NtIn0sICJhZWFkX2JpbmRpbmciOiB0cnVlLCAieG9yX21vZGUiOiAic2VxdWVudGlhbCIsICJlbmNyeXB0ZWRfYXQiOiAiMjAyNi0xMi0xOFQxMzo1NDo0MVoifQ==
+```
+Intermediate values (hex):
+
+| value | bytes |
+|---|---|
+| `salt` | `f6a96774205c129903f0363f89276e5f` |
+| `acc0` | `e59e7293ec5aa7addbdedc19577a600b04a9b814457b7ccbbd26788f365f00b0` |
+| `acc.sha256` | `3c08cae98efb08b892f5c4114b1ce3d6c8941fff52d33705f4f8ffad77ac1db8` |
+| `acc.scrypt` | `c86ec3381c39ed0b0f3630ac034cbfce069889a9358691d1b577eba36241fcbf` |
+| `acc.hkdf` | `af508654829e6ebef877e7e6ed0187153e7f68d83f11c84d60b17c4108d5d0d0` |
+| `K` | `bea8fd16fc062ca0be6acf42f22bbb06f4da469a1d3f12529c1810c02b673167` |
+| `key` | `bea8fd16fc062ca0be6acf42f22bbb06f4da469a1d3f12529c1810c02b673167` |
+| `aad_len` | `664` |
+
+Plaintext (45 bytes): `b'The quick brown fox jumps over the lazy dog.\n'`; SHA-256 `b47cc0f104b62d4c7c30bcd68fd8e67613e287dc4ad8c310ef10cbadea9c4380`.
+
+The `hkdf` stage runs three rounds: `p = HKDF-SHA256(ikm = p, salt = s_i, info = b'openssl_encrypt_hkdf', len = 32)` with `s_0 = salt` and `s_1`, `s_2` the first 16 bytes of the value entering that round; the `scrypt` stage before it runs two rounds the same way (§5.5). Written by the 1.5.x reference after gitlab#390 (the stage could not be written with more than one round before); read by both lines.
+
 ## 14. Writing / encryption
 
 Sections 1–13 describe the language of files a reader MUST accept. This
@@ -5787,6 +5868,13 @@ published vectors pin it: §13.43 (`key` `18beca25…`, `envelope.wrap_key`
 
 - `argon2` or `randomx` with `rounds < 1` on the independent path
   ("rounds must be an integer ≥ 1");
+- **[added 2026-12-18, gitlab#391]** on the sequential path, an enabled
+  `argon2`, `balloon`, `scrypt`, `hkdf` or `randomx` entry whose `rounds`
+  is present and not an integer ≥ 1: the stage's loop would not run while
+  the header records the stage as enabled (the mirror of the next rule).
+  An absent member is the default of one round. The reference refuses
+  before anything is written (`--hkdf-rounds 0` with
+  `--use-xor-composition`, a template, `encrypt --for`);
 - **[added 2026-12-16, gitlab#337]** `scrypt`, `balloon` or `hkdf` with
   `rounds > 1` on the independent path: the derivation runs each exactly
   once and never reads the member (§5.2), so a larger value would record a
@@ -6381,7 +6469,8 @@ reject:
 3. a derivation configuration that violates §14.4 (unapplied stages,
    `pbkdf2`, `whirlpool`, `argon2`/`randomx` rounds < 1, `scrypt`/`balloon`/
    `hkdf` rounds > 1 or negative on the independent path (gitlab#337,
-   gitlab#390), an `hkdf`
+   gitlab#390), an enabled sequential-path stage with rounds < 1
+   (gitlab#391), an `hkdf`
    `algorithm` other than `sha256` on the independent path (gitlab#387),
    HKDF only, empty,
    Balloon without `space_cost`, scrypt parameters the primitive rejects — n

@@ -125,6 +125,9 @@ class USBDriveCreator:
     INTEGRITY_FILE = ".integrity"
     LIBRARY_DIR = "openssl_encrypt_lib"  # the bundled copy of this package
     SALT_FILE = "salt.bin"  # per-drive KDF salt (plaintext; salts are not secret)
+    # gitlab#391: the tool writes SALT_LENGTH bytes; anything much larger at
+    # that name is not a salt, and the read must not be unbounded.
+    _MAX_SALT_BYTES = 4096
     VERSION = "1.0"
 
     # Integrity manifest scan version (gitlab#132 F13). v2 manifests additionally
@@ -474,13 +477,24 @@ class USBDriveCreator:
         """
         salt_path = portable_root / self.CONFIG_DIR / self.SALT_FILE
 
-        # gitlab#390: at creation a salt "file" that is a symbolic link is not
-        # this drive's salt - it is replaced by a fresh one below instead of
-        # being read through (and left in place for the integrity scan to
-        # refuse).
-        planted_link = create and salt_path.is_symlink()
-        if not planted_link and salt_path.exists():
-            salt = salt_path.read_bytes()
+        try:
+            salt = self._read_drive_salt(salt_path)
+        except USBCreationError:
+            if not create:
+                # Verify / unlock: the drive is not what creation left behind.
+                raise
+            # gitlab#390 / gitlab#391: at creation a salt "file" that is a
+            # symbolic link, a FIFO, a device or oversized is not this drive's
+            # salt - it is replaced by a fresh one below instead of being read
+            # (which would take the salt from outside the drive, or block).
+            if os.path.isdir(salt_path) and not self._is_drive_link(salt_path):
+                raise USBCreationError(
+                    f"{salt_path} on the drive is a directory; remove it and run "
+                    "create-usb again."
+                )
+            logger.warning("Replacing a salt entry on the drive that is not a regular file")
+            salt = None
+        if salt is not None:
             if len(salt) >= 16:
                 return salt
             logger.warning("USB salt file is too short; treating drive as un-salted")
@@ -493,6 +507,73 @@ class USBDriveCreator:
 
         # Pre-fix drive without a salt file: use the legacy fixed salt for compat.
         return self._LEGACY_FIXED_SALT
+
+    @classmethod
+    def _read_drive_salt(cls, salt_path: Path) -> Optional[bytes]:
+        """Read the drive's salt file, which must be a small regular file.
+
+        gitlab#391: ``exists()`` + ``read_bytes()`` followed a symbolic link
+        (taking the "drive's" salt from anywhere on the host), blocked forever
+        on a FIFO and read a file of any size. Same opening discipline as
+        :meth:`_sha256_file`: no-follow, non-blocking, and the type is checked
+        on the opened descriptor.
+
+        Args:
+            salt_path: ``config/salt.bin`` of the installation.
+
+        Returns:
+            The file's bytes, or None when there is no such file.
+
+        Raises:
+            USBCreationError: The name is a link, not a regular file, larger
+                than ``_MAX_SALT_BYTES`` or cannot be read.
+        """
+        refusal = USBCreationError(
+            f"The drive's salt file ({salt_path.name}) is not a regular file of the "
+            "expected size; the drive was modified. Refusing to use it."
+        )
+        try:
+            entry = os.lstat(salt_path)
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise refusal from error
+        if cls._is_link_like(entry) or not stat.S_ISREG(entry.st_mode):
+            raise refusal
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        try:
+            fd = os.open(salt_path, flags)
+        except OSError as error:
+            raise refusal from error
+        try:
+            opened = os.fstat(fd)
+            # Where O_NOFOLLOW does not exist (Windows) the name could have
+            # been swapped between the lstat and the open: the descriptor
+            # must be the very file that was examined.
+            # (Compared only where both calls report a file index: a
+            # filesystem that gives 0 for one of them is not a swap.)
+            same = not (entry.st_ino and opened.st_ino) or os.path.samestat(entry, opened)
+            if not stat.S_ISREG(opened.st_mode) or not same:
+                raise refusal
+            data = b""
+            while len(data) <= cls._MAX_SALT_BYTES:
+                chunk = os.read(fd, cls._MAX_SALT_BYTES + 1 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+        except OSError as error:
+            raise refusal from error
+        finally:
+            os.close(fd)
+        if len(data) > cls._MAX_SALT_BYTES:
+            raise refusal
+        return data
 
     def _derive_encryption_key(
         self,
@@ -721,7 +802,9 @@ class USBDriveCreator:
             except OSError:
                 pass
             raise
-        self._restrict_to_owner(vault_path)
+        # No chmod by path afterwards (gitlab#391): the file was created
+        # owner-only on its descriptor, and a path-based chmod would follow
+        # whatever stands at the name by then.
         return file_count
 
     def _unlock_workspace_vault(self, vault_path: Path, dest_dir: Path, key: bytes) -> int:
@@ -763,18 +846,32 @@ class USBDriveCreator:
                     # Only regular files are ever sealed; ignore anything else
                     # (dirs are recreated implicitly, links are never trusted).
                     continue
-                target = (dest_dir / member.name).resolve()
-                if target != dest_root and dest_root not in target.parents:
+                # The DIRECTORY the member goes into is resolved and must be
+                # inside the workspace; the member's own name is then written
+                # without following a link (gitlab#391), so it needs no
+                # resolving - and resolving it would chase a planted link.
+                leaf = Path(member.name).name
+                parent = (dest_dir / member.name).parent.resolve()
+                if leaf in ("", ".", "..") or (
+                    parent != dest_root and dest_root not in parent.parents
+                ):
                     raise USBCreationError(
                         f"Refusing to extract vault member outside workspace: {member.name}"
                     )
-                target.parent.mkdir(parents=True, exist_ok=True)
+                parent.mkdir(parents=True, exist_ok=True)
                 extracted = tar.extractfile(member)
                 if extracted is None:
                     continue
-                with open(target, "wb") as fh:
-                    shutil.copyfileobj(extracted, fh)
-                self._restrict_to_owner(target)
+                # gitlab#391: written to a new owner-only file that is renamed
+                # into place, so a link standing at the member's name is
+                # replaced, never written through.
+                try:
+                    self._write_drive_file(parent / leaf, extracted.read())
+                except OSError as error:
+                    # e.g. a directory standing at the member's name
+                    raise USBCreationError(
+                        f"Cannot write vault member {member.name}: {error}"
+                    ) from error
                 count += 1
         return count
 
@@ -1103,7 +1200,7 @@ fi
                     # islink BEFORE the exclusion prune: a symlink named like an
                     # excluded tree (e.g. data/, logs/) must still be refused, so an
                     # evil-maid cannot redirect the workspace via a symlinked data/.
-                    if os.path.islink(full):
+                    if self._is_drive_link(full):
                         dirnames.remove(name)  # never descend a symlink
                         raise USBCreationError(
                             f"portable install contains a symlinked directory ({rel}); "
@@ -1115,7 +1212,7 @@ fi
                 for name in filenames:
                     full = os.path.join(dirpath, name)
                     rel = os.path.relpath(full, str(portable_root))
-                    if os.path.islink(full):
+                    if self._is_drive_link(full):
                         raise USBCreationError(
                             f"portable install contains a symlinked file ({rel}); "
                             f"symlinks are not permitted on portable media"
@@ -1325,7 +1422,7 @@ fi
                         # islink BEFORE the exclusion prune: a symlink named like
                         # an excluded tree (e.g. data/, logs/) is still tampering
                         # (an evil-maid redirecting the workspace), so flag it.
-                        if os.path.islink(full):
+                        if self._is_drive_link(full):
                             # A symlinked directory: os.walk won't (and must not)
                             # descend it; flag it and stop it being descended.
                             verification_results["added_files"] += 1
@@ -1338,7 +1435,7 @@ fi
                     for name in filenames:
                         full = os.path.join(dirpath, name)
                         rel = os.path.relpath(full, str(portable_root))
-                        if os.path.islink(full):
+                        if self._is_drive_link(full):
                             # A symlinked file (its target is outside the manifest).
                             verification_results["added_files"] += 1
                             verification_results["added_file_list"].append(rel)
@@ -1575,7 +1672,11 @@ def _load_workspace_key(script_dir):
     profile = resolve_recorded_security_profile(script_dir) or USBSecurityProfile.STANDARD
     creator = USBDriveCreator(profile)
 
-    salt = creator._load_or_create_salt(script_dir, create=False)
+    try:
+        salt = creator._load_or_create_salt(script_dir, create=False)
+    except Exception as exc:  # a link, FIFO or oversized file at config/salt.bin
+        eprint(f"Cannot use this drive's salt: {exc}")
+        sys.exit(1)
 
     # The drive is untrusted (evil-maid model): bound the read and validate the
     # stored hash_config before it can drive KDF work, exactly as the integrity
@@ -1985,7 +2086,51 @@ if __name__ == "__main__":
         self.temp_files.clear()
 
     @staticmethod
-    def _refuse_linked_directory(path: Path) -> None:
+    def _is_link_like(entry) -> bool:
+        """Whether an ``lstat`` result is a link of any kind.
+
+        gitlab#391: on Windows a directory junction (and any other reparse
+        point) is a directory to ``S_ISLNK`` / ``os.path.islink`` but
+        redirects every access below it just like a symbolic link. ``lstat``
+        reports it in ``st_file_attributes`` / ``st_reparse_tag``, which only
+        exist on Windows.
+
+        Args:
+            entry: An ``os.lstat`` result.
+
+        Returns:
+            bool: True for a symbolic link or a reparse point.
+        """
+        if stat.S_ISLNK(entry.st_mode):
+            return True
+        reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if not getattr(entry, "st_file_attributes", 0) & reparse_point:
+            return False
+        # Only reparse points that stand for another path (the "name
+        # surrogate" bit: symbolic links, junctions / mount points) are
+        # links. Cloud placeholders, deduplicated or compressed files carry
+        # other tags and are ordinary files. Without a tag, assume a link.
+        tag = getattr(entry, "st_reparse_tag", None)
+        return True if tag is None else bool(tag & 0x20000000)
+
+    @classmethod
+    def _is_drive_link(cls, path) -> bool:
+        """``os.path.islink`` that also sees Windows reparse points (junctions).
+
+        Args:
+            path: A path on the drive.
+
+        Returns:
+            bool: True when the final component is a link of any kind; False
+            when it is not, or cannot be examined (as ``os.path.islink``).
+        """
+        try:
+            return cls._is_link_like(os.lstat(path))
+        except (OSError, ValueError):
+            return False
+
+    @classmethod
+    def _refuse_linked_directory(cls, path: Path) -> None:
         """Refuse a drive directory name that is a symbolic link or not a directory.
 
         gitlab#390: ``mkdir(exist_ok=True)`` and every write below it follow a
@@ -2007,10 +2152,10 @@ if __name__ == "__main__":
             entry = os.lstat(path)
         except FileNotFoundError:
             return
-        if stat.S_ISLNK(entry.st_mode):
+        if cls._is_link_like(entry):
             raise USBCreationError(
-                f"{path} on the drive is a symbolic link; refusing to write the "
-                "installation through it. Remove it and run create-usb again."
+                f"{path} on the drive is a symbolic link or junction; refusing to write "
+                "the installation through it. Remove it and run create-usb again."
             )
         if not stat.S_ISDIR(entry.st_mode):
             raise USBCreationError(
