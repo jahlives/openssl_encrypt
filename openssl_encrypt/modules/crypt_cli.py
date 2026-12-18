@@ -7919,7 +7919,8 @@ def main_with_args(args=None):
 
                 emit_json_error(f"Error creating USB: {sanitize_for_display(e)}")
                 return 1
-            eprint(f"Error creating USB: {e}")
+            # gitlab#389: the text can embed filesystem error text (drive paths)
+            eprint(f"Error creating USB: {sanitize_for_display(e)}")
             return 1
 
     elif args.action == "verify-usb":

@@ -34,6 +34,11 @@
 > sequential chain honours the member as before (§5.5). Reference note: `rekey --use-xor-composition` now
 > writes the sequential chain it names, and a sequential format 13 file rekeyed with its format inherited
 > stays sequential.
+> *Amended 2026-12-18 (gitlab#389, hardening; spec version unchanged):* a rekey that re-wraps the DEK of an
+> envelope file (§8.1) writes a new header, so the two rules above apply to it: on the independent-XOR path the
+> reference records `rounds: 1` for an enabled `scrypt` / `balloon` / `hkdf` entry and `algorithm: sha256` for
+> `hkdf` where the source header carried `rounds` above 1 (or not an integer) or another hash name, before it derives the new KEK from that header. The
+> sequential chain's members are copied unchanged.
 > **Spec version 1.4.3** (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
 > (`FORMAT_1_4_3_RECIPIENT_KEY_ID.md`): `asymmetric.recipients[].key_id` and `asymmetric.sender.key_id` are NOT
 > arbitrary opaque labels — they MUST equal the identity fingerprint, which §9.2 now defines completely
@@ -5799,7 +5804,11 @@ published vectors pin it: §13.43 (`key` `18beca25…`, `envelope.wrap_key`
   sequential path the member selects the hash (§5.5): any of
   `sha224` / `sha256` / `sha384` / `sha512` may be emitted, and the
   reference refuses any other name there (its chain would run SHA-256 for
-  it);
+  it). **[added 2026-12-18, gitlab#389]** Both independent-path rules hold
+  for every newly written header, including the one an envelope DEK
+  re-wrap (rekey without re-encryption, §8.1) writes: a writer that copies
+  `derivation_config` from the source MUST set such members to `1` /
+  `sha256` there and derive the new KEK from the header it writes;
 - an unapplied stage with rounds > 0 (`sha384`, `sha224`, `sha3_384`,
   `sha3_224`, `blake2s`, `shake128`; on 1.5.x also `whirlpool`);
 - HKDF as the only KDF ("HKDF does not stretch passwords"): at least one of

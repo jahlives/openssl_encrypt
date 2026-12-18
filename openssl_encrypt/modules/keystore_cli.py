@@ -2671,10 +2671,11 @@ def handle_create_usb_command(args):
         return 0
 
     except USBCreationError as e:
-        eprint(f"USB creation error: {e}")
+        # gitlab#389: the text can embed filesystem error text (drive paths)
+        eprint(f"USB creation error: {sanitize_for_display(str(e))}")
         return 1
     except Exception as e:
-        eprint(f"USB creation failed: {e}")
+        eprint(f"USB creation failed: {sanitize_for_display(str(e))}")
         return 1
 
 

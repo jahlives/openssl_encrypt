@@ -12,9 +12,9 @@ dependencies. See the setup_whirlpool.py module for details on compatibility.
 """
 
 import base64
-import errno
 import binascii
 import datetime
+import errno
 import functools
 import hashlib
 import hmac
@@ -11070,18 +11070,32 @@ def _append_hkdf_flags(lines: list, cfg: dict, independent: bool = False) -> Non
     lines.append("  --enable-hkdf")
     _append_single_pass_rounds_flag(lines, "hkdf", cfg, independent)  # gitlab#337
     if cfg.get("algorithm") is not None:
-        if independent and cfg["algorithm"] != INDEPENDENT_HKDF_ALGORITHM:
+        recorded_algorithm = cfg["algorithm"]
+        # gitlab#389: the sequential chain runs SHA-256 for any name it does
+        # not implement, so such a name is no more "what ran" than a
+        # non-sha256 name on the independent path.
+        unknown_sequential = not independent and (
+            not isinstance(recorded_algorithm, str)
+            or recorded_algorithm not in SEQUENTIAL_HKDF_ALGORITHMS
+        )
+        if (independent and recorded_algorithm != INDEPENDENT_HKDF_ALGORITHM) or unknown_sequential:
             # gitlab#387: what the key was derived with, plus the recorded value
             lines.append(f"  --hkdf-algorithm {INDEPENDENT_HKDF_ALGORITHM}")
             # The recorded value is untrusted metadata going into a shell
             # COMMENT, where quoting does not help: a newline would end the
             # comment and make the rest a live command line. Keep only a
             # conservative character set.
-            recorded = re.sub(r"[^A-Za-z0-9_.+-]", "?", str(cfg["algorithm"]))[:32]
-            lines.append(
-                f"  # metadata recorded hkdf algorithm {recorded}, never used "
-                f"on the independent-XOR path (always HKDF-SHA256; gitlab#387)"
-            )
+            recorded = re.sub(r"[^A-Za-z0-9_.+-]", "?", str(recorded_algorithm))[:32]
+            if unknown_sequential:
+                lines.append(
+                    f"  # metadata recorded hkdf algorithm {recorded}, which the "
+                    f"sequential chain does not implement (HKDF-SHA256 ran; gitlab#387)"
+                )
+            else:
+                lines.append(
+                    f"  # metadata recorded hkdf algorithm {recorded}, never used "
+                    f"on the independent-XOR path (always HKDF-SHA256; gitlab#387)"
+                )
         else:
             lines.append(f"  --hkdf-algorithm {_shq(cfg['algorithm'])}")
     if "info" in cfg:
@@ -11304,7 +11318,7 @@ def _derive_envelope_kek(
     pbkdf2_iterations = hash_config.get("pbkdf2_iterations", 0)
     # v14+ is independent-only: route it here even if a hand-crafted blob
     # omits xor_mode (mirrors the main decrypt router).
-    if xor_mode == "independent" or format_version in (11, 12) or format_version >= 14:
+    if _envelope_routes_independent(format_version, xor_mode):
         key, _, _ = generate_key_independent_xor(
             password,
             salt,
@@ -11325,6 +11339,87 @@ def _derive_envelope_kek(
             format_version=format_version,
         )
     return key
+
+
+def _envelope_routes_independent(format_version, xor_mode) -> bool:
+    """The topology ``_derive_envelope_kek`` derives an envelope KEK on.
+
+    One definition for the derivation and for the fast-path rekey's
+    normalisation (gitlab#389), so the two cannot drift.
+
+    Args:
+        format_version: The file's ``format_version``.
+        xor_mode: The file's ``xor_mode`` member (absent means sequential).
+
+    Returns:
+        bool: True for the independent-XOR derivation.
+    """
+    # Exactly the expression the derivation always used (a non-numeric
+    # format_version raises TypeError, as it does in the decrypt router).
+    return xor_mode == "independent" or format_version in (11, 12) or format_version >= 14
+
+
+def _normalise_unapplied_kdf_members(derivation_config, format_version, xor_mode) -> list:
+    """Make a re-emitted ``derivation_config`` record only what the derivation applies.
+
+    gitlab#389: the envelope fast-path rekey writes a NEW header around the
+    retained ciphertext and used to copy the source's KDF sub-dicts into it
+    unchanged. A source written before gitlab#337 / gitlab#387 can record
+    scrypt / balloon / hkdf ``rounds`` above 1 or an hkdf ``algorithm`` other
+    than sha256 on the independent-XOR path, where neither was ever applied -
+    values the writer rules W-14a / W-14b forbid in a newly written header.
+    They are set to what ran (``rounds`` 1, ``sha256``).
+
+    The sequential chain is left exactly as recorded: there ``rounds`` is a
+    real loop and the hkdf ``algorithm`` member is read by the derivation
+    (including the side effect tracked as gitlab#386), so rewriting it is not
+    this function's business.
+
+    The caller derives the new KEK from the dict AFTER this call, so the
+    written header and the key agree by construction. Nothing of the
+    (untrusted) recorded values is put into the notes.
+
+    Args:
+        derivation_config: The new header's ``derivation_config`` (mutated).
+        format_version: The file's ``format_version``.
+        xor_mode: The file's ``xor_mode`` member (absent means sequential).
+
+    Returns:
+        list: Human-readable notes, one per changed member (empty if none).
+    """
+    notes: list = []
+    if not isinstance(derivation_config, dict):
+        return notes
+    kdf_config = derivation_config.get("kdf_config")
+    if not isinstance(kdf_config, dict):
+        return notes
+    if not _envelope_routes_independent(format_version, xor_mode):
+        return notes
+    for name in sorted(UNAPPLIED_ROUNDS_KDF_STAGES):
+        cfg = kdf_config.get(name)
+        # Same test as the derivation: the stage runs for any truthy `enabled`.
+        if not isinstance(cfg, dict) or not cfg.get("enabled", False):
+            continue
+        rounds = cfg.get("rounds")
+        if rounds is not None and not (
+            not isinstance(rounds, bool) and isinstance(rounds, int) and rounds <= 1
+        ):
+            cfg["rounds"] = 1
+            notes.append(
+                f"the source recorded a {name} rounds value the independent-XOR "
+                f"derivation never applied (gitlab#337); the rekeyed header records 1"
+            )
+        if name != "hkdf":
+            continue
+        algorithm = cfg.get("algorithm")
+        if algorithm is not None and algorithm != INDEPENDENT_HKDF_ALGORITHM:
+            cfg["algorithm"] = INDEPENDENT_HKDF_ALGORITHM
+            notes.append(
+                "the source recorded an hkdf algorithm other than sha256, which the "
+                "independent-XOR derivation never used (gitlab#387); the rekeyed "
+                "header records sha256"
+            )
+    return notes
 
 
 def _rekey_envelope_fast(
@@ -11477,6 +11572,15 @@ def _rekey_envelope_fast(
         # variant so the rekeyed file round-trips at any verbosity (the AAD
         # excludes derivation_config, so this cannot trip the AAD invariant).
         new_meta["derivation_config"].setdefault("kdf_config", {})["kdf_flag_variant"] = "loud"
+        # gitlab#389: this is a newly written header - it must not carry KDF
+        # members the derivation does not apply. Done BEFORE the new KEK is
+        # derived from this very dict, so header and key cannot disagree.
+        _kdf_notes = _normalise_unapplied_kdf_members(
+            new_meta["derivation_config"], format_version, xor_mode
+        )
+        if not quiet:
+            for _kdf_note in _kdf_notes:
+                eprint(f"Note: {_kdf_note}.")
 
         new_kek = _derive_envelope_kek(
             new_password, new_meta["derivation_config"], algorithm, format_version, xor_mode

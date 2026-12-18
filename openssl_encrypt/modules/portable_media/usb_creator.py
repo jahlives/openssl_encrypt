@@ -27,13 +27,13 @@ import platform
 import secrets
 import shutil
 import stat
-
-from ..crypt_utils import password_to_bytes
 import tempfile
 import time
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+from ..crypt_utils import password_to_bytes
 
 try:
     from cryptography.hazmat.primitives import hashes
@@ -235,6 +235,20 @@ class USBDriveCreator:
                 if candidate and not os.path.exists(candidate):
                     raise USBCreationError(f"{option} does not exist: {candidate}")
 
+            # gitlab#389: a KDF configuration the manifest encryption refuses
+            # (gitlab#337 / gitlab#387) is refused HERE, before anything is
+            # written - not after the whole drive exists. This is the gate
+            # every caller passes; a CLI may refuse earlier with the same rule.
+            from ..crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_parameters
+
+            for candidate_config in (hash_config, manifest_hash_config):
+                try:
+                    _reject_unapplied_kdf_parameters(
+                        candidate_config, LATEST_STABLE_FORMAT_VERSION, None
+                    )
+                except ValueError as refusal:
+                    raise USBCreationError(str(refusal)) from refusal
+
             # Create secure password key
             secure_password = SecureBytes(password_to_bytes(password))  # gitlab#360
 
@@ -320,6 +334,18 @@ class USBDriveCreator:
                 manifest_hash_config,
                 algorithm,
             )
+            if not manifest_info.get("created"):
+                # gitlab#389: same rule as the integrity file above. This used
+                # to be `success: True` with only `manifest.created: False`,
+                # which a script or a --json consumer could not tell from a
+                # complete drive.
+                raise USBCreationError(
+                    "the drive was written, but its hash manifest could not be "
+                    f"created: {manifest_info.get('error', 'unknown error')}. The "
+                    "incomplete drive is still in place; fix the cause and run "
+                    "create-usb again (with --yes, since the drive now contains "
+                    "autorun files)"
+                )
 
             # Clean up sensitive data
             secure_memzero(encryption_key)
@@ -1944,6 +1970,53 @@ if __name__ == "__main__":
 
         self.temp_files.clear()
 
+    @staticmethod
+    def _write_drive_file(path: Path, data: bytes) -> None:
+        """Write ``data`` to ``path`` on the drive without following a symbolic link.
+
+        gitlab#389: a plain ``open(path, "wb")`` follows a link planted at
+        that name on the removable drive and overwrites its target as the
+        invoking user. The bytes go to a freshly created sibling
+        (``O_CREAT|O_EXCL|O_NOFOLLOW``, owner-only) that is then renamed over
+        ``path`` - a rename replaces a link itself, never its target. Same
+        scheme as the workspace vault.
+
+        Only the final path component is protected; a link in a PARENT
+        directory is followed by the OS.
+
+        Args:
+            path: Destination on the drive.
+            data: The complete file content.
+
+        Raises:
+            OSError: If the sibling cannot be created or moved into place.
+        """
+        tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+        flags = (
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_WRONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(tmp_path, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError as sync_error:  # best effort (e.g. unsupported)
+                    logger.debug(f"Could not fsync {tmp_path}: {sync_error}")
+            os.replace(tmp_path, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
     def _create_hash_manifest(
         self,
         portable_root: Path,
@@ -2032,14 +2105,13 @@ if __name__ == "__main__":
             # Serialize to JSON
             manifest_json = json.dumps(manifest_data, indent=2)
 
-            # gitlab#337: a configuration encrypt_file refuses for claiming KDF
-            # rounds it never runs must stop the run HERE - outside the broad
-            # handler below, whose fallback derives the manifest key from the
-            # hash stages alone (no Argon2 / scrypt at all).
-            from ..crypt_core import (
-                LATEST_STABLE_FORMAT_VERSION,
-                _reject_unapplied_kdf_parameters,
-            )
+            # gitlab#337 / gitlab#387: a configuration encrypt_file refuses
+            # for recording KDF parameters it never applies is refused here
+            # with its reason, before any temp file exists. The outer handler
+            # turns it into `created: False`, which create_portable_usb
+            # reports as a failed drive (gitlab#389); there is no weaker
+            # fallback manifest any more.
+            from ..crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_parameters
 
             _reject_unapplied_kdf_parameters(
                 actual_manifest_hash_config, LATEST_STABLE_FORMAT_VERSION, None
@@ -2095,8 +2167,8 @@ if __name__ == "__main__":
                         with open(temp_output_path, "rb") as temp_f:
                             encrypted_content = temp_f.read()
 
-                        with open(manifest_file, "wb") as final_f:
-                            final_f.write(encrypted_content)
+                        # never through a link planted on the drive (gitlab#389)
+                        self._write_drive_file(manifest_file, encrypted_content)
                     else:
                         raise Exception("Main CLI encryption failed")
 
@@ -2175,8 +2247,7 @@ If any verification step fails, assume the USB has been compromised!
 """
 
             instructions_file = portable_root / "VERIFY_INTEGRITY.md"
-            with open(instructions_file, "w", encoding="utf-8") as f:
-                f.write(instructions_content)
+            self._write_drive_file(instructions_file, instructions_content.encode("utf-8"))
 
             # Clean up sensitive data (handled by main CLI encryption function)
 

@@ -1642,6 +1642,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   manifest of an earlier run. Decryption
   is unchanged: existing files, whatever hkdf hash they record, derive the
   same key as before.
+- **Residuals of gitlab#387: envelope rekey header, `create-usb` manifest**
+  (gitlab#389). Rekeying an envelope file re-wraps its key and writes a new
+  header around the unchanged ciphertext; that header copied the source's
+  key-derivation settings as they were, so a file written before gitlab#337
+  / gitlab#387 kept scrypt / balloon / hkdf `rounds` above 1 or an hkdf
+  hash other than sha256 that the independent-XOR path never applied. The
+  new header now records what the new key is derived with (`rounds` 1,
+  `sha256`), with a note; the cost parameters that do apply are kept, and
+  sequential files are copied unchanged (there the values are real).
+  `keystore create-usb`: a drive whose hash manifest could not be created
+  is now a failure (non-zero exit, JSON error) like a drive whose integrity
+  file could not be created - it used to report success with only
+  `manifest.created: false`; the incomplete drive stays in place. Library
+  callers get scrypt / balloon / hkdf `rounds` above 1 and an hkdf hash
+  other than sha256 (gitlab#337 / gitlab#387) rejected before anything is
+  written. `hash_manifest.enc` and `VERIFY_INTEGRITY.md` are written to a
+  new file that is renamed into place, so a symbolic link planted at either
+  name on the drive is replaced, not followed (a linked parent directory
+  still is). Errors of both `create-usb` commands are printed with control
+  characters escaped. The command reconstructed
+  from a sequential file whose hkdf hash name the chain does not implement
+  shows `--hkdf-algorithm sha256` (what ran) and the recorded name only as
+  a filtered comment.
 - **`keyserver logout`: remove the stored account password and refresh
   token, not only the access token** (gitlab#377). `clear-token` deleted the
   access token alone; a password stored with `--remember-password` and the
