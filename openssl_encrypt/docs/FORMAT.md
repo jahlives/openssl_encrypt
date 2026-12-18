@@ -39,6 +39,11 @@
 > reference records `rounds: 1` for an enabled `scrypt` / `balloon` / `hkdf` entry and `algorithm: sha256` for
 > `hkdf` where the source header carried `rounds` above 1 (or not an integer) or another hash name, before it derives the new KEK from that header. The
 > sequential chain's members are copied unchanged.
+> *Amended 2026-12-18 (gitlab#390; spec version unchanged):* (1) writer rule, same class as gitlab#337: on the
+> independent-XOR path a negative `rounds` for `scrypt` / `balloon` / `hkdf` is refused like a value above 1
+> (only 0, 1 or absent are emitted, §14.4). (2) Reference correction: the sequential chain's `hkdf` stage with
+> `rounds` >= 2 (§5.5) failed in the reference at its second round and could not be written; it now runs as
+> §5.5 specifies. No existing file is affected (none could be produced); one-round files are unchanged.
 > **Spec version 1.4.3** (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
 > (`FORMAT_1_4_3_RECIPIENT_KEY_ID.md`): `asymmetric.recipients[].key_id` and `asymmetric.sender.key_id` are NOT
 > arbitrary opaque labels — they MUST equal the identity fingerprint, which §9.2 now defines completely
@@ -5786,7 +5791,8 @@ published vectors pin it: §13.43 (`key` `18beca25…`, `envelope.wrap_key`
   `rounds > 1` on the independent path: the derivation runs each exactly
   once and never reads the member (§5.2), so a larger value would record a
   work factor never applied — the KDF analogue of the unapplied hash stages
-  below. `rounds` 0, 1 or absent are accepted and the reference CLI records 1
+  below. `rounds` 0, 1 or absent are accepted (any other value, a negative
+  one included, is refused - gitlab#390) and the reference CLI records 1
   (its CLI fills 1 implicitly — also under `--kdf-rounds` — and refuses an
   explicit `--scrypt-rounds` / `--balloon-rounds` / `--hkdf-rounds` above 1
   unless `--use-xor-composition` selects the sequential path, where the
@@ -6374,7 +6380,8 @@ reject:
    `hqc-*`, `mayo-*`, `cross-*`) and an unknown cascade member;
 3. a derivation configuration that violates §14.4 (unapplied stages,
    `pbkdf2`, `whirlpool`, `argon2`/`randomx` rounds < 1, `scrypt`/`balloon`/
-   `hkdf` rounds > 1 on the independent path (gitlab#337), an `hkdf`
+   `hkdf` rounds > 1 or negative on the independent path (gitlab#337,
+   gitlab#390), an `hkdf`
    `algorithm` other than `sha256` on the independent path (gitlab#387),
    HKDF only, empty,
    Balloon without `space_cost`, scrypt parameters the primitive rejects — n

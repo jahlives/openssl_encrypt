@@ -2460,7 +2460,12 @@ def _add_hash_arguments_to_parser(parser):
     scrypt_group.add_argument(
         "--enable-scrypt", action="store_true", help="Use Scrypt password hashing"
     )
-    scrypt_group.add_argument("--scrypt-rounds", type=int, default=0, help="Scrypt iterations")
+    scrypt_group.add_argument(
+        "--scrypt-rounds",
+        type=int,
+        default=0,
+        help="Scrypt rounds: 0 or 1 (the stage runs once; values above 1 are refused, raise the cost parameters instead)",
+    )
     scrypt_group.add_argument(
         "--scrypt-n", type=int, default=16384, help="Scrypt CPU/memory cost parameter"
     )
@@ -2496,7 +2501,10 @@ def _add_hash_arguments_to_parser(parser):
         "--enable-balloon", action="store_true", help="Enable Balloon Hashing KDF"
     )
     balloon_group.add_argument(
-        "--balloon-rounds", type=int, default=0, help="Balloon hashing iterations"
+        "--balloon-rounds",
+        type=int,
+        default=0,
+        help="Balloon rounds: 0 or 1 (the stage runs once; values above 1 are refused, raise the cost parameters instead)",
     )
     balloon_group.add_argument("--balloon-time-cost", type=int, default=4, help="Balloon time cost")
     balloon_group.add_argument(
@@ -2509,8 +2517,17 @@ def _add_hash_arguments_to_parser(parser):
     # HKDF group
     hkdf_group = parser.add_argument_group("HKDF Options")
     hkdf_group.add_argument("--enable-hkdf", action="store_true", help="Enable HKDF key derivation")
-    hkdf_group.add_argument("--hkdf-rounds", type=int, default=0, help="HKDF iterations")
-    hkdf_group.add_argument("--hkdf-algorithm", default="sha256", help="HKDF hash algorithm")
+    hkdf_group.add_argument(
+        "--hkdf-rounds",
+        type=int,
+        default=0,
+        help="HKDF rounds: 0 or 1 (the stage runs once; values above 1 are refused, raise the cost parameters instead)",
+    )
+    hkdf_group.add_argument(
+        "--hkdf-algorithm",
+        default="sha256",
+        help="HKDF hash algorithm (sha256; another hash is refused, it would not be used)",
+    )
     hkdf_group.add_argument("--hkdf-info", default="", help="HKDF info parameter")
 
 

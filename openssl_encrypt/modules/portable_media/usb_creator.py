@@ -123,6 +123,7 @@ class USBDriveCreator:
 
     # Integrity constants
     INTEGRITY_FILE = ".integrity"
+    LIBRARY_DIR = "openssl_encrypt_lib"  # the bundled copy of this package
     SALT_FILE = "salt.bin"  # per-drive KDF salt (plaintext; salts are not secret)
     VERSION = "1.0"
 
@@ -215,7 +216,10 @@ class USBDriveCreator:
             # ROOT, above the portable directory, so a mistyped --usb-path --
             # which only produced a log warning -- silently replaced them.
             if not force:
-                clashes = [name for name in self._ROOT_AUTORUN_NAMES if (usb_path / name).exists()]
+                # lexists: a dangling link at the name is something there too (gitlab#390)
+                clashes = [
+                    name for name in self._ROOT_AUTORUN_NAMES if os.path.lexists(usb_path / name)
+                ]
                 if clashes:
                     raise USBCreationError(
                         f"{usb_path} already contains {', '.join(clashes)}. "
@@ -257,13 +261,25 @@ class USBDriveCreator:
             config_dir = portable_root / self.CONFIG_DIR
             data_dir = portable_root / self.DATA_DIR
 
-            # Create directories
-            for dir_path in [portable_root, config_dir, data_dir]:
-                dir_path.mkdir(parents=True, exist_ok=True)
-
+            # Create directories. gitlab#390: each must be a real directory -
+            # a symbolic link planted under one of these names on the drive
+            # would redirect everything written below it. All are claimed
+            # before the first file is written.
+            install_dirs = [portable_root, config_dir, data_dir]
             if include_logs:
-                logs_dir = portable_root / self.LOGS_DIR
-                logs_dir.mkdir(exist_ok=True)
+                install_dirs.append(portable_root / self.LOGS_DIR)
+            for dir_path in install_dirs + [portable_root / self.LIBRARY_DIR]:
+                self._refuse_linked_directory(dir_path)
+            for dir_path in install_dirs:
+                self._claim_drive_directory(dir_path)
+            # Names this run writes only AFTER the integrity scan below, which
+            # refuses any symbolic link in the installation: a link planted
+            # at one of them is removed (the link, never its target) instead
+            # of failing the whole creation.
+            for late_name in (self.INTEGRITY_FILE, "hash_manifest.enc", "VERIFY_INTEGRITY.md"):
+                late_path = portable_root / late_name
+                if late_path.is_symlink():
+                    late_path.unlink()
 
             # Copy entire openssl_encrypt project for full CLI compatibility
             project_copy_info = self._copy_openssl_encrypt_project(portable_root)
@@ -278,9 +294,7 @@ class USBDriveCreator:
             config = self._create_portable_config(custom_config, include_logs)
             config_path = config_dir / "portable.conf"
 
-            with open(config_path, "w") as f:
-                json.dump(config, f, indent=2)
-            self._restrict_to_owner(config_path)
+            self._write_drive_file(config_path, json.dumps(config, indent=2).encode("utf-8"))
 
             # Copy executable if provided
             executable_info = {}
@@ -289,8 +303,9 @@ class USBDriveCreator:
                 if platform.system() == "Windows":
                     dest_exe = portable_root / "openssl_encrypt.exe"
 
-                shutil.copy2(executable_path, dest_exe)
-                dest_exe.chmod(0o755)  # Make executable
+                # Not copy2: it writes through a link planted at the name
+                # (gitlab#390). The file is executable from creation.
+                self._copy_to_drive(executable_path, dest_exe, mode=0o755)
                 executable_info["included"] = True
                 executable_info["path"] = str(dest_exe.relative_to(usb_path))
             else:
@@ -459,7 +474,12 @@ class USBDriveCreator:
         """
         salt_path = portable_root / self.CONFIG_DIR / self.SALT_FILE
 
-        if salt_path.exists():
+        # gitlab#390: at creation a salt "file" that is a symbolic link is not
+        # this drive's salt - it is replaced by a fresh one below instead of
+        # being read through (and left in place for the integrity scan to
+        # refuse).
+        planted_link = create and salt_path.is_symlink()
+        if not planted_link and salt_path.exists():
             salt = salt_path.read_bytes()
             if len(salt) >= 16:
                 return salt
@@ -467,9 +487,8 @@ class USBDriveCreator:
 
         if create:
             salt = secrets.token_bytes(self.SALT_LENGTH)
-            salt_path.parent.mkdir(parents=True, exist_ok=True)
-            salt_path.write_bytes(salt)
-            self._restrict_to_owner(salt_path)
+            self._claim_drive_directory(salt_path.parent)
+            self._write_drive_file(salt_path, salt)
             return salt
 
         # Pre-fix drive without a salt file: use the legacy fixed salt for compat.
@@ -613,8 +632,7 @@ class USBDriveCreator:
             encrypted_data = cipher.encrypt(nonce, keystore_data, None)
 
             # Write encrypted keystore
-            with open(output_path, "wb") as f:
-                f.write(nonce + encrypted_data)
+            self._write_drive_file(output_path, nonce + encrypted_data)
 
             return {
                 "included": True,
@@ -790,9 +808,7 @@ class USBDriveCreator:
             }
 
             metadata_path = workspace_dir / ".workspace"
-            with open(metadata_path, "w", encoding="utf-8") as f:
-                json.dump(metadata, f, indent=2)
-            self._restrict_to_owner(metadata_path)
+            self._write_drive_file(metadata_path, json.dumps(metadata, indent=2).encode("utf-8"))
 
             # Honest README: the directory is NOT transparently encrypted. Data
             # at rest is protected only inside the sealed vault; the seal/unlock
@@ -840,9 +856,7 @@ python3 ../crypt.py decrypt -i file.txt.enc         # → stdout (or -o <file>)
 """
 
             readme_path = workspace_dir / "README.txt"
-            with open(readme_path, "w", encoding="utf-8") as f:
-                f.write(readme_content)
-            self._restrict_to_owner(readme_path)
+            self._write_drive_file(readme_path, readme_content.encode("utf-8"))
 
             return {
                 "created": True,
@@ -874,8 +888,7 @@ PictureFiles=false
 VideoFiles=false
 """
 
-            with open(autorun_inf, "w", encoding="utf-8") as f:
-                f.write(autorun_content)
+            self._write_drive_file(autorun_inf, autorun_content.encode("utf-8"), mode=0o644)
             autorun_info["files_created"].append("autorun.inf")
 
             # Linux/Unix autorun script
@@ -896,15 +909,16 @@ else
 fi
 """
 
-            with open(autorun_sh, "w", encoding="utf-8") as f:
-                f.write(autorun_script)
-            autorun_sh.chmod(0o755)  # Make executable
+            self._write_drive_file(autorun_sh, autorun_script.encode("utf-8"), mode=0o755)
             autorun_info["files_created"].append("autorun.sh")
 
             # macOS .autorun file
             autorun_mac = usb_root / ".autorun"
-            with open(autorun_mac, "w", encoding="utf-8") as f:
-                f.write(f"{portable_root.name}/openssl_encrypt --portable-mode\n")
+            self._write_drive_file(
+                autorun_mac,
+                f"{portable_root.name}/openssl_encrypt --portable-mode\n".encode("utf-8"),
+                mode=0o644,
+            )
             autorun_info["files_created"].append(".autorun")
 
             return autorun_info
@@ -1149,9 +1163,7 @@ fi
 
             # Write integrity file
             integrity_path = portable_root / self.INTEGRITY_FILE
-            with open(integrity_path, "wb") as f:
-                f.write(nonce + encrypted_integrity)
-            self._restrict_to_owner(integrity_path)
+            self._write_drive_file(integrity_path, nonce + encrypted_integrity)
 
             return {
                 "created": True,
@@ -1381,8 +1393,9 @@ fi
         """Store hash_config in a separate metadata file"""
         try:
             metadata_file = config_dir / "hash_config.json"
-            with open(metadata_file, "w", encoding="utf-8") as f:
-                json.dump(hash_config, f, indent=2)
+            self._write_drive_file(
+                metadata_file, json.dumps(hash_config, indent=2).encode("utf-8"), mode=0o644
+            )
         except Exception as e:
             logger.warning(f"Failed to store hash_config metadata: {e}")
 
@@ -1932,9 +1945,7 @@ if __name__ == "__main__":
     main()
 '''
 
-            with open(crypt_script, "w", encoding="utf-8") as f:
-                f.write(crypt_code)
-            crypt_script.chmod(0o755)
+            self._write_drive_file(crypt_script, crypt_code.encode("utf-8"), mode=0o755)
 
             # Create convenience batch files for Windows
             if platform.system() == "Windows":
@@ -1947,12 +1958,15 @@ if __name__ == "__main__":
                 # as an argument -- %2 put the master password in the process
                 # list and the command history.
                 for bat_path, action in ((encrypt_bat, "encrypt"), (decrypt_bat, "decrypt")):
-                    with open(bat_path, "w", encoding="utf-8") as f:
-                        f.write(
+                    self._write_drive_file(
+                        bat_path,
+                        (
                             "@echo off\r\n"
                             f"python crypt.py {action} -i %1 %2 %3 %4 %5 %6 %7 %8 %9\r\n"
                             "pause\r\n"
-                        )
+                        ).encode("utf-8"),
+                        mode=0o644,
+                    )
 
             logger.debug("Created transparent encryption helper scripts")
 
@@ -1971,25 +1985,62 @@ if __name__ == "__main__":
         self.temp_files.clear()
 
     @staticmethod
-    def _write_drive_file(path: Path, data: bytes) -> None:
-        """Write ``data`` to ``path`` on the drive without following a symbolic link.
+    def _refuse_linked_directory(path: Path) -> None:
+        """Refuse a drive directory name that is a symbolic link or not a directory.
 
-        gitlab#389: a plain ``open(path, "wb")`` follows a link planted at
-        that name on the removable drive and overwrites its target as the
-        invoking user. The bytes go to a freshly created sibling
-        (``O_CREAT|O_EXCL|O_NOFOLLOW``, owner-only) that is then renamed over
-        ``path`` - a rename replaces a link itself, never its target. Same
-        scheme as the workspace vault.
+        gitlab#390: ``mkdir(exist_ok=True)`` and every write below it follow a
+        link planted under one of the installation's directory names, which
+        puts the whole installation (or its bundled library) wherever the
+        link points. A name that does not exist yet is fine.
 
-        Only the final path component is protected; a link in a PARENT
-        directory is followed by the OS.
+        This is a check of what is on the drive when creation starts; it does
+        not defend against another process rearranging the drive while
+        creation runs.
 
         Args:
-            path: Destination on the drive.
-            data: The complete file content.
+            path: A directory of the installation.
 
         Raises:
-            OSError: If the sibling cannot be created or moved into place.
+            USBCreationError: ``path`` exists and is not a real directory.
+        """
+        try:
+            entry = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(entry.st_mode):
+            raise USBCreationError(
+                f"{path} on the drive is a symbolic link; refusing to write the "
+                "installation through it. Remove it and run create-usb again."
+            )
+        if not stat.S_ISDIR(entry.st_mode):
+            raise USBCreationError(
+                f"{path} on the drive is not a directory; remove it and run create-usb again."
+            )
+
+    @classmethod
+    def _claim_drive_directory(cls, path: Path) -> None:
+        """Create ``path`` as a directory, or accept an existing real one.
+
+        Args:
+            path: A directory of the installation whose parent already exists.
+
+        Raises:
+            USBCreationError: ``path`` is a symbolic link or not a directory
+                (see :meth:`_refuse_linked_directory`).
+        """
+        cls._refuse_linked_directory(path)
+        try:
+            os.mkdir(path)  # never follows a link in the final component
+        except FileExistsError:
+            cls._refuse_linked_directory(path)
+
+    @staticmethod
+    def _open_drive_sibling(path: Path, mode: int) -> Tuple[int, Path]:
+        """Create the temporary sibling a drive file is written to.
+
+        ``mode`` is the creation mode: the process umask still applies, as it
+        did when these files were written with a plain ``open()``, so a
+        strict umask is never widened (gitlab#390).
         """
         tmp_path = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
         flags = (
@@ -2000,16 +2051,85 @@ if __name__ == "__main__":
             | getattr(os, "O_CLOEXEC", 0)
             | getattr(os, "O_BINARY", 0)
         )
-        fd = os.open(tmp_path, flags, 0o600)
+        return os.open(tmp_path, flags, mode), tmp_path
+
+    @staticmethod
+    def _commit_drive_sibling(handle, tmp_path: Path, path: Path) -> None:
+        """Flush and rename the sibling over its destination."""
+        handle.flush()
+        try:
+            os.fsync(handle.fileno())
+        except OSError as sync_error:  # best effort (e.g. unsupported)
+            logger.debug(f"Could not fsync {tmp_path}: {sync_error}")
+        handle.close()
+        os.replace(tmp_path, path)
+        # Make the rename itself durable where a directory can be synced.
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError as sync_error:
+            logger.debug(f"Could not fsync {path.parent}: {sync_error}")
+        finally:
+            os.close(dir_fd)
+
+    @classmethod
+    def _write_drive_file(cls, path: Path, data: bytes, mode: int = 0o600) -> None:
+        """Write ``data`` to ``path`` on the drive without following a symbolic link.
+
+        gitlab#389 / gitlab#390: a plain ``open(path, "wb")`` follows a link
+        planted at that name on the removable drive and overwrites its target
+        as the invoking user. The bytes go to a freshly created sibling
+        (``O_CREAT|O_EXCL|O_NOFOLLOW``) that is then renamed over ``path`` - a
+        rename replaces a link itself, never its target. Same scheme as the
+        workspace vault.
+
+        Only the final path component is protected here; the installation's
+        directories are checked by :meth:`_claim_drive_directory`.
+
+        Args:
+            path: Destination on the drive.
+            data: The complete file content.
+            mode: Creation mode of the new file (owner-only by default),
+                reduced by the process umask; ignored where the filesystem
+                has no modes.
+
+        Raises:
+            OSError: If the sibling cannot be created or moved into place.
+        """
+        fd, tmp_path = cls._open_drive_sibling(path, mode)
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
-                handle.flush()
-                try:
-                    os.fsync(handle.fileno())
-                except OSError as sync_error:  # best effort (e.g. unsupported)
-                    logger.debug(f"Could not fsync {tmp_path}: {sync_error}")
-            os.replace(tmp_path, path)
+                cls._commit_drive_sibling(handle, tmp_path, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    @classmethod
+    def _copy_to_drive(cls, source, path: Path, mode: int = 0o600) -> None:
+        """Copy the file ``source`` to ``path`` on the drive, as :meth:`_write_drive_file`.
+
+        Args:
+            source: The file to copy (off the drive; followed like any path
+                the user names).
+            path: Destination on the drive.
+            mode: Creation mode of the new file, reduced by the process umask.
+
+        Raises:
+            OSError: If the source cannot be read or the copy cannot be placed.
+        """
+        fd, tmp_path = cls._open_drive_sibling(path, mode)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                with open(source, "rb") as reader:
+                    shutil.copyfileobj(reader, handle)
+                cls._commit_drive_sibling(handle, tmp_path, path)
         except BaseException:
             try:
                 os.unlink(tmp_path)
@@ -2247,7 +2367,9 @@ If any verification step fails, assume the USB has been compromised!
 """
 
             instructions_file = portable_root / "VERIFY_INTEGRITY.md"
-            self._write_drive_file(instructions_file, instructions_content.encode("utf-8"))
+            self._write_drive_file(
+                instructions_file, instructions_content.encode("utf-8"), mode=0o644
+            )
 
             # Clean up sensitive data (handled by main CLI encryption function)
 
@@ -2362,7 +2484,9 @@ If any verification step fails, assume the USB has been compromised!
                 project_root = Path(openssl_encrypt.__file__).parent.parent
 
             # Target directory on USB
-            usb_project_dir = portable_root / "openssl_encrypt_lib"
+            usb_project_dir = portable_root / self.LIBRARY_DIR
+            # gitlab#390: never copy the library through a link planted there
+            self._refuse_linked_directory(usb_project_dir)
 
             # Copy the openssl_encrypt module
             openssl_encrypt_src = project_root / "openssl_encrypt"
@@ -2390,10 +2514,10 @@ If any verification step fails, assume the USB has been compromised!
                 for file_name in essential_files:
                     src_file = project_root / file_name
                     if src_file.exists():
-                        shutil.copy2(src_file, usb_project_dir / file_name)
+                        self._copy_to_drive(src_file, usb_project_dir / file_name, mode=0o644)
 
                 # Create __init__.py to make it a package
-                (usb_project_dir / "__init__.py").touch()
+                self._write_drive_file(usb_project_dir / "__init__.py", b"", mode=0o644)
 
                 logger.debug(f"Successfully copied openssl_encrypt project to {usb_project_dir}")
 
@@ -2407,6 +2531,8 @@ If any verification step fails, assume the USB has been compromised!
                 logger.warning(f"OpenSSL Encrypt source directory not found: {openssl_encrypt_src}")
                 return {"copied": False, "error": "Source directory not found"}
 
+        except USBCreationError:
+            raise  # a refused (linked) library directory is not a soft failure
         except Exception as e:
             logger.error(f"Failed to copy openssl_encrypt project: {e}")
             return {"copied": False, "error": str(e)}

@@ -1071,6 +1071,23 @@ def _rekey_inherited_format_version(original_format_version: int) -> int:
     return original_format_version
 
 
+def _is_single_pass_rounds(rounds) -> bool:
+    """Whether a recorded ``rounds`` is truthful for a stage that runs once.
+
+    One definition for the encrypt-time gate, the fast-path rekey's
+    normalisation and the command reconstruction (gitlab#390): exactly the
+    integers 0 and 1 (FORMAT.md W-14a; ``None`` / absent is the caller's
+    case). Booleans, floats, strings and negative values are not.
+
+    Args:
+        rounds: The recorded member.
+
+    Returns:
+        bool: True for the int 0 or 1.
+    """
+    return not isinstance(rounds, bool) and isinstance(rounds, int) and rounds in (0, 1)
+
+
 def _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode) -> None:
     """Refuse new independent-path encryption claiming KDF rounds nothing runs.
 
@@ -1093,8 +1110,8 @@ def _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode) -> None:
 
     Raises:
         ValueError: If an enabled scrypt/balloon/hkdf entry carries a
-            ``rounds`` that is not an integer <= 1 (or absent / None) on the
-            independent topology.
+            ``rounds`` that is not the integer 0 or 1 (or absent / None) on
+            the independent topology.
     """
     if not isinstance(hash_config, dict):
         return
@@ -1115,9 +1132,10 @@ def _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode) -> None:
         rounds = cfg.get("rounds")
         if rounds is None:
             continue
-        # Only a real int <= 1 is a truthful record; 10.0, "10" or True would
-        # be copied into the metadata just the same while one pass runs.
-        if not isinstance(rounds, bool) and isinstance(rounds, int) and rounds <= 1:
+        # Only a real int 0 or 1 is a truthful record; 10.0, "10" or True would
+        # be copied into the metadata just the same while one pass runs, and a
+        # negative value is no count at all (gitlab#390).
+        if _is_single_pass_rounds(rounds):
             continue
         flag = _KDF_ROUNDS_CLI_FLAG[name]
         raise ValueError(
@@ -5166,10 +5184,15 @@ def generate_key(
                         if format_version >= 7:
                             # Secure chained derivation (v7, v8, v9, v10+)
                             # Prevents precomputation attacks by creating dependency chain
+                            # bytes(): from the second round on `password`
+                            # is a SecureBytes (bytearray) and HKDF refuses a
+                            # bytearray salt, so every round after the first
+                            # died here (gitlab#390). Same bytes, FORMAT.md
+                            # 5.5: s_i = p[0:16].
                             if hasattr(password, "to_bytes"):
-                                round_salt = password.to_bytes()[:16]
+                                round_salt = bytes(password.to_bytes()[:16])
                             else:
-                                round_salt = password[:16]
+                                round_salt = bytes(password[:16])
                         else:
                             # Legacy: Predictable derivation for v1-6 (backward compatibility only)
                             #
@@ -11025,7 +11048,12 @@ def _append_single_pass_rounds_flag(lines: list, name: str, cfg: dict, independe
     if "rounds" not in cfg:
         return
     rounds = cfg["rounds"]
-    if independent and isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 1:
+    if (
+        independent
+        and isinstance(rounds, int)
+        and not isinstance(rounds, bool)
+        and not _is_single_pass_rounds(rounds)
+    ):
         lines.append(f"  --{name}-rounds 1")
         lines.append(
             f"  # metadata recorded {name} rounds {rounds}, never applied on the "
@@ -11401,9 +11429,7 @@ def _normalise_unapplied_kdf_members(derivation_config, format_version, xor_mode
         if not isinstance(cfg, dict) or not cfg.get("enabled", False):
             continue
         rounds = cfg.get("rounds")
-        if rounds is not None and not (
-            not isinstance(rounds, bool) and isinstance(rounds, int) and rounds <= 1
-        ):
+        if rounds is not None and not _is_single_pass_rounds(rounds):
             cfg["rounds"] = 1
             notes.append(
                 f"the source recorded a {name} rounds value the independent-XOR "

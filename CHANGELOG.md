@@ -1665,6 +1665,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from a sequential file whose hkdf hash name the chain does not implement
   shows `--hkdf-algorithm sha256` (what ran) and the recorded name only as
   a filtered comment.
+- **Residuals of gitlab#389: `create-usb` writes, negative rounds, sequential
+  hkdf rounds** (gitlab#390). `keystore create-usb` / `create-usb`: every
+  file the creation writes (configuration, salt, encrypted keystore,
+  workspace marker and README, integrity file, helper scripts, root autorun
+  files, the copied executable and the project files next to the bundled
+  library) now goes to a new file that is renamed into place, as the hash
+  manifest already did - a symbolic link planted at one of those names on
+  the drive is replaced, not followed, and no longer overwrites what it
+  points to. The installation's directories (`openssl_encrypt_portable`,
+  `config`, `data`, `logs`, `openssl_encrypt_lib`) must be real directories:
+  a symbolic link or a file under one of these names is refused before
+  anything is written. The autorun clash check also sees a dangling link.
+  This covers what is on the drive when creation starts, not a process
+  rearranging the drive while it runs. File modes are as before: scripts
+  executable and documents readable subject to the umask, private files
+  owner-only; a re-created drive gets them afresh (a mode changed by hand
+  on an existing file is not kept). The help of the `keystore create-usb` rounds options says
+  that values above 1 are refused.
+  Negative scrypt / balloon / hkdf `rounds` are refused on the
+  independent-XOR path like values above 1 (only 0, 1 or absent are a
+  truthful record of a stage that runs once); the envelope re-wrap and the
+  reconstructed command treat them the same way.
+  Sequential chain (`--use-xor-composition`): an hkdf stage with more than
+  one round failed at the second round with an internal type error
+  (refusing to encrypt; no file was ever written that way). It now runs as
+  FORMAT.md 5.5 specifies. Files with one hkdf round derive the same key as
+  before.
 - **`keyserver logout`: remove the stored account password and refresh
   token, not only the access token** (gitlab#377). `clear-token` deleted the
   access token alone; a password stored with `--remember-password` and the
