@@ -253,14 +253,27 @@ class TestEnvelopeFastPathRecordsWhatRan(_Tmp):
 
         meta = json.loads(base64.b64decode(meta_b64))
         kdf = meta["derivation_config"]["kdf_config"]
-        # values the cost estimator tolerates but the writer gate does not
+        # Values the writer gate refuses. Since gitlab#392 the cost estimator
+        # refuses a rounds that is no integer too, so the rekey of such a
+        # header needs the caller's explicit --allow-high-kdf-cost.
         kdf["scrypt"]["rounds"] = 10.0
         kdf["hkdf"]["rounds"] = True
         kdf["hkdf"]["algorithm"] = "sha512\n\x1b[2J$(id)"
         with open(source, "wb") as fh:
             fh.write(base64.b64encode(json.dumps(meta).encode()) + b":" + payload)
         with mock.patch.object(crypt_core, "eprint") as eprint:
-            rekey_file(source, self._out("hostile.enc"), PASSWORD, NEW_PASSWORD, quiet=False)
+            with self.assertRaises(Exception) as refused:
+                rekey_file(source, self._out("refused.enc"), PASSWORD, NEW_PASSWORD, quiet=False)
+            self.assertIn("--allow-high-kdf-cost", str(refused.exception))
+            self.assertFalse(os.path.exists(self._out("refused.enc")))
+            rekey_file(
+                source,
+                self._out("hostile.enc"),
+                PASSWORD,
+                NEW_PASSWORD,
+                quiet=False,
+                allow_high_kdf_cost=True,
+            )
         text = "\n".join(str(call.args[0]) for call in eprint.call_args_list if call.args)
         self.assertNotIn("\x1b", text)
         self.assertNotIn("$(id)", text)

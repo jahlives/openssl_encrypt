@@ -126,8 +126,11 @@ class TestKdfTimeCeiling(unittest.TestCase):
         # F30 review: scrypt work is N*r*p, but the estimate was blind to r/p.
         # n=16384, r=256, p=16 sits at the 8 GiB memory ceiling yet does ~512x
         # the reference work; it must be refused, not estimated at seconds.
+        # (Sequential chain: only there is scrypt's `rounds` a loop - the
+        # independent-XOR path runs the stage once, which gitlab#392 models.)
         meta = {
-            "format_version": 14,
+            "format_version": 13,
+            "xor_mode": "sequential",
             "derivation_config": {
                 "hash_config": {},
                 "kdf_config": {

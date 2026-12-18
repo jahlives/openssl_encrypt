@@ -257,6 +257,12 @@ def estimate_balloon(config: Dict) -> Tuple[float, int]:
 
     # Total time scales with both space_cost and time_cost
     time_per_round = base_time * space_scale * time_scale
+    # gitlab#392: the independent-XOR path reads `delta` (mixing blocks per
+    # step, up to 100) from the file; the benchmark ran with 3. The work per
+    # block is 1 + 2 * delta hashes, which delta / 3 bounds from above.
+    delta = config.get("delta")
+    if isinstance(delta, (int, float)) and not isinstance(delta, bool) and delta > 3:
+        time_per_round *= delta / 3.0
     time_seconds = rounds * time_per_round
 
     # Balloon holds a list of `space_cost` 32-byte hash digests (balloon.py
@@ -331,6 +337,185 @@ def estimate_randomx(config: Dict) -> Tuple[float, int]:
     return (time_seconds, memory_kb)
 
 
+# gitlab#392: the KDF stages the estimator knows, and the three the
+# independent-XOR derivation runs exactly once whatever `rounds` says
+# (crypt_core.UNAPPLIED_ROUNDS_KDF_STAGES).
+_KDF_NAMES = ("pbkdf2", "argon2", "scrypt", "balloon", "hkdf", "randomx")
+_SINGLE_PASS_KDF_NAMES = ("scrypt", "balloon", "hkdf")
+
+
+def _is_round_count(rounds) -> bool:
+    """Whether a recorded ``rounds`` can be multiplied into a cost.
+
+    gitlab#392: the value comes from the file. A negative one made its stage
+    contribute NEGATIVE time, which hid another stage's cost from the time
+    ceiling; a float or a boolean is no count either.
+
+    Args:
+        rounds: The recorded member.
+
+    Returns:
+        bool: True for an integer >= 0.
+    """
+    return isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 0
+
+
+def _is_cost(value) -> bool:
+    """Whether an estimated time or memory figure is a usable, non-negative number.
+
+    Args:
+        value: A figure an estimator returned.
+
+    Returns:
+        bool: True for a finite int / float >= 0 (not a boolean).
+    """
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def _routes_independent(metadata: Dict) -> bool:
+    """Whether decrypt derives this file's key on the independent-XOR path.
+
+    The same rule ``decrypt_file`` applies (an explicit ``xor_mode``, formats
+    11 / 12 and 14+); everything else is the sequential chain. The two paths
+    use different defaults for absent members, and only the sequential chain
+    runs Balloon ``parallelism`` times.
+
+    Args:
+        metadata: Parsed metadata dictionary from the encrypted file.
+
+    Returns:
+        bool: True for the independent-XOR path.
+    """
+    format_version = metadata.get("format_version", 3)
+    if metadata.get("xor_mode", "sequential") == "independent":
+        return True
+    return (
+        isinstance(format_version, int)
+        and not isinstance(format_version, bool)
+        and (format_version in (11, 12) or format_version >= 14)
+    )
+
+
+# gitlab#392: what each derivation path uses for a member the header omits
+# (crypt_core.generate_key / compute_kdf_independent). The estimators' own
+# defaults matched neither path for Balloon (a 175-fold under-estimate on
+# the sequential chain).
+_ROUTE_DEFAULTS = {
+    True: {  # independent-XOR
+        "argon2": {"time_cost": 2, "memory_cost": 102400},
+        "scrypt": {"n": 32768, "r": 8, "p": 1},
+        "balloon": {"space_cost": 16, "time_cost": 20, "delta": 4},
+    },
+    False: {  # sequential chain
+        "argon2": {"time_cost": 3, "memory_cost": 65536},
+        "balloon": {"space_cost": 65536, "time_cost": 3, "parallelism": 4},
+    },
+}
+
+
+def _hash_sections(hash_config) -> List[Dict]:
+    """The hash-round tables a derivation can read from a header's hash_config.
+
+    gitlab#392: the sequential chain takes its hash rounds from a nested
+    ``derivation_config.hash_config`` inside the flattened dict when one is
+    there (it survives the flatten like the KDF shadows of gitlab#233), so
+    3 000 000 rounds placed there ran while the estimate saw none.
+
+    Args:
+        hash_config: The header's ``hash_config``.
+
+    Returns:
+        list: The top-level table and any nested ones (dicts only).
+    """
+    sections = []
+    if isinstance(hash_config, dict):
+        sections.append(hash_config)
+        nested = hash_config.get("derivation_config")
+        if isinstance(nested, dict) and isinstance(nested.get("hash_config"), dict):
+            sections.append(nested["hash_config"])
+        if isinstance(hash_config.get("hash_config"), dict):
+            sections.append(hash_config["hash_config"])
+    return sections
+
+
+def _kdf_candidates(metadata: Dict) -> Tuple[Dict, Dict[str, list]]:
+    """Every KDF entry of a header that a derivation path can end up reading.
+
+    gitlab#392: the decrypt paths flatten ``derivation_config.hash_config``
+    into the dict they hand the derivation and then merge ``kdf_config`` over
+    it, and the derivation reads ``enabled`` and the cost members from
+    different places depending on the path (flat entry, nested
+    ``derivation_config.kdf_config``). An entry in any of these places can
+    therefore be the one that runs - an ``argon2`` dict put directly into
+    ``hash_config`` ran with its own ``memory_cost`` while nothing estimated
+    it. Instead of modelling which one wins on which path, all of them are
+    collected and each is costed.
+
+    Args:
+        metadata: Parsed metadata dictionary from the encrypted file.
+
+    Returns:
+        tuple: ``(hash_config, candidates)`` where ``candidates`` maps a KDF
+        name to the list of entries found for it (dicts, or whatever a
+        crafted header put there).
+    """
+    format_version = metadata.get("format_version", 3)
+    candidates: Dict[str, list] = {name: [] for name in _KDF_NAMES}
+
+    def _take(section, flat: bool) -> None:
+        if not isinstance(section, dict):
+            return
+        if flat and "pbkdf2_iterations" in section:
+            # The sequential chain of the 1.4.x line reads its PBKDF2 count
+            # from this flat key when the dict reaches it unchanged (formats
+            # 1-3); costed on every line and format, whatever its type.
+            count = section["pbkdf2_iterations"]
+            if isinstance(count, dict) and "rounds" in count:
+                count = count["rounds"]
+            candidates["pbkdf2"].append({"rounds": count})
+        for name in _KDF_NAMES:
+            if name not in section:
+                continue
+            value = section[name]
+            if flat and not isinstance(value, dict):
+                # In a flat hash_config a non-dict under a KDF name is a hash
+                # round count (or the legacy pbkdf2 forms); only the object
+                # form is a KDF entry the derivation reads members from.
+                if name == "pbkdf2" and _is_round_count(value):
+                    candidates[name].append({"rounds": value})
+                continue
+            candidates[name].append(value)
+
+    if format_version >= 4:
+        derivation_config = metadata.get("derivation_config", {})
+        hash_config = derivation_config.get("hash_config", {})
+        _take(derivation_config.get("kdf_config", {}), flat=False)
+    else:
+        # Legacy v3 format: flat hash_config, PBKDF2 at root level.
+        hash_config = metadata.get("hash_config", {})
+        pbkdf2_iterations = metadata.get("pbkdf2_iterations", 0)
+        if pbkdf2_iterations != 0:
+            candidates["pbkdf2"].append({"rounds": pbkdf2_iterations})
+
+    if isinstance(hash_config, dict):
+        # For EVERY format version: KDF entries directly in hash_config reach
+        # the derivation (v3 passes the dict as it is, v4+ keeps them through
+        # the flatten - F29), and generate_key honours the nested shapes
+        # whenever they are present (F28, gitlab#233), format 3 included.
+        _take(hash_config, flat=True)
+        _shadow = hash_config.get("derivation_config")
+        if isinstance(_shadow, dict):
+            _take(_shadow.get("kdf_config"), flat=False)
+        _take(hash_config.get("kdf_config"), flat=False)
+
+    return hash_config, candidates
+
+
 def estimate_decryption_cost(metadata: Dict) -> DecryptionEstimate:
     """
     Calculate time and memory estimates from encrypted file metadata.
@@ -346,68 +531,45 @@ def estimate_decryption_cost(metadata: Dict) -> DecryptionEstimate:
     """
     estimate = DecryptionEstimate()
 
-    # Extract derivation_config (v5/v6) or fall back to root level (v3)
-    format_version = metadata.get("format_version", 3)
+    hash_config, kdf_candidates = _kdf_candidates(metadata)
 
-    if format_version >= 4:
-        # Modern format (v4, v5, v6)
-        derivation_config = metadata.get("derivation_config", {})
-        hash_config = derivation_config.get("hash_config", {})
-        kdf_config = dict(derivation_config.get("kdf_config", {}))
+    independent = _routes_independent(metadata)
 
-        # F28 (gitlab#233, CWE-770): the executor flattens derivation_config's
-        # hash_config into the dict it hands generate_key, and a nested
-        # "derivation_config"/"kdf_config" key inside hash_config is then honored
-        # by generate_key_independent_xor (which reads
-        # hash_config["derivation_config"]["kdf_config"]) -- an Argon2 memory_cost
-        # the estimator would otherwise never see. Fold any such shadowed KDF
-        # config into what we estimate so the memory ceiling accounts for it.
-        if isinstance(hash_config, dict):
-            _shadow = hash_config.get("derivation_config")
-            if isinstance(_shadow, dict) and isinstance(_shadow.get("kdf_config"), dict):
-                for _k, _v in _shadow["kdf_config"].items():
-                    # A shadowed KDF wins in the executor, so its (larger) cost
-                    # must be the one estimated; overwrite, never under-count.
-                    kdf_config[_k] = _v
-            _shadow_kdf = hash_config.get("kdf_config")
-            if isinstance(_shadow_kdf, dict):
-                for _k, _v in _shadow_kdf.items():
-                    kdf_config[_k] = _v
-    else:
-        # Legacy v3 format
-        hash_config = metadata.get("hash_config", {})
-        kdf_config = {}
-
-        # PBKDF2 stored at root level in v3
-        pbkdf2_iterations = metadata.get("pbkdf2_iterations", 0)
-        if pbkdf2_iterations > 0:
-            kdf_config["pbkdf2"] = {"rounds": pbkdf2_iterations}
-
-        # F29 (gitlab#233, CWE-770): for v1-v3 the executor passes the raw flat
-        # hash_config straight to generate_key, which honors
-        # hash_config['argon2'|'scrypt'|'balloon'|'hkdf'|'randomx'] as nested
-        # dicts. The estimator used to hard-code kdf_config={}, so a v3 file with
-        # e.g. argon2.memory_cost=128 GiB estimated ~0 KB and slipped past the
-        # memory ceiling. Model the same memory-hard KDFs the executor runs.
-        if isinstance(hash_config, dict):
-            for _kdf in ("argon2", "scrypt", "balloon", "hkdf", "randomx"):
-                _cfg = hash_config.get(_kdf)
-                if isinstance(_cfg, dict):
-                    kdf_config[_kdf] = _cfg
+    def _over_ceiling(kdf_name: str, why: str, kind: str = "KDF") -> None:
+        # Crafted metadata is untrusted: an entry that cannot be costed must
+        # not silently disable the guards. Record it as over BOTH ceilings so
+        # enforcement fires closed (gitlab#128 review); the time figure is
+        # unbounded as well so that a "yes" to the memory prompt on a terminal
+        # does not wave the unknown CPU time through (gitlab#392).
+        estimate.add_operation(
+            f"{kind}: {kdf_name.upper()} ({why})", float("inf"), HARD_MEMORY_CEILING_KB + 1
+        )
 
     # Phase 1: Hash Chain Operations
-    for algo_name, algo_config in hash_config.items():
-        if isinstance(algo_config, dict):
-            rounds = algo_config.get("rounds", 0)
-        else:
-            # Legacy format: direct integer value
-            rounds = algo_config if isinstance(algo_config, int) else 0
+    _sections = _hash_sections(hash_config)
+    if not _sections:
+        # Not a table at all: keep the old behaviour of failing the estimate
+        # (the callers refuse a failed estimate).
+        hash_config.items()
+    for _section in _sections:
+        for algo_name, algo_config in _section.items():
+            if isinstance(algo_config, dict):
+                rounds = algo_config.get("rounds", 0)
+                if isinstance(rounds, bool) or not isinstance(rounds, (int, float)):
+                    # A `rounds` that is itself an object (or null, a string):
+                    # the decrypt flatten replaces the entry by that value, so
+                    # it can smuggle a whole nested table past this loop.
+                    _over_ceiling(str(algo_name), "invalid rounds", kind="Hash")
+                    continue
+            else:
+                # Legacy format: direct integer value
+                rounds = algo_config if isinstance(algo_config, int) else 0
 
-        if rounds > 0:
-            time_sec, memory_kb = estimate_hash_operation(algo_name, rounds)
-            estimate.add_operation(
-                f"Hash: {algo_name.upper()} ({rounds:,} rounds)", time_sec, memory_kb
-            )
+            if rounds > 0:
+                time_sec, memory_kb = estimate_hash_operation(str(algo_name), rounds)
+                estimate.add_operation(
+                    f"Hash: {str(algo_name).upper()} ({rounds:,} rounds)", time_sec, memory_kb
+                )
 
     # Phase 2: KDF Operations
     kdf_estimators = {
@@ -420,28 +582,55 @@ def estimate_decryption_cost(metadata: Dict) -> DecryptionEstimate:
     }
 
     for kdf_name, estimator_func in kdf_estimators.items():
-        if kdf_name in kdf_config:
-            config = kdf_config[kdf_name]
-            # Crafted metadata is untrusted: a non-dict entry, or one that makes
-            # an estimator raise, must not silently disable the memory guard.
-            # Treat any such case as over-ceiling so enforcement fires closed
-            # (gitlab#128 review).
-            if not isinstance(config, dict):
-                estimate.add_operation(
-                    f"KDF: {kdf_name.upper()} (unparseable)", 0.0, HARD_MEMORY_CEILING_KB + 1
-                )
-                continue
+        entries = kdf_candidates[kdf_name]
+        if not entries:
+            continue
+        if not all(isinstance(entry, dict) for entry in entries):
+            _over_ceiling(kdf_name, "unparseable")
+            continue
+        # The stage runs if ANY place the derivation may read says so (pbkdf2
+        # is switched by its rounds); then every entry is costed as enabled,
+        # because the path decides which entry supplies the cost members.
+        if kdf_name != "pbkdf2" and not any(entry.get("enabled", False) for entry in entries):
+            continue
+        for entry in entries:
+            config = dict(entry)
+            if kdf_name != "pbkdf2":
+                config["enabled"] = True
+            if kdf_name in _SINGLE_PASS_KDF_NAMES and config.get("rounds") is None:
+                # absent / null: one pass, which is what the default models
+                config.pop("rounds", None)
+            if "rounds" in config:
+                # gitlab#392: the sum below would take a negative product and
+                # let one stage cancel another's cost.
+                if not _is_round_count(config["rounds"]):
+                    _over_ceiling(kdf_name, "invalid rounds")
+                    continue
+                if kdf_name in _SINGLE_PASS_KDF_NAMES:
+                    # The independent-XOR derivation runs these exactly once
+                    # whatever the member says (so `rounds: 0` is one pass,
+                    # and the `rounds: 10` of older files is one pass too);
+                    # on the sequential chain at least one pass is counted.
+                    config["rounds"] = 1 if independent else max(1, config["rounds"])
+            # Absent members: what the path that will run this file uses.
+            for _member, _default in _ROUTE_DEFAULTS[independent].get(kdf_name, {}).items():
+                config.setdefault(_member, _default)
             try:
                 time_sec, memory_kb = estimator_func(config)
+                if kdf_name == "balloon" and not independent:
+                    # The sequential chain runs `parallelism` Balloon
+                    # instances (up to 256) whose work adds up; the benchmark
+                    # figure was measured with 4.
+                    time_sec *= max(1.0, float(config["parallelism"]) / 4.0)
             except Exception:
-                estimate.add_operation(
-                    f"KDF: {kdf_name.upper()} (estimate failed)", 0.0, HARD_MEMORY_CEILING_KB + 1
-                )
+                _over_ceiling(kdf_name, "estimate failed")
                 continue
-            # Account for memory even when the estimated time is zero: the
-            # independent-XOR executor runs scrypt/balloon exactly once
-            # regardless of `rounds`, so a `rounds:0` config that estimates to
-            # 0 seconds still allocates its full memory (gitlab#128 review).
+            # gitlab#392: no member may produce a negative or non-finite
+            # figure (a negative memory_cost, time_cost, ...): the same
+            # cancellation by another route.
+            if not _is_cost(time_sec) or not _is_cost(memory_kb):
+                _over_ceiling(kdf_name, "invalid estimate")
+                continue
             if time_sec > 0 or memory_kb > 0:
                 rounds = config.get("rounds", 1)
                 estimate.add_operation(
@@ -498,7 +687,9 @@ def enforce_memory_ceiling(
     """
     from .crypt_errors import ValidationError
 
-    if allow_high_kdf_cost or peak_memory_kb <= HARD_MEMORY_CEILING_KB:
+    # 0 <= ... so that NaN or a negative figure is refused, not waved through
+    # (gitlab#392).
+    if allow_high_kdf_cost or 0 <= peak_memory_kb <= HARD_MEMORY_CEILING_KB:
         return
 
     detail = (
@@ -560,7 +751,9 @@ def enforce_time_ceiling(
     """
     from .crypt_errors import ValidationError
 
-    if allow_high_kdf_cost or total_time_seconds <= HARD_TIME_CEILING_SECONDS:
+    # 0 <= ... so that NaN or a negative figure is refused, not waved through
+    # (gitlab#392).
+    if allow_high_kdf_cost or 0 <= total_time_seconds <= HARD_TIME_CEILING_SECONDS:
         return
 
     # total_time_seconds may be float('inf') as a fail-closed marker (the
@@ -612,6 +805,8 @@ def format_time(seconds: float) -> str:
     Returns:
         Formatted string (e.g., "250ms", "1.5s", "2m 30s")
     """
+    if not math.isfinite(seconds):
+        return "unbounded"  # the fail-closed marker of an entry that cannot be costed
     if seconds < 1.0:
         return f"{seconds*1000:.0f}ms"
     elif seconds < 60:

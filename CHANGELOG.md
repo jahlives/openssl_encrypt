@@ -571,6 +571,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Decrypt cost ceilings: a crafted header could hide KDF cost from the
+  estimate** (gitlab#392, ADVISORY 2026-51, GHSA-rp9p-phcm-pq4x). Before any
+  KDF runs, decrypt estimates the cost of the file's key derivation from its
+  (untrusted) header and refuses above 8 GiB of memory or 120 s unless
+  `--allow-high-kdf-cost` is given. Several header shapes made the estimate
+  come out lower than what the derivation then did: (1) a negative `rounds`
+  in one KDF entry contributed negative time and cancelled the cost of
+  another stage; (2) `rounds: 0` estimated a scrypt, balloon or hkdf stage at
+  0 s, while the default (independent-XOR) derivation runs these once
+  whatever `rounds` says; (3) a KDF entry placed directly in
+  `derivation_config.hash_config` instead of `kdf_config` reached the
+  derivation but was not estimated at all - an Argon2 entry there ran with
+  its own `memory_cost` (64 GiB in the reproduction, estimated at 64 KB);
+  (4) hash rounds in a table nested inside `hash_config` ran on the
+  sequential chain without being estimated; (5) members a header left out
+  were estimated with one derivation path's defaults whichever path ran the
+  file (sequential Balloon: about 175 times too low), sequential Balloon
+  time ignored `parallelism`, and asymmetric decrypt - which always derives
+  on the sequential chain - let the header's `xor_mode` pick the cheaper
+  defaults; (6) an entry that could not be estimated counted as over the
+  memory ceiling but as 0 s, and a failed estimate was checked for memory
+  only. The estimator now costs every entry a derivation path can read
+  (`kdf_config`, the flat `hash_config` entry, the nested shapes and nested
+  hash tables) for the path that runs the file, treats a stage as running
+  if any of them enables it, counts at least one pass for scrypt / balloon /
+  hkdf, models Balloon's `delta` and (relative to the benchmark's 4
+  instances) its `parallelism`, and records an entry it cannot cost as over
+  BOTH ceilings; the ceiling checks refuse NaN and negative figures.
+  Not part of this fix: the cost model itself is still below real runtimes
+  by a bounded but large factor for some stages (sequential hash loop about
+  45 times, Balloon about 4 times) and the keystore's gate checks memory
+  only (gitlab#393). On the default path the recorded `rounds` of scrypt /
+  balloon / hkdf no longer multiplies the estimate (one pass runs), so files
+  written before gitlab#337 with `rounds: 10` there estimate lower than
+  before. Compatibility: a file whose header carries a
+  negative or non-integer KDF `rounds` (the reference never wrote one,
+  except an explicitly negative `--hkdf-rounds` before gitlab#390) now needs
+  `--allow-high-kdf-cost` to decrypt; a sequential-chain file written with
+  `--balloon-parallelism` above 6 and otherwise default Balloon settings now
+  estimates above 120 s and asks for confirmation (or the flag); Balloon
+  entries on the default path estimate about a third higher.
 - **Plugin sandbox: the child-to-parent result channel no longer unpickles
   plugin output** (gitlab#316, ADVISORY 2026-46, GHSA-m33q-5hq7-4w55). The
   process-isolated executor read the worker's result with

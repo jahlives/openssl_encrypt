@@ -7178,11 +7178,16 @@ def decrypt_file_asymmetric(
             )
 
             try:
-                _asym_estimate = estimate_decryption_cost(metadata)
+                # gitlab#392: this path always derives on the sequential
+                # chain, whatever `xor_mode` the header claims; the estimate
+                # must use that chain's defaults and Balloon scaling.
+                _asym_estimate = estimate_decryption_cost({**metadata, "xor_mode": "sequential"})
             except Exception:
                 _asym_estimate = None
             if _asym_estimate is None:
                 enforce_memory_ceiling(float("inf"), allow_high_kdf_cost=allow_high_kdf_cost)
+                # gitlab#392: an estimate that failed says nothing about time either.
+                enforce_time_ceiling(float("inf"), allow_high_kdf_cost=allow_high_kdf_cost)
             else:
                 enforce_memory_ceiling(
                     _asym_estimate.peak_memory_kb, allow_high_kdf_cost=allow_high_kdf_cost
@@ -11544,6 +11549,8 @@ def _rekey_envelope_fast(
         _rk_estimate = None
     if _rk_estimate is None:
         enforce_memory_ceiling(float("inf"), allow_high_kdf_cost=allow_high_kdf_cost)
+        # gitlab#392: an estimate that failed says nothing about time either.
+        enforce_time_ceiling(float("inf"), allow_high_kdf_cost=allow_high_kdf_cost)
     else:
         enforce_memory_ceiling(_rk_estimate.peak_memory_kb, allow_high_kdf_cost=allow_high_kdf_cost)
         # F30 (gitlab#247): also refuse an over-ceiling estimated CPU time.
@@ -11958,6 +11965,8 @@ def _recover_envelope_dek(
             _rec_estimate = None
         if _rec_estimate is None:
             enforce_memory_ceiling(float("inf"), allow_high_kdf_cost=allow_high_kdf_cost)
+            # gitlab#392: an estimate that failed says nothing about time either.
+            enforce_time_ceiling(float("inf"), allow_high_kdf_cost=allow_high_kdf_cost)
         else:
             enforce_memory_ceiling(
                 _rec_estimate.peak_memory_kb, allow_high_kdf_cost=allow_high_kdf_cost
@@ -12547,6 +12556,8 @@ def _password_unwrap_and_rewrapper(meta: dict, password, allow_high_kdf_cost: bo
         _est = None
     if _est is None:
         enforce_memory_ceiling(float("inf"), allow_high_kdf_cost=allow_high_kdf_cost)
+        # gitlab#392: an estimate that failed says nothing about time either.
+        enforce_time_ceiling(float("inf"), allow_high_kdf_cost=allow_high_kdf_cost)
     else:
         enforce_memory_ceiling(_est.peak_memory_kb, allow_high_kdf_cost=allow_high_kdf_cost)
         enforce_time_ceiling(_est.total_time_seconds, allow_high_kdf_cost=allow_high_kdf_cost)
@@ -13854,6 +13865,8 @@ def decrypt_file(
         # cannot even be computed is treated as over-ceiling rather than waved
         # through (still escapable via allow_high_kdf_cost).
         enforce_memory_ceiling(float("inf"), allow_high_kdf_cost=allow_high_kdf_cost)
+        # gitlab#392: an estimate that failed says nothing about time either.
+        enforce_time_ceiling(float("inf"), allow_high_kdf_cost=allow_high_kdf_cost)
     else:
         if parallel_kdf:
             # The parallel-KDF path runs components concurrently, so its real
