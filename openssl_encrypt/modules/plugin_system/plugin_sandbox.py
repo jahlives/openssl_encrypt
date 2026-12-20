@@ -1978,6 +1978,18 @@ class PluginSandbox:
                     process.kill()
                     process.join(timeout=5.0)
             return PluginResult.error_result(f"Process execution error: {str(e)}")
+        except BaseException:
+            # Ctrl-C or an exit request while the worker runs: it must not
+            # outlive this call (multiprocessing's own exit handling no
+            # longer knows the worker - only this module reaps it).
+            _kill_worker_group(process)
+            try:
+                if process.is_alive():
+                    process.kill()
+                process.join(timeout=5.0)
+            except Exception:  # pragma: no cover - best effort on the way out
+                pass
+            raise
 
     def _cleanup_temp_directory(self, temp_dir: str):
         """Safely cleanup temporary directory."""

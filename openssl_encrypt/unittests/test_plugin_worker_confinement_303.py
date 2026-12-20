@@ -327,6 +327,25 @@ except os_sandbox.OSSandboxError as error:
         self.assertEqual(report["outcome"], "refused")
         self.assertIn("threads", report["why"])
 
+    def test_an_interrupt_while_the_worker_runs_stops_the_worker(self):
+        """Ctrl-C in the host: the worker is killed, not left running."""
+        from openssl_encrypt.modules.plugin_system import plugin_sandbox
+
+        seen = {}
+        real = plugin_sandbox._recv_frame_with_deadline
+
+        def interrupt(reader, deadline, process=None):
+            seen["process"] = process
+            raise KeyboardInterrupt
+
+        sandbox = PluginSandbox()
+        context = PluginSecurityContext(plugin_id="escape_probe_303", capabilities=set())
+        with mock.patch.object(plugin_sandbox, "_recv_frame_with_deadline", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                sandbox._execute_in_process(EscapeProbePlugin(), context, 60, 256)
+        self.assertIsNotNone(seen.get("process"), real)
+        self.assertFalse(seen["process"].is_alive())
+
     def test_host_environment_is_untouched_by_starting_a_worker(self):
         from openssl_encrypt.modules.plugin_system.plugin_sandbox import (
             _start_worker_single_threaded,

@@ -728,12 +728,10 @@ class SimpleTestPlugin(PreProcessorPlugin):
                     plugin_source=plugin_source,
                 )
 
-                # Should fail due to timeout or process crash
+                # Must fail because of the timeout - not because the worker
+                # crashed or could not load the plugin
                 self.assertFalse(result.success)
-                self.assertTrue(
-                    "timed out" in result.message.lower() or "process" in result.message.lower(),
-                    f"Expected timeout or process failure, got: {result.message}",
-                )
+                self.assertIn("timed out", result.message.lower())
             finally:
                 sys.modules.pop("_slow_plugin_mod", None)
                 os.unlink(slow_module_path)
