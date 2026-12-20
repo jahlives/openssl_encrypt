@@ -389,8 +389,26 @@ class TestOverridesAreEffective(_Base):
                 code, out, err = _run_cli(["derive-password", opt, secret])
                 self.assertEqual(code, 2)
                 self.assertNotIn(secret, err + out)
-        code, out, err = _run_cli(["derive-password", "--password-policy", "strict"])
-        self.assertEqual(code, 2)
+        # 1.4 line (gitlab#401): what 1.4.9 accepted and ignored is still
+        # accepted - "strict" and out-of-range minimums included - and the
+        # action says that the options do nothing
+        code, out, err = _run_cli(
+            [
+                "derive-password",
+                "--password-policy",
+                "strict",
+                "--min-password-length",
+                "0",
+                "--password",
+                "x",
+                "--salt",
+                "00112233445566778899aabbccddeeff",
+                "--sha256-rounds",
+                "1",
+            ]
+        )
+        self.assertNotIn("expected", err)
+        self.assertIn("no effect", err)
 
     def test_generate_password_min_length_override(self):
         code, out, err = _run_cli(["generate-password", "8", "--min-password-length", "20"])

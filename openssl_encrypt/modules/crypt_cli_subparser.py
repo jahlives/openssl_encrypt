@@ -567,6 +567,34 @@ def _non_echoing_float(value: str) -> float:
     return parsed
 
 
+def _ignored_policy_level(value: str) -> str:
+    """derive-password on the 1.4 line: any level 1.4.9 accepted, never echoing.
+
+    The action never applied a password policy; release 1.4.9 accepted the
+    option (including the former ``strict``) and ignored it (gitlab#401).
+    """
+    lowered = str(value).strip().lower()
+    if lowered in ("none", "strict") or lowered in _POLICY_LEVELS:
+        return lowered
+    raise argparse.ArgumentTypeError("expected a password policy level")
+
+
+def _ignored_int(value: str) -> int:
+    """An ignored integer option: any integer, never echoing the token."""
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected an integer") from None
+
+
+def _ignored_float(value: str) -> float:
+    """An ignored number option: any number, never echoing the token."""
+    try:
+        return float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a number") from None
+
+
 def _shred_passes_type(value: str) -> int:
     """``type=`` for ``--shred-passes``: an integer between 1 and 100 (gitlab#350).
 
@@ -2084,7 +2112,7 @@ def setup_derive_password_parser(subparser):
     # Password policy options
     subparser.add_argument(
         "--password-policy",
-        type=str,
+        type=_ignored_policy_level,
         metavar="LEVEL",
         default="none",
         help="No effect in derive-password (accepted for command lines written for earlier "
@@ -2095,13 +2123,13 @@ def setup_derive_password_parser(subparser):
     # them. They are still accepted and ignored - the action warns.
     subparser.add_argument(
         "--min-password-length",
-        type=int,
+        type=_ignored_int,
         default=None,
         help=argparse.SUPPRESS,
     )
     subparser.add_argument(
         "--min-password-entropy",
-        type=float,
+        type=_ignored_float,
         default=None,
         help=argparse.SUPPRESS,
     )
