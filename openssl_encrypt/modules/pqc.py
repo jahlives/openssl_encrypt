@@ -75,7 +75,7 @@ def unknown_label_warning(label) -> None:
     """
     message = (
         "WARNING: this file records the PQC data cipher "
-        f"'{sanitize_for_display(str(label))[:40]}', which this release does not "
+        f"'{sanitize_for_display(str(label)):.40}', which this release does not "
         "know; reading it as AES-GCM, as releases up to 1.4.9 did. Re-encrypt the "
         "file (release 1.5 refuses such a label)."
     )
