@@ -588,6 +588,14 @@ def _start_worker_single_threaded(process) -> None:
             for name in _SINGLE_THREAD_ENVIRONMENT:
                 os.environ[name] = "1"
             process.start()
+            # Only this module reaps the worker: multiprocessing reaps every
+            # exited child it tracks whenever another process is started,
+            # which would free the worker's pid (its group's id) under the
+            # code that still has to kill the group.
+            try:
+                multiprocessing.process._children.discard(process)
+            except Exception:  # pragma: no cover - private API changed
+                pass
         finally:
             for name, value in saved.items():
                 if value is None:

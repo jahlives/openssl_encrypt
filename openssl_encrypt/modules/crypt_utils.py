@@ -778,7 +778,10 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
             try:
                 _restore_fd = os.open(
                     file_path,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
                 )
                 _now = os.fstat(_restore_fd)
                 if (_now.st_dev, _now.st_ino) == original_identity and hasattr(os, "fchmod"):
