@@ -1326,30 +1326,7 @@ class USBDriveCreator:
                 logger.warning(warning)
                 eprint(warning)
 
-            # Import the complex hash chaining functionality from crypt_core
-            from ..crypt_core import multi_hash_password
-
-            # Use the same multi-hash system as main CLI
-            hashed_password = multi_hash_password(
-                password=bytes(password),
-                salt=salt,
-                hash_config=hash_config,
-                quiet=True,  # Suppress output during USB creation
-                progress=False,
-                debug=False,
-            )
-
-            # Ensure we get exactly the key length we need (32 bytes for AES-256)
-            if len(hashed_password) != self.KEY_LENGTH:
-                # Hash the result to get the exact length we need
-                import hashlib
-
-                normalized = bytearray(hashlib.sha256(hashed_password).digest())
-                del normalized[self.KEY_LENGTH :]
-                secure_memzero(hashed_password)
-                return normalized
-
-            return bytearray(hashed_password)
+            return self._hash_chain_key(password, hash_config, salt)
 
         except Exception as error:
             # gitlab#397: fail closed. This used to fall back to PBKDF2 on any
@@ -1359,6 +1336,36 @@ class USBDriveCreator:
             # only where no hash_config is given (above). Only the type of
             # the error is reported: its text can carry derivation details.
             if opening and self.LEGACY_PBKDF2_FALLBACK_ON_READ:
+                # A drive with whirlpool rounds that 1.4.9 created on a
+                # machine without the whirlpool module was sealed with SHA-512
+                # in its place (1.4.9 substituted it without a word). The
+                # chain refuses that substitution now (gitlab#294); for
+                # OPENING such a drive it is reproduced - the drive opened
+                # with 1.4.9 on this machine and has to keep opening.
+                try:
+                    wants_whirlpool = bool(
+                        (self._running_drive_stages(hash_config) or {}).get("whirlpool")
+                    )
+                except Exception:
+                    wants_whirlpool = False
+                if wants_whirlpool:
+                    try:
+                        key = self._hash_chain_key(
+                            password, hash_config, salt, legacy_whirlpool_sha512=True
+                        )
+                    except Exception:
+                        key = None
+                    if key is not None:
+                        warning = (
+                            "WARNING: this drive's key derivation has Whirlpool rounds, but "
+                            "the whirlpool module is not usable here; deriving with SHA-512 "
+                            "in its place, as releases up to 1.4.9 did, so that a drive "
+                            "created that way still opens. Re-create the drive without "
+                            "Whirlpool rounds. (Release 1.5.0 does not open it.)"
+                        )
+                        logger.warning(warning)
+                        eprint(warning)
+                        return key
                 warning = (
                     "WARNING: the drive's configured key derivation failed "
                     f"({type(error).__name__}); deriving with PBKDF2 instead, as earlier "
@@ -1373,6 +1380,50 @@ class USBDriveCreator:
                 "The configured key derivation failed "
                 f"({type(error).__name__}); refusing to fall back to PBKDF2."
             ) from error
+
+    def _hash_chain_key(
+        self,
+        password: SecureBytes,
+        hash_config: Dict,
+        salt: bytes,
+        legacy_whirlpool_sha512: bool = False,
+    ) -> bytearray:
+        """Run the configured hash chain and cut the result to the key length.
+
+        Args:
+            password: The master password.
+            hash_config: The hash configuration.
+            salt: The drive's salt.
+            legacy_whirlpool_sha512: Reproduce the SHA-512 substitution for a
+                missing whirlpool module (reading a drive made that way only).
+
+        Returns:
+            The drive key (the caller wipes it).
+        """
+        from ..crypt_core import multi_hash_password
+
+        extra = {"legacy_whirlpool_sha512": True} if legacy_whirlpool_sha512 else {}
+        hashed_password = multi_hash_password(
+            password=bytes(password),
+            salt=salt,
+            hash_config=hash_config,
+            quiet=True,  # Suppress output during USB creation
+            progress=False,
+            debug=False,
+            **extra,
+        )
+
+        # Ensure we get exactly the key length we need (32 bytes for AES-256)
+        if len(hashed_password) != self.KEY_LENGTH:
+            # Hash the result to get the exact length we need
+            import hashlib
+
+            normalized = bytearray(hashlib.sha256(hashed_password).digest())
+            del normalized[self.KEY_LENGTH :]
+            secure_memzero(hashed_password)
+            return normalized
+
+        return bytearray(hashed_password)
 
     def _derive_key_pbkdf2_fallback(
         self, password: SecureBytes, salt: Optional[bytes] = None

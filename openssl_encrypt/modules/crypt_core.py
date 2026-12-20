@@ -2070,9 +2070,16 @@ def multi_hash_password(
     format_version=9,
     collect_intermediates=False,
     key_length=32,
+    legacy_whirlpool_sha512=False,
 ):
     """
     Apply multiple rounds of different hash algorithms to a password.
+
+    ``legacy_whirlpool_sha512`` reproduces, for THIS call, what releases up
+    to 1.4.9 did when the whirlpool module was missing or failed: SHA-512 in
+    its place (the same switch as the environment variable named by
+    ``_WHIRLPOOL_FALLBACK_ENV``, without touching the process environment).
+    Only for reading data that was written that way.
 
     This function implements a layered approach to password hashing, allowing
     multiple different algorithms to be applied in sequence. This provides defense
@@ -2643,7 +2650,10 @@ def multi_hash_password(
                                     # unless the decrypt-only recovery hatch
                                     # deliberately reproduces the legacy
                                     # substituted derivation.
-                                    if os.environ.get(_WHIRLPOOL_FALLBACK_ENV) != "1":
+                                    if (
+                                        os.environ.get(_WHIRLPOOL_FALLBACK_ENV) != "1"
+                                        and not legacy_whirlpool_sha512
+                                    ):
                                         raise KeyDerivationError(
                                             "Whirlpool hash stage failed; "
                                             "refusing to substitute SHA-512. "
@@ -2683,7 +2693,10 @@ def multi_hash_password(
                         # decrypt-only recovery hatch deliberately reproduces
                         # the legacy substituted derivation for files that
                         # were WRITTEN that way.
-                        if os.environ.get(_WHIRLPOOL_FALLBACK_ENV) != "1":
+                        if (
+                            os.environ.get(_WHIRLPOOL_FALLBACK_ENV) != "1"
+                            and not legacy_whirlpool_sha512
+                        ):
                             raise KeyDerivationError(
                                 "this derivation requires the Whirlpool hash "
                                 "stage, but the whirlpool module is not "
