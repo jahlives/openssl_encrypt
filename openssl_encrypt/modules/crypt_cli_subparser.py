@@ -712,11 +712,11 @@ def setup_encrypt_parser(subparser):
         elif algo == "ml-kem-1024-chacha20":
             description = "ML-KEM-1024 with ChaCha20-Poly1305 (post-quantum)"
         elif algo == "hqc-128-hybrid":
-            description = "HQC-128 hybrid mode (post-quantum)"
+            description = "HQC-128 hybrid mode (historical files only: encrypting is refused)"
         elif algo == "hqc-192-hybrid":
-            description = "HQC-192 hybrid mode (post-quantum)"
+            description = "HQC-192 hybrid mode (historical files only: encrypting is refused)"
         elif algo == "hqc-256-hybrid":
-            description = "HQC-256 hybrid mode (post-quantum)"
+            description = "HQC-256 hybrid mode (historical files only: encrypting is refused)"
         elif algo == EncryptionAlgorithm.THREEFISH_512.value:
             description = "Threefish-512 with Poly1305 (256-bit PQ security, high security)"
         elif algo == EncryptionAlgorithm.THREEFISH_1024.value:

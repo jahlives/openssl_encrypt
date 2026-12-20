@@ -4,7 +4,7 @@ A Python-based file encryption tool with modern ciphers, post-quantum algorithms
 
 Built to encrypt anything from grandma's pie recipe to the nuclear launch codes — with parameters to satisfy every paranoia level in between. Sensible, secure defaults out of the box; fully tunable KDF chains and cipher choices when you want to crank the cost to match the threat.
 
-> **Looking for the stable release?** The latest stable version is [v1.4.9](https://github.com/jahlives/openssl_encrypt/releases/tag/v1.4.9) on the releases/1.4.x branch — a **security & maintenance release**; upgrading from 1.4.8 is recommended.
+> **Looking for the stable release?** The latest stable version is [v1.4.10](https://github.com/jahlives/openssl_encrypt/releases/tag/v1.4.10) on the releases/1.4.x branch — a **security & maintenance release**; upgrading from 1.4.9 is recommended.
 
 ## History
 
@@ -49,7 +49,7 @@ For deep-dives into the cryptographic design and security policies of this proje
 * **[Security Policy](SECURITY.md)**: Threat model and non-goals, supported versions, cryptographic standards, anti-oracle policy, source-code integrity, and how to responsibly disclose vulnerabilities.
 
 ### Key Security Features at a Glance:
-* **Post-Quantum Ready**: Hybrid encryption using NIST-standardized KEMs (HQC, CROSS, MAYO).
+* **Post-Quantum Ready**: Hybrid encryption with the NIST-standardized ML-KEM (FIPS 203) at three security levels; files written with the historical HQC, MAYO and CROSS hybrids remain readable.
 * **Deterministic AEAD**: AES-SIV support for maximum protection against nonce-misuse.
 * **Metadata Integrity**: Cryptographic binding of headers to prevent tampering (on AEAD-supported ciphers).
 * **Memory-Hard KDF + RandomX**: Argon2id (and Balloon) memory-hardness bounds an attacker's guess rate — the primary, load-bearing defense against ASIC/GPU brute-force clusters. The STANDARD template also chains **RandomX** (10 rounds) as genuine **defense-in-depth**: it is *not* a memory-hard KDF and does not replace Argon2id's per-guess cost, but it earns its anti-ASIC value a different way — RandomX is heavily optimized for commodity CPUs (it is Monero's anti-ASIC proof-of-work), so a general-purpose CPU is already near-optimal and custom silicon is highly unlikely to beat it. Net: Argon2id memory remains the primary cost lever; RandomX makes specialized hardware an even worse bet on top of it.
@@ -58,9 +58,15 @@ For deep-dives into the cryptographic design and security policies of this proje
 * **Threefish-512/1024**: Native AEAD ciphers with 256/512-bit post-quantum security margins.
 * **Streaming Chunked Encryption**: Constant-memory authenticated encryption for multi-gigabyte files (format v12).
 ---
-## 🚧 What's New in v1.4.10 (unreleased)
+## 🚀 What's New in v1.4.10
 
-**In development on the 1.4.x line** — everything below is merged but not yet released.
+**Current Release:** v1.4.10 | **Type:** Security & maintenance release | **Status:** Stable | **Tests:** 6100+ passing
+
+- **Security fixes (1.4.10)**: this release resolves the advisories 2026-44 to 2026-54 in [SECURITY.md](SECURITY.md) — among them: a cascade file's key re-wrap reused per-layer keys and nonces; GPG signature verification matched a fingerprint by suffix; asymmetric decrypt echoed the plaintext to stdout; the default `encrypt` route applied no password policy; a crafted header could hide KDF cost from the decrypt ceilings; the key of a portable drive was a single SHA-256 when its configuration asked for stages the drive does not run; `--argon2-preset` given alone never ran Argon2; and the plugin "sandbox" did not contain plugin code. Upgrading is recommended; SECURITY.md says for each advisory whether existing files, drives or credentials need action.
+- **Everything 1.4.9 can decrypt, 1.4.10 can decrypt**: the fixes refuse to *write* weak or unreadable data and warn about existing data; they do not strand it. Where an earlier release silently skipped a key-derivation stage or substituted a hash, decryption reproduces that with a warning that names the problem (some cases need the documented recovery setting, which the error message names). `derive-password` keeps deriving the values 1.4.9 derived and warns about options that never had an effect. `info` reports, without your password, which files should be re-encrypted before moving to 1.5.
+- **Key derivation fails closed (1.4.10)**: a configured Argon2, Balloon, Scrypt, HKDF or RandomX stage that cannot run stops the encryption instead of silently deriving a weaker key; hash options that were recorded but never applied are refused; the writer refuses combinations whose output no reader accepts (the historical `hqc-*`, `mayo-*` and `cross-*` hybrids are read-only now — use `ml-kem-*-hybrid`).
+- **Plugins are trusted code, and processor plugins are confined (1.4.10)**: see [Plugin trust model](#plugin-trust-model). On Linux the worker process for pre- and post-processor plugins is confined by the kernel to the capabilities the plugin declared.
+- **No behaviour switch through `PYTEST_CURRENT_TEST` (1.4.10)**: production code no longer relaxes the password policy or changes its error handling when that environment variable happens to be set.
 
 - **Desktop GUI moved to its own project (1.4.10)**: the in-tree Flutter GUI (`desktop_gui/`) is removed from this repository; it is now developed and released separately as `openssl_encrypt_gui`, and this repository builds the CLI only. `--gui` now launches an *installed* GUI — resolved via `OPENSSL_ENCRYPT_GUI`, a known install location, the GUI Flatpak, or an `openssl-encrypt-gui` launcher on `PATH` — and tells you where to get it when none is found (`--gui-legacy` still starts the built-in tkinter interface).
 - **CLI-only Flatpak (1.4.10)**: `com.opensslencrypt.OpenSSLEncrypt` is now the command-line app with all dependencies prebuilt (liboqs, pcsc-lite, Threefish); the desktop GUI ships as its own Flatpak app (`com.opensslencrypt.OpenSSLEncryptGui`, built from the GUI project). Existing installs of the old id upgrade in place to the CLI-only app.
@@ -68,9 +74,9 @@ For deep-dives into the cryptographic design and security policies of this proje
 - **`crypt capabilities` — machine-readable capability manifest (1.4.10)**: prints a JSON manifest of what this CLI build supports (commands, flags, features, JSON endpoints/fields), introspected from the live parsers so it cannot drift — built so the separately-released GUI can gate its screens on the CLI version it is actually paired with.
 - **Fixes (1.4.10)**: the YubiKey touch prompt is echoed to stderr so a GUI driving the CLI as a subprocess can surface it; README refreshed for the 1.4.9 release plus a documentation-vs-code staleness sweep.
 
-## 🚀 What's New in v1.4.9
+## What's New in v1.4.9
 
-**Current Release:** v1.4.9 | **Type:** Security & maintenance release | **Status:** Stable | **Tests:** 4300+ passing
+**Released:** 2026-08-12 | **Type:** Security & maintenance release
 
 Everything that landed since v1.4.1:
 
@@ -104,7 +110,8 @@ Everything that landed since v1.4.1:
 - **Platform support**: Python 3.11+ required; Python 3.14 fully supported including the Threefish native extension (PyO3 0.26)
 
 **Release History:**
-- **v1.4.9** (Current) - Security & maintenance release: pre-authentication KDF cost ceilings, authenticated recovery slots, genuinely encrypted portable-USB workspace, plugin signing by default, environment-variable credentials, `plugin pepper`/`plugin integrity` CLIs, JSON output batch, seven broken commands fixed
+- **v1.4.10** (Current) - Security & maintenance release: advisories 2026-44 to 2026-54 resolved, fail-closed key derivation with full decrypt compatibility for 1.4.9 files, kernel-confined plugin worker, CLI-only Flatpak, uniform `--json` output and the `capabilities` manifest
+- **v1.4.9** - Security & maintenance release: pre-authentication KDF cost ceilings, authenticated recovery slots, genuinely encrypted portable-USB workspace, plugin signing by default, environment-variable credentials, `plugin pepper`/`plugin integrity` CLIs, JSON output batch, seven broken commands fixed
 - **v1.4.8** - Format v14 default (independent-XOR TLV seed, KEM transcript binding), cross-line PQC compatibility, `check-password` + pattern-aware strength, signed per-package plugin manifests, security-review fix batch
 - **v1.4.7** - Documentation/packaging release: README and PyPI project page updated for the 1.4.6 feature set (no functional changes)
 - **v1.4.6** - PIV/PKCS#11 HSM backend, source-code integrity manifest, envelope encryption with O(header) rekey, detached ML-DSA-65 signing, ASCII armor, Independent XOR v13 default, sequential-XOR KDF-cost fix (ADVISORY 2026-02), streaming decrypt fix
@@ -251,7 +258,7 @@ Centralized cryptographic algorithm registration and validation framework.
 - Cipher Registry: 8 symmetric encryption algorithms
 - Hash Registry: 12 cryptographic hash functions
 - KDF Registry: 8 key derivation functions
-- KEM Registry: 6 Key Encapsulation Mechanisms (ML-KEM, HQC)
+- KEM Registry: 6 Key Encapsulation Mechanisms (ML-KEM, HQC — HQC is registered for reading historical files; encrypting with it is refused since 1.4.10)
 - Signature Registry: 14 post-quantum signature algorithms
 - CLI command: `crypt list-algorithms`
 - Security level indicators and validation
@@ -346,13 +353,14 @@ or `--enable-randomx`): without one the value is only hashed, which does not slo
 guessing the password - the command prints a warning, and release 1.5.0 refuses it.
 Each `--enable-*` stage needs its rounds option here (`--argon2-rounds`, `--scrypt-rounds`,
 `--balloon-rounds`, `--randomx-rounds`, at least 1): without it the stage does not run.
+`--enable-scrypt` additionally needs `--scrypt-n` (a power of two, for example 16384).
 Such a command line still derives the value of earlier releases (stretched by a PBKDF2
 fallback instead of the stage) and prints a warning; release 1.5.0 refuses it and cannot
 derive that value, so move whatever it protects to a value derived with real rounds.
 Options the action does not apply are reported with a warning (release 1.5.0 refuses them): `--argon2-time`,
 `--argon2-memory`, `--argon2-hash-len`, `--argon2-type`, `--argon2-preset` (the Argon2 stage
 runs as Argon2id with time cost 3 and 64 MiB; use `--argon2-rounds` and
-`--argon2-parallelism` to change the work), `--balloon-hash-len`, `--kdf-rounds`, the
+`--argon2-parallelism` to change the work), `--balloon-hash-len`, `--kdf-rounds`, `--pbkdf2-iterations`, the
 templates, and stage options without the stage's `--enable-*` flag.
 
 ### Diceware Passphrase Generation
@@ -508,7 +516,7 @@ Complete overhaul of the desktop GUI with advanced cryptographic features and im
 
 ### Backward Compatibility
 
-- Compatible with all earlier encrypted files: v3–v13 decrypt unchanged
+- Compatible with all earlier encrypted files: v3–v14 decrypt unchanged
 - Automatic format detection and migration
 - V3–V8 metadata formats deprecated due to security vulnerability (read-only support maintained; the cost-bypassing v8/v10 sequential-XOR variants are refused for *new* files)
 - V14 metadata format (current): independent-XOR robust combiner with a length-prefixed TLV seed and KEM transcript binding
@@ -520,9 +528,9 @@ Complete overhaul of the desktop GUI with advanced cryptographic features and im
 **Note:** HQC (Hamming Quasi-Cyclic) post-quantum cryptography is not functional in v1.2.x releases due to fork-safety issues in liboqs on certain AMD64 systems. Files encrypted with HQC algorithms (hqc-128, hqc-192, hqc-256) cannot be decrypted reliably in these versions.
 
 - ✅ **Other PQC algorithms work correctly**: Kyber/ML-KEM, Dilithium, Falcon, SPHINCS+, and all other supported post-quantum algorithms function as expected in v1.2.x
-- ✅ **HQC fully supported in v1.3.0+**: The issue has been resolved in version 1.3.0 and later through improved multiprocessing handling
+- ✅ **HQC files decrypt in v1.3.0+**: The issue has been resolved in version 1.3.0 and later through improved multiprocessing handling. Since 1.4.10 HQC is read-only: existing HQC files remain decryptable, encrypting with HQC is refused (use `ml-kem-*-hybrid`)
 
-**Recommendation:** If you need to encrypt or decrypt files using HQC algorithms, please upgrade to version 1.3.0 or later.
+**Recommendation:** If you need to decrypt files that use HQC algorithms, use version 1.3.0 or later.
 
 **For v1.2.x users:** If you have files encrypted with HQC, you can:
 1. Upgrade to v1.3.0+ to decrypt them
@@ -617,7 +625,7 @@ The architecture provides several security properties:
 |GPU/ASIC parallelization|Memory-hardness of Argon2id/Balloon caps guesses-per-second; raise Argon2id memory to harden further|
 |Rainbow tables          |Dynamic per-round salts prevent precomputation                   |
 |Time-memory trade-offs  |Memory-hard KDFs penalize trading memory for computation         |
-|Quantum key recovery    |Hybrid PQC modes (ML-KEM, HQC) for key encapsulation             |
+|Quantum key recovery    |Hybrid PQC modes (ML-KEM) for key encapsulation                  |
 
 > **Note:** sequential chaining is *not* listed as the anti-parallelization defense. Chaining only serializes the work *within* a single guess; it cannot prevent an attacker from evaluating many guesses concurrently. Per-guess cost (memory-hardness), not the chaining, is what bounds attacker throughput.
 
@@ -683,12 +691,9 @@ Hybrid encryption combining classical symmetric ciphers with post-quantum KEMs:
 - **ML-KEM** (FIPS 203): ML-KEM-512, ML-KEM-768, ML-KEM-1024
 - **Kyber**: Kyber-512, Kyber-768, Kyber-1024 (original implementation)
 
-**NIST Selected (2025):**
+**Read-only historical hybrids (decrypt only; encryption is refused since 1.4.10 — use `ml-kem-*-hybrid` for new files):**
 
 - **HQC**: HQC-128, HQC-192, HQC-256
-
-**Signature Schemes (for authenticated encryption):**
-
 - **MAYO**: MAYO-1, MAYO-2, MAYO-3, MAYO-5
 - **CROSS**: CROSS-R-SDPG-1, CROSS-R-SDPG-3, CROSS-R-SDPG-5
 
@@ -743,7 +748,7 @@ For key derivation chaining:
 
 ### Flatpak (Recommended)
 
-The easiest way to install with all dependencies included (Python, liboqs, liboqs-python, Flutter GUI):
+The easiest way to install with all dependencies included (Python, liboqs, liboqs-python, pcsc-lite, Threefish). This is the command-line app; the desktop GUI is a separate Flatpak (`com.opensslencrypt.OpenSSLEncryptGui`):
 
 ```bash
 # Add the repository
@@ -758,7 +763,6 @@ flatpak run com.opensslencrypt.OpenSSLEncrypt --help
 
 **Benefits:**
 - All dependencies pre-installed (including liboqs and Python bindings)
-- Flutter Desktop GUI included
 - Sandboxed environment
 - Automatic updates
 - Works on any Linux distribution
@@ -770,18 +774,17 @@ flatpak run com.opensslencrypt.OpenSSLEncrypt --help
 git clone https://github.com/jahlives/openssl_encrypt.git
 cd openssl_encrypt/flatpak
 
-# Build and install locally (includes Flutter GUI)
-./build-flatpak.sh --build-flutter --local-install
+# Build and install locally
+./build-flatpak.sh --local-install
 
 # Or install as development branch (recommended for testing, runs parallel to stable)
-./build-flatpak.sh --build-flutter --dev-install
+./build-flatpak.sh --dev-install
 
 # Run the locally installed flatpak
 flatpak run com.opensslencrypt.OpenSSLEncrypt
 ```
 
 **Build options:**
-- `--build-flutter` - Build Flutter Desktop GUI before packaging
 - `--local-install` - Install as stable branch (overwrites production)
 - `--dev-install` - Install as development branch (parallel to production, recommended)
 - `-f, --force` - Force clean build cache
@@ -803,7 +806,7 @@ blake3>=1.0.0
 
 **Optional Dependencies:**
 ```
-liboqs-python          # Extended PQC support (HQC, ML-DSA, etc.)
+liboqs-python          # Extended PQC support (ML-KEM / ML-DSA; decrypting historical HQC files)
                        # Requires liboqs (https://github.com/open-quantum-safe/liboqs)
 tkinter                # GUI (usually included with Python)
 zxcvbn                 # Pattern-aware password strength estimation
@@ -822,7 +825,7 @@ cd openssl_encrypt
 pip install -e .
 ```
 
-**Note:** For full post-quantum support (HQC, ML-DSA), you need to manually install liboqs and liboqs-python. The Flatpak version includes these by default.
+**Note:** For full post-quantum support (ML-KEM, ML-DSA, and decrypting historical HQC files), you need to manually install liboqs and liboqs-python. The Flatpak version includes these by default.
 
 **RandomX KDF binding:** the RandomX stage is served by the project-owned
 `openssl-encrypt-randomx` package (the `randomx_native` module — Rust/PyO3
@@ -950,20 +953,18 @@ python -m openssl_encrypt.crypt generate-password 20
 ### Graphical User Interface
 
 ```bash
-# Desktop application (Flutter) — see the work-in-progress note in "What's New"
+# Desktop GUI (the separate openssl_encrypt_gui project; must be installed)
 python -m openssl_encrypt.cli --gui
 
 # Legacy tkinter interface
 python -m openssl_encrypt.cli --gui-legacy
 ```
 
-The desktop GUI is not the recommended interface for 1.4.9 — the CLI is. It is
-being extracted into its own project and rewritten as a single unified
-application; treat the bundled GUI as a preview.
-
-### Flutter Desktop GUI
-
-Cross-platform GUI available for Linux, macOS, and Windows. See the [User Guide](openssl_encrypt/docs/user-guide.md#flutter-desktop-gui-installation) for installation.
+The desktop GUI is developed and released in its own project
+(`openssl_encrypt_gui`); `--gui` launches an installed copy (found through
+`OPENSSL_ENCRYPT_GUI`, a known install location, the GUI Flatpak or an
+`openssl-encrypt-gui` launcher on `PATH`). The CLI is the recommended
+interface for 1.4.10.
 
 ### Keystore Operations
 
@@ -1011,7 +1012,7 @@ openssl_encrypt/
 │   ├── password_policy.py   # Password validation
 │   ├── dbus_service.py      # D-Bus integration (Linux)
 │   └── plugin_system/       # Plugin loading, signature gate, worker confinement
-├── unittests/               # Modularized test suite (4300+ tests, domain-specific files)
+├── unittests/               # Modularized test suite (6100+ tests, domain-specific files)
 │   └── testfiles/           # Test vectors (password: 1234)
 ├── templates/               # Security profiles
 └── docs/                    # Documentation
