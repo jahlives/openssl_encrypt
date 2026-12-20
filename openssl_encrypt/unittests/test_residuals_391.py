@@ -180,14 +180,13 @@ class TestSaltIsReadAsARegularFile(_Drive):
         compile(script, "crypt.py", "exec")
         self.assertIn('eprint(f"Cannot use this drive\'s salt: {exc}")', script)
 
-    def test_an_existing_regular_salt_is_still_reused_on_creation(self):
-        """Unchanged for now: whether re-creation draws a fresh salt is an open
-        decision (gitlab#391 item 1) - a surviving keystore.encrypted is sealed
-        under the old one."""
+    def test_an_existing_regular_salt_is_replaced_on_creation(self):
+        """Decided in gitlab#395: a fresh salt, unless a keystore.encrypted sealed
+        under the old one stays on the drive (tested in test_residuals_395)."""
         self._create()
         first = self.salt.read_bytes()
         self._create()
-        self.assertEqual(self.salt.read_bytes(), first)
+        self.assertNotEqual(self.salt.read_bytes(), first)
 
 
 class TestReparsePointsCountAsLinks(_Drive):

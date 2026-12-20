@@ -128,6 +128,7 @@ class USBDriveCreator:
     # gitlab#391: the tool writes SALT_LENGTH bytes; anything much larger at
     # that name is not a salt, and the read must not be unbounded.
     _MAX_SALT_BYTES = 4096
+    _DRIVE_READ_STEP = 1024 * 1024  # chunk size of _read_drive_file
     VERSION = "1.0"
 
     # Integrity manifest scan version (gitlab#132 F13). v2 manifests additionally
@@ -290,8 +291,20 @@ class USBDriveCreator:
             # Generate a unique per-drive KDF salt (defeats precomputation and
             # ensures two drives with the same password do not share a key), then
             # derive the encryption key from the password using hash chaining.
-            salt = self._load_or_create_salt(portable_root, create=True)
-            encryption_key = self._derive_encryption_key(secure_password, hash_config, salt)
+            # gitlab#395: on a drive that was created before, the salt file
+            # is whatever sits there - also one somebody planted. A fresh
+            # salt is drawn unless something sealed under the old one stays
+            # on the drive AND opens with this password: config/
+            # keystore.encrypted when this run brings no keystore to replace
+            # it. (The workspace vault is sealed anew below in every run.)
+            # The salt file itself is written only right before the vault is
+            # replaced, so a run that fails before that point leaves the old
+            # salt next to the old vault and .integrity. (A failure while the
+            # vault is being replaced does not - see gitlab#396.)
+            replaces_keystore = bool(keystore_path and os.path.exists(keystore_path))
+            salt, encryption_key, salt_is_new = self._creation_salt_and_key(
+                portable_root, secure_password, hash_config, keep_keystore=not replaces_keystore
+            )
 
             # Create portable configuration
             config = self._create_portable_config(custom_config, include_logs)
@@ -323,6 +336,11 @@ class USBDriveCreator:
                 )
             else:
                 keystore_info["included"] = False
+
+            # gitlab#395: the new salt reaches the drive together with what is
+            # sealed under it (see above).
+            if salt_is_new:
+                self._write_drive_file(config_dir / self.SALT_FILE, salt)
 
             # Create encrypted workspace with transparent encryption support
             workspace_info = self._create_encrypted_workspace(data_dir, encryption_key)
@@ -457,7 +475,112 @@ class USBDriveCreator:
         except Exception as e:
             raise USBCreationError(f"USB verification failed: {e}")
 
-    def _load_or_create_salt(self, portable_root: Path, create: bool = False) -> bytes:
+    # Largest config/keystore.encrypted that is probed for "does it still open"
+    # (gitlab#395); a larger one is simply not kept alive by reusing the salt.
+    _MAX_KEPT_KEYSTORE_BYTES = 64 * 1024 * 1024
+
+    def _creation_salt_and_key(
+        self,
+        portable_root: Path,
+        password: SecureBytes,
+        hash_config: Optional[Dict],
+        keep_keystore: bool,
+    ) -> Tuple[bytes, bytearray, bool]:
+        """Choose the salt of a (re-)created drive and derive its key (gitlab#395).
+
+        A fresh salt is the rule. The drive's existing salt is reused in one
+        case only: ``config/keystore.encrypted`` of an earlier installation
+        stays on the drive (``keep_keystore``) and authenticates under the key
+        this password gives with that salt - then a fresh salt would make it
+        unopenable. A kept keystore that does not open (another password,
+        another configuration, or both files planted) stops the creation: a
+        fresh salt would destroy the only copy of the salt it was sealed with.
+
+        Nothing is written here; the caller writes a new salt when the files
+        sealed under it are written.
+
+        Args:
+            portable_root: The installation directory on the drive.
+            password: The master password.
+            hash_config: The KDF configuration of this run.
+            keep_keystore: False when this run writes its own keystore.encrypted.
+
+        Returns:
+            ``(salt, key, salt_is_new)``; the caller wipes ``key``.
+
+        Raises:
+            USBCreationError: ``config/salt.bin`` is a directory, or a kept
+                ``config/keystore.encrypted`` does not open.
+        """
+        config_dir = portable_root / self.CONFIG_DIR
+        salt_path = config_dir / self.SALT_FILE
+        if os.path.isdir(salt_path) and not self._is_drive_link(salt_path):
+            raise USBCreationError(
+                f"{salt_path} on the drive is a directory; remove it and run create-usb again."
+            )
+        kept = config_dir / "keystore.encrypted"
+        if keep_keystore and os.path.lexists(kept):
+            # Drawing a fresh salt here would overwrite the only copy of the
+            # salt that file was sealed with - it could never be opened again,
+            # not even with its own password. So a kept keystore that does not
+            # open stops the creation, before the salt file is touched.
+            unopened = USBCreationError(
+                "config/keystore.encrypted from an earlier installation is on the drive "
+                "and does not open with this password, this key-derivation configuration "
+                "and the drive's salt. Creating the drive would make it unreadable for "
+                "good. Pass the keystore to include it again (--keystore-to-include), or "
+                "remove that file from the drive, and run create-usb again."
+            )
+            try:
+                old_salt = self._read_drive_salt(salt_path)
+                blob = self._read_drive_file(kept, self._MAX_KEPT_KEYSTORE_BYTES, "keystore")
+            except USBCreationError as error:
+                raise unopened from error
+            tag_length = 16
+            if (
+                old_salt is None
+                or len(old_salt) < 16
+                or blob is None
+                or len(blob) < self.NONCE_LENGTH + tag_length
+            ):
+                raise unopened
+            old_key = self._derive_encryption_key(password, hash_config, old_salt)
+            # The keystore is only authenticated, into a buffer that is wiped:
+            # AESGCM.decrypt would hand back its content as immutable bytes.
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+            scratch = None
+            try:
+                body = blob[self.NONCE_LENGTH : -tag_length]
+                scratch = bytearray(len(body) + 16)
+                probe = Cipher(
+                    algorithms.AES(bytes(old_key)),
+                    modes.GCM(blob[: self.NONCE_LENGTH], blob[-tag_length:]),
+                ).decryptor()
+                probe.update_into(body, scratch)
+                probe.finalize()  # raises InvalidTag unless the file is genuine
+            except BaseException as error:
+                # every way out but success (also an interrupt or no memory
+                # for the buffer): the key does not leave this function
+                secure_memzero(old_key)
+                if isinstance(error, Exception):
+                    raise unopened from error
+                raise
+            finally:
+                if scratch is not None:
+                    secure_memzero(scratch)
+            logger.warning(
+                "Keeping the drive's existing salt: config/keystore.encrypted from "
+                "the earlier installation stays on the drive and is sealed under it. "
+                "Remove that file (or pass a keystore to include) to get a fresh salt."
+            )
+            return old_salt, old_key, False
+        salt = secrets.token_bytes(self.SALT_LENGTH)
+        return salt, self._derive_encryption_key(password, hash_config, salt), True
+
+    def _load_or_create_salt(
+        self, portable_root: Path, create: bool = False, reuse_existing: bool = False
+    ) -> bytes:
         """Load this drive's per-drive KDF salt, or create one at USB-creation time.
 
         Salts are not secret, so the file is stored in plaintext. A unique random
@@ -471,6 +594,10 @@ class USBDriveCreator:
         Args:
             portable_root: The portable installation root on the USB drive.
             create: If True, generate and persist a new random salt when none exists.
+            reuse_existing: Only with ``create``. False (the default) draws a
+                fresh salt even when the drive already has a usable salt file
+                (gitlab#395); True keeps that file, for the caller who knows
+                that something sealed under it stays on the drive.
 
         Returns:
             The salt bytes to use for key derivation.
@@ -478,7 +605,17 @@ class USBDriveCreator:
         salt_path = portable_root / self.CONFIG_DIR / self.SALT_FILE
 
         try:
-            salt = self._read_drive_salt(salt_path)
+            if create and not reuse_existing:
+                # Nothing is read: the entry is replaced whatever it is (the
+                # write goes to a sibling that is renamed over the name).
+                if os.path.isdir(salt_path) and not self._is_drive_link(salt_path):
+                    raise USBCreationError(
+                        f"{salt_path} on the drive is a directory; remove it and run "
+                        "create-usb again."
+                    )
+                salt = None
+            else:
+                salt = self._read_drive_salt(salt_path)
         except USBCreationError:
             if not create:
                 # Verify / unlock: the drive is not what creation left behind.
@@ -514,9 +651,7 @@ class USBDriveCreator:
 
         gitlab#391: ``exists()`` + ``read_bytes()`` followed a symbolic link
         (taking the "drive's" salt from anywhere on the host), blocked forever
-        on a FIFO and read a file of any size. Same opening discipline as
-        :meth:`_sha256_file`: no-follow, non-blocking, and the type is checked
-        on the opened descriptor.
+        on a FIFO and read a file of any size.
 
         Args:
             salt_path: ``config/salt.bin`` of the installation.
@@ -528,12 +663,40 @@ class USBDriveCreator:
             USBCreationError: The name is a link, not a regular file, larger
                 than ``_MAX_SALT_BYTES`` or cannot be read.
         """
+        return cls._read_drive_file(salt_path, cls._MAX_SALT_BYTES, "salt file")
+
+    @classmethod
+    def _read_drive_file(
+        cls, path: Path, max_bytes: Optional[int], what: str = "file"
+    ) -> Optional[bytes]:
+        """Read a file of the (untrusted) drive that must be a regular file.
+
+        gitlab#391 / gitlab#395: the one way a file that creation left on the
+        drive is read back. A plain ``open()`` follows a symbolic link (taking
+        the "drive's" data from anywhere on the host) and blocks forever on a
+        FIFO; ``read()`` takes a file of any size. Same opening discipline as
+        :meth:`_sha256_file`: no-follow, non-blocking, and the type is checked
+        on the opened descriptor.
+
+        Args:
+            path: The file on the drive.
+            max_bytes: Largest accepted size; None for no bound (a file whose
+                size the drive's owner decides, like the workspace vault).
+            what: Short name of the file for the error message.
+
+        Returns:
+            The file's bytes, or None when there is no such file.
+
+        Raises:
+            USBCreationError: The name is a link, not a regular file, larger
+                than ``max_bytes`` or cannot be read.
+        """
         refusal = USBCreationError(
-            f"The drive's salt file ({salt_path.name}) is not a regular file of the "
+            f"The drive's {what} ({path.name}) is not a regular file of the "
             "expected size; the drive was modified. Refusing to use it."
         )
         try:
-            entry = os.lstat(salt_path)
+            entry = os.lstat(path)
         except FileNotFoundError:
             return None
         except OSError as error:
@@ -548,7 +711,7 @@ class USBDriveCreator:
             | getattr(os, "O_BINARY", 0)
         )
         try:
-            fd = os.open(salt_path, flags)
+            fd = os.open(path, flags)
         except OSError as error:
             raise refusal from error
         try:
@@ -561,17 +724,27 @@ class USBDriveCreator:
             same = not (entry.st_ino and opened.st_ino) or os.path.samestat(entry, opened)
             if not stat.S_ISREG(opened.st_mode) or not same:
                 raise refusal
-            data = b""
-            while len(data) <= cls._MAX_SALT_BYTES:
-                chunk = os.read(fd, cls._MAX_SALT_BYTES + 1 - len(data))
+            # One byte more than allowed is enough to know it is too large.
+            limit = None if max_bytes is None else max_bytes + 1
+            chunks = []
+            total = 0
+            while limit is None or total < limit:
+                step = (
+                    cls._DRIVE_READ_STEP
+                    if limit is None
+                    else min(cls._DRIVE_READ_STEP, limit - total)
+                )
+                chunk = os.read(fd, step)
                 if not chunk:
                     break
-                data += chunk
+                chunks.append(chunk)
+                total += len(chunk)
+            data = b"".join(chunks)
         except OSError as error:
             raise refusal from error
         finally:
             os.close(fd)
-        if len(data) > cls._MAX_SALT_BYTES:
+        if max_bytes is not None and len(data) > max_bytes:
             raise refusal
         return data
 
@@ -729,6 +902,55 @@ class USBDriveCreator:
     # the vault (they live alongside it, not inside it).
     _WORKSPACE_NON_VAULT_NAMES = frozenset({VAULT_FILENAME, ".workspace", "README.txt"})
 
+    @classmethod
+    def _workspace_regular_files(cls, source_dir: Path) -> List[Path]:
+        """The regular files below ``source_dir``, never looking through a link.
+
+        gitlab#395: ``rglob`` + ``is_symlink()`` did not know Windows
+        junctions (directories to ``S_ISLNK``), so a junction in the workspace
+        could pull a directory from anywhere on the host into the vault. Every
+        entry is judged by its own ``lstat`` with :meth:`_is_link_like`; a
+        link-like directory is not entered and a link-like file is left out.
+
+        Args:
+            source_dir: The directory whose files are sealed.
+
+        Returns:
+            The files in the order ``sorted(rglob("*"))`` gave them.
+        """
+        found: List[Path] = []
+        pending = [source_dir]
+        while pending:
+            current = pending.pop()
+            # Only an entry that vanished is skipped: one that cannot be
+            # examined must stop the seal (its caller removes the loose files).
+            try:
+                names = os.listdir(current)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise USBCreationError(
+                    f"Cannot seal: {current.name} cannot be listed. Nothing was sealed "
+                    "or removed."
+                ) from error
+            for name in names:
+                path = current / name
+                try:
+                    entry = os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    raise USBCreationError(
+                        f"Cannot seal: {name} cannot be examined. Nothing was sealed " "or removed."
+                    ) from error
+                if cls._is_link_like(entry):
+                    continue
+                if stat.S_ISDIR(entry.st_mode):
+                    pending.append(path)
+                elif stat.S_ISREG(entry.st_mode):
+                    found.append(path)
+        return sorted(found)
+
     def _seal_workspace_vault(self, source_dir: Path, vault_path: Path, key: bytes) -> int:
         """Seal the workspace's regular files into an authenticated vault.
 
@@ -756,21 +978,53 @@ class USBDriveCreator:
         file_count = 0
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
-            for path in sorted(source_dir.rglob("*")):
-                if path.is_symlink() or not path.is_file():
-                    continue
+            for path in self._workspace_regular_files(source_dir):
                 rel = path.relative_to(source_dir)
                 if rel.parts and rel.parts[0] in self._WORKSPACE_NON_VAULT_NAMES:
                     continue
-                # Build a minimal, deterministic tar entry -- do not leak the
-                # host's uid/gid/mtime, and pin owner-only mode inside the archive.
-                info = tarfile.TarInfo(name=rel.as_posix())
-                info.size = path.stat().st_size
-                info.mode = 0o600
-                info.mtime = 0
-                info.uid = info.gid = 0
-                info.uname = info.gname = ""
-                with open(path, "rb") as fh:
+                # gitlab#395: opened without following a link and the size
+                # taken from the opened file - the name may have been swapped
+                # since the walk. A file that cannot be sealed STOPS the seal:
+                # the caller removes the loose files afterwards, so skipping
+                # one silently would delete it unsealed.
+                unsealable = USBCreationError(
+                    f"Cannot seal {rel.as_posix()}: it cannot be read as the regular "
+                    "file it was a moment ago. Nothing was sealed or removed."
+                )
+                try:
+                    walked = os.lstat(path)
+                    fd = os.open(
+                        path,
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                        | getattr(os, "O_BINARY", 0),
+                    )
+                except FileNotFoundError:
+                    continue  # gone since the walk: nothing left to lose
+                except OSError as error:
+                    raise unsealable from error
+                with os.fdopen(fd, "rb") as fh:
+                    opened = os.fstat(fh.fileno())
+                    # Where O_NOFOLLOW does not exist (Windows) the descriptor
+                    # must be the very file that was examined.
+                    same = not (walked.st_ino and opened.st_ino) or os.path.samestat(walked, opened)
+                    if (
+                        self._is_link_like(walked)
+                        or not stat.S_ISREG(walked.st_mode)
+                        or not stat.S_ISREG(opened.st_mode)
+                        or not same
+                    ):
+                        raise unsealable
+                    # Build a minimal, deterministic tar entry -- do not leak the
+                    # host's uid/gid/mtime, and pin owner-only mode inside the archive.
+                    info = tarfile.TarInfo(name=rel.as_posix())
+                    info.size = opened.st_size
+                    info.mode = 0o600
+                    info.mtime = 0
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = ""
                     tar.addfile(info, fh)
                 file_count += 1
 
@@ -831,7 +1085,10 @@ class USBDriveCreator:
         import io
         import tarfile
 
-        blob = vault_path.read_bytes()
+        # Not read_bytes(): that follows a link and blocks on a FIFO (gitlab#395).
+        blob = self._read_drive_file(vault_path, None, "workspace vault")
+        if blob is None:
+            raise FileNotFoundError(str(vault_path))
         if len(blob) <= self.NONCE_LENGTH:
             raise USBCreationError("Workspace vault is truncated or corrupt")
         nonce, ciphertext = blob[: self.NONCE_LENGTH], blob[self.NONCE_LENGTH :]
@@ -1271,6 +1528,25 @@ fi
         except Exception as e:
             raise USBCreationError(f"Failed to create integrity file: {e}")
 
+    def _read_integrity_blob(self, integrity_path: Path) -> bytes:
+        """Read ``.integrity`` from the drive as a bounded regular file (gitlab#395).
+
+        Args:
+            integrity_path: The installation's ``.integrity``.
+
+        Returns:
+            The sealed blob.
+
+        Raises:
+            FileNotFoundError: There is no such file.
+            USBCreationError: The name is a link, a FIFO, a device, a
+                directory or larger than ``_MAX_INTEGRITY_BYTES``.
+        """
+        blob = self._read_drive_file(integrity_path, self._MAX_INTEGRITY_BYTES, "integrity file")
+        if blob is None:
+            raise FileNotFoundError(str(integrity_path))
+        return blob
+
     def _authenticated_security_profile(
         self, portable_root: Path, key: bytes
     ) -> Optional["USBSecurityProfile"]:
@@ -1284,16 +1560,7 @@ fi
             Exception: Any read/decrypt/parse failure (the caller refuses).
         """
         integrity_path = portable_root / self.INTEGRITY_FILE
-        fd = os.open(
-            str(integrity_path),
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-        )
-        # buffered: os.read(fd, n) would allocate n bytes up front and may
-        # return short; f.read(n) does neither
-        with os.fdopen(fd, "rb") as f:
-            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                raise ValueError(".integrity is not a regular file")
-            encrypted_data = f.read(self._MAX_INTEGRITY_BYTES)
+        encrypted_data = self._read_integrity_blob(integrity_path)
         nonce = encrypted_data[: self.NONCE_LENGTH]
         ciphertext = encrypted_data[self.NONCE_LENGTH :]
         decrypted = AESGCM(bytes(key)).decrypt(nonce, ciphertext, None)
@@ -1319,11 +1586,8 @@ fi
         try:
             integrity_path = portable_root / self.INTEGRITY_FILE
 
-            with open(integrity_path, "rb") as f:
-                # Bounded read: the .integrity blob is small; cap it so an
-                # attacker cannot plant a huge file here to exhaust memory
-                # before authentication (gitlab#132).
-                encrypted_data = f.read(self._MAX_INTEGRITY_BYTES)
+            # Bounded, no-follow, non-blocking (gitlab#132 / gitlab#395).
+            encrypted_data = self._read_integrity_blob(integrity_path)
 
             # Extract nonce and decrypt
             nonce = encrypted_data[: self.NONCE_LENGTH]
@@ -1510,22 +1774,29 @@ fi
             config_dir = portable_root / self.CONFIG_DIR
             metadata_file = config_dir / "hash_config.json"
 
-            if metadata_file.exists():
+            # lexists: a link at the name is refused by the reader, not
+            # looked through (gitlab#395)
+            if os.path.lexists(metadata_file):
                 # Bounded read, then validate: this file is unauthenticated
                 # and on the drive under examination, and its contents set
                 # the KDF work factor before any integrity check runs
                 # (gitlab#200). An uncapped json.load OOMs on a planted
-                # multi-GB file before parsing even finishes.
-                with open(metadata_file, "r") as f:
-                    blob = f.read(self._MAX_HASH_CONFIG_BYTES + 1)
-                if len(blob) > self._MAX_HASH_CONFIG_BYTES:
+                # multi-GB file before parsing even finishes. gitlab#395: a
+                # symbolic link is not followed and a FIFO does not block.
+                try:
+                    blob = self._read_drive_file(
+                        metadata_file, self._MAX_HASH_CONFIG_BYTES, "hash_config.json"
+                    )
+                except USBCreationError:
                     logger.warning(
-                        "Ignoring hash_config.json on the drive: larger than "
-                        f"{self._MAX_HASH_CONFIG_BYTES} bytes"
+                        "Ignoring hash_config.json on the drive: not a regular file, or "
+                        f"larger than {self._MAX_HASH_CONFIG_BYTES} bytes"
                     )
                     return None
+                if blob is None:  # removed between the two calls
+                    return None
                 try:
-                    hash_config = json.loads(blob)
+                    hash_config = json.loads(blob.decode("utf-8"))
                 except ValueError:
                     logger.warning("Ignoring hash_config.json on the drive: not valid JSON")
                     return None
@@ -1541,7 +1812,9 @@ fi
 
             # Fallback: try to decrypt integrity file with PBKDF2 (for backwards compatibility)
             integrity_path = portable_root / self.INTEGRITY_FILE
-            if not integrity_path.exists():
+            # lexists: a link at the name is refused by the reader below, not
+            # looked through (gitlab#395)
+            if not os.path.lexists(integrity_path):
                 return None
 
             # Try to decrypt with PBKDF2 (fallback method)
@@ -1551,11 +1824,8 @@ fi
                 salt = self._load_or_create_salt(portable_root, create=False)
                 pbkdf2_key = self._derive_key_pbkdf2_fallback(secure_password, salt)
 
-                with open(integrity_path, "rb") as f:
-                    # Bounded read: the .integrity blob is small; cap it so an
-                    # attacker cannot plant a huge file here to exhaust memory
-                    # before authentication (gitlab#132).
-                    encrypted_data = f.read(self._MAX_INTEGRITY_BYTES)
+                # Bounded, no-follow, non-blocking (gitlab#132 / gitlab#395).
+                encrypted_data = self._read_integrity_blob(integrity_path)
 
                 # Extract nonce and decrypt
                 nonce = encrypted_data[: self.NONCE_LENGTH]
@@ -1602,6 +1872,9 @@ fi
             crypt_script = portable_root / "crypt.py"
 
             # Python script - unified CLI wrapper
+            # A plain string, not an f-string (unlike 1.5.x): braces are written as they
+            # must appear in the generated script (gitlab#395: doubled ones printed the
+            # expression text instead of its value).
             crypt_code = '''#!/usr/bin/env python3
 """
 Portable USB Crypto Helper
@@ -1685,15 +1958,16 @@ def _load_workspace_key(script_dir):
     hash_config = None
     hc_path = script_dir / "config" / "hash_config.json"
     try:
-        if hc_path.exists():
-            with open(hc_path, "rb") as f:
-                blob = f.read(creator._MAX_HASH_CONFIG_BYTES + 1)
-            if len(blob) > creator._MAX_HASH_CONFIG_BYTES:
-                eprint("Refusing config/hash_config.json on the drive: too large.")
-                sys.exit(1)
+        # a link is not followed, a FIFO does not block, the size is bounded
+        blob = creator._read_drive_file(hc_path, creator._MAX_HASH_CONFIG_BYTES, "hash_config.json")
+    except Exception:
+        eprint(
+            "Refusing config/hash_config.json on the drive: not a regular file, or too large."
+        )
+        sys.exit(1)
+    try:
+        if blob is not None:
             hash_config = creator._validated_drive_hash_config(_json.loads(blob.decode("utf-8")))
-    except SystemExit:
-        raise
     except Exception:
         hash_config = None
 
@@ -1733,6 +2007,10 @@ def _load_workspace_key(script_dir):
             secure_memzero(key)
         except Exception:
             pass
+        if type(e).__name__ == "USBCreationError":
+            # the reader's refusal: a link, FIFO, directory or oversized file
+            eprint("Refusing: %s" % e)
+            sys.exit(1)
         eprint(
             "Refusing: the derived key does not open .integrity. Check the password first; "
             "if it is right, the drive's recorded profile or hash_config were tampered "
@@ -1912,7 +2190,7 @@ def main():
             if not output_specified and input_file:
                 output_file = workspace_dir / (Path(input_file).name + ".enc")
                 modified_args.extend(["-o", str(output_file)])
-                eprint(f"🔒 Encrypting {{Path(input_file).name}} to USB workspace...")
+                eprint(f"🔒 Encrypting {Path(input_file).name} to USB workspace...")
 
             cmd.extend(modified_args)
 
@@ -1933,7 +2211,7 @@ def main():
                         workspace_file = workspace_dir / input_file
                         if workspace_file.exists():
                             input_file = str(workspace_file)
-                            eprint(f"📁 Using file from USB workspace: {{input_file}}")
+                            eprint(f"📁 Using file from USB workspace: {input_file}")
 
                     modified_args.extend([args[i], input_file])
                     i += 2
@@ -1947,7 +2225,7 @@ def main():
                             decrypted_dir = workspace_dir / "decrypted"
                             decrypted_dir.mkdir(exist_ok=True)
                             output_file = str(decrypted_dir / output_file)
-                            eprint(f"💾 Saving decrypted file to: {{Path(output_file).relative_to(script_dir)}}")
+                            eprint(f"💾 Saving decrypted file to: {Path(output_file).relative_to(script_dir)}")
 
                         modified_args.extend([args[i], output_file])
                         i += 2
@@ -1969,7 +2247,7 @@ def main():
                 temp_output = os.path.join(temp_dir, "plaintext")
                 modified_args.extend(["-o", temp_output])
 
-                eprint(f"🔓 Decrypting {{Path(input_file).name if input_file else 'file'}}...")
+                eprint(f"🔓 Decrypting {Path(input_file).name if input_file else 'file'}...")
 
                 cmd.extend(modified_args)
 
@@ -2011,7 +2289,7 @@ def main():
                 return
             else:
                 if input_file:
-                    eprint(f"🔓 Decrypting {{Path(input_file).name}}...")
+                    eprint(f"🔓 Decrypting {Path(input_file).name}...")
                 cmd.extend(modified_args)
 
         # Run the CLI command
@@ -2026,20 +2304,20 @@ def main():
                         output_name = Path(result.stdout.split("Writing encrypted file: ")[1].split("\\n")[0]).name
                     except:
                         pass
-                eprint(f"✓ File encrypted to: {{output_name}}")
+                eprint(f"✓ File encrypted to: {output_name}")
             elif operation == "decrypt":
                 eprint("✓ File decrypted successfully")
 
             if result.stdout.strip():
                 eprint(result.stdout)
         else:
-            eprint(f"✗ {{operation.title()}} failed")
+            eprint(f"✗ {operation.title()} failed")
             if result.stderr.strip():
                 eprint(result.stderr)
             sys.exit(1)
 
     except Exception as e:
-        eprint(f"✗ {{operation.title()}} failed: {{e}}")
+        eprint(f"✗ {operation.title()} failed: {e}")
         sys.exit(1)
 
 if __name__ == "__main__":
@@ -2738,8 +3016,13 @@ def resolve_recorded_security_profile(
     marker = Path(portable_root) / "data" / ".workspace"
     try:
         # untrusted drive: open without following links, check the open file
+        # O_NONBLOCK: a FIFO planted at the name must not block the open (gitlab#395)
         fd = os.open(
-            marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            marker,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0),
         )
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):

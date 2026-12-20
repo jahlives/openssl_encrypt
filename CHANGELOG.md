@@ -1800,6 +1800,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sequential chain (an enabled stage carries `rounds` >= 1 or omits it) and
   worked vector 13.66 for an hkdf stage with three rounds, which the
   clean-room decryptor reads.
+- **Residuals of gitlab#391 / gitlab#394: derive-password options that did
+  nothing, drive salt on re-creation, drive file reads, rekey pre-flight**
+  (gitlab#395).
+  - `derive-password`: `--enable-argon2`, `--enable-scrypt`,
+    `--enable-balloon` or `--enable-randomx` without the matching `--*-rounds`
+    (and `--enable-hkdf --hkdf-rounds 0`) recorded zero rounds, so the stage
+    never ran. On the 1.4 releases the value was then stretched by a PBKDF2
+    fallback instead (100000 chained iterations; nothing at all for RandomX),
+    a value no other command line produces. **Release 1.5.0 refuses** such a
+    command line (it has no PBKDF2 chain and cannot derive that value);
+    **release 1.4.10 keeps deriving the earlier value and prints a warning**
+    that `--quiet` does not suppress. **Action:** move whatever such a value
+    protects to one derived with `--*-rounds 1` or more, using 1.4.x.
+  - `derive-password` refuses options it never applied (both releases):
+    `--argon2-time`, `--argon2-memory`, `--argon2-hash-len`, `--argon2-type`,
+    `--argon2-preset` (its Argon2 stage always runs as Argon2id, time cost 3,
+    65536 KiB), `--balloon-hash-len`, `--kdf-rounds`, `--pbkdf2-iterations`,
+    `--quick` / `--standard` / `--paranoid` / `--template`, and any stage
+    option given without the stage's `--enable-*` flag. Removing the option
+    keeps the derived value. The check runs before the password is asked for.
+  - `keystore create-usb` onto an existing drive draws a fresh salt instead
+    of adopting whatever `config/salt.bin` is there. Only when a
+    `config/keystore.encrypted` of the earlier installation stays on the
+    drive (no keystore passed) and opens with the given password is its salt
+    kept; one that does not open stops the creation, naming the two ways out
+    (pass the keystore, or remove the file), instead of being left without
+    its salt. The new salt is written together with the files sealed under it.
+  - On a drive, `config/hash_config.json`, `.integrity`, the workspace marker
+    and the workspace vault are read through one reader that follows no
+    symbolic link, does not block on a FIFO and bounds the size (the same
+    one as the salt file since gitlab#391), in `verify-usb` and in the
+    drive's own `crypt.py`.
+  - Sealing the workspace enumerates without looking through symbolic links
+    or Windows junctions, opens each file without following a link, and
+    stops - before anything is written or removed - when a file cannot be
+    read, instead of leaving it out of the vault.
+  - `rekey_file` (API) refuses a key-derivation configuration the
+    re-encryption would refuse before the old password is tried; the
+    header-only rekey of an envelope file no longer re-emits a sequential
+    header whose enabled stage never ran - the file is re-encrypted in full
+    with the default derivation, and a note says so.
+  - `--argon2-preset` together with `--quick` / `--standard` / `--paranoid` /
+    `--template` prints that it is ignored instead of "Using Argon2 preset"
+    (not with `encrypt --for`, which uses the options).
+  Follow-ups: gitlab#396.
+- **Portable drive script printed `{expression}` text** (gitlab#395). The
+  generated `crypt.py` kept doubled braces in eight messages, so it printed
+  e.g. `{Path(input_file).name}` instead of the file name.
 - **`keyserver logout`: remove the stored account password and refresh
   token, not only the access token** (gitlab#377). `clear-token` deleted the
   access token alone; a password stored with `--remember-password` and the

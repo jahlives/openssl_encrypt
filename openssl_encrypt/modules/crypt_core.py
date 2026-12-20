@@ -11613,6 +11613,24 @@ def _rekey_envelope_fast(
     if is_cascade and not cipher_chain:
         return False  # malformed; let the full path handle/report it
 
+    # gitlab#395: a sequential-chain source that records an enabled stage with
+    # rounds below 1 (the stage never ran) is not re-emitted by this path: the
+    # new header would repeat the claim, and making the stage run here would
+    # execute parameters nothing has costed. The full path below decrypts the
+    # file as it is (under the decrypt cost gate) and writes a new header with
+    # the current default derivation.
+    if not _envelope_routes_independent(format_version, xor_mode):
+        try:
+            _reject_zero_pass_kdf_rounds({"derivation_config": derivation_config})
+        except ValueError:
+            if not quiet:
+                eprint(
+                    "Note: the source records an enabled key-derivation stage that never "
+                    "ran (gitlab#391); it is re-encrypted in full and the new file uses "
+                    "the default key derivation."
+                )
+            return False
+
     old_salt_len = len(base64.b64decode(derivation_config["salt"]))
 
     # Enforce the KDF memory ceiling before deriving the KEK (gitlab#128). This
@@ -13035,6 +13053,18 @@ def rekey_file(
                 + " path, but the KDF configuration was prepared for the other one "
                 "(the source file changed while the command was running?)"
             )
+
+        # gitlab#395: a KDF configuration the re-encryption refuses is refused
+        # HERE - before the old password is tried, a hardware token is asked
+        # and the whole file is decrypted. Same calls, same arguments as
+        # encrypt_file makes below (the CLI has its own pre-flight; this is
+        # the gate every caller of the API passes).
+        if hash_config is not None:
+            try:
+                _reject_unapplied_hash_rounds(hash_config)
+                _reject_unapplied_kdf_parameters(hash_config, format_version, target_xor_mode)
+            except ValueError as refusal:
+                raise RekeyError(f"Refusing to rekey: {refusal}", original_exception=refusal)
 
         # Save original file permissions for in-place rekey
         if in_place:

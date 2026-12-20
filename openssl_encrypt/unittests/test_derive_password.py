@@ -391,10 +391,8 @@ class TestDerivePasswordKDFIntegration(unittest.TestCase):
                 "--enable-argon2",
                 "--argon2-rounds",
                 "1",
-                "--argon2-time",
-                "1",
-                "--argon2-memory",
-                "1024",
+                # no --argon2-time / --argon2-memory: derive-password never applied
+                # them and refuses them now (gitlab#395)
             ]
         )
         self.assertEqual(exit_code, 0, f"stderr: {stderr}")
@@ -430,10 +428,8 @@ class TestDerivePasswordKDFIntegration(unittest.TestCase):
                 "--enable-argon2",
                 "--argon2-rounds",
                 "1",
-                "--argon2-time",
-                "1",
-                "--argon2-memory",
-                "1024",
+                # no --argon2-time / --argon2-memory: derive-password never applied
+                # them and refuses them now (gitlab#395)
             ]
         )
         self.assertNotEqual(
@@ -610,10 +606,8 @@ class TestDerivePasswordHsm(unittest.TestCase):
             "--enable-argon2",
             "--argon2-rounds",
             "1",
-            "--argon2-time",
-            "1",
-            "--argon2-memory",
-            "8",
+            # no --argon2-time / --argon2-memory: derive-password never applied
+            # them and refuses them now (gitlab#395)
             "--argon2-parallelism",
             "1",
         ]

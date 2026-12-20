@@ -300,6 +300,17 @@ openssl_encrypt derive-password --hsm onlykey --hsm-slot 3 --salt 0123...abcdef 
     --enable-argon2 --argon2-rounds 10
 ```
 
+Each `--enable-*` stage needs its rounds option here (`--argon2-rounds`, `--scrypt-rounds`,
+`--balloon-rounds`, `--randomx-rounds`, at least 1): without it the stage does not run.
+Such a command line still derives the value of earlier releases (stretched by a PBKDF2
+fallback instead of the stage) and prints a warning; release 1.5.0 refuses it and cannot
+derive that value, so move whatever it protects to a value derived with real rounds.
+Options the action does not apply are refused instead of being ignored: `--argon2-time`,
+`--argon2-memory`, `--argon2-hash-len`, `--argon2-type`, `--argon2-preset` (the Argon2 stage
+runs as Argon2id with time cost 3 and 64 MiB; use `--argon2-rounds` and
+`--argon2-parallelism` to change the work), `--balloon-hash-len`, `--kdf-rounds`, the
+templates, and stage options without the stage's `--enable-*` flag.
+
 ### Diceware Passphrase Generation
 
 `generate-password --dice` produces Diceware-style passphrases as an

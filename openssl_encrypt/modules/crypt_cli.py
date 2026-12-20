@@ -6062,6 +6062,245 @@ def _resolve_second_password_with_fallback(args, explicit_second_password):
     return entered.encode("utf-8") if entered else None
 
 
+# gitlab#395: what the Argon2 stage of ``derive-password`` really runs with.
+# The action hands ``generate_key`` the members "time" / "memory", which it
+# never reads (it reads ``time_cost`` / ``memory_cost``), takes the output
+# length from ``--output-length`` and maps any ``type`` that is not an integer
+# to Argon2id - so these flags have never changed a derived value (measured
+# on v1.4.9: the same value with and without them). Honouring them now would
+# change what existing command lines derive; a value other than the one that
+# runs is refused instead, and removing the flag keeps the derived value.
+_DERIVE_PASSWORD_FIXED_ARGON2 = (
+    ("argon2_time", "--argon2-time", 3),
+    ("argon2_memory", "--argon2-memory", 65536),
+    ("argon2_hash_len", "--argon2-hash-len", 32),
+    ("argon2_type", "--argon2-type", "id"),
+    ("argon2_preset", "--argon2-preset", None),
+)
+# gitlab#395 (the gitlab#394 class): the action builds its configuration
+# before the implicit rounds fill of the encrypt path, so ``--enable-argon2``
+# (or scrypt / balloon / randomx) without ``--*-rounds`` records rounds 0 and
+# the stage runs zero times. On the 1.4 releases (measured on v1.4.9) the
+# chain then notices that a KDF was asked for and none ran, and silently
+# stretches with its PBKDF2 fallback instead (100000 chained single-iteration
+# calls) - a value no other command line produces. A zero-round RandomX stage
+# is worse: it marks the key as stretched, so not even that fallback runs.
+# This release line WARNS and keeps deriving the value of the earlier 1.4
+# releases (user decision, gitlab#395): a derived value is a credential
+# somewhere else, and nothing else on this line reproduces it. Release 1.5.0
+# refuses the same command line (it has no PBKDF2 chain to reproduce it with).
+# hkdf has a default of one round; only an explicit ``--hkdf-rounds`` below 1
+# makes it a stage that does not run.
+_DERIVE_PASSWORD_ROUND_STAGES = ("argon2", "scrypt", "balloon", "randomx", "hkdf")
+# Options of a stage, with the parser default: given WITHOUT the stage's
+# ``--enable-*`` they do nothing at all in this action (the implicit enables
+# of the encrypt path come after it), so the derived value is the one without
+# them. ``--kdf-rounds`` fills nothing here, and ``--pbkdf2-iterations`` (1.4
+# line) is handed to an argument of ``generate_key`` that only validates it.
+_DERIVE_PASSWORD_STAGE_OPTIONS = {
+    "argon2": (
+        ("argon2_rounds", "--argon2-rounds", 0),
+        ("argon2_time", "--argon2-time", 3),
+        ("argon2_memory", "--argon2-memory", 65536),
+        ("argon2_parallelism", "--argon2-parallelism", 4),
+        ("argon2_hash_len", "--argon2-hash-len", 32),
+        ("argon2_type", "--argon2-type", "id"),
+        ("argon2_preset", "--argon2-preset", None),
+    ),
+    "scrypt": (
+        ("scrypt_rounds", "--scrypt-rounds", 0),
+        ("scrypt_n", "--scrypt-n", 0),
+        ("scrypt_r", "--scrypt-r", 8),
+        ("scrypt_p", "--scrypt-p", 1),
+    ),
+    "balloon": (
+        ("balloon_rounds", "--balloon-rounds", 0),
+        ("balloon_time_cost", "--balloon-time-cost", 3),
+        ("balloon_space_cost", "--balloon-space-cost", 65536),
+        ("balloon_parallelism", "--balloon-parallelism", 4),
+        ("balloon_hash_len", "--balloon-hash-len", 32),
+        # The hidden legacy spelling: only --enable-balloon is read here (and
+        # sets this attribute itself, hence a stage option and not below).
+        # Mapping it now would change derived values.
+        ("use_balloon", "--use-balloon", False),
+    ),
+    "randomx": (
+        ("randomx_rounds", "--randomx-rounds", 0),
+        ("randomx_mode", "--randomx-mode", "light"),
+        ("randomx_height", "--randomx-height", 1),
+        ("randomx_hash_len", "--randomx-hash-len", 32),
+    ),
+    "hkdf": (
+        ("hkdf_rounds", "--hkdf-rounds", 1),
+        ("hkdf_algorithm", "--hkdf-algorithm", "sha256"),
+        ("hkdf_info", "--hkdf-info", "openssl_encrypt_hkdf"),
+    ),
+}
+# ... and what this action does not apply whatever else is given.
+_DERIVE_PASSWORD_NEVER_APPLIED = (
+    ("kdf_rounds", "--kdf-rounds"),
+    ("pbkdf2_iterations", "--pbkdf2-iterations"),
+    ("quick", "--quick"),
+    ("standard", "--standard"),
+    ("paranoid", "--paranoid"),
+    ("template", "--template"),
+)
+# The Balloon stage takes its output length from ``--output-length`` as well.
+_DERIVE_PASSWORD_FIXED_BALLOON = (("balloon_hash_len", "--balloon-hash-len", 32),)
+
+
+def _derive_password_unapplied_options(args) -> list:
+    """Options a ``derive-password`` run carries that change nothing in it.
+
+    Args:
+        args: The parsed command-line namespace of a ``derive-password`` run.
+
+    Returns:
+        list: ``(flag, missing_enable_flag_or_None)`` pairs, in a fixed order.
+    """
+    found = []
+    for stage, options in _DERIVE_PASSWORD_STAGE_OPTIONS.items():
+        if getattr(args, f"enable_{stage}", False):
+            continue
+        for attr, flag, default in options:
+            value = getattr(args, attr, default)
+            # None / 0 / the default all mean "not given" (the two parsers
+            # differ in which of them they use for an absent option)
+            if value is None or value == default or (not default and not value):
+                continue
+            found.append((flag, f"--enable-{stage}"))
+    for attr, flag in _DERIVE_PASSWORD_NEVER_APPLIED:
+        if getattr(args, attr, 0):
+            found.append((flag, None))
+    return found
+
+
+DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES = False
+
+
+def _derive_password_zero_round_stages(args) -> list:
+    """The KDF stages a ``derive-password`` run enables without making them run.
+
+    Args:
+        args: The parsed command-line namespace of a ``derive-password`` run.
+
+    Returns:
+        list: Stage names whose ``--enable-*`` flag is set while the matching
+        ``--*-rounds`` is not an integer of at least 1.
+    """
+    stages = []
+    for stage in _DERIVE_PASSWORD_ROUND_STAGES:
+        if not getattr(args, f"enable_{stage}", False):
+            continue
+        rounds = getattr(args, f"{stage}_rounds", 0)
+        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 1:
+            continue
+        stages.append(stage)
+    return stages
+
+
+def _derive_password_zero_round_message(stages: list, args=None) -> str:
+    """What to tell the user about stages that are enabled but would not run.
+
+    Args:
+        stages: Result of :func:`_derive_password_zero_round_stages` (not empty).
+        args: The namespace of the run; decides whether the text may say that
+            the PBKDF2 fallback of the 1.4 line takes the stage's place.
+
+    Returns:
+        The text, without the ``Error:`` / ``WARNING:`` prefix.
+    """
+    flags = ", ".join(f"--enable-{stage}" for stage in stages)
+    fixes = " / ".join(f"`--{stage}-rounds 1`" for stage in stages)
+    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+        return (
+            f"{flags} without the matching rounds option: the stage would run zero "
+            f"times in derive-password, so the derived value would not be hardened by "
+            f"it. Add {fixes} (or more) for a real pass, or remove the flag. Either "
+            f"way the value is a new one: what the 1.4 releases derived for this "
+            f"command line (for argon2 / scrypt / balloon through a PBKDF2 fallback "
+            f"this release does not have) is not available here - use 1.4.x to move "
+            f"away from such a value."
+        )
+    # The fallback runs only when a KDF was asked for and NONE ran: not next
+    # to a stage that really runs, not with a zero-round RandomX stage (it
+    # marks the key as stretched) and - not established - next to hkdf.
+    others_enabled = args is None or any(
+        getattr(args, f"enable_{stage}", False)
+        for stage in _DERIVE_PASSWORD_ROUND_STAGES
+        if stage not in stages
+    )
+    if others_enabled or "randomx" in stages or "hkdf" in stages:
+        instead = "The value is weaker than with the KDF you asked for"
+    else:
+        instead = (
+            "As in earlier releases the value is stretched by the PBKDF2 fallback "
+            "instead (100000 chained iterations) - weaker than the KDF you asked for"
+        )
+    return (
+        f"{flags} without the matching rounds option: the stage does NOT run in "
+        f"derive-password. {instead}. Release 1.5.0 refuses this command line "
+        f"and cannot reproduce this value: move what it protects to a value derived "
+        f"with {fixes} (or more), which really runs the stage and derives a "
+        f"different value."
+    )
+
+
+def _derive_password_kdf_refusal(args) -> Optional[str]:
+    """Why ``derive-password`` must not run this KDF selection, if it must not.
+
+    A derived value is a credential somewhere else, so nothing is changed
+    silently: a command line whose flags do not do what they say is refused
+    and the message names the way out.
+
+    Args:
+        args: The parsed command-line namespace of a ``derive-password`` run.
+
+    Returns:
+        The error text, or None when the run may go ahead.
+    """
+    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+        stages = _derive_password_zero_round_stages(args)
+        if stages:
+            return _derive_password_zero_round_message(stages, args)
+    unapplied = _derive_password_unapplied_options(args)
+    if unapplied:
+        parts = [f"{flag} (no {enable})" if enable else flag for flag, enable in unapplied]
+        return (
+            f"derive-password does not apply {', '.join(parts)}: a stage option "
+            "without the stage's --enable flag, --kdf-rounds, --pbkdf2-iterations and "
+            "the templates change nothing in this action. Remove the option - the "
+            "derived value stays the one earlier releases gave."
+        )
+    if getattr(args, "enable_argon2", False):
+        ignored = [
+            flag
+            for attr, flag, applied in _DERIVE_PASSWORD_FIXED_ARGON2
+            if getattr(args, attr, applied) != applied
+        ]
+        if ignored:
+            return (
+                f"derive-password does not apply {', '.join(ignored)}: its Argon2 stage "
+                "always runs as Argon2id with time cost 3 and 65536 KiB of memory, and "
+                "takes its length from --output-length (use --argon2-rounds and "
+                "--argon2-parallelism to change the work). Remove the flag - the derived "
+                "value stays the one earlier releases gave."
+            )
+    if getattr(args, "enable_balloon", False):
+        ignored = [
+            flag
+            for attr, flag, applied in _DERIVE_PASSWORD_FIXED_BALLOON
+            if getattr(args, attr, applied) != applied
+        ]
+        if ignored:
+            return (
+                f"derive-password does not apply {', '.join(ignored)}: its Balloon stage "
+                "takes its length from --output-length. Remove the flag - the derived "
+                "value stays the one earlier releases gave."
+            )
+    return None
+
+
 def _rekey_target_single_pass(args) -> bool:
     """gitlab#337 / gitlab#387: whether a ``rekey`` run writes the independent-XOR derivation.
 
@@ -8877,6 +9116,20 @@ def main_with_args(args=None):
                 eprint(f"Error: {flag_name} is not allowed with derive-password")
                 sys.exit(1)
 
+        # gitlab#395: Argon2 flags this action never applied - and, on the
+        # 1.5 line, an enabled stage that would run zero times - are refused
+        # before the password is asked for, any secret is derived or a
+        # hardware token is touched.
+        _kdf_refusal = _derive_password_kdf_refusal(args)
+        if _kdf_refusal:
+            eprint(f"Error: {_kdf_refusal}")
+            sys.exit(1)
+        if not DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+            _unrun_stages = _derive_password_zero_round_stages(args)
+            if _unrun_stages:
+                # Not gated on --quiet: this is about what the value is worth.
+                eprint(f"WARNING: {_derive_password_zero_round_message(_unrun_stages, args)}")
+
         # Resolve password
         derive_password = None
         if not getattr(args, "password", None):
@@ -10343,7 +10596,24 @@ def main_with_args(args=None):
         args.argon2_hash_len = preset["hash_len"]
         args.argon2_type = preset["type"]
 
-        if not args.quiet:
+        # gitlab#395: a built-in template brings its own Argon2 parameters and
+        # replaces the whole configuration below - announcing the preset as
+        # "used" would describe a file that is not written.
+        # `encrypt --for` is the exception: it builds its configuration from
+        # the options and does not use the template.
+        _template_replaces_preset = bool(
+            getattr(args, "quick", False)
+            or getattr(args, "standard", False)
+            or getattr(args, "paranoid", False)
+            or getattr(args, "template", None)
+        ) and not (args.action == "encrypt" and getattr(args, "for_identity", None))
+        if _template_replaces_preset:
+            if not args.quiet:
+                eprint(
+                    "Note: --argon2-preset is ignored: the template (--quick / --standard / "
+                    "--paranoid / --template) sets the Argon2 parameters."
+                )
+        elif not args.quiet:
             eprint(f"Using Argon2 preset '{args.argon2_preset}' with parameters:")
             eprint(f"  - Time cost: {args.argon2_time}")
             eprint(f"  - Memory: {args.argon2_memory} KB")
