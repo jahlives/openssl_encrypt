@@ -1686,6 +1686,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`derive-password` derives the values release 1.4.9 derived again**
+  (gitlab#401). Release 1.4.9 dropped a failing key-derivation stage without
+  a word; in `derive-password` that made `--enable-hkdf` a no-op (the stage
+  always failed there) and likewise a stage whose parameters the KDF rejects
+  (for example `--scrypt-n 1000`, not a power of two). The fail-closed
+  changes of this release made the first derive a different value and the
+  second an error. Both derive the 1.4.9 value again, with a warning that
+  `--quiet` does not suppress and that names the stage that adds nothing.
+  Only `derive-password`: encrypting stays fail-closed. Release 1.5.0 runs
+  the hkdf stage (a different value) and refuses rejected parameters.
 - **The writer no longer produces files that nothing can read** (gitlab#314,
   gitlab#309, gitlab#313). Five requests wrote a file every reader of this
   project rejects; they are refused before anything is written, or written

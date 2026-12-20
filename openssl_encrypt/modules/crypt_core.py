@@ -4368,6 +4368,40 @@ def generate_key_independent_xor(
                 pass
 
 
+# Maintainer rule 2026-12-20 (1.4 line): what derived on release 1.4.9 keeps
+# deriving. Release 1.4.9 dropped a failing KDF stage silently; for files the
+# decrypt-only hatch below reproduces that, and ``derive-password`` - whose
+# value is consumed outside this tool and has no file to mark - switches this
+# on around its one derivation. Process state on purpose, never a key of
+# ``hash_config``: a file's metadata cannot set it.
+_DERIVE_PASSWORD_149_STAGE_DROP = [False]
+
+
+def _derive_password_149_stage_drop_active() -> bool:
+    """True while ``derive-password`` reproduces the 1.4.9 stage drop."""
+    return bool(_DERIVE_PASSWORD_149_STAGE_DROP[0])
+
+
+class derive_password_149_stage_drop:
+    """Context manager: reproduce release 1.4.9's dropped stages in derive-password.
+
+    Inside it the legacy-chain hkdf stage is skipped (1.4.9 never ran it:
+    it always failed and was dropped) and a stage whose parameters the KDF
+    rejects deterministically (ValueError / TypeError) is skipped, each
+    with a warning ``quiet`` does not suppress. Environmental failures stay
+    fail-closed. Only the ``derive-password`` action may use it - nothing
+    that writes a file.
+    """
+
+    def __enter__(self) -> "derive_password_149_stage_drop":
+        self._previous = _DERIVE_PASSWORD_149_STAGE_DROP[0]
+        _DERIVE_PASSWORD_149_STAGE_DROP[0] = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        _DERIVE_PASSWORD_149_STAGE_DROP[0] = self._previous
+
+
 @secure_key_derivation_error_handler
 def _dropped_stage_recovery_allowed(hash_config, stage: str) -> bool:
     """gitlab#287/#288 escape hatch: legacy files written by pre-fix versions
@@ -4414,6 +4448,19 @@ def _proactive_stage_drop(hash_config, stage: str, quiet: bool) -> bool:
     NOT running it, so the hatch must be able to skip a stage that would
     now succeed. Loud by design; encryption never passes the gate.
     """
+    if (
+        stage == "hkdf"
+        and _derive_password_149_stage_drop_active()
+        and not (hash_config and hash_config.get("_is_from_decryption_metadata", False))
+    ):
+        eprint(
+            "WARNING: derive-password: the hkdf stage is NOT applied, as on release 1.4.9 "
+            "and earlier - there the stage always failed in this action and was skipped, "
+            "and the value those releases derived is kept. --enable-hkdf adds nothing to "
+            "this value. (Release 1.5.0 runs the stage and derives a different value.)"
+        )
+        logger.warning("derive-password: hkdf stage skipped to keep the 1.4.9 value")
+        return True
     if not _dropped_stage_recovery_allowed(hash_config, stage):
         return False
     eprint(
@@ -4460,6 +4507,25 @@ def _kdf_stage_failure(
         KeyDerivationError: Always, unless recovery is allowed.
     """
     reason = "failed" if exc is not None else "was requested but is not available"
+    if (
+        exc is not None
+        and isinstance(exc, (ValueError, TypeError))
+        and _derive_password_149_stage_drop_active()
+        and not (hash_config and hash_config.get("_is_from_decryption_metadata", False))
+    ):
+        # derive-password on the 1.4 line: the same parameters failed the
+        # same way on release 1.4.9, which skipped the stage without a word.
+        # The value it derived is kept; the stage is named. Environmental
+        # failures (ImportError / OSError / MemoryError) stay fail-closed.
+        eprint(
+            f"WARNING: derive-password: the {stage} stage is NOT applied, as on release "
+            f"1.4.9 and earlier - the KDF rejects these parameters "
+            f"({sanitize_for_display(str(exc))}) and those releases skipped the stage "
+            "silently; the value they derived is kept. The stage adds nothing to this "
+            "value. (Release 1.5.0 refuses this command line.)"
+        )
+        logger.warning("derive-password: %s stage skipped to keep the 1.4.9 value", stage)
+        return True
     if (
         exc is not None
         and isinstance(exc, (ValueError, TypeError))

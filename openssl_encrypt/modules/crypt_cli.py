@@ -9633,22 +9633,27 @@ def main_with_args(args=None):
             hash_config.setdefault("kdf_flag_variant", "quiet")
         try:
             try:
-                key, _, _ = generate_key(
-                    password=(
-                        derive_password.encode("utf-8")
-                        if isinstance(derive_password, str)
-                        else derive_password
-                    ),
-                    salt=salt,
-                    hash_config=hash_config,
-                    pbkdf2_iterations=pbkdf2_iters,
-                    quiet=True,
-                    algorithm=synth_algorithm,
-                    progress=getattr(args, "progress", False),
-                    debug=getattr(args, "debug", False),
-                    hsm_pepper=hsm_pepper,
-                    format_version=9,
-                )
+                from .crypt_core import derive_password_149_stage_drop
+
+                # 1.4 line: a stage release 1.4.9 dropped in this action is
+                # dropped again, with a warning (see the context manager)
+                with derive_password_149_stage_drop():
+                    key, _, _ = generate_key(
+                        password=(
+                            derive_password.encode("utf-8")
+                            if isinstance(derive_password, str)
+                            else derive_password
+                        ),
+                        salt=salt,
+                        hash_config=hash_config,
+                        pbkdf2_iterations=pbkdf2_iters,
+                        quiet=True,
+                        algorithm=synth_algorithm,
+                        progress=getattr(args, "progress", False),
+                        debug=getattr(args, "debug", False),
+                        hsm_pepper=hsm_pepper,
+                        format_version=9,
+                    )
             except Exception as e:
                 eprint(f"Error during key derivation: {e}")
                 sys.exit(1)
