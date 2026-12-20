@@ -158,6 +158,14 @@ class TestConfigurationRule(unittest.TestCase):
         nested["sha256"] = 1000
         self.assertEqual(self.rule(nested), (["sha256"], True))
 
+    def test_a_round_count_that_is_no_integer_is_not_dropped_quietly(self):
+        """A supported stage with 5.0 or "5" rounds: the chain cannot run it.
+        Reducing the configuration to what runs must not lose it without a word."""
+        for odd in (5.0, "5", [5]):
+            with self.subTest(value=odd):
+                self.assertEqual(self.rule({"sha512": 1000, "sha256": odd}), (["sha256"], True))
+                self.assertEqual(self.rule({"sha256": {"rounds": odd}}), (["sha256"], False))
+
     def test_values_that_are_no_numbers(self):
         self.assertEqual(self.rule({"sha256": True}), ([], True))
         self.assertEqual(self.rule({"sha256": 1, "sha384": "many"}), (["sha384"], True))
@@ -262,6 +270,9 @@ class TestCreationRefuses(_Drive):
         for config in ({}, _keystore_cli_shape(), {"sha256": 0}):
             with self.subTest(config=sorted(config)):
                 self._refused(config, "single SHA-256")
+
+    def test_a_round_count_that_is_no_integer(self):
+        self._refused({"sha512": 1000, "sha256": 5.0}, "sha256")
 
     def test_blake3_without_the_module(self):
         with mock.patch.object(crypt_core, "BLAKE3_AVAILABLE", False):

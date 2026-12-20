@@ -596,9 +596,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check rejects). The keystore command no longer announces "Argon2 with
   PBKDF2 fallback" for its default, which is PBKDF2-HMAC-SHA256.
   An affected drive can still be opened the way it could before - with the
-  same options given to `keystore verify-usb`, or by its own script when it
-  was made with a hash name only - and a warning says that it is not
-  protected the way its configuration says.
+  same options given to `keystore verify-usb`, and by its own script for
+  what that script sealed (on a drive made with KDF options it derived with
+  PBKDF2, not being able to read the stored configuration) - and a warning
+  says that the drive is not protected the way its configuration says.
   **Action:** save the drive's files, remove the `openssl_encrypt_portable`
   directory from the drive (a re-creation over it would stop at the old
   vault, which the new configuration cannot open) and create the drive

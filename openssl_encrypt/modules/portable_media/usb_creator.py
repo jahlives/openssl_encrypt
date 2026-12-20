@@ -1141,6 +1141,12 @@ class USBDriveCreator:
             if name in cls._DRIVE_CONFIG_NON_STAGE_KEYS:
                 continue
             if name in MULTI_HASH_PASSWORD_STAGES:
+                count = value.get("rounds", 0) if isinstance(value, dict) else value
+                if count is not None and not isinstance(count, int):
+                    # 5.0, "5": no round count the stage can run - and not one
+                    # to drop quietly from what is stored (review of gitlab#399)
+                    unrun.add(name)
+                    continue
                 stretched = stretched or rounds_of(value) > 0
             elif asked_for(value):
                 unrun.add(name)
