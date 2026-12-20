@@ -193,6 +193,47 @@ Client plugin for encrypted file metadata hash verification with mTLS authentica
 - OPT-IN by default (disabled until explicitly enabled)
 - Configuration: `~/.openssl_encrypt/plugins/integrity.json`
 
+
+### Plugin trust model
+
+Plugins are trusted code. A plugin that is loaded runs with your privileges;
+which plugins are loaded is decided by the signature gate (by default only
+plugins signed by a key you enrolled with `plugin trust-key`, or shipped
+with the package). Keep `OPENSSL_ENCRYPT_PLUGIN_SIGNATURE_POLICY` at its
+default `enforce`.
+
+Pre- and post-processor plugins are executed in a separate worker process.
+On Linux that worker is confined by the kernel before the plugin's code is
+loaded into it, to what the plugin itself declared:
+
+- without `READ_FILES`: no access to files outside its scratch directory,
+  its own data directory and (read-only) the plugin's own file or package
+  directory, the Python runtime and the system libraries - contents through Landlock (kernel
+  5.13 or newer), permissions, ownership, attributes and timestamps
+  through the syscall filter. `READ_FILES` lifts the file restriction for
+  reading and writing;
+- without `EXECUTE_PROCESSES`: no program execution and no new processes;
+- without `NETWORK_ACCESS`: no sockets at all; with it IPv4 / IPv6 only -
+  never the unix sockets of your session (D-Bus, ssh-agent, gpg-agent,
+  display);
+- never: signals to or limits of other processes, the terminal, inherited
+  descriptors, kernel keyrings, System V IPC, tracing other processes.
+
+A confined worker can still see whether a path exists and read its
+metadata. The syscall filter exists for x86-64 and aarch64; on other
+architectures only the Landlock part applies. A malicious plugin that is
+loaded is not contained by any of this - its module-level code and
+`initialize()` run in the main process; the confinement limits what the
+`execute()` step of a processor plugin can do.
+
+On other systems only in-interpreter guards apply, which plugin code can
+bypass. `OPENSSL_ENCRYPT_PLUGIN_OS_SANDBOX=require` refuses to run such a
+plugin without the kernel confinement; `=off` disables it. Every other
+plugin type (HSM, pepper, keyserver, telemetry, ...), every plugin's
+`initialize()` and the module-level code of a plugin at load time run
+inside the main process and are not confined. See SECURITY.md,
+ADVISORY 2026-54.
+
 ### Identity-Based Asymmetric Encryption
 
 Enhanced asymmetric key handling with improved format and HSM integration.
@@ -969,7 +1010,7 @@ openssl_encrypt/
 │   ├── keystore_cli.py      # Keystore management
 │   ├── password_policy.py   # Password validation
 │   ├── dbus_service.py      # D-Bus integration (Linux)
-│   └── plugin_system/       # Plugin sandbox
+│   └── plugin_system/       # Plugin loading, signature gate, worker confinement
 ├── unittests/               # Modularized test suite (4300+ tests, domain-specific files)
 │   └── testfiles/           # Test vectors (password: 1234)
 ├── templates/               # Security profiles

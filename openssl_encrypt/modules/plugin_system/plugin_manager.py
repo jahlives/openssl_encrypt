@@ -110,7 +110,12 @@ class PluginManager:
     Manages plugin discovery, loading, validation, and execution.
 
     Security Architecture:
-    - All plugins run in isolated sandboxes
+    - Which plugin code is loaded is decided by the signature gate
+      (``_validate_plugin_file``); loaded code runs as the user
+    - Pre-/post-processor plugins execute in a worker process that the
+      kernel confines to the capabilities they declared, on Linux
+      (gitlab#303); every other plugin type and every plugin's
+      ``initialize()`` run in the host process, unconfined
     - Capabilities are validated before plugin execution
     - Resource usage is monitored and limited
     - Audit trail is maintained for all operations
@@ -423,6 +428,35 @@ class PluginManager:
 
         return PluginResult.success_result(f"Plugin {plugin_id} unloaded successfully")
 
+    def _verified_plugin_source(self, file_path: str):
+        """The plugin file's bytes for the worker, checked against the pinned hash.
+
+        The worker compiles and executes exactly these bytes (as the host did
+        when it loaded the plugin), not whatever is on disk - or in a cached
+        ``.pyc`` - when it starts.
+
+        Args:
+            file_path: The registered plugin file.
+
+        Returns:
+            tuple: (real path, bytes).
+
+        Raises:
+            ValueError: The file changed since it was validated.
+            OSError: The file cannot be read.
+        """
+        import hashlib as _hashlib
+
+        real_path = os.path.realpath(file_path)
+        with open(real_path, "rb") as handle:
+            raw = handle.read()
+        expected = self._validated_source_hashes.get(real_path)
+        if expected is not None and _hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError("the plugin file was modified after it was validated")
+        if expected is None and not self._is_builtin_plugin(real_path):
+            raise ValueError("the plugin file has no validated hash")
+        return real_path, raw
+
     def execute_plugin(
         self,
         plugin_id: str,
@@ -451,13 +485,10 @@ class PluginManager:
 
         plugin = registration.plugin
 
-        # Set plugin file directory in context if not already set
-        # This allows the sandbox to determine which code directory the plugin can read from
-        if not context.plugin_file_directory:
-            context.plugin_file_directory = registration.file_directory
-            logger.debug(
-                f"Set plugin_file_directory for {plugin_id}: {registration.file_directory}"
-            )
+        # (The plugin's code directory is set on the sandbox's own copy of
+        # the context below - never on the caller's: the encrypt / decrypt
+        # pipeline shares one context among its plugins, and the first
+        # plugin's directory would become every later plugin's, gitlab#303.)
 
         # Validate security context
         if not plugin.validate_security_context(context):
@@ -502,12 +533,41 @@ class PluginManager:
         try:
             self._audit_log(f"Executing plugin: {plugin_id}")
 
+            # gitlab#303: the sandbox enforces what THIS plugin declared -
+            # not what the caller's context offers (the encrypt / decrypt
+            # pipeline shares one context, with every capability a plugin
+            # could ask for, among all its plugins) - under the plugin's own
+            # id, and the worker runs the verified bytes of the plugin file.
+            import copy as _copy
+
+            sandbox_context = _copy.copy(context)
+            sandbox_context.capabilities = set(registration.capabilities) & set(
+                context.capabilities or ()
+            )
+            sandbox_context.sandbox_plugin_id = plugin_id
+            sandbox_context.plugin_file_directory = registration.file_directory
+            # what the worker may read of the plugin: a package's directory,
+            # or the single file of a one-file plugin
+            if os.path.basename(registration.file_path) == "__init__.py":
+                sandbox_context.plugin_code_paths = [registration.file_directory]
+            else:
+                sandbox_context.plugin_code_paths = [os.path.realpath(registration.file_path)]
+            plugin_source = None
+            if use_process_isolation:
+                try:
+                    plugin_source = self._verified_plugin_source(registration.file_path)
+                except (OSError, ValueError) as source_error:
+                    return PluginResult.error_result(
+                        f"Plugin {plugin_id} not executed: {source_error}"
+                    )
+
             result = self.sandbox.execute_plugin(
                 plugin,
-                context,
+                sandbox_context,
                 max_execution_time=self.max_execution_time,
                 max_memory_mb=self.max_memory_mb,
                 use_process_isolation=use_process_isolation,
+                plugin_source=plugin_source,
             )
 
             execution_time = time.time() - start_time

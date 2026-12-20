@@ -591,6 +591,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drive code passes its key buffer to AES-GCM without an extra immutable
   copy.
 
+- **The plugin "sandbox" did not contain plugin code; the worker process is
+  now confined by the kernel** (gitlab#303, gitlab#302, ADVISORY 2026-54,
+  GHSA-hpm4-x8c3-495q, GHSA-mfpv-pq4w-727m; CWE-693). Every restriction of
+  the plugin sandbox lived inside the interpreter that runs the plugin, and
+  plugin code could step around all of them: a plugin declaring no
+  capability reached the live `os` module through `posixpath.os` and could
+  read, write and delete any file of the user, start programs and open
+  connections. On top of that the encrypt / decrypt pipeline offered every
+  plugin the file capability, whatever the plugin had declared. On Linux
+  the worker process that runs pre- and post-processor plugins is now
+  confined by the kernel to what the plugin itself declared, before the
+  plugin's code is loaded into it (new module
+  `plugin_system/os_sandbox.py`: system calls through `ctypes`, no new
+  dependency):
+  - it leaves the user's session - no terminal, no inherited descriptors,
+    no agent variables; its output reaches the terminal through the host,
+    sanitised;
+  - Landlock (kernel 5.13+): no file contents outside its scratch
+    directory, its own data directory, the plugin's own file or package
+    directory and the Python runtime unless it holds `READ_FILES`; no
+    program execution unless `EXECUTE_PROCESSES`;
+  - a seccomp filter (x86-64, aarch64) for what Landlock does not mediate:
+    no change of permissions, ownership, attributes or timestamps by path
+    unless `READ_FILES`; no socket of any kind unless `NETWORK_ACCESS`,
+    and then IPv4 / IPv6 only - the session's unix sockets (D-Bus,
+    ssh-agent, gpg-agent, display) stay out of reach; no new process
+    unless `EXECUTE_PROCESSES`; never a signal to, a limit of or a trace
+    of another process, kernel keyrings, System V IPC, io_uring or new
+    namespaces;
+  - the worker is handed plain values and the validated bytes of the
+    plugin file instead of a pickled plugin object; whatever it leaves
+    running is killed after the run; a plugin can no longer claim the
+    data directory of a shipped plugin by choosing its id, and the
+    tool's own data under `~/.openssl_encrypt` is never readable as a
+    plugin's "code directory".
+  `OPENSSL_ENCRYPT_PLUGIN_OS_SANDBOX=require` refuses to run such a plugin
+  where the confinement is unavailable, `=off` disables it, any other
+  value is an error. The documentation no longer describes the plugin
+  system as a sandbox for untrusted code: every other plugin type, every
+  plugin's `initialize()` and module-level plugin code at load time run in
+  the main process, and the signature gate decides which code is trusted.
+  For plugin authors: a plugin is confined to the capabilities it
+  declares - declare what it uses (`READ_FILES` for files outside its own
+  directories, also for `chmod` / `copy2`; `EXECUTE_PROCESSES` to start a
+  process); a single-file plugin cannot import a helper module next to it
+  in the worker (make it a package). What a plugin prints is shown as `[plugin <id>] ...`. Side
+  effect: processor plugins loaded from a directory
+  outside the package could not be executed in the worker at all (the
+  plugin object could not be transferred); they run now.
 - **Portable drive key was `SHA-256(password || salt)` when the configuration
   asked for stages the drive does not run** (gitlab#399, ADVISORY 2026-52).
   The drive's key derivation runs hash rounds only (sha512, sha256,

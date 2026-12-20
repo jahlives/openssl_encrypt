@@ -495,6 +495,436 @@ def _recv_frame_with_deadline(reader, deadline: float, process=None) -> bytes:
     return _read_exact(fd, length, deadline)
 
 
+# Data directories of the plugins shipped with the package: a worker is never
+# given write access to them, whatever id a plugin picks for itself
+# (gitlab#303 - their configuration, tokens and certificates are trusted by
+# the host).
+RESERVED_PLUGIN_DATA_DIRS = frozenset(
+    {
+        "fido2",
+        "hsm",
+        "integrity",
+        "keyserver",
+        "onlykey",
+        "pepper",
+        "piv",
+        "steganography",
+        "telemetry",
+        "yubikey",
+        "certs",
+        "trusted_plugin_keys",
+    }
+)
+_MAX_WORKER_LOG_BYTES = 64 * 1024
+# output pipes whose reader thread is still blocked (see _execute_in_process)
+_ORPHANED_LOG_READERS: list = []
+
+
+def _worker_exited_unreaped(process):
+    """True / False for an exited / running worker WITHOUT reaping it; None when unknown.
+
+    ``Process.is_alive()`` reaps an exited child, after which its pid - the
+    id of the group it led - is free for reuse and must not be signalled.
+    """
+    pid = getattr(process, "pid", None)
+    if not pid or os.name != "posix" or not hasattr(os, "waitid"):
+        return None
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+    except (ChildProcessError, OSError):
+        return None  # reaped elsewhere
+
+
+def _kill_worker_group(process) -> None:
+    """Kill whatever the worker left running (it is the leader of its own session).
+
+    The filter keeps a worker without the process capability from forking;
+    one that holds it could leave a child behind, which would outlive the
+    run and keep the output pipe open.
+    """
+    pid = getattr(process, "pid", None)
+    if not pid or os.name != "posix":
+        return
+    if _worker_exited_unreaped(process) is None:
+        return  # already reaped: the pid is no longer the worker's
+    try:
+        # the group's id is the worker's pid (it called setsid); if it did
+        # not, no such group exists and nothing happens. Never the host's
+        # own group: that has another id.
+        if pid != os.getpgrp():
+            os.killpg(pid, 9)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+# Numeric libraries start a pool of threads when they are imported (numpy's
+# BLAS does, and importing this package can import numpy). Landlock confines
+# the calling thread and the threads it creates later - not ones that exist
+# already - so the worker must reach its confinement with one thread. The
+# worker is started with these set to 1; if it has a second thread all the
+# same, it refuses to run the plugin.
+_SINGLE_THREAD_ENVIRONMENT = (
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "GOTO_NUM_THREADS",
+)
+_WORKER_START_LOCK = threading.Lock()
+
+
+def _start_worker_single_threaded(process) -> None:
+    """Start the worker with the numeric libraries limited to one thread.
+
+    A spawned child inherits ``os.environ`` as it is when it is started, so
+    the variables are set for the duration of ``start()`` only and the
+    host's own values are put back.
+    """
+    with _WORKER_START_LOCK:
+        saved = {name: os.environ.get(name) for name in _SINGLE_THREAD_ENVIRONMENT}
+        try:
+            for name in _SINGLE_THREAD_ENVIRONMENT:
+                os.environ[name] = "1"
+            process.start()
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+
+def _own_plugin_id(context) -> str:
+    """The id of the plugin being run (a pipeline context carries the pipeline's id)."""
+    return getattr(context, "sandbox_plugin_id", None) or getattr(context, "plugin_id", "") or ""
+
+
+def _plugin_data_directory(context):
+    """``~/.openssl_encrypt/plugins/<id>`` of the plugin, or None for a reserved id."""
+    plugin_id = _own_plugin_id(context)
+    if not plugin_id:
+        return None
+    try:
+        plugin_id = PluginSandbox._sanitize_plugin_id(plugin_id)
+    except SandboxViolationError:
+        return None
+    if plugin_id.lower() in RESERVED_PLUGIN_DATA_DIRS:
+        return None
+    return os.path.expanduser(f"~/.openssl_encrypt/plugins/{plugin_id}")
+
+
+def _worker_confinement_paths(scratch, context):
+    """The directories the Python-level guard allows (``_is_safe_path``), for the kernel rules.
+
+    Returns:
+        tuple: (read-only paths, read-write paths).
+    """
+    read_paths = []
+    write_paths = [scratch] if scratch else []
+    data_dir = _plugin_data_directory(context)
+    if data_dir:
+        write_paths.append(data_dir)
+    code_paths = getattr(context, "plugin_code_paths", None)
+    if code_paths is None and context is not None and context.plugin_file_directory:
+        code_paths = [context.plugin_file_directory]
+    for path in code_paths or ():
+        if not _exposes_tool_data(path):
+            read_paths.append(path)
+    return read_paths, write_paths
+
+
+def _exposes_tool_data(path) -> bool:
+    """True for a DIRECTORY whose read rule would expose this tool's own data.
+
+    ``~/.openssl_encrypt/plugins`` (tokens, certificates and configuration
+    of the shipped plugins, the trusted plugin keys next to it) and every
+    directory above it are never readable by a worker, even when a plugin
+    was loaded from there with ``--plugin-dir``; a single plugin FILE in
+    such a directory is (the rule then covers that file only).
+    """
+    try:
+        real = os.path.realpath(path)
+        if not os.path.isdir(real):
+            return False
+        base = os.path.realpath(os.path.expanduser("~/.openssl_encrypt"))
+    except (OSError, ValueError):
+        return True
+    private = os.path.join(base, "plugins")
+    if private == real or private.startswith(real.rstrip(os.sep) + os.sep):
+        return True
+    if real.startswith(private + os.sep):
+        first = os.path.relpath(real, private).split(os.sep)[0]
+        return first.lower() in RESERVED_PLUGIN_DATA_DIRS
+    # anything else of the tool's own directory (keystores, identities,
+    # trusted plugin keys, ...)
+    return real == base or real.startswith(base + os.sep)
+
+
+def _worker_document(plugin, context, requested_mode, scratch, plugin_source=None) -> bytes:
+    """Everything the worker needs, as one JSON document of plain values.
+
+    The worker is handed no pickled plugin object: unpickling one imports
+    the plugin's module - plugin code - before the process is confined.
+
+    Args:
+        plugin: The plugin instance in the host.
+        context: Its security context.
+        requested_mode: The confinement mode read in the host.
+        scratch: The worker's scratch directory (created by the host).
+        plugin_source: ``(path, verified bytes)`` of the plugin file, or
+            None when the plugin's module is importable by name.
+
+    Raises:
+        TypeError: A value cannot be expressed in plain JSON types.
+    """
+    from . import os_sandbox
+
+    cls = type(plugin)
+    state = plugin.__getstate__() if hasattr(plugin, "__getstate__") else dict(vars(plugin))
+    allowed = getattr(cls, "_PICKLABLE_ATTRS", None)
+    if allowed is not None:
+        state = {key: value for key, value in state.items() if key in allowed}
+    document = {
+        "module": cls.__module__,
+        "qualname": cls.__qualname__,
+        "state": _to_wire(state),
+        "mode": requested_mode,
+        "host_abi": os_sandbox.landlock_abi(),
+        "scratch": scratch,
+        "sandbox_plugin_id": _own_plugin_id(context),
+        "context": {
+            "plugin_id": context.plugin_id,
+            "capabilities": sorted(cap.value for cap in (context.capabilities or ())),
+            "plugin_file_directory": context.plugin_file_directory,
+            "plugin_code_paths": (
+                [str(path) for path in context.plugin_code_paths]
+                if getattr(context, "plugin_code_paths", None) is not None
+                else None
+            ),
+            "metadata": _to_wire(context.metadata),
+            "file_paths": _to_wire(list(context.file_paths)),
+            "config": _to_wire(context.config),
+            "timestamp": float(context.timestamp),
+        },
+    }
+    if plugin_source is not None:
+        path, raw = plugin_source
+        document["file_path"] = path
+        document["source"] = base64.b64encode(bytes(raw)).decode("ascii")
+    return json.dumps(document).encode("utf-8")
+
+
+def _context_from_document(document) -> PluginSecurityContext:
+    wire = document["context"]
+    context = PluginSecurityContext(
+        plugin_id=wire["plugin_id"],
+        capabilities={PluginCapability(value) for value in wire["capabilities"]},
+        plugin_file_directory=wire["plugin_file_directory"],
+    )
+    context.metadata = _from_wire(wire["metadata"])
+    context.file_paths = list(_from_wire(wire["file_paths"]))
+    context.config = _from_wire(wire["config"])
+    context.timestamp = wire["timestamp"]
+    context.sandbox_plugin_id = document.get("sandbox_plugin_id") or wire["plugin_id"]
+    context.plugin_code_paths = wire.get("plugin_code_paths")
+    return context
+
+
+def _load_worker_plugin(document) -> BasePlugin:
+    """Load the plugin class in the (already confined) worker and rebuild the instance.
+
+    With verified source bytes from the host those very bytes are compiled
+    and executed (the same binding of executed == verified as the host's
+    own load); otherwise the module is imported by name. The instance is
+    rebuilt the way unpickling did it: ``__new__`` plus ``__setstate__``
+    (which restores the allowed attributes only).
+    """
+    import importlib
+    import importlib.util
+
+    module_name = document["module"]
+    source = document.get("source")
+    file_path = document.get("file_path")
+    if source is not None and file_path:
+        raw = base64.b64decode(source)
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
+        if spec is None:
+            raise ImportError(f"no import spec for plugin module {module_name}")
+        module = importlib.util.module_from_spec(spec)
+        parts = module_name.split(".")
+        for index in range(1, len(parts)):
+            parent = ".".join(parts[:index])
+            if not parent or not parent.strip(".") or parent.startswith("."):
+                continue
+            if parent not in sys.modules:
+                try:
+                    __import__(parent)
+                except ImportError:
+                    pass
+        sys.modules[module_name] = module
+        try:
+            exec(compile(raw, file_path, "exec"), module.__dict__)  # nosec B102 - verified bytes
+        except BaseException:
+            sys.modules.pop(module_name, None)
+            raise
+    else:
+        module = importlib.import_module(module_name)
+    target = module
+    for part in document["qualname"].split("."):
+        target = getattr(target, part)
+    if not (isinstance(target, type) and issubclass(target, BasePlugin)):
+        raise TypeError("the worker document does not name a plugin class")
+    plugin = target.__new__(target)
+    plugin.__setstate__(dict(_from_wire(document["state"])))
+    return plugin
+
+
+def _confined_worker_main(blob, result_sink, log_sink=None):
+    """Entry point of the spawned worker process (gitlab#303).
+
+    Order matters: the process is detached from the user's session and
+    confined by the kernel BEFORE the plugin's module is loaded into it, so
+    no plugin code (module level, ``__setstate__``, a thread started at
+    import) runs unconfined in the worker. Its arguments are bytes and the
+    two pipe ends - nothing whose unpickling imports plugin code.
+
+    Args:
+        blob: The JSON document of ``_worker_document``.
+        result_sink: Write end of the result pipe.
+        log_sink: Write end of the pipe that takes over stdout / stderr.
+    """
+    from . import os_sandbox
+
+    try:
+        if multiprocessing.parent_process() is None:
+            raise RuntimeError("the confined worker entry point runs in the spawned worker only")
+        if os.name == "posix":
+            keep = [result_sink.fileno()]
+            log_fd = log_sink.fileno() if log_sink is not None else None
+            if log_fd is not None:
+                keep.append(log_fd)
+            os_sandbox.detach_from_session(keep_fds=keep, output_fd=log_fd)
+        document = json.loads(bytes(blob).decode("utf-8"))
+        scratch = document["scratch"]
+        # temporary files of the plugin (and of this module) live in the
+        # scratch directory, the one place the worker may write
+        tempfile.tempdir = scratch
+        os.environ["TMPDIR"] = scratch
+        context = _context_from_document(document)
+        read_paths, write_paths = _worker_confinement_paths(scratch, context)
+        capabilities = context.capabilities
+        outcome = os_sandbox.confine_worker(
+            allow_all_files=PluginCapability.READ_FILES in capabilities,
+            allow_network=PluginCapability.NETWORK_ACCESS in capabilities,
+            allow_execute=PluginCapability.EXECUTE_PROCESSES in capabilities,
+            read_paths=read_paths,
+            write_paths=write_paths,
+            requested_mode=document["mode"],
+            confirm_current_process=True,
+        )
+        if document["mode"] != "off" and document.get("host_abi", 0) > 0 and not outcome["abi"]:
+            raise os_sandbox.OSSandboxError("the host has Landlock but the worker could not use it")
+        _fix_worker_limits()
+        plugin = _load_worker_plugin(document)
+    except BaseException as error:
+        try:
+            _send_result(result_sink, "error", f"Plugin worker could not be prepared: {error}")
+        except Exception:  # pragma: no cover - the channel itself failed
+            pass
+        return
+    _plugin_worker(plugin, context, result_sink)
+
+
+def _fix_worker_limits() -> None:
+    """Lower the worker's CPU, file-size and descriptor limits for good.
+
+    Hard and soft alike, before plugin code is loaded: a soft limit alone is
+    the plugin's to raise again. Only in the spawned worker (it exits
+    afterwards); the same soft values are set by ``_plugin_worker``.
+    """
+    try:
+        import resource as _resource
+    except ImportError:  # pragma: no cover - not POSIX
+        return
+    for name, value in (
+        ("RLIMIT_CPU", 60),
+        ("RLIMIT_FSIZE", 50 * 1024 * 1024),
+        ("RLIMIT_NOFILE", 64),
+    ):
+        if not hasattr(_resource, name):
+            continue
+        kind = getattr(_resource, name)
+        try:
+            _soft, hard = _resource.getrlimit(kind)
+            limit = value if hard < 0 else min(value, hard)
+            _resource.setrlimit(kind, (limit, limit))
+        except (OSError, ValueError):
+            pass
+
+
+def _await_exit_and_kill_group(process, timeout: float) -> None:
+    """Wait for the worker to exit, then kill whatever it left in its group.
+
+    The group is killed while the exited worker is still unreaped: its pid -
+    the group's id - cannot have been given to anything else yet.
+    """
+    pid = getattr(process, "pid", None)
+    if not pid or os.name != "posix" or not hasattr(os, "waitid"):
+        return
+    deadline = time.monotonic() + max(timeout, 0.0)
+    try:
+        while True:
+            state = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            if state is not None or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+    except (ChildProcessError, OSError):
+        return  # reaped elsewhere: the pid is no longer ours to use
+    _kill_worker_group(process)
+
+
+def _drain_worker_output(read_fd: int, chunks: list) -> None:
+    """Host side: read what the worker wrote to stdout / stderr, bounded."""
+    kept = 0
+    try:
+        while True:
+            data = os.read(read_fd, 4096)
+            if not data:
+                return
+            if kept < _MAX_WORKER_LOG_BYTES:
+                chunks.append(data[: _MAX_WORKER_LOG_BYTES - kept])
+                kept += len(data)
+    except OSError:
+        return
+
+
+def _emit_worker_output(plugin_id: str, chunks: list) -> None:
+    """Host side: pass the worker's output on, one sanitised line at a time.
+
+    The worker never writes to the user's terminal itself: escape sequences
+    in plugin output could fake prompts or tool output there. What it
+    printed is shown on the host's stderr, each line escaped and marked as
+    plugin output.
+    """
+    text = b"".join(chunks).decode("utf-8", "replace")
+    try:
+        from ..crypt_utils import sanitize_for_display
+    except Exception:  # pragma: no cover - import cycle guard
+
+        def sanitize_for_display(value):
+            return "".join(ch if ch.isprintable() else "?" for ch in value)
+
+    shown = sanitize_for_display(plugin_id)[:80]
+    for line in text.splitlines()[:200]:
+        if line.strip():
+            try:
+                sys.stderr.write(f"[plugin {shown}] {sanitize_for_display(line)[:2000]}\n")
+            except Exception:  # pragma: no cover - stderr closed
+                return
+
+
 def _plugin_worker(plugin, context, result_queue):
     """
     Worker function for multiprocessing-based plugin execution.
@@ -573,6 +1003,10 @@ def _plugin_worker(plugin, context, result_queue):
                 os.chdir(sandbox.temp_dir)
             except OSError:
                 pass
+            # (gitlab#303: in the spawned worker the kernel confinement is
+            # in place already - _confined_worker_main. The guards set up
+            # next live in this interpreter and plugin code can step around
+            # them; they stay as the readable first refusal.)
             saved_state = sandbox._setup_restricted_environment(context)
 
             result = plugin.execute(context)
@@ -734,7 +1168,7 @@ class PluginSandbox:
             raise SandboxViolationError(f"Plugin ID contains path traversal: {plugin_id!r}")
 
         # Only allow alphanumeric, hyphens, underscores
-        if not re.match(r"^[a-zA-Z0-9_-]+$", plugin_id):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", plugin_id):
             raise SandboxViolationError(f"Plugin ID contains disallowed characters: {plugin_id!r}")
 
         return plugin_id
@@ -746,6 +1180,7 @@ class PluginSandbox:
         max_execution_time: float = 30.0,
         max_memory_mb: int = 100,
         use_process_isolation: bool = True,
+        plugin_source=None,
     ) -> PluginResult:
         """
         Execute plugin within security sandbox.
@@ -775,7 +1210,9 @@ class PluginSandbox:
 
             if use_process_isolation:
                 # Use multiprocessing for reliable timeout (recommended)
-                return self._execute_in_process(plugin, context, max_execution_time, max_memory_mb)
+                return self._execute_in_process(
+                    plugin, context, max_execution_time, max_memory_mb, plugin_source
+                )
             else:
                 # Use threading (legacy, less reliable for blocking operations)
                 # Acquire lock to serialize threading-mode execution — monkey-patching
@@ -1200,15 +1637,10 @@ class PluginSandbox:
 
         # Plugin-specific directory access (if context available)
         if context and context.plugin_id:
-            # Sanitize plugin_id before using in path construction
-            plugin_id = self._sanitize_plugin_id(context.plugin_id)
+            plugin_id = self._sanitize_plugin_id(_own_plugin_id(context))
 
-            # Plugin config directory: ~/.openssl_encrypt/plugins/<plugin_id>/
-            # Allow read/write access
-            config_dir = os.path.realpath(
-                os.path.expanduser(f"~/.openssl_encrypt/plugins/{plugin_id}")
-            )
-            if _within(config_dir):
+            data_dir = _plugin_data_directory(context)
+            if data_dir and _within(os.path.realpath(data_dir)):
                 return True
 
             # Plugin code directory: Use actual file location from context
@@ -1285,6 +1717,90 @@ class PluginSandbox:
         context: PluginSecurityContext,
         max_execution_time: float,
         max_memory_mb: int,
+        plugin_source=None,
+    ) -> PluginResult:
+        """Run the plugin in a confined worker process (gitlab#303).
+
+        Prepares what the worker needs as plain values, gives it a scratch
+        directory and a pipe for its output, and cleans both up afterwards.
+
+        Args:
+            plugin: Plugin to execute.
+            context: Security context for execution.
+            max_execution_time: Maximum execution time in seconds.
+            max_memory_mb: Maximum memory usage in MB.
+            plugin_source: ``(path, verified bytes)`` of the plugin file
+                (from the plugin manager), or None: the worker then imports
+                the plugin's module by name.
+
+        Returns:
+            PluginResult with execution results or an error.
+        """
+        import shutil
+        import threading
+
+        from . import os_sandbox
+
+        try:
+            requested_mode = os_sandbox.mode()
+        except os_sandbox.OSSandboxError as error:
+            return PluginResult.error_result(f"Plugin not executed: {error}")
+        os_sandbox.warn_once_if_unavailable()
+        scratch = None
+        log_reader = log_writer = None
+        drain = None
+        chunks: list = []
+        try:
+            scratch = tempfile.mkdtemp(
+                prefix=f"plugin_{self._sanitize_plugin_id(_own_plugin_id(context))}_"
+            )
+            try:
+                blob = _worker_document(plugin, context, requested_mode, scratch, plugin_source)
+            except (TypeError, ValueError) as error:
+                return PluginResult.error_result(
+                    f"Plugin context cannot be handed to the worker: {error}"
+                )
+            ctx = multiprocessing.get_context("spawn")
+            log_reader, log_writer = ctx.Pipe(duplex=False)
+            drain = threading.Thread(
+                target=_drain_worker_output, args=(log_reader.fileno(), chunks), daemon=True
+            )
+            return self._run_worker_process(
+                plugin,
+                max_execution_time,
+                blob,
+                log_writer,
+                lambda process: drain.start(),
+            )
+        finally:
+            for end in (log_writer,):
+                try:
+                    if end is not None:
+                        end.close()
+                except OSError:
+                    pass
+            if drain is not None and drain.ident is not None:
+                drain.join(timeout=2.0)
+            if drain is not None and drain.is_alive():
+                # something still holds the worker's end of the pipe: the
+                # reader thread keeps the descriptor (closing it under the
+                # thread would let it read whatever is opened next)
+                _ORPHANED_LOG_READERS.append(log_reader)
+            else:
+                try:
+                    if log_reader is not None:
+                        log_reader.close()
+                except OSError:
+                    pass
+            if chunks:
+                _emit_worker_output(_own_plugin_id(context), chunks)
+            if scratch:
+                # the worker's files are untrusted: rmtree never follows a
+                # symbolic link out of the directory
+                shutil.rmtree(scratch, ignore_errors=True)
+
+    def _run_worker_process(
+        self, plugin: BasePlugin, max_execution_time: float, blob, log_writer, on_started
     ) -> PluginResult:
         """
         Execute plugin in separate process with reliable timeout.
@@ -1294,10 +1810,11 @@ class PluginSandbox:
         plugin performs blocking operations (like time.sleep).
 
         Args:
-            plugin: Plugin to execute
-            context: Security context for execution
+            plugin: Plugin to execute (for messages)
             max_execution_time: Maximum execution time in seconds
-            max_memory_mb: Maximum memory usage in MB (not enforced in process yet)
+            blob: The worker document (``_worker_document``)
+            log_writer: Write end of the worker's output pipe
+            on_started: Called once the worker runs (starts the output reader)
 
         Returns:
             PluginResult with execution results or timeout error
@@ -1313,10 +1830,16 @@ class PluginSandbox:
         reader, writer = ctx.Pipe(duplex=False)
 
         # Create and start process (using module-level _plugin_worker for picklability)
-        process = ctx.Process(target=_plugin_worker, args=(plugin, context, writer), daemon=True)
+        # gitlab#303: the worker gets bytes and pipe ends only - never a
+        # pickled plugin object, whose unpickling would import plugin code
+        # before the process is confined.
+        process = ctx.Process(
+            target=_confined_worker_main, args=(blob, writer, log_writer), daemon=True
+        )
 
         def _stop(reason: str) -> PluginResult:
             logger.warning(f"Plugin {plugin.plugin_id} {reason}, terminating...")
+            _kill_worker_group(process)  # alive: the pid is its own
             process.terminate()
             process.join(timeout=1.0)
             if process.is_alive():
@@ -1330,8 +1853,10 @@ class PluginSandbox:
             )
 
         try:
-            process.start()
+            _start_worker_single_threaded(process)
             writer.close()  # parent keeps only the read end
+            log_writer.close()
+            on_started(process)
 
             # Read the result WHILE the child runs, under one deadline. The pipe
             # buffer is far smaller than MAX_RESULT_BYTES, so a child writing a
@@ -1356,7 +1881,10 @@ class PluginSandbox:
                     except (OSError, EOFError, ValueError, struct.error) as e:
                         channel_error = e
                         break
-                    if not process.is_alive():
+                    _exited = _worker_exited_unreaped(process)
+                    if _exited is True or (_exited is None and not process.is_alive()):
+                        # (probed without reaping, so that what the worker
+                        # left running can still be killed below)
                         # Exited without a result (crash, or nothing sent). One
                         # last short look at the pipe, then stop waiting.
                         try:
@@ -1383,6 +1911,11 @@ class PluginSandbox:
             # shredding) when a result is already in hand. A lingering child
             # is terminated, but a validated result is NOT discarded for it.
             teardown_floor = 2.0 if raw is not None else 0.0
+            # (also kills what the worker left running, while its pid is
+            # still held by the unreaped worker; a worker that has not
+            # exited by then is killed with its group - a result already in
+            # hand is kept)
+            _await_exit_and_kill_group(process, max(deadline - time.monotonic(), teardown_floor))
             process.join(timeout=max(deadline - time.monotonic(), teardown_floor))
             if process.is_alive():
                 if raw is None:
@@ -1443,20 +1976,34 @@ class PluginSandbox:
         import shutil
 
         if os.path.exists(temp_dir):
-            # Secure deletion of temporary files
+            # Overwrite the regular files before deletion. The directory was
+            # the plugin's to write: a symbolic link in it must never make
+            # this overwrite a file elsewhere (in threading mode this runs
+            # in the host process) - O_NOFOLLOW, and regular files only.
+            import stat as _stat
+
             for root, _dirs, files in os.walk(temp_dir):
                 for file in files:
                     file_path = os.path.join(root, file)
+                    fd = None
                     try:
-                        # Overwrite file with random data before deletion
-                        if os.path.getsize(file_path) > 0:
-                            with open(file_path, "r+b") as f:
-                                size = f.seek(0, 2)  # Get file size
-                                f.seek(0)
-                                f.write(os.urandom(size))
-                                f.flush()
-                                os.fsync(f.fileno())
+                        fd = os.open(file_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+                        info = os.fstat(fd)
+                        if _stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size:
+                            remaining = info.st_size
+                            while remaining > 0:
+                                step = min(remaining, 1024 * 1024)
+                                os.write(fd, os.urandom(step))
+                                remaining -= step
+                            os.fsync(fd)
                     except Exception:
                         pass  # Continue with deletion even if secure overwrite fails
+                    finally:
+                        if fd is not None:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
 
+            # rmtree does not follow symbolic links
             shutil.rmtree(temp_dir)

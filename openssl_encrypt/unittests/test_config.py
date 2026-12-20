@@ -714,8 +714,18 @@ class SimpleTestPlugin(PreProcessorPlugin):
                 sandbox = PluginSandbox()
 
                 # Execute with short timeout and process isolation
+                # The worker is handed the plugin's source (as the plugin
+                # manager does): this ad-hoc module cannot be imported by
+                # name there. Without it the run "failed" for that reason
+                # and the timeout was never reached (gitlab#303).
+                with open(slow_module_path, "rb") as source_file:
+                    plugin_source = (slow_module_path, source_file.read())
                 result = sandbox.execute_plugin(
-                    plugin, context, max_execution_time=0.5, use_process_isolation=True
+                    plugin,
+                    context,
+                    max_execution_time=0.5,
+                    use_process_isolation=True,
+                    plugin_source=plugin_source,
                 )
 
                 # Should fail due to timeout or process crash
