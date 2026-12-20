@@ -226,6 +226,21 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-53: `--argon2-preset` Given Alone, and `derive-password` Stages Without Rounds, Never Ran the Requested KDF — Resolved
+
+**Severity:** Medium · **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected versions:** all releases from **1.0.0** up to and including **1.4.9** (measured on 1.0.0, 1.4.0 and 1.4.9) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** two command lines recorded a key-derivation stage as enabled with zero rounds, so the stage ran zero times while the tool reported it as used. (1) `encrypt --argon2-preset low|medium|high|paranoid` without `--enable-argon2` / `--argon2-rounds`: the implicit rounds fill ran before the preset enabled Argon2. On the sequential key derivation the file was written with a header that lists Argon2 as enabled with the preset's parameters and `rounds: 0`, and Argon2 was never called. That derivation was the default of older releases (measured: 1.0.0 and 1.4.0); in 1.4.9 it is reached with `--use-xor-composition`, while the default derivation of 1.4.9 fails for this command line and writes nothing. What stretched the key instead depends on the release: in 1.4.0 a PBKDF2 fallback (100000 chained single-iteration calls); in 1.4.9 with `--use-xor-composition` nothing but the configured hash rounds (none by default). (2) `derive-password --enable-argon2` (also `--enable-scrypt`, `--enable-balloon`) without the matching `--*-rounds` option: the stage ran zero times and the value was derived through the same PBKDF2 fallback (measured on 1.4.9); with `--enable-randomx` not even that.
+
+**Impact:** files encrypted that way, and credentials derived that way, are protected by less work than the user asked for and the output claimed - by a PBKDF2 fallback in the better case, by the hash rounds alone in the worse. An attacker who obtains such a file or a verifier for such a credential can test password guesses far faster than against the memory-hard KDF that was requested.
+
+**Fixed in 1.4.10 / 1.5.0:** the rounds are filled after the preset enables the stage, so `--argon2-preset` alone runs Argon2; encryption refuses an enabled sequential stage with fewer than one round (gitlab#391). `derive-password`: release 1.5.0 refuses an enabled stage without rounds; release 1.4.10 keeps deriving the value earlier 1.4 releases derived, so that existing credentials stay reproducible, and prints a warning that `--quiet` does not suppress. Existing files decrypt unchanged on both lines.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Re-encrypt files that were encrypted with `--argon2-preset` as the only Argon2 option on the sequential derivation (any release up to 1.4.x that used it by default, or `--use-xor-composition`); such a file's header shows `argon2` with `"enabled": true` and `"rounds": 0` (`info` prints the header). Move credentials that were derived with `derive-password --enable-<kdf>` without a rounds option to a value derived with explicit rounds (`--argon2-rounds 1` or more). Until upgrading, always give `--enable-argon2 --argon2-rounds N` explicitly.
+
+**Disclosure:** tracked as gitlab#394 / gitlab#395 and GHSA-7m3m-w8pp-p6wx (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the security review of gitlab#391 (2026-12-18); releases 1.2.1 and 1.3.6 could not be run for measurement and are assumed affected like their neighbours.
+
 ### ADVISORY 2026-52: Portable Drive Key Was a Single SHA-256 When the Configuration Asked for Stages the Drive Does Not Run — Resolved
 
 **Severity:** Medium · **CWE-916** (Use of Password Hash With Insufficient Computational Effort)

@@ -606,7 +606,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   password, and the keys of an included keystore, as exposed if the drive
   was out of your hands.
 - **`--argon2-preset` alone never ran Argon2 on the sequential chain**
-  (gitlab#394). The implicit rounds fill ran before the preset enabled the
+  (gitlab#394, ADVISORY 2026-53). The implicit rounds fill ran before the preset enabled the
   stage, so `--argon2-preset low|medium|high|paranoid` without
   `--enable-argon2` / `--argon2-rounds` recorded Argon2 as enabled with
   `rounds: 0`. On the sequential derivation (`--use-xor-composition`; the
