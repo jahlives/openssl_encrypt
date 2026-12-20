@@ -269,7 +269,7 @@ class PQCKeystore:
                         self.keystore_data = json.loads(json_content)
                     except json.JSONDecodeError as e:
                         raise KeystoreCorruptedError(
-                            f"Keystore file is corrupted or invalid JSON: {e}"
+                            f"Keystore file is corrupted or invalid JSON: {sanitize_for_display(str(e))}"
                         )
         except json.JSONDecodeError:
             raise KeystoreCorruptedError("Keystore file is corrupted or invalid JSON")
@@ -1675,7 +1675,7 @@ def get_key_from_keystore(
         keystore.load_keystore(keystore_password)
     except Exception as e:
         if not quiet:
-            eprint(f"Error loading keystore: {e}")
+            eprint(f"Error loading keystore: {sanitize_for_display(str(e))}")
         raise
 
     # Get the key
@@ -1683,7 +1683,7 @@ def get_key_from_keystore(
         public_key, private_key = keystore.get_key(key_id, key_password, file_password)
     except Exception as e:
         if not quiet:
-            eprint(f"Error getting key: {e}")
+            eprint(f"Error getting key: {sanitize_for_display(str(e))}")
         raise
     finally:
         # Clear the cache for security
@@ -1738,7 +1738,7 @@ def add_key_to_keystore(
             keystore.load_keystore(keystore_password)
         except Exception as e:
             if not quiet:
-                eprint(f"Error loading keystore: {e}")
+                eprint(f"Error loading keystore: {sanitize_for_display(str(e))}")
             raise
     elif create_if_missing:
         try:
@@ -1746,7 +1746,7 @@ def add_key_to_keystore(
             keystore.create_keystore(keystore_password, security)
         except Exception as e:
             if not quiet:
-                eprint(f"Error creating keystore: {e}")
+                eprint(f"Error creating keystore: {sanitize_for_display(str(e))}")
             raise
     else:
         raise FileNotFoundError(f"Keystore not found at {keystore_path}")
@@ -1769,7 +1769,7 @@ def add_key_to_keystore(
         keystore.save_keystore()
     except Exception as e:
         if not quiet:
-            eprint(f"Error adding key: {e}")
+            eprint(f"Error adding key: {sanitize_for_display(str(e))}")
         raise
     finally:
         # Clear the cache for security
@@ -1963,7 +1963,7 @@ def main():
             with open(args.keystore_password_file, "r") as f:
                 keystore_password = f.read().strip()
         except Exception as e:
-            eprint(f"Error reading keystore password file: {e}")
+            eprint(f"Error reading keystore password file: {sanitize_for_display(str(e))}")
             return 1
 
     # Execute command
@@ -2138,7 +2138,7 @@ def main():
                         with open(args.key_password_file, "r") as f:
                             old_password = f.read().strip()
                     except Exception as e:
-                        eprint(f"Error reading key password file: {e}")
+                        eprint(f"Error reading key password file: {sanitize_for_display(str(e))}")
                         return 1
                 else:
                     old_password = getpass.getpass("Enter current key password: ")
@@ -2260,10 +2260,10 @@ def main():
         eprint(str(e))
         return 1
     except KeystoreError as e:
-        eprint(f"Keystore error: {e}")
+        eprint(f"Keystore error: {sanitize_for_display(str(e))}")
         return 1
     except Exception as e:
-        eprint(f"Error: {e}")
+        eprint(f"Error: {sanitize_for_display(str(e))}")
         return 1
 
     return 0
@@ -2326,10 +2326,10 @@ def handle_export_qr_command(args, keystore_password):
         return 0
 
     except QRKeyError as e:
-        eprint(f"QR export error: {e}")
+        eprint(f"QR export error: {sanitize_for_display(str(e))}")
         return 1
     except Exception as e:
-        eprint(f"Export failed: {e}")
+        eprint(f"Export failed: {sanitize_for_display(str(e))}")
         return 1
 
 
@@ -2369,7 +2369,9 @@ def handle_import_qr_command(args, keystore_password):
         # Get key password if needed
         key_password = None
         if args.prompt_key_password:
-            key_password = getpass.getpass(f"Enter password for key '{original_key_name}': ")
+            key_password = getpass.getpass(
+                f"Enter password for key '{sanitize_for_display(str(original_key_name))[:120]}': "
+            )
         elif args.key_password_file:
             with open(args.key_password_file, "r") as f:
                 key_password = f.read().strip()
@@ -2381,10 +2383,12 @@ def handle_import_qr_command(args, keystore_password):
 
         # Import the key
         # Note: This would need to be implemented in the keystore
-        eprint(f"Importing key '{original_key_name}' from QR code...")
+        eprint(
+            f"Importing key '{sanitize_for_display(str(original_key_name))[:120]}' from QR code..."
+        )
 
         # For now, show what we would import
-        eprint(f"Key name: {original_key_name}")
+        eprint(f"Key name: {sanitize_for_display(str(original_key_name))[:120]}")
         eprint(f"Key data size: {len(key_data_bytes)} bytes")
         eprint(f"Description: {args.key_description or 'Imported from QR code'}")
         eprint(f"Tags: {tags}")
@@ -2395,10 +2399,10 @@ def handle_import_qr_command(args, keystore_password):
         return 0
 
     except QRKeyError as e:
-        eprint(f"QR import error: {e}")
+        eprint(f"QR import error: {sanitize_for_display(str(e))}")
         return 1
     except Exception as e:
-        eprint(f"Import failed: {e}")
+        eprint(f"Import failed: {sanitize_for_display(str(e))}")
         return 1
 
 
@@ -2767,10 +2771,10 @@ def handle_verify_usb_command(args):
             return 1
 
     except USBCreationError as e:
-        eprint(f"USB verification error: {e}")
+        eprint(f"USB verification error: {sanitize_for_display(str(e))}")
         return 1
     except Exception as e:
-        eprint(f"USB verification failed: {e}")
+        eprint(f"USB verification failed: {sanitize_for_display(str(e))}")
         return 1
 
 

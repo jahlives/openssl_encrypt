@@ -14323,8 +14323,12 @@ def decrypt_file(
 
             if verbose:
                 eprint("🔗 Detected cascade encryption:")
-                eprint(f"   Cipher chain: {' → '.join(cascade_cipher_chain)}")
-                eprint(f"   HKDF hash: {cascade_hkdf_hash}")
+                # header values: escaped before they reach the terminal
+                _shown_chain = " → ".join(
+                    sanitize_for_display(str(name))[:40] for name in cascade_cipher_chain
+                )
+                eprint(f"   Cipher chain: {_shown_chain}")
+                eprint(f"   HKDF hash: {sanitize_for_display(str(cascade_hkdf_hash))[:40]}")
                 eprint(f"   Layers: {len(cascade_cipher_chain)}")
 
         # For cascade mode, set algorithm to indicate cascade
@@ -14794,7 +14798,10 @@ def decrypt_file(
         remote_pepper = None
         if pepper_plugin_name:
             if not quiet:
-                eprint(f"File requires remote pepper plugin '{pepper_plugin_name}'...")
+                eprint(
+                    "File requires remote pepper plugin "
+                    f"'{sanitize_for_display(str(pepper_plugin_name))[:80]}'..."
+                )
 
             try:
                 from ..plugins.pepper import PepperConfig, PepperError, PepperPlugin

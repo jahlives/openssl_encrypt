@@ -1282,10 +1282,14 @@ class PQCipher:
                 if metadata_encryption_data and self.encryption_data != metadata_encryption_data:
                     if not self.quiet:
                         eprint(
-                            f"Error: Encryption data mismatch - provided '{self.encryption_data}' but metadata has '{metadata_encryption_data}'"
+                            "Error: Encryption data mismatch - provided "
+                            f"'{sanitize_for_display(str(self.encryption_data)):.40}' but metadata "
+                            f"has '{sanitize_for_display(str(metadata_encryption_data)):.40}'"
                         )
                     raise ValueError(
-                        f"Encryption data algorithm mismatch: provided '{self.encryption_data}' but metadata has '{metadata_encryption_data}'"
+                        "Encryption data algorithm mismatch: provided "
+                        f"'{sanitize_for_display(str(self.encryption_data)):.40}' but metadata has "
+                        f"'{sanitize_for_display(str(metadata_encryption_data)):.40}'"
                     )
 
                 # Select the appropriate cipher based on encryption_data

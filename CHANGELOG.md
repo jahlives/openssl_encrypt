@@ -571,6 +571,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Header- and error-derived text is escaped before it is printed**
+  (gitlab#339, gitlab#385). The remote pepper plugin name and the cascade
+  cipher chain from a file header, the PQC data-cipher label in the
+  mismatch message, the key name read from a QR code, the algorithm of a
+  keystore entry, and the exception text of the keystore commands went to
+  the terminal as they were; control and escape sequences in them are now
+  neutralised and over-long values cut.
+
 - **Small hardening items from the residual reviews** (gitlab#339,
   gitlab#381). `constant_time_compare(None, b"")` returned True - a missing
   value now never equals a present one; the legacy `original_hash` check of

@@ -347,7 +347,9 @@ def get_keystore_password(args) -> str:
                 return f.read().strip()
         except Exception as e:
             if not getattr(args, "quiet", False):
-                eprint(f"Warning: Failed to read keystore password from file: {e}")
+                eprint(
+                    f"Warning: Failed to read keystore password from file: {sanitize_for_display(str(e))}"
+                )
 
     # For decryption operations, we should always prompt for a separate keystore password
     # rather than reusing the file password, as they could be different
@@ -513,14 +515,16 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
 
                     key_data = secure_json_loads(json_content)
                 except (JSONSecurityError, JSONValidationError) as e:
-                    eprint(f"Error: PQC key file validation failed: {e}")
+                    eprint(f"Error: PQC key file validation failed: {sanitize_for_display(str(e))}")
                     return None, None, None
                 except ImportError:
                     # Fallback to basic JSON loading if validator not available
                     try:
                         key_data = json.loads(json_content)
                     except json.JSONDecodeError as e:
-                        eprint(f"Error: Invalid JSON in PQC key file: {e}")
+                        eprint(
+                            f"Error: Invalid JSON in PQC key file: {sanitize_for_display(str(e))}"
+                        )
                         return None, None, None
 
             if "public_key" in key_data and "private_key" in key_data:
@@ -792,7 +796,7 @@ def store_pqc_key_in_keystore(metadata, keystore_path, keystore_password, key_id
 
     except Exception as e:
         if not quiet:
-            eprint(f"Error storing PQC key in keystore: {e}")
+            eprint(f"Error storing PQC key in keystore: {sanitize_for_display(str(e))}")
         return None
     finally:
         # Clean up sensitive data. encrypted_private_key holds the immutable
@@ -1101,7 +1105,10 @@ def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=Non
                     continue
                 key_id = candidate["key_id"]
                 if not getattr(args, "quiet", False):
-                    eprint(f"Using existing {candidate['algorithm']} key from keystore")
+                    eprint(
+                        "Using existing "
+                        f"{sanitize_for_display(str(candidate['algorithm']))[:60]} key from keystore"
+                    )
                     if dual_encryption:
                         eprint("This key uses dual encryption (keystore password + file password)")
                 break

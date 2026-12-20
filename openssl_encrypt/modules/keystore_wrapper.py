@@ -325,10 +325,14 @@ def encrypt_file_with_keystore(
                                 )
                 except Exception as e:
                     if not quiet:
-                        eprint(f"Warning: Error processing metadata: {e}")
+                        eprint(
+                            f"Warning: Error processing metadata: {sanitize_for_display(str(e))}"
+                        )
         except Exception as e:
             if not quiet:
-                eprint(f"Warning: Error storing PQC key in keystore: {e}")
+                eprint(
+                    f"Warning: Error storing PQC key in keystore: {sanitize_for_display(str(e))}"
+                )
                 eprint("Continuing with the private key stored in metadata for safety")
 
     # Verify that the key ID and dual encryption flag are in the metadata
@@ -458,7 +462,7 @@ def encrypt_file_with_keystore(
                         eprint("Warning: Could not parse metadata as JSON")
             except Exception as e:
                 if not quiet:
-                    eprint(f"Warning: Error checking metadata: {e}")
+                    eprint(f"Warning: Error checking metadata: {sanitize_for_display(str(e))}")
 
     # Verify with our extract function
     extracted_key_id = extract_key_id_from_metadata(output_file, False)
@@ -661,7 +665,7 @@ def decrypt_file_with_keystore(
             raise ve
         except Exception as e:
             if not quiet:
-                eprint(f"Warning: Error in password verification: {e}")
+                eprint(f"Warning: Error in password verification: {sanitize_for_display(str(e))}")
 
     # If key_id is not provided, try to extract it from metadata
     if key_id is None and keystore_file is not None:
@@ -750,7 +754,7 @@ def decrypt_file_with_keystore(
                                 )
                     except Exception as le:
                         if not quiet and kwargs.get("verbose", False):
-                            eprint(f"Error listing keys: {le}")
+                            eprint(f"Error listing keys: {sanitize_for_display(str(le))}")
 
                 # Determine if we need to pass the file password for dual encryption
                 file_password_for_key = None
@@ -787,7 +791,9 @@ def decrypt_file_with_keystore(
                     ):
                         # This is an expected error for incorrect file passwords with dual encryption
                         if not quiet:
-                            eprint(f"Dual encryption verification failed: {e}")
+                            eprint(
+                                f"Dual encryption verification failed: {sanitize_for_display(str(e))}"
+                            )
                         raise ValueError(
                             "Invalid password for dual-encrypted key - password authentication failed"
                         )
@@ -805,7 +811,7 @@ def decrypt_file_with_keystore(
                 pqc_private_key = private_key
             except Exception as e:
                 if not quiet:
-                    eprint(f"Error retrieving key from keystore: {e}")
+                    eprint(f"Error retrieving key from keystore: {sanitize_for_display(str(e))}")
                 # Re-raise for dual-encrypted files that require keystore access
                 if dual_encryption:
                     raise ValueError("Failed to retrieve key from keystore for dual-encrypted file")
@@ -890,7 +896,9 @@ def decrypt_file_with_keystore(
             or "verification" in error_msg
         ):
             if not quiet:
-                eprint(f"Decryption failed - possible invalid file password: {e}")
+                eprint(
+                    f"Decryption failed - possible invalid file password: {sanitize_for_display(str(e))}"
+                )
             raise ValueError("Password verification failed for decryption - invalid password")
         else:
             # Re-raise the original error
