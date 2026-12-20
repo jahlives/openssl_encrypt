@@ -244,7 +244,9 @@ class TestDriveKeyDerivationFailsClosed(_Drive):
         err = io.StringIO()
         with mock.patch.object(crypt_core, "multi_hash_password", side_effect=RuntimeError("x")):
             with contextlib.redirect_stderr(err):
-                result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, _drive_config())
+                result = self.creator.verify_usb_integrity(
+                    str(self.usb), USB_PASSWORD, _drive_config()
+                )
         self.assertTrue(result["integrity_ok"], result)
         self.assertIn("WARNING", err.getvalue())
 
@@ -769,14 +771,24 @@ class TestDerivePasswordScryptCostFactor(unittest.TestCase):
     BASE = ["--quiet", "derive-password", "--force-password", "--salt", SALT_HEX]
     ENV = {"OPENSSL_ENCRYPT_PASSWORD": PASSWORD.decode()}
 
-    def test_scrypt_without_n_is_refused_with_a_reason(self):
-        with mock.patch.object(crypt_core, "generate_key") as derive:
-            code, out, err = _run_cli(
-                [*self.BASE, "--sha256-rounds", "2", "--enable-scrypt", "--scrypt-rounds", "1"],
-                self.ENV,
+    def test_scrypt_without_n(self):
+        """1.5: refused with a reason. 1.4: the stage is skipped as on 1.4.9, so
+        the value is the one 1.4.9 derived for this command line - the same as
+        for the stage without rounds - and a warning says so."""
+        argv = [*self.BASE, "--sha256-rounds", "2", "--enable-scrypt", "--scrypt-rounds", "1"]
+        if crypt_cli.DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+            with mock.patch.object(crypt_core, "generate_key") as derive:
+                code, out, err = _run_cli(argv, self.ENV)
+            derive.assert_not_called()
+            self.assertEqual((code, out), (1, ""), err)
+        else:
+            code, out, err = _run_cli(argv, self.ENV)
+            self.assertEqual(code, 0, err)
+            self.assertIn("WARNING:", err)
+            _code, zero_round, _err = _run_cli(
+                [*self.BASE, "--sha256-rounds", "2", "--enable-scrypt"], self.ENV
             )
-        derive.assert_not_called()
-        self.assertEqual((code, out), (1, ""), err)
+            self.assertEqual(out, zero_round)
         self.assertIn("--scrypt-n", err)
         self.assertNotIn("NoneType", err)
 

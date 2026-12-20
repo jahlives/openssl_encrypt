@@ -389,8 +389,16 @@ class TestDerivePasswordCommand(unittest.TestCase):
 
     def test_kdf_rounds_does_not_fill_it_either(self):
         code, out, err = _derive(*self.HASH, "--enable-argon2", "--kdf-rounds", "2")
-        self.assertEqual((code, out), (1, ""), err)
-        self.assertIn("--argon2-rounds 1" if REFUSES else "--kdf-rounds", err)
+        self.assertIn("--argon2-rounds 1", err)
+        if REFUSES:
+            self.assertEqual((code, out), (1, ""), err)
+        else:
+            # ... and the 1.4 line derives what 1.4.9 derived: the stage does
+            # not run (two warnings: the ignored option, the stage)
+            self.assertEqual(code, 0, err)
+            self.assertIn("--kdf-rounds", err)
+            _code, plain, _err = _derive(*self.HASH, "--enable-argon2")
+            self.assertEqual(out, plain)
 
     def test_stage_options_without_the_enable_flag(self):
         for extra, flag in (
@@ -403,8 +411,16 @@ class TestDerivePasswordCommand(unittest.TestCase):
             with self.subTest(flag=flag):
                 stage = BALLOON_STAGE if flag.startswith("--scrypt") else SCRYPT_STAGE
                 code, out, err = _derive(*self.HASH, *stage, *extra)
-                self.assertEqual((code, out), (1, ""), err)
                 self.assertIn(flag, err)
+                if REFUSES:
+                    self.assertEqual((code, out), (1, ""), err)
+                else:
+                    # 1.4 line: what derived a value on 1.4.9 keeps deriving it -
+                    # the value without the option, with a warning
+                    _code, plain, _err = _derive(*self.HASH, *stage)
+                    self.assertEqual((code, out), (0, plain), err)
+                    self.assertIn("WARNING:", err)
+                    self.assertIn("1.5.0 refuses", err)
 
     def test_such_options_never_changed_the_value(self):
         """The message's promise ("remove the option - the value stays"): with
@@ -424,6 +440,7 @@ class TestDerivePasswordCommand(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertIn("WARNING:", err)
 
+    @unittest.skipUnless(REFUSES, "the 1.4 line warns and derives")
     def test_refused_before_the_password_is_asked_for(self):
         with mock.patch("getpass.getpass", side_effect=AssertionError("prompted")):
             code, _out, err = _run_cli(
@@ -460,9 +477,13 @@ class TestDerivePasswordCommand(unittest.TestCase):
         ):
             with self.subTest(flag=extra[0]):
                 code, out, err = _derive(*base, *extra)
-                self.assertEqual(code, 1, err)
-                self.assertEqual(out, "")
                 self.assertIn(extra[0], err)
+                if REFUSES:
+                    self.assertEqual((code, out), (1, ""), err)
+                else:
+                    _code, plain, _err = _derive(*base)
+                    self.assertEqual((code, out), (0, plain), err)
+                    self.assertIn("WARNING:", err)
 
     def test_the_ignored_flags_never_reached_the_derivation(self):
         """What the refusal message rests on: with the refusal out of the way the
@@ -526,6 +547,9 @@ class TestDerivePasswordCommand(unittest.TestCase):
             code, _out, _err = _derive(
                 *self.HASH, "--enable-argon2", "--argon2-rounds", "1", "--argon2-time", "9"
             )
+        if not REFUSES:
+            derive.assert_called()  # the 1.4 line warns and derives
+            return
         self.assertEqual(code, 1)
         derive.assert_not_called()
         if REFUSES:

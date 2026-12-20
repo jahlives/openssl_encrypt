@@ -1848,7 +1848,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     **release 1.4.10 keeps deriving the earlier value and prints a warning**
     that `--quiet` does not suppress. **Action:** move whatever such a value
     protects to one derived with `--*-rounds 1` or more, using 1.4.x.
-  - `derive-password` refuses options it never applied (both releases):
+  - `derive-password` and options it never applied (release 1.5.0 refuses
+    them; release 1.4.10 warns and derives the same value as before):
     `--argon2-time`, `--argon2-memory`, `--argon2-hash-len`, `--argon2-type`,
     `--argon2-preset` (its Argon2 stage always runs as Argon2id, time cost 3,
     65536 KiB), `--balloon-hash-len`, `--kdf-rounds`, `--pbkdf2-iterations`,
@@ -1935,7 +1936,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     line; **release 1.4.10 prints a warning** (also under `--quiet`) and
     derives the same value as before. `--enable-scrypt` without `--scrypt-n`
     ended in an internal error (releases up to 1.4.9 skipped the stage
-    silently); it is now refused with a message that asks for `--scrypt-n`.
+    silently): release 1.5.0 refuses it with a message that asks for
+    `--scrypt-n`; release 1.4.10 skips the stage as 1.4.9 did, derives the
+    value 1.4.9 derived, and warns.
   - `rekey` of an envelope file that cannot take the header-only path
     (options that change the encryption or key derivation) re-encrypts the
     file in full; the result is not an envelope file and does not carry the
@@ -1972,9 +1975,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     gitlab#400). A file with recovery slots is therefore refused unless
     `--allow-drop-recovery` is given - now before the output path is
     reserved and before any password is asked for, and said once.
-  - `derive-password --enable-scrypt` without `--scrypt-n`: the refusal on
-    the 1.4 line names the way to the value 1.4.9 derived (leave out
-    `--scrypt-rounds`).
+  - `derive-password` on the 1.4 line: nothing that derived a value on
+    1.4.9 is refused any more - options the action never applied and
+    `--enable-scrypt` without `--scrypt-n` are reported with a warning and
+    the value 1.4.9 derived is derived. Release 1.5.0 refuses them.
 - **1.4.x: a PQC hybrid file with an unknown data-cipher label decrypts
   again** (compatibility with 1.4.9). Releases up to 1.4.9 read a data-cipher
   label they did not know as AES-GCM (and wrote AES-GCM bytes under it), so

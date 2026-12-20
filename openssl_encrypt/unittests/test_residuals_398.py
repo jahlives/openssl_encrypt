@@ -370,9 +370,9 @@ class TestScryptRefusalNamesTheWayBack(unittest.TestCase):
         if crypt_cli.DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
             self.assertIn("1.4.x", text)
         else:
-            # measured: v1.4.9 derived the PBKDF2-fallback value here, which this
-            # line still derives for the stage without rounds (test_residuals_395)
-            self.assertIn("leave out --scrypt-rounds", text)
+            # measured: v1.4.9 derived the PBKDF2-fallback value here; this line
+            # skips the stage the same way and derives that value
+            self.assertIn("skipped here as well", text)
 
 
 class TestRekeyPreFlightOnTheCommandLine(unittest.TestCase):

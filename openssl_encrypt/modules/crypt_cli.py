@@ -6324,12 +6324,96 @@ def _derive_password_no_stretching_message() -> str:
     )
 
 
+def _derive_password_option_problems(args) -> list:
+    """Options of a ``derive-password`` run that do not do what they say.
+
+    Args:
+        args: The parsed command-line namespace of a ``derive-password`` run.
+
+    Returns:
+        list: ``(kind, text)`` pairs, in a fixed order. ``kind`` is
+        ``"scrypt-without-n"``, ``"unapplied"``, ``"fixed-argon2"`` or
+        ``"fixed-balloon"``.
+    """
+    problems = []
+    # gitlab#397: an enabled scrypt stage has no cost factor here unless
+    # --scrypt-n is given. Releases up to 1.4.9 then skipped the stage without
+    # a word (measured on the tag: the value of the PBKDF2 fallback); since
+    # the stages fail closed (gitlab#288) the run ended in an internal error.
+    # A default would silently derive a third value.
+    if getattr(args, "enable_scrypt", False) and not getattr(args, "scrypt_n", None):
+        rounds = getattr(args, "scrypt_rounds", 0)
+        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 1:
+            problems.append(
+                (
+                    "scrypt-without-n",
+                    "--enable-scrypt needs --scrypt-n (the cost factor, a power of two "
+                    "such as 16384) in derive-password: without it the scrypt stage "
+                    "cannot run. Releases up to 1.4.9 skipped the stage silently in that "
+                    "case; "
+                    + (
+                        "the value they derived can only be reproduced with 1.4.x."
+                        if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES
+                        else "it is skipped here as well, so the value is the one they " "derived."
+                    ),
+                )
+            )
+    unapplied = _derive_password_unapplied_options(args)
+    if unapplied:
+        parts = [f"{flag} (no {enable})" if enable else flag for flag, enable in unapplied]
+        problems.append(
+            (
+                "unapplied",
+                f"derive-password does not apply {', '.join(parts)}: a stage option "
+                "without the stage's --enable flag, --kdf-rounds, --pbkdf2-iterations and "
+                "the templates change nothing in this action. Remove the option - the "
+                "derived value stays the one earlier releases gave.",
+            )
+        )
+    if getattr(args, "enable_argon2", False):
+        ignored = [
+            flag
+            for attr, flag, applied in _DERIVE_PASSWORD_FIXED_ARGON2
+            if getattr(args, attr, applied) != applied
+        ]
+        if ignored:
+            problems.append(
+                (
+                    "fixed-argon2",
+                    f"derive-password does not apply {', '.join(ignored)}: its Argon2 "
+                    "stage always runs as Argon2id with time cost 3 and 65536 KiB of "
+                    "memory, and takes its length from --output-length (use "
+                    "--argon2-rounds and --argon2-parallelism to change the work). Remove "
+                    "the flag - the derived value stays the one earlier releases gave.",
+                )
+            )
+    if getattr(args, "enable_balloon", False):
+        ignored = [
+            flag
+            for attr, flag, applied in _DERIVE_PASSWORD_FIXED_BALLOON
+            if getattr(args, attr, applied) != applied
+        ]
+        if ignored:
+            problems.append(
+                (
+                    "fixed-balloon",
+                    f"derive-password does not apply {', '.join(ignored)}: its Balloon "
+                    "stage takes its length from --output-length. Remove the flag - the "
+                    "derived value stays the one earlier releases gave.",
+                )
+            )
+    return problems
+
+
 def _derive_password_kdf_refusal(args) -> Optional[str]:
     """Why ``derive-password`` must not run this KDF selection, if it must not.
 
     A derived value is a credential somewhere else, so nothing is changed
     silently: a command line whose flags do not do what they say is refused
-    and the message names the way out.
+    and the message names the way out. This is what the 1.5 line enforces;
+    the 1.4 line prints the same findings as warnings and derives the value
+    earlier 1.4 releases derived (nothing that worked on 1.4.9 stops working
+    on that line).
 
     Args:
         args: The parsed command-line namespace of a ``derive-password`` run.
@@ -6343,62 +6427,8 @@ def _derive_password_kdf_refusal(args) -> Optional[str]:
             return _derive_password_zero_round_message(stages, args)
         if _derive_password_lacks_stretching(args):
             return _derive_password_no_stretching_message()
-    # gitlab#397: an enabled scrypt stage has no cost factor here unless
-    # --scrypt-n is given. Releases up to 1.4.9 then skipped the stage without
-    # a word (measured on the tag: the value of the PBKDF2 fallback); since
-    # the stages fail closed (gitlab#288) the run ends in an internal error.
-    # A default now would silently derive a third value, so it stays an
-    # error - one that says what to do.
-    if getattr(args, "enable_scrypt", False) and not getattr(args, "scrypt_n", None):
-        rounds = getattr(args, "scrypt_rounds", 0)
-        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 1:
-            return (
-                "--enable-scrypt needs --scrypt-n (the cost factor, a power of two such "
-                "as 16384) in derive-password: without it the scrypt stage cannot run. "
-                "Releases up to 1.4.9 skipped the stage silently in that case; "
-                + (
-                    "the value they derived can only be reproduced with 1.4.x."
-                    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES
-                    else "to derive the value they derived, leave out --scrypt-rounds "
-                    "(the stage then does not run either, with a warning)."
-                )
-            )
-    unapplied = _derive_password_unapplied_options(args)
-    if unapplied:
-        parts = [f"{flag} (no {enable})" if enable else flag for flag, enable in unapplied]
-        return (
-            f"derive-password does not apply {', '.join(parts)}: a stage option "
-            "without the stage's --enable flag, --kdf-rounds, --pbkdf2-iterations and "
-            "the templates change nothing in this action. Remove the option - the "
-            "derived value stays the one earlier releases gave."
-        )
-    if getattr(args, "enable_argon2", False):
-        ignored = [
-            flag
-            for attr, flag, applied in _DERIVE_PASSWORD_FIXED_ARGON2
-            if getattr(args, attr, applied) != applied
-        ]
-        if ignored:
-            return (
-                f"derive-password does not apply {', '.join(ignored)}: its Argon2 stage "
-                "always runs as Argon2id with time cost 3 and 65536 KiB of memory, and "
-                "takes its length from --output-length (use --argon2-rounds and "
-                "--argon2-parallelism to change the work). Remove the flag - the derived "
-                "value stays the one earlier releases gave."
-            )
-    if getattr(args, "enable_balloon", False):
-        ignored = [
-            flag
-            for attr, flag, applied in _DERIVE_PASSWORD_FIXED_BALLOON
-            if getattr(args, attr, applied) != applied
-        ]
-        if ignored:
-            return (
-                f"derive-password does not apply {', '.join(ignored)}: its Balloon stage "
-                "takes its length from --output-length. Remove the flag - the derived "
-                "value stays the one earlier releases gave."
-            )
-    return None
+    problems = _derive_password_option_problems(args)
+    return problems[0][1] if problems else None
 
 
 def _rekey_recovery_slot_refusal(input_file) -> Optional[str]:
@@ -9298,11 +9328,22 @@ def main_with_args(args=None):
         # 1.5 line, an enabled stage that would run zero times - are refused
         # before the password is asked for, any secret is derived or a
         # hardware token is touched.
-        _kdf_refusal = _derive_password_kdf_refusal(args)
-        if _kdf_refusal:
-            eprint(f"Error: {_kdf_refusal}")
-            sys.exit(1)
-        if not DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+        if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+            _kdf_refusal = _derive_password_kdf_refusal(args)
+            if _kdf_refusal:
+                eprint(f"Error: {_kdf_refusal}")
+                sys.exit(1)
+        else:
+            # 1.4 line (maintainer rule 2026-12-20): a command line that
+            # derived a value on 1.4.9 keeps deriving that value. What the 1.5
+            # line refuses is said here as a warning that --quiet does not
+            # suppress.
+            for _kind, _text in _derive_password_option_problems(args):
+                eprint(f"WARNING: {_text} (Release 1.5.0 refuses this command line.)")
+                if _kind == "scrypt-without-n":
+                    # as on 1.4.9: the stage does not run (the warning for
+                    # stages that do not run follows below)
+                    args.scrypt_rounds = 0
             _unrun_stages = _derive_password_zero_round_stages(args)
             if _unrun_stages:
                 # Not gated on --quiet: this is about what the value is worth.
