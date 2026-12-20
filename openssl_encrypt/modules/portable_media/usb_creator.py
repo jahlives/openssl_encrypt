@@ -1348,7 +1348,14 @@ class USBDriveCreator:
                     )
                 except Exception:
                     wants_whirlpool = False
-                if wants_whirlpool:
+                try:
+                    from ..crypt_core import WHIRLPOOL_AVAILABLE as whirlpool_usable
+                except Exception:
+                    whirlpool_usable = True
+                # only when the module really is missing: with it installed
+                # the chain failed for another reason, and SHA-512 in its
+                # place would be a key no release ever derived
+                if wants_whirlpool and not whirlpool_usable:
                     try:
                         key = self._hash_chain_key(
                             password, hash_config, salt, legacy_whirlpool_sha512=True
@@ -1360,8 +1367,10 @@ class USBDriveCreator:
                             "WARNING: this drive's key derivation has Whirlpool rounds, but "
                             "the whirlpool module is not usable here; deriving with SHA-512 "
                             "in its place, as releases up to 1.4.9 did, so that a drive "
-                            "created that way still opens. Re-create the drive without "
-                            "Whirlpool rounds. (Release 1.5.0 does not open it.)"
+                            "created that way still opens. If it does not open, it was "
+                            "created with the whirlpool module: install it. Re-create the "
+                            "drive without Whirlpool rounds. (Release 1.5.0 does not open "
+                            "it.)"
                         )
                         logger.warning(warning)
                         eprint(warning)

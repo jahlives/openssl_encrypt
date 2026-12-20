@@ -1460,7 +1460,11 @@ def _reject_w24_pqc_data_cipher(algorithm, encryption_data) -> None:
             with any other value that is no data cipher of this line.
     """
     name = getattr(algorithm, "value", algorithm)
-    if not isinstance(name, str) or not name.endswith("-hybrid"):
+    # every algorithm that goes through the PQC cipher classes: the hybrids
+    # and the ml-kem-*-chacha20 names
+    if not isinstance(name, str) or not (
+        name.endswith("-hybrid") or name.startswith(("ml-kem-", "kyber", "hqc-"))
+    ):
         return
     try:
         from .pqc import PQC_DATA_CIPHERS, W24_AES_GCM_ALIAS_LABELS
@@ -8362,7 +8366,10 @@ def encrypt_file(
         _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode)
     # gitlab#386: Fernet cannot take the key an hkdf stage leaves on the
     # sequential chain; say so before anything is written.
-    _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode)
+    if not (cascade and cipher_names):
+        # (a cascade request keys its own ciphers; the default algorithm
+        # name of the API says nothing there)
+        _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode)
     # gitlab#309 / gitlab#313 / gitlab#314: requests whose output no reader accepts
     _reject_unreadable_writer_requests(algorithm, cascade, cascade_hash, chunk_size)
     # gitlab#315: no new PQC hybrid file under a data-cipher label that is

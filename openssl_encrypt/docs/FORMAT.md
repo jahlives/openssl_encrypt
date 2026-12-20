@@ -855,10 +855,13 @@ else:                                       (at least one KDF ran a round; a pbk
 ```
 
 **Sequential path with an `hkdf` stage [amended 2026-12-20, gitlab#386].**
-The reference implementation reads the hkdf stage's hash name into the
-variable that holds the cipher name. From an ACTIVE hkdf stage on (enabled,
-whatever its `rounds`), the cipher tests of the table above therefore never
-match, and the final transform is:
+The reference implementation reads the hkdf stage's `algorithm` member
+(default `sha256`) into the variable that holds the cipher name. From an
+ACTIVE hkdf stage on (enabled, whatever its `rounds`, also when the stage is
+dropped by the recovery of §5.3 - and provided the implementation has HKDF
+at all), the cipher tests of the table above are made against that hash
+name. For the names a writer emits (`sha224` / `sha256` / `sha384` /
+`sha512`) they never match, and the final transform is:
 
 ```
 key_stretch true  (the usual case: the hkdf stage ran at least one round, or another KDF did):
@@ -866,6 +869,11 @@ key_stretch true  (the usual case: the hkdf stage ran at least one round, or ano
 key_stretch false (hkdf active with rounds 0 and no other KDF ran a round):
     every cipher:                           key = standard_b64( SHA256(K) )      (44 ASCII bytes)
 ```
+
+(The second row needs a derivation in which nothing sets `key_stretch`: on
+the 1.4 line a format 7 / 9 derivation then runs its PBKDF2 fallback, which
+sets it, so the row applies there only with an XOR accumulator - formats 8,
+10, 13.)
 
 This is the defined behaviour of every file written so far and MUST be
 reproduced by a reader; it is not corrected, because that would change the

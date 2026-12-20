@@ -27,7 +27,11 @@ class TestRule(unittest.TestCase):
     def test_the_w24_labels_with_a_hybrid(self):
         self.assertTrue(pqc.W24_AES_GCM_ALIAS_LABELS)
         for label in sorted(pqc.W24_AES_GCM_ALIAS_LABELS):
-            for algorithm in (EncryptionAlgorithm.ML_KEM_768_HYBRID, "ml-kem-1024-hybrid"):
+            for algorithm in (
+                EncryptionAlgorithm.ML_KEM_768_HYBRID,
+                "ml-kem-1024-hybrid",
+                "ml-kem-768-chacha20",  # same cipher classes, no "-hybrid" in the name
+            ):
                 with self.subTest(label=label, algorithm=str(algorithm)):
                     with self.assertRaises(ValueError) as ctx:
                         self.check(algorithm, label)
