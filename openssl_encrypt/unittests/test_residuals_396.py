@@ -43,7 +43,8 @@ TINY_ARGON2 = {
     "type": 2,
     "rounds": 1,
 }
-TINY_CONFIG = {"sha256": 2, "argon2": dict(TINY_ARGON2)}
+# hash rounds only: what the drive's key derivation runs (gitlab#399)
+TINY_CONFIG = {"sha256": 2}
 POSIX = os.name == "posix"
 NOT_ROOT = POSIX and hasattr(os, "geteuid") and os.geteuid() != 0
 
@@ -235,7 +236,7 @@ class TestVaultThatDoesNotOpenStopsCreation(_Drive):
         self._seal(FILES)
         before = self._snapshot()
         with self.assertRaises(USBCreationError):
-            self._create(hash_config={"sha256": 3, "argon2": dict(TINY_ARGON2)})
+            self._create(hash_config={"sha256": 3})
         self._assert_untouched(before)
 
     def test_a_damaged_vault(self):

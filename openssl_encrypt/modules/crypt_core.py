@@ -752,6 +752,16 @@ UNAPPLIED_HASH_STAGES = frozenset(
 _WHIRLPOOL_FALLBACK_ENV = "OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK"
 
 
+# gitlab#399: the hash stages multi_hash_password runs - and nothing else: it
+# has no branch for any other name and never runs a KDF (argon2, scrypt, ...).
+# A caller that derives a key with it alone (the portable drive) must not
+# take a configuration that asks for more. Kept in step with the function by
+# test_drive_kdf_399 (each name changes the result, every other one does not).
+MULTI_HASH_PASSWORD_STAGES = frozenset(
+    {"sha512", "sha256", "sha3_256", "sha3_512", "blake2b", "blake3", "shake256", "whirlpool"}
+)
+
+
 def _reject_unapplied_hash_rounds(hash_config) -> None:
     """Refuse new encryption that requests a hash stage nothing executes.
 

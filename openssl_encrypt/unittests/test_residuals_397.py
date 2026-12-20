@@ -61,6 +61,11 @@ def _config():
     return json.loads(json.dumps(TINY_CONFIG))
 
 
+def _drive_config():
+    # hash rounds only: what the drive's key derivation runs (gitlab#399)
+    return {"sha256": 2}
+
+
 @contextlib.contextmanager
 def _deadline(seconds=60):
     if not hasattr(signal, "SIGALRM"):
@@ -117,14 +122,14 @@ class _Drive(unittest.TestCase):
 
     def _create(self, password=USB_PASSWORD, **kw):
         kw.setdefault("force", True)
-        kw.setdefault("hash_config", _config())
+        kw.setdefault("hash_config", _drive_config())
         with mock.patch.object(self.creator, "_copy_openssl_encrypt_project", return_value={}):
             return self.creator.create_portable_usb(str(self.usb), password, **kw)
 
     def _key(self, config=None):
         return self.creator._derive_encryption_key(
             usb_creator.SecureBytes(USB_PASSWORD.encode()),
-            _config() if config is None else config,
+            _drive_config() if config is None else config,
             self.salt.read_bytes(),
         )
 
@@ -163,7 +168,7 @@ class TestDriveKeyDerivationFailsClosed(_Drive):
         ):
             with mock.patch.object(self.creator, "_derive_key_pbkdf2_fallback") as fallback:
                 with self.assertRaises(USBCreationError) as ctx:
-                    self.creator._derive_encryption_key(self.PW, _config(), b"s" * 32)
+                    self.creator._derive_encryption_key(self.PW, _drive_config(), b"s" * 32)
         fallback.assert_not_called()
         self.assertIn("RuntimeError", str(ctx.exception))
         self.assertNotIn("secret-ish", str(ctx.exception))
@@ -172,7 +177,7 @@ class TestDriveKeyDerivationFailsClosed(_Drive):
         with mock.patch.dict(sys.modules, {"openssl_encrypt.modules.crypt_core": None}):
             with mock.patch.object(self.creator, "_derive_key_pbkdf2_fallback") as fallback:
                 with self.assertRaises(USBCreationError):
-                    self.creator._derive_encryption_key(self.PW, _config(), b"s" * 32)
+                    self.creator._derive_encryption_key(self.PW, _drive_config(), b"s" * 32)
         fallback.assert_not_called()
 
     def test_without_a_configuration_pbkdf2_is_still_the_derivation(self):
@@ -183,8 +188,8 @@ class TestDriveKeyDerivationFailsClosed(_Drive):
         )
 
     def test_the_configured_chain_still_derives(self):
-        first = self.creator._derive_encryption_key(self.PW, _config(), b"s" * 32)
-        again = self.creator._derive_encryption_key(self.PW, _config(), b"s" * 32)
+        first = self.creator._derive_encryption_key(self.PW, _drive_config(), b"s" * 32)
+        again = self.creator._derive_encryption_key(self.PW, _drive_config(), b"s" * 32)
         self.assertEqual(bytes(first), bytes(again))
         self.assertNotEqual(
             bytes(first), bytes(self.creator._derive_key_pbkdf2_fallback(self.PW, b"s" * 32))
@@ -211,7 +216,7 @@ class TestDriveKeyDerivationFailsClosed(_Drive):
                 with contextlib.redirect_stderr(err):
                     try:
                         result = self.creator.verify_usb_integrity(
-                            str(self.usb), USB_PASSWORD, _config()
+                            str(self.usb), USB_PASSWORD, _drive_config()
                         )
                     except USBCreationError:
                         result = {"integrity_ok": False}
@@ -239,7 +244,7 @@ class TestDriveKeyDerivationFailsClosed(_Drive):
         err = io.StringIO()
         with mock.patch.object(crypt_core, "multi_hash_password", side_effect=RuntimeError("x")):
             with contextlib.redirect_stderr(err):
-                result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, _config())
+                result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, _drive_config())
         self.assertTrue(result["integrity_ok"], result)
         self.assertIn("WARNING", err.getvalue())
 
@@ -736,7 +741,9 @@ class TestManifestDoesNotLeaveFilesOut(_Drive):
         (self.portable / "big.py").write_bytes(b"x" * 64)
         with mock.patch.object(usb_creator.USBDriveCreator, "_MAX_HASH_BYTES", 16):
             with mock.patch("openssl_encrypt.modules.crypt_core.encrypt_file") as encrypt:
-                result = self.creator._create_hash_manifest(self.portable, USB_PASSWORD, _config())
+                result = self.creator._create_hash_manifest(
+                    self.portable, USB_PASSWORD, _drive_config()
+                )
         encrypt.assert_not_called()
         self.assertFalse(result.get("created"), result)
 

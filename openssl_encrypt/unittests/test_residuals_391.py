@@ -81,7 +81,7 @@ class _Drive(unittest.TestCase):
     def _create(self, **kw):
         kw.setdefault("force", True)
         # the default profile's KDF chain takes minutes; these tests are about files
-        kw.setdefault("hash_config", {"sha256": 2, "argon2": dict(TINY_ARGON2)})
+        kw.setdefault("hash_config", {"sha256": 2})  # hash rounds only (gitlab#399)
         with mock.patch.object(self.creator, "_copy_openssl_encrypt_project", return_value={}):
             return self.creator.create_portable_usb(str(self.usb), USB_PASSWORD, **kw)
 
@@ -140,7 +140,7 @@ class TestSaltIsReadAsARegularFile(_Drive):
     @unittest.skipUnless(POSIX, "FIFO / symbolic links")
     def test_verify_usb_reports_failure_and_does_not_hang(self):
         self._create()
-        config = {"sha256": 2, "argon2": dict(TINY_ARGON2)}
+        config = {"sha256": 2}
         good = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, config)
         self.assertTrue(good["integrity_ok"], good)
         self._plant("fifo")

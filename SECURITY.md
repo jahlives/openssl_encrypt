@@ -226,6 +226,21 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-52: Portable Drive Key Was a Single SHA-256 When the Configuration Asked for Stages the Drive Does Not Run — Resolved
+
+**Severity:** Medium · **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected versions:** the portable-drive feature (`create-usb`) up to and including **1.4.9** (1.4.x; reproduced on 1.4.9) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** the key of a portable drive is derived from the master password and the drive's salt with hash rounds only (sha512, sha256, sha3_256, sha3_512, blake2b, blake3, shake256; whirlpool on 1.4.x). Every other entry of the key-derivation configuration was ignored without a word: the Argon2, scrypt, Balloon, HKDF and RandomX settings, `pbkdf2_iterations`, and hash names the derivation has no branch for (sha384, sha224, sha3_384, sha3_224, shake128, blake2s). When no entry applied, the key was `SHA-256(password || salt)`. Two command lines made such a drive (both reproduced on 1.4.9): the keystore command's `create-usb` with `--enable-argon2`, `--enable-scrypt`, `--enable-balloon` or `--enable-hkdf` and no supported hash-round option, and the main command's `create-usb` with only hash-round options the drive does not run (for example `--sha384-rounds`). `create-usb` with its default configuration (600000 rounds of SHA-512) is not affected.
+
+**Impact:** such a drive's workspace vault, an included keystore (`config/keystore.encrypted`) and its integrity seal are protected by one SHA-256 of the password and a salt that is stored on the drive in plain text. Whoever obtains the drive can test password guesses at the speed of a single hash each; the key derivation the user asked for was never run.
+
+**Fixed in 1.4.10 / 1.5.0:** `create-usb` refuses a configuration that asks for a stage the drive key derivation does not run, a configuration to which no stage applies, hash rounds whose module is missing (BLAKE3 rounds were silently replaced by BLAKE2b), and a configuration the drive would not accept back when it is opened. Only the stages that run are stored on the drive. The message names the hash-round options that work. An affected drive can still be opened the way it could before (a drive made with KDF options through the keystore command only ever opened with the same options given to `keystore verify-usb`; one made with an unsupported hash name opens with its own script), so nobody is locked out of their data, and a warning says that the drive is not protected the way its configuration says.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0 and replace every drive that was created with KDF options through `keystore create-usb` or with only unsupported hash-round options: save its files, remove the `openssl_encrypt_portable` directory from the drive (creating over it would stop at the old workspace vault, which the new configuration cannot open) and create the drive again with `create-usb` and its defaults or with `--sha512-rounds`. If such a drive was ever out of your hands, treat its master password and the keys in an included keystore as exposed. Until upgrading, create drives with `create-usb` and its default configuration only.
+
+**Disclosure:** tracked as gitlab#399 and GHSA-79qm-5j68-jj7q (published with the 1.4.10 / 1.5.0 release). **Credit:** found during the gitlab#398 hardening work (2026-12-20).
+
 ### ADVISORY 2026-51: Crafted Header Could Hide KDF Cost From the Decrypt Memory and Time Ceilings — Resolved
 
 **Severity:** Medium · **CWE-400** (Uncontrolled Resource Consumption) / **CWE-770** (Allocation of Resources Without Limits or Throttling)

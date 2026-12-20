@@ -2630,7 +2630,12 @@ def handle_create_usb_command(args):
                 return 1
             eprint("Using custom hash chaining configuration")
         else:
-            eprint("Using default key derivation (Argon2 with PBKDF2 fallback)")
+            # gitlab#399: say what really runs (no hash configuration means
+            # PBKDF2-HMAC-SHA256, iterations by security profile)
+            eprint(
+                "Using default key derivation (PBKDF2-HMAC-SHA256; iterations by "
+                "--security-profile)"
+            )
 
         # Prepare options
         options = {

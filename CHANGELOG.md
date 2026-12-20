@@ -571,6 +571,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Portable drive key was `SHA-256(password || salt)` when the configuration
+  asked for stages the drive does not run** (gitlab#399, ADVISORY 2026-52).
+  The drive's key derivation runs hash rounds only (sha512, sha256,
+  sha3_256, sha3_512, blake2b, blake3, shake256; whirlpool on 1.4.x) and
+  silently ignored every other entry of the configuration: the Argon2 /
+  scrypt / Balloon / HKDF / RandomX sub-dicts, `pbkdf2_iterations`, and hash
+  names it has no branch for (sha384, sha224, sha3_384, sha3_224, shake128,
+  blake2s). When no entry applied, the key was one SHA-256 of password and
+  salt - and the salt is on the drive in plain text. Reproduced on 1.4.9:
+  `keystore create-usb --enable-argon2 --argon2-rounds 10 <path>` (the
+  keystore command) and `create-usb --sha384-rounds 1000` (the main
+  command) each made such a drive; its workspace vault, an included
+  keystore and the integrity seal were not protected by any password
+  stretching. `create-usb` with its default (sha512 x 600000) is not
+  affected.
+  Creation now **refuses** a configuration that asks for a stage the drive
+  derivation does not run, one to which no stage applies, hash rounds whose
+  module is missing (BLAKE3 was replaced by BLAKE2b unsaid), and one the
+  drive would not accept back when it is opened. Only the stages that run
+  are stored on the drive, so a drive made through the keystore command
+  with hash rounds opens with its own `crypt.py` (it did not: the stored
+  configuration carried the switched-off KDF entries, which the drive-side
+  check rejects). The keystore command no longer announces "Argon2 with
+  PBKDF2 fallback" for its default, which is PBKDF2-HMAC-SHA256.
+  An affected drive can still be opened the way it could before - with the
+  same options given to `keystore verify-usb`, or by its own script when it
+  was made with a hash name only - and a warning says that it is not
+  protected the way its configuration says.
+  **Action:** save the drive's files, remove the `openssl_encrypt_portable`
+  directory from the drive (a re-creation over it would stop at the old
+  vault, which the new configuration cannot open) and create the drive
+  again with `create-usb` and its defaults or `--sha512-rounds`. Treat its
+  password, and the keys of an included keystore, as exposed if the drive
+  was out of your hands.
 - **`--argon2-preset` alone never ran Argon2 on the sequential chain**
   (gitlab#394). The implicit rounds fill ran before the preset enabled the
   stage, so `--argon2-preset low|medium|high|paranoid` without

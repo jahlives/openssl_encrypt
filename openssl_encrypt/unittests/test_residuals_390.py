@@ -96,7 +96,7 @@ class TestDriveFilesNeverFollowASymlink(_Drive):
         return {
             "keystore_path": str(self.keystore),
             "executable_path": str(self.executable),
-            "hash_config": {"sha256": 2, "argon2": dict(TINY_ARGON2)},
+            "hash_config": {"sha256": 2},  # hash rounds only (gitlab#399)
         }
 
     def test_fixture_names_are_what_creation_writes(self):
@@ -225,7 +225,7 @@ class TestDriveFileModes(_Drive):
         self._create(
             keystore_path=str(self.keystore),
             executable_path=str(self.executable),
-            hash_config={"sha256": 2, "argon2": dict(TINY_ARGON2)},
+            hash_config={"sha256": 2},  # hash rounds only (gitlab#399)
         )
         for script in (
             self.portable / "crypt.py",

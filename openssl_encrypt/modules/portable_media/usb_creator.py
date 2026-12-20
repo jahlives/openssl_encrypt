@@ -275,6 +275,14 @@ class USBDriveCreator:
                     )
                 except ValueError as refusal:
                     raise USBCreationError(str(refusal)) from refusal
+            # gitlab#399: the DRIVE key (not the manifest, which is encrypted
+            # like a file) is derived from hash rounds only. A configuration
+            # that asks for anything else, or to which no stage applies, would
+            # give a key that is one SHA-256 of password and salt.
+            self._refuse_unrun_drive_stages(hash_config)
+            # ... and from here on the configuration IS what runs: used for
+            # the key, stored on the drive, read back by the drive's script.
+            hash_config = self._running_drive_stages(hash_config)
 
             # Create secure password key
             secure_password = SecureBytes(password_to_bytes(password))  # gitlab#360
@@ -1067,6 +1075,181 @@ class USBDriveCreator:
             raise refusal
         return data
 
+    # Entries of a hash configuration that are no request for a stage.
+    _DRIVE_CONFIG_NON_STAGE_KEYS = frozenset({"type", "algorithm", "derivation_config"})
+
+    @classmethod
+    def _unrun_drive_stages(cls, hash_config) -> Tuple[List[str], bool]:
+        """What a hash configuration asks for that the drive's key derivation does not do.
+
+        gitlab#399. The drive key is derived with ``multi_hash_password``,
+        which runs hash rounds of a fixed set of algorithms and silently
+        skips every other entry - the KDF sub-dicts (argon2, scrypt, balloon,
+        hkdf, randomx), ``pbkdf2_iterations`` and hash names it has no branch
+        for. When no entry applies it returns ``password || salt``, and the
+        key is one SHA-256 of that. A drive made with
+        ``keystore create-usb --enable-argon2`` was sealed exactly so.
+
+        Args:
+            hash_config: The configuration (flat, or with the hash rounds
+                under ``derivation_config.hash_config``); None is the PBKDF2
+                derivation and has nothing to judge.
+
+        Returns:
+            ``(names, stretched)``: the entries that ask for a stage which
+            does not run (sorted), and whether at least one stage runs.
+        """
+        if not isinstance(hash_config, dict):
+            return [], True
+        from ..crypt_core import MULTI_HASH_PASSWORD_STAGES
+
+        def rounds_of(value) -> int:
+            if isinstance(value, dict):
+                value = value.get("rounds", 0)
+            if isinstance(value, bool):
+                return int(value)
+            return value if isinstance(value, int) else 0
+
+        def asked_for(value) -> bool:
+            if isinstance(value, dict):
+                # a KDF sub-dict: asked for when enabled; one without the
+                # member counts by its rounds
+                if "enabled" in value:
+                    return bool(value["enabled"])
+                return rounds_of(value) > 0
+            if isinstance(value, (bool, int)):
+                return rounds_of(value) > 0
+            return bool(value)
+
+        hashes = hash_config
+        unrun = set()
+        nested = hash_config.get("derivation_config")
+        if isinstance(nested, dict):
+            # the function reads the hash rounds from there when present
+            if isinstance(nested.get("hash_config"), dict):
+                hashes = nested["hash_config"]
+                unrun.update(
+                    name
+                    for name, value in hash_config.items()
+                    if name not in cls._DRIVE_CONFIG_NON_STAGE_KEYS and asked_for(value)
+                )
+            kdfs = nested.get("kdf_config")
+            if isinstance(kdfs, dict):
+                unrun.update(name for name, value in kdfs.items() if asked_for(value))
+        stretched = False
+        for name, value in hashes.items():
+            if name in cls._DRIVE_CONFIG_NON_STAGE_KEYS:
+                continue
+            if name in MULTI_HASH_PASSWORD_STAGES:
+                stretched = stretched or rounds_of(value) > 0
+            elif asked_for(value):
+                unrun.add(name)
+        return sorted(str(name) for name in unrun), stretched
+
+    @classmethod
+    def _running_drive_stages(cls, hash_config) -> Optional[Dict]:
+        """The part of a hash configuration the drive's key derivation runs.
+
+        gitlab#399 (review): the configuration is stored on the drive
+        (``config/hash_config.json``) and read back by the drive's own
+        ``crypt.py`` and by ``verify-usb`` through an allowlist that rejects
+        any name it does not know. The keystore command builds an entry for
+        every stage - switched-off KDF sub-dicts and zeros included - so a
+        drive made with ``keystore create-usb --sha512-rounds N`` could not
+        be opened by its own script. The stored (and used) configuration is
+        therefore reduced to what runs: the hash stages with rounds above
+        zero, as plain numbers, in their order. The derived key is the same;
+        the function skips everything else.
+
+        Args:
+            hash_config: A configuration that passed
+                :meth:`_refuse_unrun_drive_stages` (None stays None).
+
+        Returns:
+            ``{stage: rounds}`` in the order of the configuration.
+        """
+        if hash_config is None:
+            return None
+        from ..crypt_core import MULTI_HASH_PASSWORD_STAGES
+
+        hashes = hash_config
+        nested = hash_config.get("derivation_config")
+        if isinstance(nested, dict) and isinstance(nested.get("hash_config"), dict):
+            hashes = nested["hash_config"]
+        running: Dict[str, int] = {}
+        for name, value in hashes.items():
+            if name not in MULTI_HASH_PASSWORD_STAGES:
+                continue
+            if isinstance(value, dict):
+                value = value.get("rounds", 0)
+            if isinstance(value, int) and int(value) > 0:  # True is one round
+                running[name] = int(value)
+        return running
+
+    @classmethod
+    def _refuse_unrun_drive_stages(cls, hash_config) -> None:
+        """Refuse to create a drive whose configuration asks for more than is derived.
+
+        Args:
+            hash_config: The key-derivation configuration of the new drive.
+
+        Raises:
+            USBCreationError: An entry asks for a stage that does not run, no
+                stage applies at all, or BLAKE3 rounds are asked for without
+                the BLAKE3 module (it would be replaced by BLAKE2b unsaid).
+        """
+        if hash_config is None:
+            return
+        from ..crypt_core import BLAKE3_AVAILABLE, MULTI_HASH_PASSWORD_STAGES
+
+        runs = ", ".join(sorted(MULTI_HASH_PASSWORD_STAGES))
+        unrun, stretched = cls._unrun_drive_stages(hash_config)
+        if unrun:
+            raise USBCreationError(
+                "The portable drive's key derivation runs hash rounds only "
+                f"({runs}). This configuration asks for "
+                f"{', '.join(unrun)}, which would be ignored: the drive would not be "
+                "protected by it (gitlab#399). Use hash-round options such as "
+                "--sha512-rounds, or none at all for the default."
+            )
+        if not stretched:
+            raise USBCreationError(
+                "This key-derivation configuration applies no hash stage: the drive's "
+                "key would be a single SHA-256 of password and salt (gitlab#399). Use "
+                f"hash-round options ({runs}), or none at all for the default."
+            )
+        blake3 = hash_config.get("blake3")
+        if isinstance(hash_config.get("derivation_config"), dict) and isinstance(
+            hash_config["derivation_config"].get("hash_config"), dict
+        ):
+            blake3 = hash_config["derivation_config"]["hash_config"].get("blake3")
+        if isinstance(blake3, dict):
+            blake3 = blake3.get("rounds", 0)
+        if isinstance(blake3, int) and blake3 > 0 and not BLAKE3_AVAILABLE:
+            raise USBCreationError(
+                "BLAKE3 rounds are configured but the blake3 module is not installed; the "
+                "drive key would be derived with BLAKE2b instead (gitlab#399). Install "
+                "blake3 or use another hash."
+            )
+        running = cls._running_drive_stages(hash_config)
+        # the 1.4 line runs whirlpool; without its module an environment
+        # switch meant for reading old files would put SHA-512 in its place
+        from .. import crypt_core as _core
+
+        if running.get("whirlpool") and not getattr(_core, "WHIRLPOOL_AVAILABLE", True):
+            raise USBCreationError(
+                "Whirlpool rounds are configured but the whirlpool module is not "
+                "installed (gitlab#399). Install it or use another hash."
+            )
+        # What is stored on the drive must be what the drive's own reader
+        # accepts, or the drive could not be opened by its own script.
+        if cls._validated_drive_hash_config(dict(running)) is None:
+            raise USBCreationError(
+                "This key-derivation configuration is outside what a drive accepts when "
+                f"it is opened (at most {cls._MAX_HASH_CONFIG_ROUNDS} rounds per hash "
+                "stage); the drive could not be opened again (gitlab#399)."
+            )
+
     # gitlab#397, 1.4 line: existing drives must keep opening. Releases up to
     # 1.4.9 derived the key with PBKDF2 whenever the configured chain raised;
     # a drive that was created in such a run was sealed under that key. So
@@ -1113,6 +1296,30 @@ class USBDriveCreator:
             return self._derive_key_pbkdf2_fallback(password, salt)
 
         try:
+            # gitlab#399: creation refuses such a configuration up front
+            # (_refuse_unrun_drive_stages). Here it can only come from opening a
+            # drive that an earlier release made with it. The key is derived as it
+            # was then - nobody is locked out of their data - and the user is told
+            # what that key is worth. Not gated on anything: this is about whether
+            # the drive is protected.
+            unrun, stretched = self._unrun_drive_stages(hash_config)
+            if unrun or not stretched:
+                warning = (
+                    "WARNING: this drive's key-derivation configuration "
+                    + (
+                        f"asks for {', '.join(unrun)}, which the drive's key derivation "
+                        "does not run"
+                        if unrun
+                        else "applies no hash stage"
+                    )
+                    + ("" if stretched else "; the key is a single SHA-256 of password and salt")
+                    + ". The drive is NOT protected the way its configuration says "
+                    "(gitlab#399). Re-create it with hash-round options (--sha512-rounds), "
+                    "and treat its password as exposed if the drive was out of your hands."
+                )
+                logger.warning(warning)
+                eprint(warning)
+
             # Import the complex hash chaining functionality from crypt_core
             from ..crypt_core import multi_hash_password
 
