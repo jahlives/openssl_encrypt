@@ -1345,6 +1345,41 @@ def _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_m
             )
 
 
+def _reject_w24_pqc_data_cipher(algorithm, encryption_data) -> None:
+    """Refuse to write a PQC hybrid file under a data-cipher label this line does not implement.
+
+    gitlab#315 (WRITER_SPEC_RESOLUTION W-24). On the 1.4 line the PQC hybrid
+    writer has no Threefish, Fernet or Camellia data cipher: asked for one, it
+    encrypted with AES-256-GCM and recorded the requested name. The file
+    reads back on 1.4.x (the reader takes the same labels as AES-GCM,
+    gitlab#380) but not on 1.5, which implements real Threefish, and its
+    header claims a cipher that was not used. New files are refused; reading
+    is not touched, so every file written this way keeps decrypting.
+
+    Args:
+        algorithm: The cipher (name or ``EncryptionAlgorithm``).
+        encryption_data: The requested data cipher of a PQC hybrid.
+
+    Raises:
+        ValueError: A PQC hybrid algorithm with one of the W-24 labels.
+    """
+    name = getattr(algorithm, "value", algorithm)
+    if not isinstance(name, str) or not name.endswith("-hybrid"):
+        return
+    try:
+        from .pqc import PQC_DATA_CIPHERS, W24_AES_GCM_ALIAS_LABELS
+    except ImportError:
+        return
+    if isinstance(encryption_data, str) and encryption_data in W24_AES_GCM_ALIAS_LABELS:
+        raise ValueError(
+            f"Refusing to encrypt with --encryption-data {encryption_data} and a "
+            "post-quantum hybrid algorithm: this release line has no such data cipher "
+            "for hybrids and used to write AES-256-GCM under that name (gitlab#315). "
+            f"Use one of {', '.join(PQC_DATA_CIPHERS)} (aes-gcm gives the bytes the "
+            "old behaviour gave). Files written that way keep decrypting."
+        )
+
+
 def _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode) -> None:
     """Every refusal of a KDF parameter the independent path would record but not apply.
 
@@ -8212,6 +8247,9 @@ def encrypt_file(
     # gitlab#386: Fernet cannot take the key an hkdf stage leaves on the
     # sequential chain; say so before anything is written.
     _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode)
+    # gitlab#315: no new PQC hybrid file under a data-cipher label that is
+    # AES-GCM in disguise on this line (reading such files is untouched).
+    _reject_w24_pqc_data_cipher(algorithm, encryption_data)
 
     # Post-v14 review INFO-1: an explicit legacy version is still honored for
     # API backward compatibility, but new files below the latest format lack

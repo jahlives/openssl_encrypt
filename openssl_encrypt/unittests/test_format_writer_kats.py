@@ -596,13 +596,40 @@ class TestKnownWriterDefects(unittest.TestCase):
 
         kp = PQCipher("ML-KEM-768", quiet=True, format_version=14).generate_keypair()
         with tempfile.TemporaryDirectory() as tmp:
-            out, data = _encrypt(
-                tmp,
-                algorithm=EA.ML_KEM_768_HYBRID,
-                encryption_data="threefish-512",
-                pqc_keypair=kp,
-                pqc_store_private_key=True,
-            )
+            if _this_line() == "1.4.x":
+                # gitlab#315: the 1.4.x writer no longer emits the mislabelled
+                # file (refused before anything is written) ...
+                from unittest import mock
+
+                from openssl_encrypt.modules import crypt_core as _core
+
+                with self.assertRaises(Exception) as refused:
+                    _encrypt(
+                        tmp,
+                        algorithm=EA.ML_KEM_768_HYBRID,
+                        encryption_data="threefish-512",
+                        pqc_keypair=kp,
+                        pqc_store_private_key=True,
+                    )
+                self.assertIn("gitlab#315", str(refused.exception))
+                # ... while a file earlier releases wrote that way still reads:
+                # written here with the refusal out of the way.
+                with mock.patch.object(_core, "_reject_w24_pqc_data_cipher"):
+                    out, data = _encrypt(
+                        tmp,
+                        algorithm=EA.ML_KEM_768_HYBRID,
+                        encryption_data="threefish-512",
+                        pqc_keypair=kp,
+                        pqc_store_private_key=True,
+                    )
+            else:
+                out, data = _encrypt(
+                    tmp,
+                    algorithm=EA.ML_KEM_768_HYBRID,
+                    encryption_data="threefish-512",
+                    pqc_keypair=kp,
+                    pqc_store_private_key=True,
+                )
             payload = base64.b64decode(data.split(b":", 1)[1])
             data_part = len(payload) - 1088
             if _this_line() == "1.4.x":

@@ -1974,6 +1974,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `derive-password --enable-scrypt` without `--scrypt-n`: the refusal on
     the 1.4 line names the way to the value 1.4.9 derived (leave out
     `--scrypt-rounds`).
+- **1.4.x: PQC hybrid files are no longer written under a data-cipher name
+  that is AES-GCM in disguise** (gitlab#315). The PQC hybrid writer of this
+  line has no Threefish, Fernet or Camellia data cipher; with
+  `--encryption-data threefish-512` (or `threefish-1024`, `fernet`,
+  `camellia`) it encrypted with AES-256-GCM and recorded the requested name
+  (WRITER_SPEC_RESOLUTION W-24) - a file that reads on 1.4.x only and whose
+  header names a cipher that was not used. Such an encryption is now refused
+  before anything is written; `--encryption-data aes-gcm` gives the same
+  bytes under the right name. **Reading is unchanged:** every file written
+  that way keeps decrypting on 1.4.x.
 - **Sequential derivation with an hkdf stage: Fernet refused up front, the
   final transform specified** (gitlab#386). On the sequential chain an hkdf
   stage overwrites the variable that holds the cipher name, so the final key
