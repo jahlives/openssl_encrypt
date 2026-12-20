@@ -1979,6 +1979,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     1.4.9 is refused any more - options the action never applied and
     `--enable-scrypt` without `--scrypt-n` are reported with a warning and
     the value 1.4.9 derived is derived. Release 1.5.0 refuses them.
+- **1.4.x: `--algorithm ml-kem-768-hybrid` (space-separated) works with the
+  templates** (gitlab#383). The entry-point wrapper rewrote a
+  space-separated `--algorithm ml-kem-N-hybrid` to the legacy
+  `kyberN-hybrid` name, which the core refuses to encrypt with on some
+  routes - `encrypt --algorithm ml-kem-768-hybrid --quick` failed with
+  "Security validation check failed", while `--algorithm=ml-kem-768-hybrid`
+  worked. Nothing is rewritten any more; both spellings take the same
+  route. Decryption and the refusal of the legacy `kyber*` names for new
+  encryption are unchanged.
 - **1.4.x: a PQC hybrid file with an unknown data-cipher label decrypts
   again** (compatibility with 1.4.9). Releases up to 1.4.9 read a data-cipher
   label they did not know as AES-GCM (and wrote AES-GCM bytes under it), so
