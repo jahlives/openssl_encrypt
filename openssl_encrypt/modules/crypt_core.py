@@ -744,12 +744,13 @@ UNAPPLIED_HASH_STAGES = frozenset(
     {"sha384", "sha224", "sha3_384", "sha3_224", "blake2s", "shake128"}
 )
 
-#: Decrypt-only recovery hatch (gitlab#294, mirrors the #288 pattern): the
-#: sequential chain historically SUBSTITUTED SHA-512 for Whirlpool when the
-#: module was missing (warn-only), so files exist whose keys were derived
-#: with the substitution despite whirlpool metadata. Setting this variable
-#: to "1" reproduces that byte-exact legacy derivation to decrypt such
-#: files one last time; the default fails closed.
+#: gitlab#294: the sequential chain historically SUBSTITUTED SHA-512 for
+#: Whirlpool when the module was missing (warn-only), so files exist whose
+#: keys were derived with the substitution despite whirlpool metadata. This
+#: variable used to switch the substitution back on. It has no effect any
+#: more: DECRYPTION substitutes on its own, with a warning (what releases
+#: up to 1.4.9 did - maintainer rule 2026-12-20), and a key that is
+#: WRITTEN never does. The name is kept for the tests that prove that.
 _WHIRLPOOL_FALLBACK_ENV = "OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK"
 
 
@@ -2287,9 +2288,10 @@ def multi_hash_password(
 
     ``legacy_whirlpool_sha512`` reproduces, for THIS call, what releases up
     to 1.4.9 did when the whirlpool module was missing or failed: SHA-512 in
-    its place (the same switch as the environment variable named by
-    ``_WHIRLPOOL_FALLBACK_ENV``, without touching the process environment).
-    Only for reading data that was written that way.
+    its place. A decryption configuration gets that without this argument
+    (``_whirlpool_sha512_substitution_allowed``); the argument is the drive
+    reader's opt-in, which has no such configuration. Only for reading data
+    that was written that way.
 
     This function implements a layered approach to password hashing, allowing
     multiple different algorithms to be applied in sequence. This provides defense
@@ -2865,12 +2867,10 @@ def multi_hash_password(
                                     ):
                                         raise KeyDerivationError(
                                             "Whirlpool hash stage failed; "
-                                            "refusing to substitute SHA-512. "
-                                            "For a legacy file written with "
-                                            "the old substitution, set "
-                                            f"{_WHIRLPOOL_FALLBACK_ENV}=1 to "
-                                            "decrypt it one last time and "
-                                            "re-encrypt."
+                                            "refusing to derive a key that is "
+                                            "written with SHA-512 in its place. "
+                                            "Repair the whirlpool module or "
+                                            "leave out the Whirlpool rounds."
                                         ) from e
                                     if not quiet:
                                         eprint(
@@ -2908,12 +2908,10 @@ def multi_hash_password(
                             raise KeyDerivationError(
                                 "this derivation requires the Whirlpool hash "
                                 "stage, but the whirlpool module is not "
-                                "installed (pip install whirlpool-py311). "
-                                "Refusing to substitute SHA-512. For a "
-                                "legacy file written with the old "
-                                "substitution, set "
-                                f"{_WHIRLPOOL_FALLBACK_ENV}=1 to decrypt it "
-                                "one last time and re-encrypt."
+                                "installed. Refusing to derive a key that is "
+                                "written with SHA-512 in its place: install the "
+                                "whirlpool package for this Python version, or "
+                                "leave out the Whirlpool rounds."
                             )
                         if not quiet and not progress:
                             eprint(
@@ -4543,7 +4541,6 @@ class derive_password_149_stage_drop:
         _DERIVE_PASSWORD_149_STAGE_DROP.reset(self._token)
 
 
-@secure_key_derivation_error_handler
 def _dropped_stage_recovery_allowed(hash_config, stage: str) -> bool:
     """gitlab#287/#288 escape hatch: legacy files written by pre-fix versions
     with a KDF stage silently dropped can ONLY be decrypted by reproducing
@@ -4759,6 +4756,7 @@ def _best_effort_zeroize(*buffers) -> None:
             pass
 
 
+@secure_key_derivation_error_handler
 def generate_key(
     password,
     salt,
@@ -5643,7 +5641,11 @@ def generate_key(
         if _proactive_stage_drop(hash_config, "hkdf", quiet):
             use_hkdf = False
         else:
-            if hash_config and hash_config.get("_is_from_decryption_metadata", False):
+            if (
+                hash_config
+                and hash_config.get("_is_from_decryption_metadata", False)
+                and not hash_config.get("_deny_dropped_stage_recovery", False)
+            ):
                 # a failure of this decryption names the recovery setting
                 _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.set(True)
 
@@ -11130,9 +11132,11 @@ def assess_decrypt_compatibility(metadata) -> dict:
                     "missing_dependency",
                     "whirlpool",
                     "key derivation uses Whirlpool, but the whirlpool module "
-                    "is not installed (pip install whirlpool-py311); for a "
-                    "legacy file written with the old SHA-512 substitution "
-                    f"see {_WHIRLPOOL_FALLBACK_ENV}=1",
+                    "is not installed: the file decrypts here only if it was "
+                    "written with SHA-512 in place of Whirlpool (as releases up "
+                    "to 1.4.9 did on a system without the module, and as "
+                    "decryption does again); otherwise install the whirlpool "
+                    "package for this Python version",
                 )
             _upgrade(
                 "whirlpool",

@@ -2084,22 +2084,24 @@ def setup_derive_password_parser(subparser):
     # Password policy options
     subparser.add_argument(
         "--password-policy",
-        type=_policy_level_or_none,
+        type=str,
         metavar="LEVEL",
         default="none",
-        help="Password policy level: none, minimal, basic, standard, paranoid "
-        "(default: none for derive-password). gitlab#322: an invalid value is never echoed "
-        "and the former 'strict' pseudo-level is gone",
+        help="No effect in derive-password (accepted for command lines written for earlier "
+        "releases; a warning is printed)",
     )
+    # 1.4 line (gitlab#401): derive-password never applied a password policy;
+    # release 1.4.9 accepted these three options with any value and ignored
+    # them. They are still accepted and ignored - the action warns.
     subparser.add_argument(
         "--min-password-length",
-        type=_non_echoing_int,
+        type=int,
         default=None,
         help=argparse.SUPPRESS,
     )
     subparser.add_argument(
         "--min-password-entropy",
-        type=_non_echoing_float,
+        type=float,
         default=None,
         help=argparse.SUPPRESS,
     )

@@ -11,10 +11,12 @@
 - **Whirlpool** is a real stage on this line, but the sequential chain
   silently substituted SHA-512 when the module was missing (or errored
   mid-chain) while still recording whirlpool in metadata — the #288 class of
-  fail-open. It now fails closed; the decrypt-only recovery hatch
-  ``OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK=1`` reproduces the
-  byte-exact legacy substitution (the original fallback code is unchanged,
-  only gated) so files WRITTEN with the substitution decrypt one last time.
+  fail-open. Deriving a key that is WRITTEN fails closed. DECRYPTION
+  reproduces the byte-exact legacy substitution (the original fallback code
+  is unchanged, only gated on the configuration being a decryption one), so
+  files written with the substitution keep decrypting, with a warning
+  (maintainer rule 2026-12-20). The former environment variable
+  ``OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK`` has no effect.
 """
 
 import os
@@ -94,41 +96,57 @@ class TestUnappliedHashRefusedOnEncrypt(unittest.TestCase):
 
 
 class TestWhirlpoolSubstitutionFailsClosed(unittest.TestCase):
-    """The silent SHA-512 substitution is gated behind the recovery hatch."""
+    """SHA-512 never stands in for Whirlpool in a key that is written; a
+    decryption configuration gets the substitute (as releases up to 1.4.9
+    did), and the former environment variable changes neither."""
 
-    def _derive(self, env_value=None):
+    def _derive(self, env_value=None, **markers):
         """Run multi_hash_password with whirlpool configured but unavailable."""
         environ = {k: v for k, v in os.environ.items()}
         if env_value is None:
             environ.pop(crypt_core._WHIRLPOOL_FALLBACK_ENV, None)
         else:
             environ[crypt_core._WHIRLPOOL_FALLBACK_ENV] = env_value
+        config = {"whirlpool": 3}
+        config.update(markers)
         with mock.patch.dict(os.environ, environ, clear=True):
             with mock.patch.object(crypt_core, "WHIRLPOOL_AVAILABLE", False):
-                result = crypt_core.multi_hash_password(
-                    b"test-password-294", b"0123456789abcdef", {"whirlpool": 3}, quiet=True
-                )
+                import contextlib
+                import io
+
+                with contextlib.redirect_stderr(io.StringIO()):
+                    result = crypt_core.multi_hash_password(
+                        b"test-password-294", b"0123456789abcdef", config, quiet=True
+                    )
         return bytes(result)
 
-    def test_missing_module_fails_closed_by_default(self):
-        """Without the hatch, derivation raises instead of substituting."""
+    def test_missing_module_fails_closed_for_a_written_key(self):
+        """Deriving for writing raises instead of substituting - with or
+        without the former environment variable."""
         from openssl_encrypt.modules.crypt_errors import KeyDerivationError
 
-        with self.assertRaises(KeyDerivationError) as ctx:
-            self._derive()
-        self.assertIn(crypt_core._WHIRLPOOL_FALLBACK_ENV, str(ctx.exception))
+        for env_value in (None, "1"):
+            with self.subTest(env=env_value):
+                with self.assertRaises(KeyDerivationError) as ctx:
+                    self._derive(env_value)
+                self.assertNotIn(crypt_core._WHIRLPOOL_FALLBACK_ENV, str(ctx.exception))
+                with self.assertRaises(KeyDerivationError):
+                    self._derive(
+                        env_value,
+                        _is_from_decryption_metadata=True,
+                        _deny_dropped_stage_recovery=True,
+                    )
 
-    @unittest.skipUnless(crypt_core.WHIRLPOOL_AVAILABLE, "whirlpool module not installed")
-    def test_hatch_reproduces_legacy_substitution_deterministically(self):
-        """The hatch path derives, is deterministic, and differs from real
-        Whirlpool output (it reproduces the SHA-512-substituted legacy
-        derivation for files written that way)."""
-        substituted_1 = self._derive("1")
-        substituted_2 = self._derive("1")
+    def test_decryption_reproduces_the_legacy_substitution_deterministically(self):
+        """A decryption configuration derives with the SHA-512 stand-in,
+        deterministically, whatever the former variable says."""
+        substituted_1 = self._derive(_is_from_decryption_metadata=True)
+        substituted_2 = self._derive("0", _is_from_decryption_metadata=True)
         self.assertEqual(substituted_1, substituted_2)
-        real = bytes(
-            crypt_core.multi_hash_password(
-                b"test-password-294", b"0123456789abcdef", {"whirlpool": 3}, quiet=True
+        if crypt_core.WHIRLPOOL_AVAILABLE:
+            real = bytes(
+                crypt_core.multi_hash_password(
+                    b"test-password-294", b"0123456789abcdef", {"whirlpool": 3}, quiet=True
+                )
             )
-        )
-        self.assertNotEqual(substituted_1, real)
+            self.assertNotEqual(substituted_1, real)

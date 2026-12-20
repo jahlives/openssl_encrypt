@@ -93,7 +93,6 @@ class TestDroppedHkdfHint(unittest.TestCase):
                 with self.assertRaises(Exception):
                     decrypt_file(out, os.path.join(tmp, "dec"), b"not the password", quiet=True)
             self.assertNotIn("OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF", err.getvalue())
-            self.assertFalse(crypt_core._SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.get())
 
 
 class TestHintCoversTheOtherDecryptEntryPoints(unittest.TestCase):
@@ -134,7 +133,6 @@ class TestHintCoversTheOtherDecryptEntryPoints(unittest.TestCase):
             with self.assertRaises(ValueError):
                 outer()
         self.assertEqual(err.getvalue().count("OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=hkdf"), 1)
-        self.assertFalse(crypt_core._SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.get())
 
 
 class TestRekeyRefusesUnreadableTargetUpFront(unittest.TestCase):

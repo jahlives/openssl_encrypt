@@ -9491,6 +9491,16 @@ def main_with_args(args=None):
         # 1.4 line (gitlab#401): release 1.4.9 accepted the round options of
         # the hashes no derivation runs and ignored them, so the value did
         # not depend on them. It still does not; the options are named.
+        if (
+            getattr(args, "password_policy", "none") not in (None, "none")
+            or getattr(args, "min_password_length", None) is not None
+            or getattr(args, "min_password_entropy", None) is not None
+        ):
+            eprint(
+                "WARNING: derive-password: --password-policy, --min-password-length and "
+                "--min-password-entropy have no effect in this action (no release applied "
+                "a password policy here)."
+            )
         _ignored_hashes = sorted(name for name in UNAPPLIED_HASH_STAGES if hash_config.get(name))
         if _ignored_hashes:
             eprint(

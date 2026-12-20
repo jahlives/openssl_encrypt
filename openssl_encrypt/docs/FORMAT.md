@@ -6809,11 +6809,14 @@ behaved this way; 1.3.5–1.4.9 could not read such files).
 ### A.7 Whirlpool [1.4.x only]
 
 `whirlpool` rounds hash the buffer with Whirlpool (64-byte output). If the
-Whirlpool module was missing at encryption time, some releases silently
-substituted SHA-512 for the stage; the 1.4.x reference reproduces that only
-when the environment variable `OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK=1`
-is set and otherwise fails closed; that substitution and its gate exist only
-on the sequential chain (§5.3). On the independent path Whirlpool is applied
+Whirlpool module was missing at encryption time, releases up to 1.4.9
+silently substituted SHA-512 for the stage, on writing and on reading alike.
+The 1.4.x reference never does so for a key that is written (it refuses),
+and does so on decryption, with a warning, when the module is missing or
+fails - a file written with the substitute decrypts only that way. (The
+environment variable `OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK`, which
+gated this between gitlab#294 and 2026-12-20, has no effect any more.) The
+substitution exists only on the sequential chain (§5.3). On the independent path Whirlpool is applied
 unkeyed like the other stages and there is no substitution: a missing module
 is an error. 1.5.x cannot read Whirlpool files.
 
