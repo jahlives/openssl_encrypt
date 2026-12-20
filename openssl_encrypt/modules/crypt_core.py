@@ -1299,6 +1299,33 @@ def _reject_unapplied_hkdf_algorithm(hash_config, format_version, xor_mode) -> N
         )
 
 
+def _require_full_aes_siv_key(key) -> None:
+    """Refuse to WRITE an aes-siv file with a key shorter than 64 bytes.
+
+    gitlab#311. ``AESSIV`` takes 32, 48 or 64 bytes and splits them in two
+    halves; the algorithm's key length here is 64 (AES-256-SIV). With an
+    explicit legacy ``format_version`` 9 and scrypt or Balloon as the last
+    stage of the sequential chain the derivation yields 32 bytes, and the
+    file was written with AES-128-SIV without a word. FORMAT.md 5.5 keeps the
+    READ rule (such files exist and decrypt) and forbids writing one. Only
+    the write path calls this.
+
+    Args:
+        key: The key the aes-siv cipher is about to be built with.
+
+    Raises:
+        ValidationError: The key is shorter than 64 bytes.
+    """
+    if len(key) < 64:
+        raise ValidationError(
+            "Refusing to encrypt with aes-siv and a "
+            f"{len(key) * 8}-bit key: this legacy format version derives only "
+            f"{len(key)} bytes with scrypt or Balloon as the last key-derivation stage, "
+            "which would be AES-128-SIV instead of AES-256-SIV (gitlab#311). Leave out "
+            "the explicit format version, or put Argon2 last."
+        )
+
+
 def _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode) -> None:
     """Refuse the one cipher an hkdf stage on the sequential chain cannot serve.
 
@@ -9624,6 +9651,7 @@ def encrypt_file(
                     logger.debug(f"ENCRYPT:AES_SIV Key length: {len(key)} bytes")
                     logger.debug(f"ENCRYPT:AES_SIV Nonce (synthetic IV): {nonce.hex()}")
 
+                _require_full_aes_siv_key(key)  # gitlab#311: write path only
                 cipher = AESSIV(key)
                 # AES-SIV is special as it doesn't use the nonce for encryption
                 encrypted_payload = cipher.encrypt(data, [aad] if aad else None)

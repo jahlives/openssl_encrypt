@@ -2007,6 +2007,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before anything is written; `--encryption-data aes-gcm` gives the same
   bytes under the right name. **Reading is unchanged:** every file written
   that way keeps decrypting on 1.4.x.
+- **aes-siv is not written with a 32-byte key any more** (gitlab#311). With
+  an explicit legacy format version 9 and scrypt or Balloon as the last
+  key-derivation stage, the sequential chain yields 32 bytes and the file
+  was encrypted with AES-128-SIV although aes-siv means a 64-byte key
+  (AES-256-SIV) everywhere else. Such an encryption is refused; the default
+  format and Argon2 as the last stage are not affected. Reading is unchanged
+  (FORMAT.md 5.5): files written that way keep decrypting.
 - **Sequential derivation with an hkdf stage: Fernet refused up front, the
   final transform specified** (gitlab#386). On the sequential chain an hkdf
   stage overwrites the variable that holds the cipher name, so the final key
