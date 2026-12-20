@@ -620,7 +620,8 @@ class TestNothingIsReplacedBeforeTheVaultIsBuilt(_Drive):
                 with self.assertRaises(USBCreationError):
                     self._create()
         self.assertEqual(len(seen), 1)
-        self.assertTrue(seen[0].closed)
+        cleartext, _vault_salt = seen[0]
+        self.assertTrue(cleartext.closed)
 
 
 class TestWorkspaceWalk(_Drive):

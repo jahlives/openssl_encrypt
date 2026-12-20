@@ -140,6 +140,10 @@ class USBDriveCreator:
     INTEGRITY_FILE = ".integrity"
     LIBRARY_DIR = "openssl_encrypt_lib"  # the bundled copy of this package
     SALT_FILE = "salt.bin"  # per-drive KDF salt (plaintext; salts are not secret)
+    # gitlab#398: the salt an existing vault was sealed under, kept next to
+    # the new one while a re-creation replaces the pair; removed once the new
+    # vault is in place.
+    PREVIOUS_SALT_FILE = "salt.bin.previous"
     # gitlab#391: the tool writes SALT_LENGTH bytes; anything much larger at
     # that name is not a salt, and the read must not be unbounded.
     _MAX_SALT_BYTES = 4096
@@ -321,9 +325,10 @@ class USBDriveCreator:
             salt, encryption_key, salt_is_new = self._creation_salt_and_key(
                 portable_root, secure_password, hash_config, keep_keystore=not replaces_keystore
             )
-            carried_vault = self._carried_workspace_vault(
+            carried_vault, vault_salt = self._carried_workspace_vault(
                 portable_root, secure_password, hash_config, encryption_key, salt_is_new
             )
+            had_vault = carried_vault is not None
             try:
                 prepared_vault = self._build_workspace_vault(
                     data_dir,
@@ -379,15 +384,33 @@ class USBDriveCreator:
             salt_path = config_dir / self.SALT_FILE
             vault_path = data_dir / self.VAULT_FILENAME
             vault_blob, sealed_files = prepared_vault
+            previous_path = config_dir / self.PREVIOUS_SALT_FILE
             previous_salt = None
             if salt_is_new:
-                try:
-                    previous_salt = self._read_drive_salt(salt_path)
-                except USBCreationError:
-                    previous_salt = None  # no regular file: nothing was sealed under it
+                if had_vault:
+                    # gitlab#398: the very bytes the old vault opened with
+                    previous_salt = vault_salt
+                else:
+                    try:
+                        previous_salt = self._read_drive_salt(salt_path)
+                    except USBCreationError:
+                        previous_salt = None  # no regular file: nothing was sealed under it
             vault_before = self._file_identity(vault_path)
             try:
                 if salt_is_new:
+                    # gitlab#398: salt and vault cannot be renamed in one
+                    # step. A run cut off between the two (power, a pulled
+                    # drive) would leave the old vault next to a new salt -
+                    # so the old salt stays on the drive until the new vault
+                    # is in place, and the next create-usb finds it there.
+                    if had_vault:
+                        # a drive without a usable salt file was sealed under
+                        # the legacy fixed salt: that is what is kept then
+                        usable = previous_salt is not None and len(previous_salt) >= 16
+                        self._write_drive_file(
+                            previous_path,
+                            previous_salt if usable else self._LEGACY_FIXED_SALT,
+                        )
                     self._write_drive_file(salt_path, salt)
                 self._commit_workspace_vault(vault_path, vault_blob)
             except BaseException:
@@ -403,7 +426,8 @@ class USBDriveCreator:
                         "the new salt was kept. The previous salt of this drive was "
                         "(hex): %s",
                         (
-                            "none - the drive had no salt file (legacy fixed salt)"
+                            "none - no regular salt file on the drive (the legacy fixed "
+                            "salt, or an entry that was not read)"
                             if previous_salt is None
                             else previous_salt.hex()
                         ),
@@ -417,12 +441,16 @@ class USBDriveCreator:
                                 os.unlink(salt_path)  # the drive had no salt file
                             except FileNotFoundError:
                                 pass
+                        self._remove_previous_salt(previous_path)
                     except OSError:
                         logger.error(
                             "The new workspace vault could not be written and the drive's "
                             "previous salt could not be restored."
                         )
                 raise
+            # the pair is in place: the kept copy has done its job (also one
+            # left behind by an earlier run that was cut off)
+            self._remove_previous_salt(previous_path)
 
             # Create encrypted workspace with transparent encryption support
             workspace_info = self._create_encrypted_workspace(
@@ -665,6 +693,25 @@ class USBDriveCreator:
         return salt, self._derive_encryption_key(password, hash_config, salt), True
 
     @staticmethod
+    def _remove_previous_salt(previous_path: Path) -> None:
+        """Remove ``config/salt.bin.previous`` (the name itself, never a link's target).
+
+        Args:
+            previous_path: The kept copy of the old salt.
+        """
+        try:
+            os.unlink(previous_path)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            logger.warning(
+                "Could not remove %s (%s). It holds the drive's previous salt (no secret) "
+                "and is recorded as part of this installation; remove it by hand.",
+                previous_path.name,
+                type(error).__name__,
+            )
+
+    @staticmethod
     def _file_identity(path: Path) -> Optional[Tuple[int, int, int, int]]:
         """What tells one file at ``path`` from the file that replaces it.
 
@@ -721,9 +768,11 @@ class USBDriveCreator:
             salt_is_new: False when ``key`` was derived with the drive's salt.
 
         Returns:
-            An ``io.BytesIO`` holding the old vault's cleartext tar archive
-            (the caller wipes it with :meth:`_wipe_buffer`), or None when the
-            drive has no vault.
+            ``(cleartext, salt)``: an ``io.BytesIO`` holding the old vault's
+            cleartext tar archive (the caller wipes it with
+            :meth:`_wipe_buffer`) and the bytes of the salt file it was sealed
+            under (None: no salt file - the legacy fixed salt - or the salt of
+            this run). ``(None, None)`` when the drive has no vault.
 
         Raises:
             USBCreationError: The vault is there and does not open.
@@ -734,7 +783,7 @@ class USBDriveCreator:
         try:
             entry = os.lstat(vault_path)
         except FileNotFoundError:
-            return None
+            return None, None
         except OSError as error:
             raise USBCreationError(
                 f"Cannot examine {self.DATA_DIR}/{self.VAULT_FILENAME} on the drive."
@@ -744,7 +793,7 @@ class USBDriveCreator:
             # there. A link, FIFO or the like planted at the name holds
             # nothing of the drive and is replaced (never written through)
             # when the new vault is renamed into place (gitlab#390).
-            return None
+            return None, None
         unopened = USBCreationError(
             f"{self.DATA_DIR}/{self.VAULT_FILENAME} from an earlier installation is on the "
             "drive and does not open with this password, this key-derivation configuration "
@@ -758,59 +807,95 @@ class USBDriveCreator:
         except USBCreationError as error:
             raise unopened from error
         if blob is None:  # removed between the two calls
-            return None
+            return None, None
         if len(blob) < self.NONCE_LENGTH + tag_length:
             raise unopened
         from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-        old_key = None
-        cleartext = None
-        try:
-            if salt_is_new:
-                # create=False: the drive's salt, or the legacy fixed salt of
-                # a drive from before per-drive salts (reading only).
-                try:
-                    old_salt = self._load_or_create_salt(portable_root)
-                except USBCreationError as error:
-                    # gitlab#397: not a question of the password
-                    raise USBCreationError(
-                        f"{self.DATA_DIR}/{self.VAULT_FILENAME} from an earlier "
-                        "installation is on the drive, but the drive's salt file is not a "
-                        "regular file, so the vault cannot be opened and carried over. "
-                        "Restore config/salt.bin from a copy of the drive, or remove the "
-                        "vault if you do not need its files, and run create-usb again."
-                    ) from error
-                old_key = self._derive_encryption_key(password, hash_config, old_salt)
+        def opened_with(candidate_key):
+            """The vault's cleartext under this key, or None when it is not the key."""
+            from cryptography.exceptions import InvalidTag
+
             body = blob[self.NONCE_LENGTH : -tag_length]
             cleartext = io.BytesIO(bytes(len(body) + 16))
-            view = cleartext.getbuffer()
             try:
-                probe = Cipher(
-                    algorithms.AES(bytes(key if old_key is None else old_key)),
-                    modes.GCM(blob[: self.NONCE_LENGTH], blob[-tag_length:]),
-                ).decryptor()
-                written = probe.update_into(body, view)
-                probe.finalize()  # raises InvalidTag unless the vault is genuine
-            finally:
-                view.release()
+                view = cleartext.getbuffer()
+                try:
+                    probe = Cipher(
+                        algorithms.AES(bytes(candidate_key)),
+                        modes.GCM(blob[: self.NONCE_LENGTH], blob[-tag_length:]),
+                    ).decryptor()
+                    written = probe.update_into(body, view)
+                    probe.finalize()  # raises InvalidTag unless the vault is genuine
+                finally:
+                    view.release()
+            except InvalidTag:
+                self._wipe_buffer(cleartext)
+                return None
+            except BaseException:
+                self._wipe_buffer(cleartext)
+                raise
             cleartext.truncate(written)
             cleartext.seek(0)
             return cleartext
-        except BaseException as error:
-            self._wipe_buffer(cleartext)
-            if isinstance(error, USBCreationError):
-                raise  # already says what is wrong (the salt file, the key derivation)
-            if isinstance(error, MemoryError):
+
+        try:
+            if not salt_is_new:
+                # the drive's salt is kept: the vault opens with this run's key
+                cleartext = opened_with(key)
+                if cleartext is None:
+                    raise unopened
+                return cleartext, None
+            # gitlab#398: the salts the old vault can have been sealed under,
+            # each read ONCE - the bytes that open the vault are the bytes
+            # the caller puts back if the new vault cannot be written.
+            #  1. config/salt.bin as it is (missing or shorter than 16 bytes:
+            #     the legacy fixed salt of a drive from before per-drive salts);
+            #  2. config/salt.bin.previous, which a re-creation leaves behind
+            #     when it is cut off between the new salt and the new vault.
+            candidates = []
+            salt_refused = None
+            try:
+                recorded = self._read_drive_salt(portable_root / self.CONFIG_DIR / self.SALT_FILE)
+                usable = recorded if recorded is not None and len(recorded) >= 16 else None
+                candidates.append((usable or self._LEGACY_FIXED_SALT, recorded))
+            except USBCreationError as error:
+                salt_refused = error
+            try:
+                kept = self._read_drive_salt(
+                    portable_root / self.CONFIG_DIR / self.PREVIOUS_SALT_FILE
+                )
+            except USBCreationError:
+                kept = None
+            if kept is not None and len(kept) >= 16 and all(kept != c[0] for c in candidates):
+                candidates.append((kept, kept))
+            for derivation_salt, recorded in candidates:
+                old_key = self._derive_encryption_key(password, hash_config, derivation_salt)
+                try:
+                    cleartext = opened_with(old_key)
+                finally:
+                    secure_memzero(old_key)
+                if cleartext is not None:
+                    return cleartext, recorded
+            if salt_refused is not None:
+                # gitlab#397: not a question of the password
                 raise USBCreationError(
-                    f"Not enough memory to open {self.DATA_DIR}/{self.VAULT_FILENAME} "
-                    "for carrying its files over."
-                ) from error
-            if isinstance(error, Exception):
-                raise unopened from error
-            raise
-        finally:
-            if old_key is not None:
-                secure_memzero(old_key)
+                    f"{self.DATA_DIR}/{self.VAULT_FILENAME} from an earlier "
+                    "installation is on the drive, but the drive's salt file is not a "
+                    "regular file, so the vault cannot be opened and carried over. "
+                    "Restore config/salt.bin from a copy of the drive, or remove the "
+                    "vault if you do not need its files, and run create-usb again."
+                ) from salt_refused
+            raise unopened
+        except USBCreationError:
+            raise  # says what is wrong (the password, the salt file, the key derivation)
+        except MemoryError as error:
+            raise USBCreationError(
+                f"Not enough memory to open {self.DATA_DIR}/{self.VAULT_FILENAME} "
+                "for carrying its files over."
+            ) from error
+        except Exception as error:
+            raise unopened from error
 
     def _load_or_create_salt(
         self, portable_root: Path, create: bool = False, reuse_existing: bool = False
@@ -1395,8 +1480,8 @@ class USBDriveCreator:
                 or the other way round - is not sealed (it stays on the drive).
             skip_top: Names directly in ``source_dir`` that are left out.
             sealed: A list that receives ``(name, st_dev, st_ino, st_size,
-                st_mtime_ns)`` of every loose file that went into the vault
-                unchanged (gitlab#397).
+                st_mtime_ns, st_ctime_ns)`` of every loose file that went into
+                the vault unchanged (gitlab#397).
 
         Returns:
             ``(vault bytes, number of files in it)``.
@@ -1494,13 +1579,20 @@ class USBDriveCreator:
                             name,
                         )
                         continue
+                    before = os.fstat(handle.fileno())
                     tar.addfile(entry(name, size), handle)
                     take(name)
                     if sealed is not None:
-                        # after the read: a file that grew, shrank or was
-                        # written to since is not what the vault holds
+                        # A file that grew, shrank or was written to while it
+                        # was read (gitlab#398: also at the same size - the
+                        # archive would hold a mix) is not what the vault holds.
                         after = os.fstat(handle.fileno())
-                        if after.st_size == size:
+                        unchanged = (before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
+                            after.st_size,
+                            after.st_mtime_ns,
+                            after.st_ctime_ns,
+                        )
+                        if unchanged and after.st_size == size:
                             sealed.append(
                                 (
                                     name,
@@ -1508,6 +1600,7 @@ class USBDriveCreator:
                                     after.st_ino,
                                     after.st_size,
                                     after.st_mtime_ns,
+                                    after.st_ctime_ns,
                                 )
                             )
                     file_count += 1
@@ -1556,7 +1649,7 @@ class USBDriveCreator:
         """
         sealed: list = []
         count = self._seal_workspace_vault(source_dir, vault_path, key, sealed=sealed)
-        for name, device, inode, size, modified in sealed:
+        for name, device, inode, size, modified, changed in sealed:
             path = source_dir / name
             try:
                 entry = os.lstat(path)
@@ -1566,7 +1659,8 @@ class USBDriveCreator:
                 same = (
                     stat.S_ISREG(entry.st_mode)
                     and not self._is_link_like(entry)
-                    and (entry.st_size, entry.st_mtime_ns) == (size, modified)
+                    and (entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns)
+                    == (size, modified, changed)
                     and (
                         not (inode and entry.st_ino)
                         or (entry.st_dev, entry.st_ino) == (device, inode)

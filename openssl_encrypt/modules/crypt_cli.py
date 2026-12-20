@@ -6355,8 +6355,13 @@ def _derive_password_kdf_refusal(args) -> Optional[str]:
             return (
                 "--enable-scrypt needs --scrypt-n (the cost factor, a power of two such "
                 "as 16384) in derive-password: without it the scrypt stage cannot run. "
-                "Releases up to 1.4.9 skipped the stage silently in that case; the value "
-                "they derived can only be reproduced with them."
+                "Releases up to 1.4.9 skipped the stage silently in that case; "
+                + (
+                    "the value they derived can only be reproduced with 1.4.x."
+                    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES
+                    else "to derive the value they derived, leave out --scrypt-rounds "
+                    "(the stage then does not run either, with a warning)."
+                )
             )
     unapplied = _derive_password_unapplied_options(args)
     if unapplied:
@@ -6394,6 +6399,39 @@ def _derive_password_kdf_refusal(args) -> Optional[str]:
                 "value stays the one earlier releases gave."
             )
     return None
+
+
+def _rekey_recovery_slot_refusal(input_file) -> Optional[str]:
+    """Why a ``rekey`` run must not start, as far as recovery slots go (gitlab#398).
+
+    The ``rekey`` command always re-encrypts the file in full (it passes an
+    algorithm and a key-derivation configuration of its own), so the result
+    never carries the source's recovery slots. ``rekey_file`` refuses that
+    without ``allow_drop_recovery`` (gitlab#397) - after both passwords were
+    asked for. This is the same decision on the header alone, taken first.
+
+    Args:
+        input_file: The file to rekey.
+
+    Returns:
+        The error text, or None when the file has no recovery slots (or its
+        header cannot be read here: ``rekey_file`` then reports what is wrong).
+    """
+    from .crypt_core import _rekey_source_recovery_slots, extract_file_metadata
+
+    try:
+        if not isinstance(input_file, str) or not os.path.isfile(input_file):
+            return None
+        if not _rekey_source_recovery_slots(extract_file_metadata(input_file)):
+            return None
+    except Exception:
+        return None
+    return (
+        "this file has recovery slots (recovery codes, passphrases or shares). rekey "
+        "re-encrypts the file in full and the result does not carry them - they would "
+        "stop working. Confirm with --allow-drop-recovery and add new slots afterwards "
+        "with add-recovery."
+    )
 
 
 def _template_unused_by_for_note(args) -> Optional[str]:
@@ -7978,6 +8016,19 @@ def main_with_args(args=None):
 
             emit_json_error(f"{args.action} --json requires a file output path (-o/--output)")
             sys.exit(2)
+
+    # gitlab#398: before the output path is reserved and any password is asked for
+    if args.action == "rekey" and not getattr(args, "allow_drop_recovery", False):
+        _slot_refusal = _rekey_recovery_slot_refusal(getattr(args, "input", None))
+        if _slot_refusal:
+            if getattr(args, "json", False):
+                # rekey is a JSON endpoint: the refusal is its error document
+                from .json_output import emit_json_error
+
+                emit_json_error(_slot_refusal)
+            else:
+                eprint(f"Error: {_slot_refusal}")
+            sys.exit(1)
 
     # gitlab#359: an existing explicit output is refused and a new one reserved
     # BEFORE password resolution, so a refused run consumes no credential.

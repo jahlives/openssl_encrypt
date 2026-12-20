@@ -1920,6 +1920,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the manifest; a vault that cannot be opened because the salt file is not
     a regular file, the key derivation failed or memory ran out says so
     instead of blaming the password.
+- **Residuals of gitlab#397: previous salt kept while a drive is re-created,
+  seal and rekey details** (gitlab#398).
+  - Re-creating a portable drive replaces the salt and the workspace vault
+    one after the other. A run cut off in between (power, a pulled drive)
+    left the old vault next to a salt it was not sealed under. The previous
+    salt now stays on the drive (`config/salt.bin.previous`) until the new
+    vault is in place; the next `create-usb` finds it, opens the old vault
+    with it and carries the files over. The salt that opened the old vault
+    is also the one that is put back when the new vault cannot be written.
+  - The drive's `crypt.py seal` leaves a file that was written to while it
+    was read - also when its size did not change (the vault could hold a mix
+    of old and new content).
+  - `rekey` on the command line always re-encrypts the file in full (it
+    passes an algorithm and a key-derivation configuration of its own; see
+    gitlab#400). A file with recovery slots is therefore refused unless
+    `--allow-drop-recovery` is given - now before the output path is
+    reserved and before any password is asked for, and said once.
+  - `derive-password --enable-scrypt` without `--scrypt-n`: the refusal on
+    the 1.4 line names the way to the value 1.4.9 derived (leave out
+    `--scrypt-rounds`).
 - **Portable drive script printed `{expression}` text** (gitlab#395). The
   generated `crypt.py` kept doubled braces in eight messages, so it printed
   e.g. `{Path(input_file).name}` instead of the file name.
