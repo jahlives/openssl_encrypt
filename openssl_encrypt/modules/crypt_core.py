@@ -1299,6 +1299,74 @@ def _reject_unapplied_hkdf_algorithm(hash_config, format_version, xor_mode) -> N
         )
 
 
+# gitlab#314 (W-15): the cascade HKDF hashes every reader schema accepts.
+_CASCADE_HKDF_HASHES_READERS_ACCEPT = ("sha256", "sha384", "sha512", "sha3-256", "blake2b")
+# gitlab#314 (W-19): the streaming chunk sizes every reader schema accepts.
+_STREAMING_CHUNK_SIZE_BOUNDS = (1024, 64 * 1024 * 1024)
+# gitlab#309 / gitlab#313: algorithm families whose files only the format 5 / 6
+# readers accept; a current writer produced files nothing can open.
+_READ_ONLY_HYBRID_PREFIXES = ("mayo-", "cross-", "hqc-")
+
+
+def _reject_unreadable_writer_requests(algorithm, cascade, cascade_hash, chunk_size) -> None:
+    """Refuse the encrypt requests whose output no reader of this project accepts.
+
+    FORMAT.md 14.15 lists them as broken production combinations: the writer
+    produced a file and every reader rejected it (schema validation, or a
+    key that does not match). Refused before anything is written; reading is
+    not touched.
+
+    - gitlab#309 / gitlab#313: ``mayo-*`` / ``cross-*`` / ``hqc-*`` hybrids
+      are readable at format 5 and 6 only (historical files), yet were
+      written at the current format;
+    - W-16: ``cascade=True`` with an algorithm other than ``cascade`` derives
+      a single-cipher key for a file the reader keys as a cascade;
+    - W-15: a cascade HKDF hash outside the readers' schema enumeration;
+    - W-19: a streaming chunk size outside the readers' schema bounds.
+
+    Args:
+        algorithm: The cipher (name or ``EncryptionAlgorithm``).
+        cascade: Whether a cascade file is requested.
+        cascade_hash: The cascade HKDF hash name.
+        chunk_size: The streaming chunk size, or None for the default.
+
+    Raises:
+        ValueError: One of the combinations above.
+    """
+    name = getattr(algorithm, "value", algorithm)
+    if isinstance(name, str) and name.startswith(_READ_ONLY_HYBRID_PREFIXES):
+        raise ValueError(
+            f"Refusing to encrypt with {name}: files of this algorithm family are "
+            "readable only in the historical formats 5 and 6; a file written now could "
+            "not be decrypted by any release (gitlab#309 / gitlab#313). Use an "
+            "ml-kem-*-hybrid algorithm."
+        )
+    if cascade:
+        if name != "cascade":
+            raise ValueError(
+                "Refusing to encrypt: cascade=True needs algorithm 'cascade' - with "
+                "another algorithm the key is derived for a single cipher and the "
+                "cascade file could not be decrypted (gitlab#314)."
+            )
+        if cascade_hash not in _CASCADE_HKDF_HASHES_READERS_ACCEPT:
+            raise ValueError(
+                "Refusing to encrypt with this cascade hash: readers accept only "
+                f"{', '.join(_CASCADE_HKDF_HASHES_READERS_ACCEPT)}; the file could not "
+                "be decrypted (gitlab#314)."
+            )
+    if chunk_size is not None:
+        low, high = _STREAMING_CHUNK_SIZE_BOUNDS
+        if (
+            isinstance(chunk_size, bool)
+            or not isinstance(chunk_size, int)
+            or not (low <= chunk_size <= high)
+        ):
+            raise ValueError(
+                f"Refusing to encrypt with this streaming chunk size: readers accept "
+                f"{low} to {high} bytes; the file could not be decrypted (gitlab#314)."
+            )
+
+
 def _require_full_aes_siv_key(key) -> None:
     """Refuse to WRITE an aes-siv file with a key shorter than 64 bytes.
 
@@ -8295,6 +8363,8 @@ def encrypt_file(
     # gitlab#386: Fernet cannot take the key an hkdf stage leaves on the
     # sequential chain; say so before anything is written.
     _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode)
+    # gitlab#309 / gitlab#313 / gitlab#314: requests whose output no reader accepts
+    _reject_unreadable_writer_requests(algorithm, cascade, cascade_hash, chunk_size)
     # gitlab#315: no new PQC hybrid file under a data-cipher label that is
     # AES-GCM in disguise on this line (reading such files is untouched).
     _reject_w24_pqc_data_cipher(algorithm, encryption_data)
@@ -8888,6 +8958,20 @@ def encrypt_file(
                     f"NOTE: streaming upgrades format_version {format_version} -> "
                     f"{LATEST_STABLE_FORMAT_VERSION} (only v12 and "
                     f"v{LATEST_STABLE_FORMAT_VERSION} can stream)"
+                )
+            format_version = LATEST_STABLE_FORMAT_VERSION
+
+        if not _will_stream and format_version == 12:
+            # gitlab#314 (W-4): format 12 is the streaming format - its schema
+            # requires the streaming block. A file that is not streamed was
+            # written as format 12 without it and no reader accepted it (a
+            # rekey of a small format-12 file destroyed it that way). Written
+            # as the current format instead: both are the independent
+            # derivation, so nothing else changes.
+            if not quiet:
+                eprint(
+                    f"NOTE: format_version 12 is the streaming format; this file is not "
+                    f"streamed and is written as format {LATEST_STABLE_FORMAT_VERSION}"
                 )
             format_version = LATEST_STABLE_FORMAT_VERSION
 

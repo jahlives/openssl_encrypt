@@ -1686,6 +1686,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The writer no longer produces files that nothing can read** (gitlab#314,
+  gitlab#309, gitlab#313). Five requests wrote a file every reader of this
+  project rejects; they are refused before anything is written, or written
+  in a readable form: `mayo-*` / `cross-*` / `hqc-*` hybrid algorithms (the
+  readers accept them in the historical formats 5 and 6 only), a cascade
+  request with an algorithm other than `cascade`, a cascade HKDF hash
+  outside `sha256` / `sha384` / `sha512` / `sha3-256` / `blake2b`, and a
+  streaming chunk size outside 1024 bytes to 64 MiB are refused; an explicit
+  format version 12 for a file that is not streamed is written as the
+  current format (with a note) instead of a format-12 file without its
+  streaming block - which is how a rekey of a small format-12 file
+  destroyed it. Reading is unchanged.
 - **PQC keyfile unwrapping and the PQC data-cipher list have one
   implementation each** (gitlab#363, residuals of the gitlab#356/#357
   review). `keystore_utils.get_pqc_key_for_decryption` unwrapped a

@@ -499,14 +499,22 @@ class TestWriterRefusals(unittest.TestCase):
             self._refuses(algorithm="kyber768-hybrid")
             self._refuses(algorithm=EA.AES_GCM, hash_config={"whirlpool": 2})
 
-    def test_chunk_size_below_schema_minimum_is_unreadable(self):
-        """§14.7: the reader's schema floor is 1024; a writer MUST validate before writing."""
-        with tempfile.TemporaryDirectory() as tmp:
-            out, _ = _encrypt(
-                tmp, b"A" * 2160, algorithm=EA.AES_GCM, streaming_threshold=1, chunk_size=1023
-            )
-            with self.assertRaises(Exception):
-                decrypt_file(out, os.path.join(tmp, "dec"), PASSWORD, quiet=True)
+    def test_chunk_size_outside_the_schema_bounds_is_refused(self):
+        """§14.7: the reader's schema accepts 1024 .. 64 MiB; the writer validates
+        before writing (gitlab#314, W-19) instead of producing an unreadable file."""
+        for size in (1023, 0, 64 * 1024 * 1024 + 1):
+            with self.subTest(chunk_size=size):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(Exception) as ctx:
+                        _encrypt(
+                            tmp,
+                            b"A" * 2160,
+                            algorithm=EA.AES_GCM,
+                            streaming_threshold=1,
+                            chunk_size=size,
+                        )
+                    self.assertIn("gitlab#314", str(ctx.exception))
+                    self.assertFalse(os.path.exists(os.path.join(tmp, "out.enc")))
 
     def test_zero_length_input_is_never_streamed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -523,9 +531,9 @@ class TestWriterRefusals(unittest.TestCase):
 class TestKnownWriterDefects(unittest.TestCase):
     """Pin 3b: §14.15 broken production combinations — desired behaviour is refusal.
 
-    Each test asserts what a CONFORMING writer must do (refuse). The reference
-    does not yet, so they are expectedFailure; a fix flips them to an unexpected
-    success and the W-* row in WRITER_SPEC_RESOLUTION.md is then closed.
+    Each test asserts what a CONFORMING writer must do (refuse, or write
+    something the reference reads back). They were expectedFailure until the
+    reference did so (gitlab#309 / gitlab#313 / gitlab#314, 2026-12-20).
     """
 
     def _must_refuse_or_roundtrip(self, plaintext=b"x" * 45, **kw):
@@ -537,7 +545,6 @@ class TestKnownWriterDefects(unittest.TestCase):
                 return
             decrypt_file(out, os.path.join(tmp, "dec"), PASSWORD, quiet=True)
 
-    @unittest.expectedFailure
     def test_w_cascade_hkdf_hash_outside_schema_enum(self):
         """W-15: sha3-384 / sha3-512 / blake2s are written but the reader schema rejects them."""
         self._must_refuse_or_roundtrip(
@@ -547,33 +554,28 @@ class TestKnownWriterDefects(unittest.TestCase):
             cascade_hash="sha3-512",
         )
 
-    @unittest.expectedFailure
     def test_w_format_version_12_non_streaming(self):
         """W-4: an explicit format_version 12 on a non-streaming file needs the streaming block."""
         self._must_refuse_or_roundtrip(algorithm=EA.AES_GCM, format_version=12)
 
-    @unittest.expectedFailure
     def test_w_streaming_chunk_size_unvalidated(self):
         """W-19: chunk_size below the schema floor is written and then rejected on read."""
         self._must_refuse_or_roundtrip(
             b"A" * 2160, algorithm=EA.AES_GCM, streaming_threshold=1, chunk_size=1023
         )
 
-    @unittest.expectedFailure
     def test_w_cascade_flag_without_cascade_algorithm(self):
         """W-16: cascade=True with algorithm aes-gcm derives a single-cipher key for a cascade file."""
         self._must_refuse_or_roundtrip(
             algorithm=EA.AES_GCM, cascade=True, cipher_names=["aes-256-gcm", "chacha20-poly1305"]
         )
 
-    @unittest.expectedFailure
     def test_w_signature_key_hybrid_at_v14(self):
         """gitlab#309: mayo-*/cross-* are written at fv 14 and rejected by the fv 14 schema."""
         if importlib.util.find_spec("oqs") is None:
             self.skipTest("liboqs-python not installed")
         self._must_refuse_or_roundtrip(algorithm="mayo-1-hybrid")
 
-    @unittest.expectedFailure
     def test_w_hqc_hybrid_at_v14(self):
         """gitlab#313: hqc-*-hybrid is written at fv 14 and rejected by every schema above fv 6."""
         if importlib.util.find_spec("oqs") is None:
