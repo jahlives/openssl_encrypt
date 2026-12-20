@@ -1878,7 +1878,7 @@ class USBDriveCreator:
             # that is an immutable cleartext copy nothing can wipe).
             view = buf.getbuffer()
             try:
-                ciphertext = AESGCM(bytes(key)).encrypt(nonce, view, None)
+                ciphertext = AESGCM(key).encrypt(nonce, view, None)
             finally:
                 view.release()
         finally:
@@ -2045,7 +2045,7 @@ class USBDriveCreator:
         if len(blob) <= self.NONCE_LENGTH:
             raise USBCreationError("Workspace vault is truncated or corrupt")
         nonce, ciphertext = blob[: self.NONCE_LENGTH], blob[self.NONCE_LENGTH :]
-        plaintext = AESGCM(bytes(key)).decrypt(nonce, ciphertext, None)
+        plaintext = AESGCM(key).decrypt(nonce, ciphertext, None)
 
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_root = dest_dir.resolve()
@@ -2523,7 +2523,7 @@ fi
         encrypted_data = self._read_integrity_blob(integrity_path)
         nonce = encrypted_data[: self.NONCE_LENGTH]
         ciphertext = encrypted_data[self.NONCE_LENGTH :]
-        decrypted = AESGCM(bytes(key)).decrypt(nonce, ciphertext, None)
+        decrypted = AESGCM(key).decrypt(nonce, ciphertext, None)
         integrity_data = json.loads(decrypted.decode("utf-8"))
         value = integrity_data.get("security_profile") if isinstance(integrity_data, dict) else None
         if value is None:

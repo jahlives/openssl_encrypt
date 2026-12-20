@@ -677,6 +677,8 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
             # the descriptor): the overwrite below opens it read-write
             _needed = stat.S_IRUSR | stat.S_IWUSR
             mode_widened = False
+            original_mode = stat.S_IMODE(entry.st_mode)
+            original_identity = (entry.st_dev, entry.st_ino)
             if (entry.st_mode & _needed) != _needed:
                 mode_widened = True
                 try:
@@ -770,7 +772,25 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
         if not overwritten and mode_widened:
             # review: the file was protected (no owner read/write) and the
             # overwrite still failed -- deleting it now would turn a refusal
-            # into "removed without a completed overwrite"; leave it in place
+            # into "removed without a completed overwrite"; leave it in place,
+            # with the mode it had (gitlab#381: it stayed widened)
+            _restore_fd = None
+            try:
+                _restore_fd = os.open(
+                    file_path,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+                _now = os.fstat(_restore_fd)
+                if (_now.st_dev, _now.st_ino) == original_identity and hasattr(os, "fchmod"):
+                    os.fchmod(_restore_fd, original_mode)
+            except OSError:
+                pass
+            finally:
+                if _restore_fd is not None:
+                    try:
+                        os.close(_restore_fd)
+                    except OSError:
+                        pass
             if not quiet:
                 eprint(
                     "Overwrite failed; the file was left in place: "

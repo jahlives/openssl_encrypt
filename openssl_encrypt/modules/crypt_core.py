@@ -2355,8 +2355,10 @@ def multi_hash_password(
     # If hash_config is provided but doesn't specify type, use 'id' (Argon2id)
     # as default
     if hash_config and "type" in hash_config:
-        # Strip 'argon2' prefix if present
-        hash_config["type"] = hash_config["type"].replace("argon2", "")
+        # Strip 'argon2' prefix if present (gitlab#339: a value that is no
+        # string - an integer type id - is left as it is instead of crashing)
+        if isinstance(hash_config["type"], str):
+            hash_config["type"] = hash_config["type"].replace("argon2", "")
     elif hash_config:
         hash_config["type"] = "id"  # Default to Argon2id
 
@@ -7725,7 +7727,15 @@ def decrypt_file_asymmetric(
             original_hash_expected = metadata.get("hashes", {}).get("original_hash")
             if original_hash_expected:
                 original_hash_computed = hashlib.sha256(plaintext).hexdigest()
-                if original_hash_computed != original_hash_expected:
+                # gitlab#339: constant time; a recorded value that is no
+                # string is a mismatch, not a TypeError
+                if not (
+                    isinstance(original_hash_expected, str)
+                    and hmac.compare_digest(
+                        original_hash_computed.encode("ascii"),
+                        original_hash_expected.encode("utf-8", "replace"),
+                    )
+                ):
                     raise ValueError("Hash verification failed! File may be corrupted.")
                 if not quiet:
                     eprint("Hash verified ✅")
@@ -8039,7 +8049,9 @@ def encrypt_file_asymmetric(
             metadata_b64 = base64.b64encode(metadata_json.encode("utf-8"))
             encrypted_data_b64 = base64.b64encode(nonce + ciphertext)
 
-            with open(output_file, "wb") as f:
+            # gitlab#381: never through a symbolic link planted at the
+            # destination (as every other writer of this module)
+            with _open_distinct_output(output_file) as f:
                 if hidden_header:
                     # Hidden ("whitened") format: wrap the raw metadata header and
                     # the raw body so the file is indistinguishable from random.

@@ -48,9 +48,11 @@ def constant_time_compare(
     # Handle None values securely
     if a is None and b is None:
         return True
+    one_is_missing = (a is None) != (b is None)
     if a is None or b is None:
-        # Still perform a comparison to maintain timing consistency
-        # but ensure False return if only one input is None
+        # Still perform a comparison to maintain timing consistency; the
+        # result is False when exactly one input is None (gitlab#339: None
+        # against an empty value compared equal)
         a = b"" if a is None else a
         b = b"" if b is None else b
 
@@ -71,7 +73,7 @@ def constant_time_compare(
     # Add another small delay to mask the processing time
     add_timing_jitter(1, 3)  # 1-3ms
 
-    return result
+    return bool(result) and not one_is_missing
 
 
 def constant_time_pkcs7_unpad(padded_data: bytes, block_size: int = 16) -> tuple:

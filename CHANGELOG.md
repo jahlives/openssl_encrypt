@@ -571,6 +571,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Small hardening items from the residual reviews** (gitlab#339,
+  gitlab#381). `constant_time_compare(None, b"")` returned True - a missing
+  value now never equals a present one; the legacy `original_hash` check of
+  the asymmetric path compares in constant time and treats a recorded value
+  that is no string as a mismatch; an Argon2 `type` that is no string no
+  longer crashes the configuration handling; `encrypt --for` writes its
+  output without following a symbolic link at the destination, like the
+  other writers; a protected file whose secure deletion failed is left with
+  the mode it had (it stayed owner-readable and -writable); the portable
+  drive code passes its key buffer to AES-GCM without an extra immutable
+  copy.
+
 - **Portable drive key was `SHA-256(password || salt)` when the configuration
   asked for stages the drive does not run** (gitlab#399, ADVISORY 2026-52).
   The drive's key derivation runs hash rounds only (sha512, sha256,
