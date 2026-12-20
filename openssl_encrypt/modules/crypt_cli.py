@@ -6301,6 +6301,38 @@ def _derive_password_kdf_refusal(args) -> Optional[str]:
     return None
 
 
+def _template_unused_by_for_note(args) -> Optional[str]:
+    """What to say when ``encrypt --for`` is combined with a template (gitlab#396).
+
+    The asymmetric path builds its key-derivation configuration from the
+    ``--enable-*`` / ``--*-rounds`` options alone; the configuration of
+    ``--quick`` / ``--standard`` / ``--paranoid`` / ``--template`` is not
+    used there, which nothing said.
+
+    Args:
+        args: The parsed command-line namespace of an ``encrypt --for`` run.
+
+    Returns:
+        The note, or None when no template was asked for.
+    """
+    given = [
+        flag
+        for attr, flag in (
+            ("quick", "--quick"),
+            ("standard", "--standard"),
+            ("paranoid", "--paranoid"),
+            ("template", "--template"),
+        )
+        if getattr(args, attr, None)
+    ]
+    if not given:
+        return None
+    return (
+        f"{' / '.join(given)}: with --for the template's key-derivation settings are not "
+        "used; the --enable-* and --*-rounds options decide the key derivation."
+    )
+
+
 def _rekey_target_single_pass(args) -> bool:
     """gitlab#337 / gitlab#387: whether a ``rekey`` run writes the independent-XOR derivation.
 
@@ -11227,6 +11259,10 @@ def main_with_args(args=None):
                 )
                 if not args.quiet and len(recipients) > recipients_before:
                     eprint(f"Encrypt-to-self: added sender '{sender.name}' as a recipient")
+
+                _template_note = _template_unused_by_for_note(args)
+                if _template_note and not args.quiet:
+                    eprint(f"Note: {_template_note}")
 
                 # Build hash config from CLI arguments
                 # Use the same hash_config building logic as symmetric encryption (around line 4009)

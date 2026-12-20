@@ -1845,6 +1845,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `--template` prints that it is ignored instead of "Using Argon2 preset"
     (not with `encrypt --for`, which uses the options).
   Follow-ups: gitlab#396.
+- **Residuals of gitlab#395: workspace vault on re-creation, seal walk,
+  drive reads** (gitlab#396).
+  - `keystore create-usb` onto a drive that already has
+    `data/workspace.vault` replaced it with a seal of the loose files in
+    `data/` - whatever the vault held was gone, without a word. The vault's
+    files are now **carried over** into the new vault. That needs the old
+    vault to open with the given password (and the drive's old salt); one
+    that does not open stops the creation and names the way out (unlock it
+    with the drive's `crypt.py`, save the files, remove the vault). A loose
+    file with the name of a carried one is not sealed and stays on the drive.
+  - The salt, the key and the new vault are prepared before the first file
+    of the installation is replaced: a kept keystore or an old vault that
+    does not open, or a loose file that cannot be read, leave the drive as it
+    was. The new salt is written together with the vault.
+  - Sealing walks the workspace by directory descriptor where the platform
+    allows it (no gap between examining an entry and opening it, so a
+    directory swapped for a link during the seal is not followed), and the
+    directory that is sealed must itself not be a link. Elsewhere the walk
+    goes by path with the checks of gitlab#395.
+  - The workspace marker and the hash manifest read files of the drive
+    through the bounded no-follow reader; the manifest no longer enumerates
+    with `rglob`.
+  - `crypt.py seal` left a file called `README.txt`, `.workspace` or
+    `workspace.vault` in `data/unlocked/` out of the vault and then deleted
+    it with the other loose files. Those names are now left out only in the
+    directory the vault itself lives in.
+  - If the new vault cannot be written (a full drive), the drive's previous
+    salt is put back, so the old vault stays readable; the vault is written
+    and synced like every other drive file, and a sync that fails (other
+    than "not supported here") stops a drive file from being replaced.
+  - The cleartext tar archive of a seal is encrypted from its own buffer and
+    wiped (no immutable copy).
+  - `encrypt --for` together with `--quick` / `--standard` / `--paranoid` /
+    `--template` says that the template's key-derivation settings are not
+    used there.
 - **Portable drive script printed `{expression}` text** (gitlab#395). The
   generated `crypt.py` kept doubled braces in eight messages, so it printed
   e.g. `{Path(input_file).name}` instead of the file name.

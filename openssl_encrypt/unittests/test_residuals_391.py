@@ -153,6 +153,12 @@ class TestSaltIsReadAsARegularFile(_Drive):
     def test_creation_replaces_what_is_no_regular_file(self):
         for kind in ("fifo", "link", "dangling", "huge"):
             with self.subTest(kind=kind):
+                # a drive without a vault: one sealed under the salt that is
+                # gone could not be carried over, which stops the creation
+                # (gitlab#396, tested in test_residuals_396)
+                vault = self.portable / self.creator.DATA_DIR / self.creator.VAULT_FILENAME
+                if vault.exists():
+                    vault.unlink()
                 self._plant(kind)
                 with _deadline():
                     result = self._create()

@@ -641,6 +641,11 @@ class TestSaltOnReCreation(_Drive):
             with self.subTest(kind=kind):
                 if self.salt.is_symlink() or self.salt.exists():
                     self.salt.unlink()
+                # no vault of an earlier run: it could not be carried over
+                # without its salt (gitlab#396)
+                vault = self.portable / self.creator.DATA_DIR / self.creator.VAULT_FILENAME
+                if vault.exists():
+                    vault.unlink()
                 if kind == "link":
                     os.symlink(outside, self.salt)
                 else:
@@ -921,6 +926,11 @@ class TestSealDoesNotLookThroughLinks(_Drive):
         self.assertEqual(self._names(dest), ["a.txt", "b.txt", "sub/c.txt", "sub/deep/d.txt"])
 
     @unittest.skipUnless(POSIX, "needs symlinks")
+    # the walk by path (Windows); the descriptor walk has no gap between
+    # examining and opening a file (gitlab#396, test_residuals_396)
+    @mock.patch.object(
+        usb_creator.USBDriveCreator, "_walks_by_descriptor", new=staticmethod(lambda: False)
+    )
     def test_a_file_swapped_for_a_link_after_the_walk_stops_the_seal(self):
         """Not skipped: the caller deletes the loose files after a seal."""
         outside = self.tmp / "outside.txt"
@@ -941,6 +951,11 @@ class TestSealDoesNotLookThroughLinks(_Drive):
         self.assertFalse(self.vault.exists())
         self.assertEqual((self.source / "b.txt").read_bytes(), b"b")
 
+    # the walk by path (Windows); the descriptor walk has no gap between
+    # examining and opening a file (gitlab#396, test_residuals_396)
+    @mock.patch.object(
+        usb_creator.USBDriveCreator, "_walks_by_descriptor", new=staticmethod(lambda: False)
+    )
     def test_a_file_that_vanished_after_the_walk_is_no_error(self):
         real_walk = self.creator._workspace_regular_files
 
