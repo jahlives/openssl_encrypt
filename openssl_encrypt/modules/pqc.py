@@ -1274,7 +1274,7 @@ class PQCipher:
                             except Exception as e:
                                 if not self.quiet:
                                     eprint(
-                                        f"Error extracting encryption_data from metadata: {sanitize_for_display(str(e))[:200]}"
+                                        f"Error extracting encryption_data from metadata: {sanitize_for_display(str(e)):.200}"
                                     )
                     except Exception as e:
                         # Ignore extraction errors
@@ -1372,7 +1372,7 @@ class PQCipher:
                     raise PQCAuthenticationError("Decryption failed: authentication error") from e
         except Exception as e:
             if not self.quiet:
-                eprint(f"Error in post-quantum decryption: {sanitize_for_display(str(e))[:200]}")
+                eprint(f"Error in post-quantum decryption: {sanitize_for_display(str(e)):.200}")
             if "kem" in locals():
                 if not self.quiet:
                     eprint(f"Available methods on KEM object: {dir(kem)}")

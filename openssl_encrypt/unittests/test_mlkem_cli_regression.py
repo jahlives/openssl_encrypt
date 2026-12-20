@@ -40,6 +40,10 @@ def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
     Returns:
         The completed process with captured stdout/stderr.
     """
+    # fixture passwords, not policy tests (the suite no longer runs with the
+    # password policy switched off, gitlab#351)
+    if "encrypt" in cli_args and "--force-password" not in cli_args:
+        cli_args = tuple(cli_args) + ("--force-password",)
     return subprocess.run(
         [sys.executable, "-m", "openssl_encrypt.crypt", *cli_args],
         capture_output=True,
