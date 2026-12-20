@@ -1299,6 +1299,52 @@ def _reject_unapplied_hkdf_algorithm(hash_config, format_version, xor_mode) -> N
         )
 
 
+def _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode) -> None:
+    """Refuse the one cipher an hkdf stage on the sequential chain cannot serve.
+
+    gitlab#386. ``generate_key`` (the sequential chain) reads the hkdf
+    stage's hash name into the variable that holds the cipher name, so with
+    an hkdf stage the final key encoding of FORMAT.md 5.5 does not take
+    place: the combined value is the key as it is. That is the defined
+    behaviour of every file written so far and is not changed - changing it
+    would change the keys of existing files. Every cipher works with that
+    key except Fernet, which needs the 44-character text: the encryption
+    failed there with an error that named nothing. It is refused up front
+    instead, with the two ways out. The independent-XOR derivation (the
+    default) is not affected. Decryption is untouched.
+
+    Args:
+        hash_config: The caller-supplied hash/KDF configuration, flat or
+            nested under ``derivation_config``.
+        algorithm: The cipher (name or ``EncryptionAlgorithm``).
+        format_version: The resolved format version the file will carry.
+        xor_mode: Explicit ``"independent"`` / ``"sequential"`` or None.
+
+    Raises:
+        ValueError: Fernet with an enabled hkdf stage on the sequential chain.
+    """
+    if not isinstance(hash_config, dict) or _routes_independent_xor(format_version, xor_mode):
+        return
+    name = getattr(algorithm, "value", algorithm)
+    if name != EncryptionAlgorithm.FERNET.value:
+        return
+    sections = [hash_config]
+    derivation = hash_config.get("derivation_config")
+    if isinstance(derivation, dict) and isinstance(derivation.get("kdf_config"), dict):
+        sections.append(derivation["kdf_config"])
+    for section in sections:
+        stage = section.get("hkdf")
+        if isinstance(stage, dict) and stage.get("enabled", False):
+            raise ValueError(
+                "Refusing to encrypt with the fernet algorithm and an hkdf stage on the "
+                "sequential key derivation: with that stage the derived key is not put "
+                "into the text form Fernet needs, so the encryption cannot work "
+                "(gitlab#386). Use another algorithm (for example `--algorithm aes-gcm`), "
+                "leave out `--enable-hkdf`, or use the default derivation (without "
+                "`--use-xor-composition`)."
+            )
+
+
 def _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode) -> None:
     """Every refusal of a KDF parameter the independent path would record but not apply.
 
@@ -8163,6 +8209,9 @@ def encrypt_file(
     # (recorded with scrypt rounds 10 before this refusal existed).
     if not _test_only_allow_unapplied_kdf_params:
         _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode)
+    # gitlab#386: Fernet cannot take the key an hkdf stage leaves on the
+    # sequential chain; say so before anything is written.
+    _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode)
 
     # Post-v14 review INFO-1: an explicit legacy version is still honored for
     # API backward compatibility, but new files below the latest format lack

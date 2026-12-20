@@ -1974,6 +1974,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `derive-password --enable-scrypt` without `--scrypt-n`: the refusal on
     the 1.4 line names the way to the value 1.4.9 derived (leave out
     `--scrypt-rounds`).
+- **Sequential derivation with an hkdf stage: Fernet refused up front, the
+  final transform specified** (gitlab#386). On the sequential chain an hkdf
+  stage overwrites the variable that holds the cipher name, so the final key
+  encoding does not take place and the key is the combined value itself.
+  Every cipher works with that key except Fernet, whose encryption failed
+  late with a generic error (`--use-xor-composition --enable-hkdf` with the
+  default algorithm). That combination is now refused before anything is
+  written, naming the ways out. The transform itself is **not changed**:
+  correcting it would change the keys of existing files, so every existing
+  file decrypts exactly as before. FORMAT.md 5.5 states the rule a reader
+  has to reproduce (no Fernet encoding, no Threefish key expansion after an
+  active sequential hkdf stage); §14.4 and WRITER_SPEC_RESOLUTION W-14e
+  carry the writer rule.
 - **Portable drive script printed `{expression}` text** (gitlab#395). The
   generated `crypt.py` kept doubled braces in eight messages, so it printed
   e.g. `{Path(input_file).name}` instead of the file name.

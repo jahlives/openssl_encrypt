@@ -52,6 +52,12 @@
 > envelope file copies the source's sequential members unchanged, such an entry included (as stated for
 > gitlab#389). (2) New worked vector §13.66: a sequential `hkdf` stage with 3 rounds after a 2-round `scrypt`
 > stage.
+> *Amended 2026-12-20 (gitlab#386, clarification; spec version unchanged):* §5.5 now states what the final
+> transform is on the SEQUENTIAL path once an `hkdf` stage is active: the cipher-specific encodings do not
+> apply (the key is `K`, or `standard_b64(SHA256(K))` when no KDF ran a round) - the behaviour of every file
+> written so far, which a reader must reproduce and which is deliberately not corrected. Writer rule (§14.4):
+> `fernet` with an enabled sequential `hkdf` stage MUST NOT be attempted; it could never be written, and the
+> reference now refuses it with a message instead of failing late. No existing file is affected.
 > **Spec version 1.4.3** (2026-09-21) — 1.4.2 plus one correction from the Rust writer interoperability run
 > (`FORMAT_1_4_3_RECIPIENT_KEY_ID.md`): `asymmetric.recipients[].key_id` and `asymmetric.sender.key_id` are NOT
 > arbitrary opaque labels — they MUST equal the identity fingerprint, which §9.2 now defines completely
@@ -847,6 +853,28 @@ else:                                       (at least one KDF ran a round; a pbk
                                             (K may be 32 bytes on v ≤ 9 — §13.57, §13.58 — the expansion always applies)
     everything else:                        key = K                                             (32 bytes on every reachable file)
 ```
+
+**Sequential path with an `hkdf` stage [amended 2026-12-20, gitlab#386].**
+The reference implementation reads the hkdf stage's hash name into the
+variable that holds the cipher name. From an ACTIVE hkdf stage on (enabled,
+whatever its `rounds`), the cipher tests of the table above therefore never
+match, and the final transform is:
+
+```
+key_stretch true  (the usual case: the hkdf stage ran at least one round, or another KDF did):
+    every cipher:                           key = K    (as it is: no urlsafe_b64 for fernet, NO Threefish key expansion)
+key_stretch false (hkdf active with rounds 0 and no other KDF ran a round):
+    every cipher:                           key = standard_b64( SHA256(K) )      (44 ASCII bytes)
+```
+
+This is the defined behaviour of every file written so far and MUST be
+reproduced by a reader; it is not corrected, because that would change the
+key of existing files. Consequences: on this path a Threefish key is `K`
+itself (on format 13 the stages already yield 64 / 128 bytes); Fernet cannot
+be written at all with `key_stretch` true (the cipher needs the 44-character
+text) and the writer refuses that combination up front (§14.4). The
+independent path is not affected: its hkdf component never touches the
+cipher name.
 
 Every cipher therefore receives a uniquely determined byte string (A-2):
 32 bytes, 64 bytes, 128 bytes, or exactly the 44 ASCII bytes of a Base64 text
@@ -5868,6 +5896,13 @@ published vectors pin it: §13.43 (`key` `18beca25…`, `envelope.wrap_key`
 
 - `argon2` or `randomx` with `rounds < 1` on the independent path
   ("rounds must be an integer ≥ 1");
+- **[added 2026-12-20, gitlab#386]** the `fernet` algorithm together with
+  an enabled `hkdf` entry on the sequential path: with that stage the final
+  transform leaves the key as `K` (§5.5), which Fernet cannot take. No such
+  file exists; the reference refuses before anything is written
+  (`--use-xor-composition --enable-hkdf` with the default algorithm) and
+  names the ways out (another algorithm, no hkdf stage, the independent
+  path);
 - **[added 2026-12-18, gitlab#391]** on the sequential path, an enabled
   `argon2`, `balloon`, `scrypt`, `hkdf` or `randomx` entry whose `rounds`
   is present and not an integer ≥ 1: the stage's loop would not run while
