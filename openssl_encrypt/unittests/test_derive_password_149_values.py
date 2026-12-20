@@ -26,6 +26,7 @@ SALT = "00112233445566778899aabbccddeeff"
 # measured on tag v1.4.9 (password / salt above, --sha256-rounds 2)
 V149_PBKDF2_FALLBACK = "ddf0c2fe2bb97dbed11fcaa9f2830864305eff886dff821718fef804e371753b"
 V149_ARGON2_ONE_ROUND = "9889798209011a4a4f54551e2f88307734383ab50ad238b5e2ab0247f70a6b0b"
+V149_HASH_ONLY = "192cb8d3b727f7629b301703473abf242459412dad0499e92bcf5d1edba13b1e"
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -90,6 +91,18 @@ class TestDerivePasswordKeeps149Values(unittest.TestCase):
             "--scrypt-n",
             "1000",
         )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(value, V149_ARGON2_ONE_ROUND)
+
+    def test_ignored_hash_options_keep_the_149_value(self):
+        """1.4.9 accepted --sha384-rounds and the other hashes no derivation runs
+        and ignored them (measured on the v1.4.9 tag)."""
+        rc, value, err = _derive("--sha384-rounds", "5")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(value, V149_HASH_ONLY)
+        self.assertIn("sha384", err)
+        self.assertIn("1.4.9", err)
+        rc, value, err = _derive("--sha224-rounds", "4", "--enable-argon2", "--argon2-rounds", "1")
         self.assertEqual(rc, 0, err)
         self.assertEqual(value, V149_ARGON2_ONE_ROUND)
 
@@ -179,6 +192,9 @@ class TestStageDropStaysOutOfFileWrites(unittest.TestCase):
             self.assertTrue(fail({"scrypt": {"enabled": True}}, None))
             self.assertTrue(fail({"scrypt": {"enabled": True}}, ValueError("bad n")))
             self.assertTrue(fail({"scrypt": {"enabled": True}}, OverflowError("too big")))
+            # an allocation failure reported under a library's own class
+            with self.assertRaises(KeyDerivationError):
+                fail({"scrypt": {"enabled": True}}, RuntimeError("Memory allocation error"))
             with self.assertRaises(KeyDerivationError):
                 fail({"scrypt": {"enabled": True}}, MemoryError())
             with self.assertRaises(KeyDerivationError):

@@ -9486,8 +9486,23 @@ def main_with_args(args=None):
         # Fail closed on hash stages no derivation path executes
         # (gitlab#294): derive-password feeds generate_key directly, so
         # encrypt_file's backstop never sees this config.
-        from .crypt_core import _reject_unapplied_hash_rounds
+        from .crypt_core import UNAPPLIED_HASH_STAGES, _reject_unapplied_hash_rounds
 
+        # 1.4 line (gitlab#401): release 1.4.9 accepted the round options of
+        # the hashes no derivation runs and ignored them, so the value did
+        # not depend on them. It still does not; the options are named.
+        _ignored_hashes = sorted(name for name in UNAPPLIED_HASH_STAGES if hash_config.get(name))
+        if _ignored_hashes:
+            eprint(
+                "WARNING: derive-password: the rounds given for "
+                + ", ".join(_ignored_hashes)
+                + " are NOT applied, as on release 1.4.9 and earlier - no key derivation "
+                "runs these hashes, and those releases ignored the options without a "
+                "word; the value they derived is kept. (Release 1.5.0 refuses this "
+                "command line.)"
+            )
+            for _name in _ignored_hashes:
+                hash_config.pop(_name, None)
         _reject_unapplied_hash_rounds(hash_config)
 
         # Add KDF parameters to hash_config

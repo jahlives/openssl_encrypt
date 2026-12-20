@@ -160,6 +160,44 @@ class TestWhirlpoolFilesDecryptAsOn149(unittest.TestCase):
             )
         self.assertEqual(read, legacy)
 
+    def test_the_environment_variable_never_reaches_a_written_key(self):
+        """gitlab#294's variable is honoured for decryption only: the rekey fast
+        path's NEW key (decryption marker AND the deny marker) and a plain
+        write are refused with it set."""
+        with mock.patch.object(crypt_core, "WHIRLPOOL_AVAILABLE", False), mock.patch.dict(
+            os.environ, {"OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK": "1"}
+        ):
+            with self.assertRaises(Exception):
+                crypt_core.multi_hash_password(
+                    b"pw",
+                    b"0123456789abcdef",
+                    self._config(
+                        _is_from_decryption_metadata=True, _deny_dropped_stage_recovery=True
+                    ),
+                    quiet=True,
+                )
+            with self.assertRaises(Exception):
+                crypt_core.multi_hash_password(
+                    b"pw", b"0123456789abcdef", self._config(), quiet=True
+                )
+
+    def test_warning_is_printed_once_per_derivation(self):
+        import contextlib
+        import io
+
+        config = self._config(_is_from_decryption_metadata=True)
+        config["whirlpool"] = 25
+        err = io.StringIO()
+        with mock.patch.object(crypt_core, "WHIRLPOOL_AVAILABLE", False):
+            os.environ.pop("OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK", None)
+            with contextlib.redirect_stderr(err):
+                crypt_core.multi_hash_password(b"pw", b"0123456789abcdef", config, quiet=True)
+        self.assertEqual(err.getvalue().count("records Whirlpool rounds"), 1)
+
+    def test_multi_hash_password_kept_its_timing_decorator(self):
+        self.assertTrue(hasattr(crypt_core.multi_hash_password, "__wrapped__"))
+        self.assertFalse(hasattr(crypt_core._whirlpool_sha512_substitution_allowed, "__wrapped__"))
+
     def test_writing_stays_refused(self):
         with mock.patch.object(crypt_core, "WHIRLPOOL_AVAILABLE", False):
             os.environ.pop("OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK", None)

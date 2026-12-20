@@ -1410,6 +1410,47 @@ def _require_full_aes_siv_key(key) -> None:
         raise ValidationError(reason)
 
 
+# Set by the sequential chain when it RUNS an hkdf stage while decrypting.
+# Releases up to 1.4.9 never ran that stage (it failed and was dropped), so
+# their files derive without it - which only
+# OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=hkdf reproduces. A failed decryption of
+# such a file looks like a wrong password; the hint below names the way out.
+_SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT = contextvars.ContextVar(
+    "openssl_encrypt_sequential_hkdf_stage_ran_on_decrypt", default=False
+)
+
+
+def _hint_dropped_hkdf_stage_on_failure(function):
+    """Name the recovery setting when decrypting a sequential-hkdf file fails.
+
+    Printed on any failure after the stage ran (a wrong password included):
+    it says nothing the file header does not say, and ``--quiet`` does not
+    suppress it - it is the only way the holder of such a file learns it.
+    """
+    import functools
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        token = _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.set(False)
+        try:
+            return function(*args, **kwargs)
+        except BaseException:
+            if _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.get():
+                eprint(
+                    "NOTE: this file records an hkdf stage on the sequential key "
+                    "derivation. Releases up to 1.4.9 wrote such files with that stage "
+                    "skipped. If the password is right, decrypt the file once with "
+                    "OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=hkdf and encrypt it again."
+                )
+                # said once: an enclosing entry point does not repeat it
+                _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.set(False)
+            raise
+        finally:
+            _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.reset(token)
+
+    return wrapper
+
+
 def _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode) -> None:
     """Refuse the one cipher an hkdf stage on the sequential chain cannot serve.
 
@@ -2181,7 +2222,10 @@ def with_progress_bar(func, message, *args, quiet=False, **kwargs):
         raise e
 
 
-@add_timing_jitter
+# the configuration the substitution warning was last printed for
+_WHIRLPOOL_SUBSTITUTION_WARNED_FOR = [None]
+
+
 def _whirlpool_sha512_substitution_allowed(hash_config, legacy_whirlpool_sha512) -> bool:
     """Whether SHA-512 may stand in for a Whirlpool stage that cannot run (1.4 line).
 
@@ -2199,25 +2243,32 @@ def _whirlpool_sha512_substitution_allowed(hash_config, legacy_whirlpool_sha512)
     Returns:
         bool: True when the substitution may be used.
     """
-    if legacy_whirlpool_sha512 or os.environ.get(_WHIRLPOOL_FALLBACK_ENV) == "1":
-        return True
+    if legacy_whirlpool_sha512:
+        return True  # the drive reader's per-call opt-in (opening only)
     if not isinstance(hash_config, dict):
         return False
+    # A key that is written somewhere is never derived with the substitute -
+    # not even with the environment variable of gitlab#294 set (the rekey
+    # fast path's new KEK carries the decryption marker AND this one).
     if hash_config.get("_deny_dropped_stage_recovery", False):
         return False
     if not hash_config.get("_is_from_decryption_metadata", False):
         return False
+    if _WHIRLPOOL_SUBSTITUTION_WARNED_FOR[0] is hash_config:
+        return True  # said once per derivation, not once per round
+    _WHIRLPOOL_SUBSTITUTION_WARNED_FOR[0] = hash_config
     eprint(
-        "WARNING: this file records Whirlpool rounds and the whirlpool module is not "
-        "usable on this system. Reading it with SHA-512 in their place, as releases up "
-        "to 1.4.9 did - a file written on a system without the module decrypts only "
+        "WARNING: this file records Whirlpool rounds and the whirlpool module is missing "
+        "or failing on this system. Reading it with SHA-512 in their place, as releases "
+        "up to 1.4.9 did - a file written on a system without the module decrypts only "
         "this way. If decryption fails, the file was written with the module: install "
-        "it (pip install whirlpool-py311). Re-encrypt the file without Whirlpool rounds; "
-        "release 1.5.0 does not read it."
+        "the whirlpool package for this Python version. Re-encrypt the file without "
+        "Whirlpool rounds; release 1.5.0 does not read it."
     )
     return True
 
 
+@add_timing_jitter
 def multi_hash_password(
     password,
     salt,
@@ -4435,6 +4486,25 @@ def _derive_password_149_stage_drop_active() -> bool:
     return bool(_DERIVE_PASSWORD_149_STAGE_DROP.get())
 
 
+def _resource_failure(exc) -> bool:
+    """True for a stage failure that is about this system's resources, not the parameters.
+
+    Such a failure never drops a stage: the value a healthy run derives is
+    the one with the stage. Besides MemoryError / OSError these are the
+    library errors that report an allocation or thread failure under
+    another class (argon2's HashingError, a RandomX allocation error).
+    """
+    if exc is None:
+        return False
+    if isinstance(exc, (MemoryError, OSError)):
+        return True
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in ("memory allocation", "out of memory", "cannot allocate", "threading failure")
+    )
+
+
 def _derive_password_149_drop_applies(hash_config) -> bool:
     """True when a failing stage is to be dropped the way release 1.4.9 dropped it.
 
@@ -4574,9 +4644,7 @@ def _kdf_stage_failure(
         KeyDerivationError: Always, unless recovery is allowed.
     """
     reason = "failed" if exc is not None else "was requested but is not available"
-    if _derive_password_149_drop_applies(hash_config) and not isinstance(
-        exc, (MemoryError, OSError)
-    ):
+    if _derive_password_149_drop_applies(hash_config) and not _resource_failure(exc):
         # derive-password on the 1.4 line: release 1.4.9 skipped a stage that
         # failed, or whose library was missing, without a word. The value it
         # derived is kept; the stage is named. A lack of memory or an
@@ -5577,7 +5645,7 @@ def generate_key(
         else:
             if hash_config and hash_config.get("_is_from_decryption_metadata", False):
                 # a failure of this decryption names the recovery setting
-                _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT[0] = True
+                _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.set(True)
 
             # Convert string info to bytes if needed
             if isinstance(info, str):
@@ -7342,6 +7410,7 @@ def create_metadata_v4(
     return convert_metadata_v5_to_v4(v5_metadata)
 
 
+@_hint_dropped_hkdf_stage_on_failure
 def decrypt_file_asymmetric(
     input_file: str,
     output_file: str,
@@ -11915,6 +11984,7 @@ def _normalise_unapplied_kdf_members(derivation_config, format_version, xor_mode
     return notes
 
 
+@_hint_dropped_hkdf_stage_on_failure
 def _rekey_envelope_fast(
     input_file: str,
     output_file: Optional[str],
@@ -12971,6 +13041,7 @@ def _write_envelope_header(meta: dict, payload: bytes, input_file, output_file):
     _write_replacement_bytes(new_payload, input_file, output_file)
 
 
+@_hint_dropped_hkdf_stage_on_failure
 def _password_unwrap_and_rewrapper(meta: dict, password, allow_high_kdf_cost: bool = False):
     """Slot-management primitive (F17/F18, gitlab#234).
 
@@ -13847,43 +13918,6 @@ def _maybe_peel_hidden(input_file, secure_mode, second_password, hidden_header):
     with safe_open_file(input_file, "rb", secure_mode=secure_mode) as f:
         header_bytes, body_offset = read_hidden_header(f, second_password=_second_pw)
     return base64.b64encode(header_bytes), body_offset
-
-
-# Set by the sequential chain when it RUNS an hkdf stage while decrypting.
-# Releases up to 1.4.9 never ran that stage (it failed and was dropped), so
-# their files derive without it - which only
-# OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=hkdf reproduces. A failed decryption of
-# such a file looks like a wrong password; the hint below names the way out.
-_SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT = [False]
-
-
-def _hint_dropped_hkdf_stage_on_failure(function):
-    """Name the recovery setting when decrypting a sequential-hkdf file fails.
-
-    Printed on any failure after the stage ran (a wrong password included):
-    it says nothing the file header does not say, and ``--quiet`` does not
-    suppress it - it is the only way the holder of such a file learns it.
-    """
-    import functools
-
-    @functools.wraps(function)
-    def wrapper(*args, **kwargs):
-        _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT[0] = False
-        try:
-            return function(*args, **kwargs)
-        except BaseException:
-            if _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT[0]:
-                eprint(
-                    "NOTE: this file records an hkdf stage on the sequential key "
-                    "derivation. Releases up to 1.4.9 wrote such files with that stage "
-                    "skipped. If the password is right, decrypt the file once with "
-                    "OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=hkdf and encrypt it again."
-                )
-            raise
-        finally:
-            _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT[0] = False
-
-    return wrapper
 
 
 @secure_decrypt_error_handler

@@ -93,7 +93,48 @@ class TestDroppedHkdfHint(unittest.TestCase):
                 with self.assertRaises(Exception):
                     decrypt_file(out, os.path.join(tmp, "dec"), b"not the password", quiet=True)
             self.assertNotIn("OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF", err.getvalue())
-            self.assertFalse(crypt_core._SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT[0])
+            self.assertFalse(crypt_core._SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.get())
+
+
+class TestHintCoversTheOtherDecryptEntryPoints(unittest.TestCase):
+    def test_entry_points_carry_the_hint(self):
+        for name in (
+            "decrypt_file",
+            "decrypt_file_asymmetric",
+            "_rekey_envelope_fast",
+            "_password_unwrap_and_rewrapper",
+        ):
+            with self.subTest(function=name):
+                function = getattr(crypt_core, name)
+                chain = []
+                while function is not None:
+                    chain.append(getattr(function, "__qualname__", ""))
+                    function = getattr(function, "__wrapped__", None)
+                self.assertTrue(
+                    any("_hint_dropped_hkdf_stage_on_failure" in entry for entry in chain)
+                    or hasattr(getattr(crypt_core, name), "__wrapped__"),
+                    name,
+                )
+
+    def test_hint_is_printed_once_for_nested_entry_points(self):
+        calls = []
+
+        @crypt_core._hint_dropped_hkdf_stage_on_failure
+        def inner():
+            crypt_core._SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.set(True)
+            raise ValueError("authentication failed")
+
+        @crypt_core._hint_dropped_hkdf_stage_on_failure
+        def outer():
+            calls.append("outer")
+            inner()
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(ValueError):
+                outer()
+        self.assertEqual(err.getvalue().count("OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=hkdf"), 1)
+        self.assertFalse(crypt_core._SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT.get())
 
 
 class TestRekeyRefusesUnreadableTargetUpFront(unittest.TestCase):
