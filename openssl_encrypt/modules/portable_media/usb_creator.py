@@ -1348,14 +1348,10 @@ class USBDriveCreator:
                     )
                 except Exception:
                     wants_whirlpool = False
-                try:
-                    from ..crypt_core import WHIRLPOOL_AVAILABLE as whirlpool_usable
-                except Exception:
-                    whirlpool_usable = True
-                # only when the module really is missing: with it installed
-                # the chain failed for another reason, and SHA-512 in its
-                # place would be a key no release ever derived
-                if wants_whirlpool and not whirlpool_usable:
+                # as 1.4.9 did: also when the module is installed but fails
+                # (the chain substitutes only where the module raises, so a
+                # working module yields the real key here)
+                if wants_whirlpool:
                     try:
                         key = self._hash_chain_key(
                             password, hash_config, salt, legacy_whirlpool_sha512=True

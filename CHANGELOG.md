@@ -1686,6 +1686,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Files with Whirlpool rounds written on a system without the whirlpool
+  module decrypt again without a setting** (1.4 line; gitlab#294 follow-up).
+  Releases up to 1.4.9 put SHA-512 in place of a Whirlpool stage that
+  could not run, on writing and on reading alike, so such a file decrypts
+  only that way. Decryption does it again, with a warning that `--quiet`
+  does not suppress; writing stays refused. A failed decryption of a file
+  with an hkdf stage on the sequential key derivation now names
+  `OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=hkdf` (releases up to 1.4.9 wrote
+  those files with the stage skipped, and the failure looked like a wrong
+  password). `derive-password` also keeps the 1.4.9 value when a stage's
+  library is not installed (gitlab#401).
 - **`derive-password` derives the values release 1.4.9 derived again**
   (gitlab#401). Release 1.4.9 dropped a failing key-derivation stage without
   a word; in `derive-password` that made `--enable-hkdf` a no-op (the stage

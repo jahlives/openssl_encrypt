@@ -5394,7 +5394,7 @@ def _keystore_keypair_for_encrypt(args, hash_config, password, pqc_keypair):
         tuple: ``(pqc_keypair, key_id)``.
     """
     key_id = getattr(args, "key_id", None)
-    # 1.4.x: ml_kem_patch rewrites ML-KEM names to the legacy kyber ones
+    # 1.4.x: both the ML-KEM spelling and the legacy kyber one name these key types
     is_ml_kem = str(args.algorithm).startswith(("ml-kem", "kyber"))
     from_keystore = False
     try:
@@ -11705,26 +11705,20 @@ def main_with_args(args=None):
                 "ml-kem-1024-hybrid",
             ]
 
-            # Check if this algorithm was originally an ML-KEM name that got converted
-            original_ml_kem_algorithm = os.environ.get("OPENSSL_ENCRYPT_ORIGINAL_MLKEM_ALGORITHM")
-
             # Check the original user input, not the mapped algorithm
             user_provided_algorithm = original_algorithm or args.algorithm
             if args.debug:
                 eprint(f"DEBUG: args.algorithm = {args.algorithm}")
                 eprint(f"DEBUG: original_algorithm = {original_algorithm}")
-                eprint(f"DEBUG: original_ml_kem_algorithm = {original_ml_kem_algorithm}")
                 eprint(f"DEBUG: user_provided_algorithm = {user_provided_algorithm}")
                 eprint(
                     f"DEBUG: user_provided_algorithm in ml_kem_algorithms = {user_provided_algorithm in ml_kem_algorithms}"
                 )
 
-            # Don't warn if the user originally provided an ML-KEM name that got converted to kyber
             if (
                 hasattr(args, "algorithm")
                 and args.algorithm in kyber_algorithms
                 and user_provided_algorithm not in ml_kem_algorithms
-                and not original_ml_kem_algorithm
             ):
                 ml_kem_mapping = {
                     "kyber512-hybrid": "ml-kem-512-hybrid",
@@ -11738,10 +11732,9 @@ def main_with_args(args=None):
                 sys.exit(1)
 
             # Enforce deprecation policy: Block encryption with deprecated algorithms in version 1.2.0
-            # ml_kem_patch rewrites ML-KEM names in sys.argv to legacy kyber names before main()
-            # runs, so judge the name the user actually typed (preserved in the env var by the
-            # patch), not the synthetic converted one — otherwise ml-kem-*-hybrid is unusable.
-            blocked_check_name = original_ml_kem_algorithm or args.algorithm
+            # (gitlab#383: nothing rewrites the algorithm name any more, and no
+            # environment variable stands in for it)
+            blocked_check_name = args.algorithm
             if is_encryption_blocked_for_algorithm(blocked_check_name):
                 error_message = get_encryption_block_message(blocked_check_name)
                 eprint(f"ERROR: {error_message}")

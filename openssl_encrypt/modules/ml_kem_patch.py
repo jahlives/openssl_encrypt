@@ -7,7 +7,6 @@ It's automatically imported by the crypt module.
 
 import logging
 import re
-import sys
 from typing import Optional
 
 # Configure logger

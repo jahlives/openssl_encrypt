@@ -841,9 +841,8 @@ def _keystore_algorithm_key(name) -> str:
     """Comparable form of a KEM algorithm name for matching keystore entries.
 
     ``kyber768-hybrid``, ``kyber768``, ``ML-KEM-768`` and ``ml-kem-768-hybrid``
-    all name the same key type on this line (``ml_kem_patch`` rewrites the
-    ML-KEM spelling to the legacy one before ``main`` runs, while entries may
-    carry either). The parameter-set digits are kept, so 512/768/1024 never
+    all name the same key type on this line (a command line and a keystore
+    entry may carry either spelling). The parameter-set digits are kept, so 512/768/1024 never
     match each other.
 
     Args:
@@ -883,7 +882,7 @@ def check_keystore_encrypt_options(args) -> None:
             "--keystore supports the ml-kem algorithms only; use --pqc-keyfile "
             "or --pqc-store-key for this algorithm"
         )
-    # 1.4.x: ml_kem_patch rewrites ML-KEM names to the legacy kyber ones
+    # 1.4.x: both the ML-KEM spelling and the legacy kyber one name these key types
     if not algorithm.startswith(("ml-kem", "kyber")):
         return
     if not algorithm.endswith("-hybrid"):

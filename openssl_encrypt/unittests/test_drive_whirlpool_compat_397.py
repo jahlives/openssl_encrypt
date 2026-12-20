@@ -12,6 +12,7 @@ stop opening on 1.4.x).
 
 import contextlib
 import io
+import os
 import shutil
 import tempfile
 import unittest
@@ -122,3 +123,56 @@ class TestWhirlpoolDriveFromAMachineWithoutTheModule(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWhirlpoolFilesDecryptAsOn149(unittest.TestCase):
+    """A FILE with Whirlpool rounds written on a system without the module (by a
+    release up to 1.4.9: SHA-512 in its place) decrypts again without a
+    setting, with a warning; writing stays refused (gitlab#294)."""
+
+    def _config(self, **marker):
+        config = {"whirlpool": 2, "sha256": 1}
+        config.update(marker)
+        return config
+
+    def test_decryption_substitutes_with_a_warning(self):
+        import contextlib
+        import io
+
+        salt = b"0123456789abcdef"
+        with mock.patch.object(crypt_core, "WHIRLPOOL_AVAILABLE", False), mock.patch.dict(
+            os.environ, {}, clear=False
+        ):
+            os.environ.pop("OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK", None)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                read = bytes(
+                    crypt_core.multi_hash_password(
+                        b"pw", salt, self._config(_is_from_decryption_metadata=True), quiet=True
+                    )
+                )
+            self.assertIn("Whirlpool", err.getvalue())
+            self.assertIn("1.4.9", err.getvalue())
+            legacy = bytes(
+                crypt_core.multi_hash_password(
+                    b"pw", salt, self._config(), quiet=True, legacy_whirlpool_sha512=True
+                )
+            )
+        self.assertEqual(read, legacy)
+
+    def test_writing_stays_refused(self):
+        with mock.patch.object(crypt_core, "WHIRLPOOL_AVAILABLE", False):
+            os.environ.pop("OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK", None)
+            with self.assertRaises(Exception):
+                crypt_core.multi_hash_password(
+                    b"pw", b"0123456789abcdef", self._config(), quiet=True
+                )
+            with self.assertRaises(Exception):
+                crypt_core.multi_hash_password(
+                    b"pw",
+                    b"0123456789abcdef",
+                    self._config(
+                        _is_from_decryption_metadata=True, _deny_dropped_stage_recovery=True
+                    ),
+                    quiet=True,
+                )

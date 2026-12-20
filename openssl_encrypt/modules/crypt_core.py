@@ -13,6 +13,7 @@ dependencies. See the setup_whirlpool.py module for details on compatibility.
 
 import base64
 import binascii
+import contextvars
 import datetime
 import errno
 import functools
@@ -1308,7 +1309,9 @@ _STREAMING_CHUNK_SIZE_BOUNDS = (1024, 64 * 1024 * 1024)
 _READ_ONLY_HYBRID_PREFIXES = ("mayo-", "cross-", "hqc-")
 
 
-def _reject_unreadable_writer_requests(algorithm, cascade, cascade_hash, chunk_size) -> None:
+def _reject_unreadable_writer_requests(
+    algorithm, cascade, cascade_hash, chunk_size, cipher_names=None
+) -> None:
     """Refuse the encrypt requests whose output no reader of this project accepts.
 
     FORMAT.md 14.15 lists them as broken production combinations: the writer
@@ -1328,43 +1331,52 @@ def _reject_unreadable_writer_requests(algorithm, cascade, cascade_hash, chunk_s
         algorithm: The cipher (name or ``EncryptionAlgorithm``).
         cascade: Whether a cascade file is requested.
         cascade_hash: The cascade HKDF hash name.
-        chunk_size: The streaming chunk size, or None for the default.
+        chunk_size: The streaming chunk size; None or 0 for the default.
+        cipher_names: The cascade's ciphers. A cascade file is written only
+            with ``cascade`` AND these (as every writer tests it); without
+            them an ordinary single-cipher file results, which is readable.
 
     Raises:
-        ValueError: One of the combinations above.
+        ValueError: One of the combinations above. The reason is also
+            printed: outside debug mode the error handler of the caller
+            shows a generic text only.
     """
+    reason = None
     name = getattr(algorithm, "value", algorithm)
     if isinstance(name, str) and name.startswith(_READ_ONLY_HYBRID_PREFIXES):
-        raise ValueError(
+        reason = (
             f"Refusing to encrypt with {name}: files of this algorithm family are "
             "readable only in the historical formats 5 and 6; a file written now could "
             "not be decrypted by any release (gitlab#309 / gitlab#313). Use an "
             "ml-kem-*-hybrid algorithm."
         )
-    if cascade:
-        if name != "cascade":
-            raise ValueError(
-                "Refusing to encrypt: cascade=True needs algorithm 'cascade' - with "
-                "another algorithm the key is derived for a single cipher and the "
-                "cascade file could not be decrypted (gitlab#314)."
-            )
-        if cascade_hash not in _CASCADE_HKDF_HASHES_READERS_ACCEPT:
-            raise ValueError(
-                "Refusing to encrypt with this cascade hash: readers accept only "
-                f"{', '.join(_CASCADE_HKDF_HASHES_READERS_ACCEPT)}; the file could not "
-                "be decrypted (gitlab#314)."
-            )
-    if chunk_size is not None:
+    elif cascade and cipher_names and name != "cascade":
+        reason = (
+            "Refusing to encrypt: a cascade needs algorithm 'cascade' - with "
+            "another algorithm the key is derived for a single cipher and the "
+            "cascade file could not be decrypted (gitlab#314)."
+        )
+    elif cascade and cipher_names and cascade_hash not in _CASCADE_HKDF_HASHES_READERS_ACCEPT:
+        reason = (
+            "Refusing to encrypt with this cascade hash: readers accept only "
+            f"{', '.join(_CASCADE_HKDF_HASHES_READERS_ACCEPT)}; the file could not "
+            "be decrypted (gitlab#314)."
+        )
+    elif chunk_size is not None and not (isinstance(chunk_size, int) and chunk_size == 0):
+        # 0 has always meant "the default chunk size"
         low, high = _STREAMING_CHUNK_SIZE_BOUNDS
         if (
             isinstance(chunk_size, bool)
             or not isinstance(chunk_size, int)
             or not (low <= chunk_size <= high)
         ):
-            raise ValueError(
+            reason = (
                 f"Refusing to encrypt with this streaming chunk size: readers accept "
                 f"{low} to {high} bytes; the file could not be decrypted (gitlab#314)."
             )
+    if reason:
+        eprint(f"Error: {reason}")
+        raise ValueError(reason)
 
 
 def _require_full_aes_siv_key(key) -> None:
@@ -1385,13 +1397,17 @@ def _require_full_aes_siv_key(key) -> None:
         ValidationError: The key is shorter than 64 bytes.
     """
     if len(key) < 64:
-        raise ValidationError(
+        reason = (
             "Refusing to encrypt with aes-siv and a "
             f"{len(key) * 8}-bit key: this legacy format version derives only "
             f"{len(key)} bytes with scrypt or Balloon as the last key-derivation stage, "
-            "which would be AES-128-SIV instead of AES-256-SIV (gitlab#311). Leave out "
-            "the explicit format version, or put Argon2 last."
+            "which would be AES-128-SIV instead of AES-256-SIV (gitlab#311). Write the "
+            "current format (no explicit format version; for rekey: --independent-xor), "
+            "or put Argon2 last."
         )
+        # the caller's error handler shows a generic text outside debug mode
+        eprint(f"Error: {reason}")
+        raise ValidationError(reason)
 
 
 def _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode) -> None:
@@ -2166,6 +2182,42 @@ def with_progress_bar(func, message, *args, quiet=False, **kwargs):
 
 
 @add_timing_jitter
+def _whirlpool_sha512_substitution_allowed(hash_config, legacy_whirlpool_sha512) -> bool:
+    """Whether SHA-512 may stand in for a Whirlpool stage that cannot run (1.4 line).
+
+    Never when a key is derived for WRITING (gitlab#294). For DECRYPTION it
+    is what releases up to 1.4.9 did without a word, so a file they wrote
+    on a system without the whirlpool module was written with SHA-512 and
+    decrypts only that way (maintainer rule 2026-12-20: what 1.4.9
+    decrypts keeps decrypting). The AEAD authenticates the result; a file
+    written with real Whirlpool simply fails, and the warning says so.
+
+    Args:
+        hash_config: The KDF configuration (with the decryption marker).
+        legacy_whirlpool_sha512: The per-call opt-in of the drive reader.
+
+    Returns:
+        bool: True when the substitution may be used.
+    """
+    if legacy_whirlpool_sha512 or os.environ.get(_WHIRLPOOL_FALLBACK_ENV) == "1":
+        return True
+    if not isinstance(hash_config, dict):
+        return False
+    if hash_config.get("_deny_dropped_stage_recovery", False):
+        return False
+    if not hash_config.get("_is_from_decryption_metadata", False):
+        return False
+    eprint(
+        "WARNING: this file records Whirlpool rounds and the whirlpool module is not "
+        "usable on this system. Reading it with SHA-512 in their place, as releases up "
+        "to 1.4.9 did - a file written on a system without the module decrypts only "
+        "this way. If decryption fails, the file was written with the module: install "
+        "it (pip install whirlpool-py311). Re-encrypt the file without Whirlpool rounds; "
+        "release 1.5.0 does not read it."
+    )
+    return True
+
+
 def multi_hash_password(
     password,
     salt,
@@ -2757,9 +2809,8 @@ def multi_hash_password(
                                     # unless the decrypt-only recovery hatch
                                     # deliberately reproduces the legacy
                                     # substituted derivation.
-                                    if (
-                                        os.environ.get(_WHIRLPOOL_FALLBACK_ENV) != "1"
-                                        and not legacy_whirlpool_sha512
+                                    if not _whirlpool_sha512_substitution_allowed(
+                                        hash_config, legacy_whirlpool_sha512
                                     ):
                                         raise KeyDerivationError(
                                             "Whirlpool hash stage failed; "
@@ -2800,9 +2851,8 @@ def multi_hash_password(
                         # decrypt-only recovery hatch deliberately reproduces
                         # the legacy substituted derivation for files that
                         # were WRITTEN that way.
-                        if (
-                            os.environ.get(_WHIRLPOOL_FALLBACK_ENV) != "1"
-                            and not legacy_whirlpool_sha512
+                        if not _whirlpool_sha512_substitution_allowed(
+                            hash_config, legacy_whirlpool_sha512
                         ):
                             raise KeyDerivationError(
                                 "this derivation requires the Whirlpool hash "
@@ -4372,34 +4422,55 @@ def generate_key_independent_xor(
 # deriving. Release 1.4.9 dropped a failing KDF stage silently; for files the
 # decrypt-only hatch below reproduces that, and ``derive-password`` - whose
 # value is consumed outside this tool and has no file to mark - switches this
-# on around its one derivation. Process state on purpose, never a key of
+# on around its one derivation. State of the calling context on purpose
+# (a ContextVar: another thread never sees it), never a key of
 # ``hash_config``: a file's metadata cannot set it.
-_DERIVE_PASSWORD_149_STAGE_DROP = [False]
+_DERIVE_PASSWORD_149_STAGE_DROP = contextvars.ContextVar(
+    "openssl_encrypt_derive_password_149_stage_drop", default=False
+)
 
 
 def _derive_password_149_stage_drop_active() -> bool:
     """True while ``derive-password`` reproduces the 1.4.9 stage drop."""
-    return bool(_DERIVE_PASSWORD_149_STAGE_DROP[0])
+    return bool(_DERIVE_PASSWORD_149_STAGE_DROP.get())
+
+
+def _derive_password_149_drop_applies(hash_config) -> bool:
+    """True when a failing stage is to be dropped the way release 1.4.9 dropped it.
+
+    Only inside ``derive_password_149_stage_drop``, never for a decryption
+    configuration (files have their own hatch) and never for a key that is
+    written somewhere (``_deny_dropped_stage_recovery``).
+    """
+    if not _derive_password_149_stage_drop_active():
+        return False
+    if isinstance(hash_config, dict) and (
+        hash_config.get("_is_from_decryption_metadata", False)
+        or hash_config.get("_deny_dropped_stage_recovery", False)
+    ):
+        return False
+    return True
 
 
 class derive_password_149_stage_drop:
     """Context manager: reproduce release 1.4.9's dropped stages in derive-password.
 
     Inside it the legacy-chain hkdf stage is skipped (1.4.9 never ran it:
-    it always failed and was dropped) and a stage whose parameters the KDF
-    rejects deterministically (ValueError / TypeError) is skipped, each
-    with a warning ``quiet`` does not suppress. Environmental failures stay
-    fail-closed. Only the ``derive-password`` action may use it - nothing
-    that writes a file.
+    it always failed and was dropped), and a stage that fails or whose
+    library is not installed is skipped as 1.4.9 skipped it, each with a
+    warning ``quiet`` does not suppress. A lack of memory and operating
+    system errors stay fail-closed: they are no property of the command
+    line, and the value 1.4.9 derived on a healthy run is the one with the
+    stage. Only the ``derive-password`` action may use it - ``encrypt_file``
+    refuses to run inside it.
     """
 
     def __enter__(self) -> "derive_password_149_stage_drop":
-        self._previous = _DERIVE_PASSWORD_149_STAGE_DROP[0]
-        _DERIVE_PASSWORD_149_STAGE_DROP[0] = True
+        self._token = _DERIVE_PASSWORD_149_STAGE_DROP.set(True)
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        _DERIVE_PASSWORD_149_STAGE_DROP[0] = self._previous
+        _DERIVE_PASSWORD_149_STAGE_DROP.reset(self._token)
 
 
 @secure_key_derivation_error_handler
@@ -4448,11 +4519,7 @@ def _proactive_stage_drop(hash_config, stage: str, quiet: bool) -> bool:
     NOT running it, so the hatch must be able to skip a stage that would
     now succeed. Loud by design; encryption never passes the gate.
     """
-    if (
-        stage == "hkdf"
-        and _derive_password_149_stage_drop_active()
-        and not (hash_config and hash_config.get("_is_from_decryption_metadata", False))
-    ):
+    if stage == "hkdf" and _derive_password_149_drop_applies(hash_config):
         eprint(
             "WARNING: derive-password: the hkdf stage is NOT applied, as on release 1.4.9 "
             "and earlier - there the stage always failed in this action and was skipped, "
@@ -4507,22 +4574,23 @@ def _kdf_stage_failure(
         KeyDerivationError: Always, unless recovery is allowed.
     """
     reason = "failed" if exc is not None else "was requested but is not available"
-    if (
-        exc is not None
-        and isinstance(exc, (ValueError, TypeError))
-        and _derive_password_149_stage_drop_active()
-        and not (hash_config and hash_config.get("_is_from_decryption_metadata", False))
+    if _derive_password_149_drop_applies(hash_config) and not isinstance(
+        exc, (MemoryError, OSError)
     ):
-        # derive-password on the 1.4 line: the same parameters failed the
-        # same way on release 1.4.9, which skipped the stage without a word.
-        # The value it derived is kept; the stage is named. Environmental
-        # failures (ImportError / OSError / MemoryError) stay fail-closed.
+        # derive-password on the 1.4 line: release 1.4.9 skipped a stage that
+        # failed, or whose library was missing, without a word. The value it
+        # derived is kept; the stage is named. A lack of memory or an
+        # operating system error stays fail-closed (see the context manager).
+        if exc is None:
+            why = "its library is not installed on this system"
+        else:
+            why = f"it fails with these parameters ({sanitize_for_display(str(exc))[:200]})"
         eprint(
             f"WARNING: derive-password: the {stage} stage is NOT applied, as on release "
-            f"1.4.9 and earlier - the KDF rejects these parameters "
-            f"({sanitize_for_display(str(exc))}) and those releases skipped the stage "
-            "silently; the value they derived is kept. The stage adds nothing to this "
-            "value. (Release 1.5.0 refuses this command line.)"
+            f"1.4.9 and earlier - {why}, and those releases skipped the stage silently; "
+            "the value they derived is kept. The stage adds nothing to this value, and a "
+            "system where the stage works derives a different one. (Release 1.5.0 refuses "
+            "this command line.)"
         )
         logger.warning("derive-password: %s stage skipped to keep the 1.4.9 value", stage)
         return True
@@ -5507,6 +5575,9 @@ def generate_key(
         if _proactive_stage_drop(hash_config, "hkdf", quiet):
             use_hkdf = False
         else:
+            if hash_config and hash_config.get("_is_from_decryption_metadata", False):
+                # a failure of this decryption names the recovery setting
+                _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT[0] = True
 
             # Convert string info to bytes if needed
             if isinstance(info, str):
@@ -8437,7 +8508,13 @@ def encrypt_file(
         # name of the API says nothing there)
         _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode)
     # gitlab#309 / gitlab#313 / gitlab#314: requests whose output no reader accepts
-    _reject_unreadable_writer_requests(algorithm, cascade, cascade_hash, chunk_size)
+    _reject_unreadable_writer_requests(algorithm, cascade, cascade_hash, chunk_size, cipher_names)
+    if _derive_password_149_stage_drop_active():
+        # gitlab#401: the 1.4.9 stage drop is for derive-password's value
+        # only - a file is never written with a dropped stage
+        raise ValidationError(
+            "internal error: encrypt_file called inside derive_password_149_stage_drop"
+        )
     # gitlab#315: no new PQC hybrid file under a data-cipher label that is
     # AES-GCM in disguise on this line (reading such files is untouched).
     _reject_w24_pqc_data_cipher(algorithm, encryption_data)
@@ -9039,8 +9116,8 @@ def encrypt_file(
             # requires the streaming block. A file that is not streamed was
             # written as format 12 without it and no reader accepted it (a
             # rekey of a small format-12 file destroyed it that way). Written
-            # as the current format instead: both are the independent
-            # derivation, so nothing else changes.
+            # as the current format instead. The switch is made here, before
+            # anything is derived or recorded for the file.
             if not quiet:
                 eprint(
                     f"NOTE: format_version 12 is the streaming format; this file is not "
@@ -13398,6 +13475,17 @@ def rekey_file(
                 _reject_unapplied_kdf_parameters(hash_config, format_version, target_xor_mode)
             except ValueError as refusal:
                 raise RekeyError(f"Refusing to rekey: {refusal}", original_exception=refusal)
+        # gitlab#309 / gitlab#313 / gitlab#314: likewise for a target no
+        # reader accepts (rekey re-encrypts through encrypt_file, which
+        # refused it only after the whole file was decrypted). The source
+        # file stays as it is; a readable algorithm is named.
+        try:
+            _reject_unreadable_writer_requests(algorithm, False, None, None)
+        except ValueError as refusal:
+            raise RekeyError(
+                f"Refusing to rekey: {refusal} Choose the new algorithm with --algorithm.",
+                original_exception=refusal,
+            )
 
         # Save original file permissions for in-place rekey
         if in_place:
@@ -13761,7 +13849,45 @@ def _maybe_peel_hidden(input_file, secure_mode, second_password, hidden_header):
     return base64.b64encode(header_bytes), body_offset
 
 
+# Set by the sequential chain when it RUNS an hkdf stage while decrypting.
+# Releases up to 1.4.9 never ran that stage (it failed and was dropped), so
+# their files derive without it - which only
+# OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=hkdf reproduces. A failed decryption of
+# such a file looks like a wrong password; the hint below names the way out.
+_SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT = [False]
+
+
+def _hint_dropped_hkdf_stage_on_failure(function):
+    """Name the recovery setting when decrypting a sequential-hkdf file fails.
+
+    Printed on any failure after the stage ran (a wrong password included):
+    it says nothing the file header does not say, and ``--quiet`` does not
+    suppress it - it is the only way the holder of such a file learns it.
+    """
+    import functools
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT[0] = False
+        try:
+            return function(*args, **kwargs)
+        except BaseException:
+            if _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT[0]:
+                eprint(
+                    "NOTE: this file records an hkdf stage on the sequential key "
+                    "derivation. Releases up to 1.4.9 wrote such files with that stage "
+                    "skipped. If the password is right, decrypt the file once with "
+                    "OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=hkdf and encrypt it again."
+                )
+            raise
+        finally:
+            _SEQUENTIAL_HKDF_STAGE_RAN_ON_DECRYPT[0] = False
+
+    return wrapper
+
+
 @secure_decrypt_error_handler
+@_hint_dropped_hkdf_stage_on_failure
 def decrypt_file(
     input_file,
     output_file,

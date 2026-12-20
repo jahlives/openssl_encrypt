@@ -116,7 +116,7 @@ python -m openssl_encrypt.crypt decrypt -i output.enc -o decrypted.txt \
 - **Compatibility**: Both ML-KEM and legacy Kyber names work in CLI
 - **Future-Proof**: Enables migration to standardized naming convention
 
-This implementation is provided by the `ml_kem_patch.py` module and applied automatically in the CLI interface.
+The CLI accepts both spellings directly; no name is rewritten (gitlab#383).
 
 ### Security Analysis
 

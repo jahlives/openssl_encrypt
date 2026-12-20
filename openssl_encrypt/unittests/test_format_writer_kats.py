@@ -502,7 +502,7 @@ class TestWriterRefusals(unittest.TestCase):
     def test_chunk_size_outside_the_schema_bounds_is_refused(self):
         """§14.7: the reader's schema accepts 1024 .. 64 MiB; the writer validates
         before writing (gitlab#314, W-19) instead of producing an unreadable file."""
-        for size in (1023, 0, 64 * 1024 * 1024 + 1):
+        for size in (1023, 1, -5, 64 * 1024 * 1024 + 1):
             with self.subTest(chunk_size=size):
                 with tempfile.TemporaryDirectory() as tmp:
                     with self.assertRaises(Exception) as ctx:
@@ -515,6 +515,40 @@ class TestWriterRefusals(unittest.TestCase):
                         )
                     self.assertIn("gitlab#314", str(ctx.exception))
                     self.assertFalse(os.path.exists(os.path.join(tmp, "out.enc")))
+
+    def test_chunk_size_zero_means_the_default(self):
+        """0 has always meant "the default chunk size" and writes a readable file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out, _ = _encrypt(
+                tmp, b"A" * 2160, algorithm=EA.AES_GCM, streaming_threshold=1, chunk_size=0
+            )
+            dec = os.path.join(tmp, "dec")
+            decrypt_file(out, dec, PASSWORD, quiet=True)
+            with open(dec, "rb") as handle:
+                self.assertEqual(handle.read(), b"A" * 2160)
+
+    def test_cascade_flag_without_ciphers_writes_an_ordinary_readable_file(self):
+        """Every writer tests ``cascade and cipher_names``: without the ciphers the
+        file is a single-cipher file and decrypts (not a W-16 case)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out, _ = _encrypt(tmp, b"plain", algorithm=EA.AES_GCM, cascade=True)
+            dec = os.path.join(tmp, "dec")
+            decrypt_file(out, dec, PASSWORD, quiet=True)
+            with open(dec, "rb") as handle:
+                self.assertEqual(handle.read(), b"plain")
+
+    def test_refusal_reason_is_printed_for_the_user(self):
+        """Outside debug mode the error handler shows a generic text only."""
+        import contextlib
+        import io
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(err):
+            with self.assertRaises(Exception):
+                _encrypt(
+                    tmp, b"A" * 2160, algorithm=EA.AES_GCM, streaming_threshold=1, chunk_size=7
+                )
+        self.assertIn("streaming chunk size", err.getvalue())
 
     def test_zero_length_input_is_never_streamed(self):
         with tempfile.TemporaryDirectory() as tmp:
