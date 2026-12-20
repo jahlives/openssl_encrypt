@@ -300,6 +300,9 @@ openssl_encrypt derive-password --hsm onlykey --hsm-slot 3 --salt 0123...abcdef 
     --enable-argon2 --argon2-rounds 10
 ```
 
+Enable a password-stretching stage (`--enable-argon2`, `--enable-scrypt`, `--enable-balloon`
+or `--enable-randomx`): without one the value is only hashed, which does not slow down
+guessing the password - the command prints a warning, and release 1.5.0 refuses it.
 Each `--enable-*` stage needs its rounds option here (`--argon2-rounds`, `--scrypt-rounds`,
 `--balloon-rounds`, `--randomx-rounds`, at least 1): without it the stage does not run.
 Such a command line still derives the value of earlier releases (stretched by a PBKDF2

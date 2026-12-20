@@ -196,7 +196,9 @@ class TestGeneratedHelperExposesSealUnlock(unittest.TestCase):
     def test_seal_and_unlock_are_wired(self):
         self.assertIn("def run_seal", self.source)
         self.assertIn("def run_unlock", self.source)
-        self.assertIn("_seal_workspace_vault", self.source)
+        # gitlab#397: seal goes through _seal_and_clear, which seals with
+        # _seal_workspace_vault and then removes exactly what it sealed
+        self.assertIn("_seal_and_clear", self.source)
         self.assertIn("_unlock_workspace_vault", self.source)
 
     def test_no_package_relative_imports(self):

@@ -12868,6 +12868,30 @@ def remove_recovery_slot(
     return True
 
 
+def _rekey_source_recovery_slots(file_metadata) -> Optional[bool]:
+    """Whether a rekey source is an envelope file, and whether it has recovery slots.
+
+    gitlab#397. Read from the (unauthenticated) header: an envelope file
+    carries ``encryption.wrapped_dek``; recovery slots show as a non-empty
+    ``dek_slots`` list or a ``dek_slot_count`` above zero (the count is bound
+    into the wrap, the list is plain - either is enough to stop and ask).
+
+    Args:
+        file_metadata: Result of :func:`extract_file_metadata`.
+
+    Returns:
+        None when the source is no envelope file, otherwise True / False for
+        "has recovery slots".
+    """
+    metadata = file_metadata.get("metadata") if isinstance(file_metadata, dict) else None
+    encryption = metadata.get("encryption") if isinstance(metadata, dict) else None
+    if not isinstance(encryption, dict) or not encryption.get("wrapped_dek"):
+        return None
+    count = encryption.get("dek_slot_count")
+    counted = isinstance(count, int) and not isinstance(count, bool) and count > 0
+    return bool(encryption.get("dek_slots")) or counted
+
+
 def rekey_file(
     input_file: str,
     output_file: Optional[str],
@@ -12901,6 +12925,7 @@ def rekey_file(
     pbkdf2_iterations: int = 100000,
     xor_mode: str = None,
     expect_independent: bool = None,
+    allow_drop_recovery: bool = False,
 ) -> bool:
     """
     Re-encrypt a file with a new password in a single operation.
@@ -12939,6 +12964,11 @@ def rekey_file(
             on the other topology - the source changed since the caller looked at
             it - the rekey is refused instead of writing rounds meant for the
             other path.
+        allow_drop_recovery: gitlab#397. An envelope file that cannot take the
+            header-only path is re-encrypted in full, and the result carries
+            none of the source's recovery slots (the slots wrap the old data
+            key). Without this confirmation such a rekey is refused before
+            the old password is tried.
         pepper_plugin: Pepper plugin instance for re-encryption.
         pepper_name: Pepper name for re-encryption.
         cascade: Enable cascade encryption for re-encryption.
@@ -13113,6 +13143,36 @@ def rekey_file(
             if not quiet:
                 eprint("Rekey completed successfully (envelope fast-path).")
             return True
+
+        # gitlab#397: from here on the file is decrypted and written anew -
+        # as a plain file with a new data key. For an envelope source that
+        # used to happen without a word: the envelope form was gone, and so
+        # were its recovery slots (they wrap the old data key), i.e. the
+        # recovery codes / passphrases / shares the user set up stopped
+        # working. The first is now said, the second needs a confirmation.
+        # Decided on the header alone, before the old password is tried.
+        _source_slots = _rekey_source_recovery_slots(file_metadata)
+        if _source_slots is not None:
+            if _source_slots and not allow_drop_recovery:
+                _refusal = (
+                    "Refusing to rekey: this rekey re-encrypts the file in full, and the "
+                    "result would not carry the source's recovery slots - its recovery "
+                    "codes, passphrases or shares would stop working. Where the file "
+                    "allows it, a rekey without options that change the encryption or "
+                    "key derivation rewrites only the header and keeps them. Otherwise "
+                    "confirm with --allow-drop-recovery (allow_drop_recovery=True) and "
+                    "add new slots afterwards with add-recovery."
+                )
+                # Printed as well: outside debug mode the error type shows no
+                # details, and the user has to learn which flag is asked for.
+                eprint(f"Error: {_refusal}")
+                raise RekeyError(_refusal)
+            if not quiet:
+                eprint(
+                    "Note: the source is an envelope file; this rekey re-encrypts it in "
+                    "full and the result is not an envelope file"
+                    + (" (its recovery slots are dropped)." if _source_slots else ".")
+                )
 
         # Step 1: Decrypt to memory
         if not quiet:

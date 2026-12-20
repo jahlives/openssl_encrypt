@@ -1739,6 +1739,14 @@ def setup_rekey_parser(subparser):
         "would exceed the memory safety ceiling (a crafted file can otherwise "
         "OOM the host). Only use for files you trust.",
     )
+    subparser.add_argument(
+        "--allow-drop-recovery",
+        action="store_true",
+        help="Confirm a rekey that re-encrypts an envelope file in full: the result "
+        "does not carry the file's recovery slots (recovery codes, passphrases, "
+        "shares). Without this flag such a rekey is refused; add new slots "
+        "afterwards with add-recovery.",
+    )
 
     # HSM plugin arguments
     hsm_group = subparser.add_argument_group("HSM Options", "Hardware Security Module integration")

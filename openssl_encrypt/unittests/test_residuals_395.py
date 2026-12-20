@@ -180,10 +180,37 @@ def _derive_fresh(*extra):
     return done.returncode, done.stdout.strip(), done.stderr
 
 
+def _staged(**kw):
+    """Like _args, with one stage that really runs (derive-password refuses to
+    run without a password-stretching stage on the 1.5 line, gitlab#397) - one
+    the options under test do not belong to."""
+    stage = (
+        "balloon" if any(key.startswith(("scrypt", "enable_scrypt")) for key in kw) else "scrypt"
+    )
+    base = {f"enable_{stage}": True, f"{stage}_rounds": 1}
+    if stage == "scrypt":
+        base["scrypt_n"] = 1024  # no cost factor, no scrypt stage (gitlab#397)
+    base.update(kw)
+    return _args(**base)
+
+
+# the same on a command line
+SCRYPT_STAGE = ("--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "1024")
+BALLOON_STAGE = (
+    "--enable-balloon",
+    "--balloon-rounds",
+    "1",
+    "--balloon-space-cost",
+    "16",
+    "--balloon-time-cost",
+    "1",
+)
+
+
 class TestDerivePasswordRule(unittest.TestCase):
     def test_nothing_enabled_is_fine(self):
-        self.assertEqual(crypt_cli._derive_password_zero_round_stages(_args()), [])
-        self.assertIsNone(crypt_cli._derive_password_kdf_refusal(_args()))
+        self.assertEqual(crypt_cli._derive_password_zero_round_stages(_staged()), [])
+        self.assertIsNone(crypt_cli._derive_password_kdf_refusal(_staged()))
 
     def test_an_enabled_stage_needs_a_real_round_count(self):
         for stage in ("argon2", "scrypt", "balloon", "randomx", "hkdf"):
@@ -201,7 +228,10 @@ class TestDerivePasswordRule(unittest.TestCase):
                         self.assertIsNone(refusal)
             for rounds in (1, 7):
                 with self.subTest(stage=stage, rounds=rounds):
-                    args = _args(**{f"enable_{stage}": True, f"{stage}_rounds": rounds})
+                    real = {f"enable_{stage}": True, f"{stage}_rounds": rounds}
+                    if stage == "scrypt":
+                        real["scrypt_n"] = 1024
+                    args = _staged(**real)
                     self.assertEqual(crypt_cli._derive_password_zero_round_stages(args), [])
                     self.assertIsNone(crypt_cli._derive_password_kdf_refusal(args))
 
@@ -261,7 +291,7 @@ class TestDerivePasswordRule(unittest.TestCase):
             if flag == "--pbkdf2-iterations" and not HAS_PBKDF2_OPTION:
                 continue  # the option does not exist on the 1.5 line
             with self.subTest(flag=flag):
-                text = crypt_cli._derive_password_kdf_refusal(_args(**kw))
+                text = crypt_cli._derive_password_kdf_refusal(_staged(**kw))
                 self.assertIsNotNone(text)
                 self.assertIn(flag, text)
 
@@ -274,7 +304,7 @@ class TestDerivePasswordRule(unittest.TestCase):
             {"kdf_rounds": None},
         ):
             with self.subTest(**kw):
-                self.assertIsNone(crypt_cli._derive_password_kdf_refusal(_args(**kw)))
+                self.assertIsNone(crypt_cli._derive_password_kdf_refusal(_staged(**kw)))
         # with the stage enabled its options are that stage's business
         self.assertIsNone(
             crypt_cli._derive_password_kdf_refusal(
@@ -306,9 +336,39 @@ class TestDerivePasswordRule(unittest.TestCase):
 class TestDerivePasswordCommand(unittest.TestCase):
     HASH = ("--sha256-rounds", "2")
 
-    def test_the_line_without_a_stage_is_untouched(self):
-        code, out, err = _derive_fresh()
-        self.assertEqual((code, out), (0, V149_NO_STAGE), err)
+    def test_without_a_stretching_stage(self):
+        """gitlab#397: hash rounds (and HKDF) do not slow down guessing. 1.5:
+        refused. 1.4: the value of v1.4.9, with a warning."""
+        for extra in ((), ("--enable-hkdf",)):
+            with self.subTest(extra=extra):
+                code, out, err = _derive_fresh(*extra)
+                self.assertIn("password-stretching stage", err)
+                self.assertIn("--enable-argon2", err)
+                if REFUSES:
+                    self.assertEqual((code, out), (1, ""), err)
+                    self.assertIn("Error:", err)
+                else:
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("WARNING:", err)
+                    if not extra:
+                        self.assertEqual(out, V149_NO_STAGE)
+
+    def test_no_stretching_rule(self):
+        lacks = crypt_cli._derive_password_lacks_stretching
+        self.assertTrue(lacks(_args()))
+        self.assertTrue(lacks(_args(enable_hkdf=True)))
+        for stage in ("argon2", "scrypt", "balloon", "randomx"):
+            self.assertFalse(lacks(_args(**{f"enable_{stage}": True})))
+        refusal = crypt_cli._derive_password_kdf_refusal(_args())
+        if REFUSES:
+            self.assertEqual(refusal, crypt_cli._derive_password_no_stretching_message())
+        else:
+            self.assertIsNone(refusal)
+
+    def test_a_stage_keeps_the_run_quiet(self):
+        code, out, err = _derive(*self.HASH, *SCRYPT_STAGE)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("password-stretching", err)
 
     def test_enabled_stage_without_rounds(self):
         """1.5: refused (the 1.4 value cannot be derived there). 1.4: the value
@@ -339,7 +399,8 @@ class TestDerivePasswordCommand(unittest.TestCase):
             (("--kdf-rounds", "4"), "--kdf-rounds"),
         ):
             with self.subTest(flag=flag):
-                code, out, err = _derive(*self.HASH, *extra)
+                stage = BALLOON_STAGE if flag.startswith("--scrypt") else SCRYPT_STAGE
+                code, out, err = _derive(*self.HASH, *stage, *extra)
                 self.assertEqual((code, out), (1, ""), err)
                 self.assertIn(flag, err)
 
@@ -364,7 +425,15 @@ class TestDerivePasswordCommand(unittest.TestCase):
     def test_refused_before_the_password_is_asked_for(self):
         with mock.patch("getpass.getpass", side_effect=AssertionError("prompted")):
             code, _out, err = _run_cli(
-                ["--quiet", "derive-password", "--salt", SALT_HEX, "--argon2-rounds", "5"]
+                [
+                    "--quiet",
+                    "derive-password",
+                    "--salt",
+                    SALT_HEX,
+                    *SCRYPT_STAGE,
+                    "--argon2-rounds",
+                    "5",
+                ]
             )
         self.assertEqual(code, 1, err)
         self.assertIn("--argon2-rounds", err)
@@ -421,8 +490,8 @@ class TestDerivePasswordCommand(unittest.TestCase):
         for extra in (
             ("--enable-balloon", "--balloon-rounds", "1", "--balloon-space-cost", "16"),
             ("--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "1024"),
-            ("--enable-hkdf",),
-            ("--enable-hkdf", "--hkdf-rounds", "2", "--hkdf-algorithm", "sha512"),
+            (*SCRYPT_STAGE, "--enable-hkdf"),
+            (*SCRYPT_STAGE, "--enable-hkdf", "--hkdf-rounds", "2", "--hkdf-algorithm", "sha512"),
             (
                 "--enable-argon2",
                 "--argon2-rounds",

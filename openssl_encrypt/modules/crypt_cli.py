@@ -6199,6 +6199,52 @@ def _derive_password_zero_round_stages(args) -> list:
     return stages
 
 
+# gitlab#397: the stages that stretch a password. HKDF and hash rounds do not.
+_DERIVE_PASSWORD_STRETCHING_STAGES = ("argon2", "scrypt", "balloon", "randomx")
+
+
+def _derive_password_fallback_runs(stages: list, args) -> bool:
+    """Whether the PBKDF2 fallback of the 1.4 line takes the place of ``stages``.
+
+    It runs only when a KDF was asked for and NONE ran: not next to a stage
+    that really runs, not with a zero-round RandomX stage (it marks the key
+    as stretched) and - not established - next to hkdf.
+
+    Args:
+        stages: Result of :func:`_derive_password_zero_round_stages`.
+        args: The namespace of the run (None: unknown, so no claim is made).
+
+    Returns:
+        bool: True when the value is stretched by that fallback.
+    """
+    if not stages or args is None or "randomx" in stages or "hkdf" in stages:
+        return False
+    return not any(
+        getattr(args, f"enable_{stage}", False)
+        for stage in _DERIVE_PASSWORD_ROUND_STAGES
+        if stage not in stages
+    )
+
+
+def _derive_password_stretches(args) -> bool:
+    """Whether anything stretches the password in a ``derive-password`` run (gitlab#397).
+
+    Args:
+        args: The parsed command-line namespace of the run.
+
+    Returns:
+        bool: True when a stretching stage is enabled with real rounds, or
+        (1.4 line) the PBKDF2 fallback takes the place of stages that do not run.
+    """
+    unrun = _derive_password_zero_round_stages(args)
+    if any(
+        getattr(args, f"enable_{stage}", False) and stage not in unrun
+        for stage in _DERIVE_PASSWORD_STRETCHING_STAGES
+    ):
+        return True
+    return _derive_password_fallback_runs(unrun, args)
+
+
 def _derive_password_zero_round_message(stages: list, args=None) -> str:
     """What to tell the user about stages that are enabled but would not run.
 
@@ -6222,15 +6268,7 @@ def _derive_password_zero_round_message(stages: list, args=None) -> str:
             f"this release does not have) is not available here - use 1.4.x to move "
             f"away from such a value."
         )
-    # The fallback runs only when a KDF was asked for and NONE ran: not next
-    # to a stage that really runs, not with a zero-round RandomX stage (it
-    # marks the key as stretched) and - not established - next to hkdf.
-    others_enabled = args is None or any(
-        getattr(args, f"enable_{stage}", False)
-        for stage in _DERIVE_PASSWORD_ROUND_STAGES
-        if stage not in stages
-    )
-    if others_enabled or "randomx" in stages or "hkdf" in stages:
+    if not _derive_password_fallback_runs(stages, args):
         instead = "The value is weaker than with the KDF you asked for"
     else:
         instead = (
@@ -6243,6 +6281,46 @@ def _derive_password_zero_round_message(stages: list, args=None) -> str:
         f"and cannot reproduce this value: move what it protects to a value derived "
         f"with {fixes} (or more), which really runs the stage and derives a "
         f"different value."
+    )
+
+
+def _derive_password_lacks_stretching(args) -> bool:
+    """Whether a ``derive-password`` run enables no password-stretching stage.
+
+    Args:
+        args: The parsed command-line namespace of a ``derive-password`` run.
+
+    Returns:
+        bool: True when none of ``--enable-argon2`` / ``--enable-scrypt`` /
+        ``--enable-balloon`` / ``--enable-randomx`` is given. (A stage that
+        is enabled without rounds is the business of
+        :func:`_derive_password_zero_round_stages`.)
+    """
+    return not any(
+        getattr(args, f"enable_{stage}", False) for stage in _DERIVE_PASSWORD_STRETCHING_STAGES
+    )
+
+
+def _derive_password_no_stretching_message() -> str:
+    """What to tell the user about a derivation without a stretching stage.
+
+    Returns:
+        The text, without the ``Error:`` / ``WARNING:`` prefix.
+    """
+    stages = " / ".join(f"--enable-{stage}" for stage in _DERIVE_PASSWORD_STRETCHING_STAGES)
+    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+        return (
+            "derive-password needs a password-stretching stage: without one the value "
+            "is only hashed, which does not slow down guessing the password (hash "
+            f"rounds and HKDF are no substitute). Enable one of {stages} together "
+            "with its rounds option. The 1.4 releases derive a value for this command "
+            "line; use 1.4.x to move away from such a value."
+        )
+    return (
+        "no password-stretching stage is enabled: the derived value is only hashed, "
+        "which does not slow down guessing the password (hash rounds and HKDF are no "
+        f"substitute). Release 1.5.0 refuses this command line: move what the value "
+        f"protects to one derived with one of {stages} and its rounds option."
     )
 
 
@@ -6263,6 +6341,23 @@ def _derive_password_kdf_refusal(args) -> Optional[str]:
         stages = _derive_password_zero_round_stages(args)
         if stages:
             return _derive_password_zero_round_message(stages, args)
+        if _derive_password_lacks_stretching(args):
+            return _derive_password_no_stretching_message()
+    # gitlab#397: an enabled scrypt stage has no cost factor here unless
+    # --scrypt-n is given. Releases up to 1.4.9 then skipped the stage without
+    # a word (measured on the tag: the value of the PBKDF2 fallback); since
+    # the stages fail closed (gitlab#288) the run ends in an internal error.
+    # A default now would silently derive a third value, so it stays an
+    # error - one that says what to do.
+    if getattr(args, "enable_scrypt", False) and not getattr(args, "scrypt_n", None):
+        rounds = getattr(args, "scrypt_rounds", 0)
+        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 1:
+            return (
+                "--enable-scrypt needs --scrypt-n (the cost factor, a power of two such "
+                "as 16384) in derive-password: without it the scrypt stage cannot run. "
+                "Releases up to 1.4.9 skipped the stage silently in that case; the value "
+                "they derived can only be reproduced with them."
+            )
     unapplied = _derive_password_unapplied_options(args)
     if unapplied:
         parts = [f"{flag} (no {enable})" if enable else flag for flag, enable in unapplied]
@@ -9161,6 +9256,10 @@ def main_with_args(args=None):
             if _unrun_stages:
                 # Not gated on --quiet: this is about what the value is worth.
                 eprint(f"WARNING: {_derive_password_zero_round_message(_unrun_stages, args)}")
+            # in addition, not instead: a zero-round hkdf or randomx stage
+            # leaves the value just as unstretched
+            if not _derive_password_stretches(args):
+                eprint(f"WARNING: {_derive_password_no_stretching_message()}")
 
         # Resolve password
         derive_password = None
@@ -14601,6 +14700,7 @@ def main_with_args(args=None):
                     # prepared for, so a source swapped since the pre-flight
                     # header read cannot get the other topology's rounds.
                     expect_independent=_cli_single_pass_kdf_rounds(args),
+                    allow_drop_recovery=getattr(args, "allow_drop_recovery", False),
                     cascade=rekey_cascade_mode,
                     cipher_names=rekey_cipher_names,
                     cascade_hash=rekey_cascade_hash,

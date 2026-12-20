@@ -34,7 +34,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from ..crypt_utils import password_to_bytes
+from ..crypt_utils import eprint, password_to_bytes
 
 try:
     from cryptography.hazmat.primitives import hashes
@@ -391,7 +391,23 @@ class USBDriveCreator:
                     self._write_drive_file(salt_path, salt)
                 self._commit_workspace_vault(vault_path, vault_blob)
             except BaseException:
-                vault_replaced = self._file_identity(vault_path) != vault_before
+                vault_after = self._file_identity(vault_path)
+                vault_replaced = vault_after != vault_before
+                if salt_is_new and vault_after is None and vault_before is not None:
+                    # gitlab#397: the vault cannot be examined any more (the
+                    # drive is gone?). The new salt is kept - writing the old
+                    # one over a vault that was replaced would lose it - and
+                    # the old one is put on record; a salt is not a secret.
+                    logger.error(
+                        "The workspace vault could not be examined after a failed write; "
+                        "the new salt was kept. The previous salt of this drive was "
+                        "(hex): %s",
+                        (
+                            "none - the drive had no salt file (legacy fixed salt)"
+                            if previous_salt is None
+                            else previous_salt.hex()
+                        ),
+                    )
                 if salt_is_new and not vault_replaced:
                     try:
                         if previous_salt is not None:
@@ -524,7 +540,9 @@ class USBDriveCreator:
             try:
                 # Load this drive's salt (legacy fixed salt for pre-fix drives).
                 salt = self._load_or_create_salt(portable_root, create=False)
-                encryption_key = self._derive_encryption_key(secure_password, hash_config, salt)
+                encryption_key = self._derive_encryption_key(
+                    secure_password, hash_config, salt, opening=True
+                )
 
                 # Verify integrity file
                 integrity_path = portable_root / self.INTEGRITY_FILE
@@ -751,7 +769,17 @@ class USBDriveCreator:
             if salt_is_new:
                 # create=False: the drive's salt, or the legacy fixed salt of
                 # a drive from before per-drive salts (reading only).
-                old_salt = self._load_or_create_salt(portable_root)
+                try:
+                    old_salt = self._load_or_create_salt(portable_root)
+                except USBCreationError as error:
+                    # gitlab#397: not a question of the password
+                    raise USBCreationError(
+                        f"{self.DATA_DIR}/{self.VAULT_FILENAME} from an earlier "
+                        "installation is on the drive, but the drive's salt file is not a "
+                        "regular file, so the vault cannot be opened and carried over. "
+                        "Restore config/salt.bin from a copy of the drive, or remove the "
+                        "vault if you do not need its files, and run create-usb again."
+                    ) from error
                 old_key = self._derive_encryption_key(password, hash_config, old_salt)
             body = blob[self.NONCE_LENGTH : -tag_length]
             cleartext = io.BytesIO(bytes(len(body) + 16))
@@ -770,6 +798,13 @@ class USBDriveCreator:
             return cleartext
         except BaseException as error:
             self._wipe_buffer(cleartext)
+            if isinstance(error, USBCreationError):
+                raise  # already says what is wrong (the salt file, the key derivation)
+            if isinstance(error, MemoryError):
+                raise USBCreationError(
+                    f"Not enough memory to open {self.DATA_DIR}/{self.VAULT_FILENAME} "
+                    "for carrying its files over."
+                ) from error
             if isinstance(error, Exception):
                 raise unopened from error
             raise
@@ -947,17 +982,26 @@ class USBDriveCreator:
             raise refusal
         return data
 
+    # gitlab#397, 1.4 line: existing drives must keep opening. Releases up to
+    # 1.4.9 derived the key with PBKDF2 whenever the configured chain raised;
+    # a drive that was created in such a run was sealed under that key. So
+    # OPENING a drive keeps the stand-in (and says so), while CREATING one
+    # fails closed. The 1.5 line fails closed for both.
+    LEGACY_PBKDF2_FALLBACK_ON_READ = True
+
     def _derive_encryption_key(
         self,
         password: SecureBytes,
         hash_config: Optional[Dict] = None,
         salt: Optional[bytes] = None,
+        opening: bool = False,
     ) -> bytearray:
         """
         Derive encryption key from password using complex hash chaining system
 
         Uses the same multi-hash approach as the main CLI for consistency.
-        Falls back to PBKDF2 if no hash config provided or if import fails.
+        PBKDF2 is used only when no hash config is provided; a configured
+        chain that fails raises (gitlab#397), it is never replaced.
 
         Returns a bytearray, not bytes (gitlab#201): this key protects an
         encrypted keystore and the integrity manifest on removable media, and
@@ -971,6 +1015,10 @@ class USBDriveCreator:
             salt: Per-drive KDF salt. If None, the legacy fixed salt is used (only
                 appropriate for reading pre-fix drives); callers creating or verifying
                 a drive must pass the drive's salt from _load_or_create_salt().
+            opening: True when an existing drive is opened (verify-usb, the
+                drive's own seal / unlock). Only then, and only where
+                ``LEGACY_PBKDF2_FALLBACK_ON_READ`` is set, a chain that fails
+                is replaced by PBKDF2 as earlier releases did - with a warning.
         """
         if salt is None:
             salt = self._LEGACY_FIXED_SALT
@@ -1005,13 +1053,28 @@ class USBDriveCreator:
 
             return bytearray(hashed_password)
 
-        except ImportError:
-            # Fallback if crypt_core not available
-            return self._derive_key_pbkdf2_fallback(password, salt)
-        except Exception as e:
-            # Log the error but continue with fallback
-            logger.warning(f"Complex hash derivation failed, using PBKDF2 fallback: {e}")
-            return self._derive_key_pbkdf2_fallback(password, salt)
+        except Exception as error:
+            # gitlab#397: fail closed. This used to fall back to PBKDF2 on any
+            # exception (a missing module, a failing KDF stage) with a log
+            # line - a drive sealed, or probed, with far less work than the
+            # configuration promises (the gitlab#287 class). PBKDF2 is used
+            # only where no hash_config is given (above). Only the type of
+            # the error is reported: its text can carry derivation details.
+            if opening and self.LEGACY_PBKDF2_FALLBACK_ON_READ:
+                warning = (
+                    "WARNING: the drive's configured key derivation failed "
+                    f"({type(error).__name__}); deriving with PBKDF2 instead, as earlier "
+                    "releases did, so that a drive created that way still opens. A drive "
+                    "that opens like this is protected by PBKDF2 only, not by its "
+                    "configuration - re-create it. (Release 1.5.0 refuses here.)"
+                )
+                logger.warning(warning)
+                eprint(warning)
+                return self._derive_key_pbkdf2_fallback(password, salt)
+            raise USBCreationError(
+                "The configured key derivation failed "
+                f"({type(error).__name__}); refusing to fall back to PBKDF2."
+            ) from error
 
     def _derive_key_pbkdf2_fallback(
         self, password: SecureBytes, salt: Optional[bytes] = None
@@ -1307,7 +1370,12 @@ class USBDriveCreator:
             os.close(root_fd)
 
     def _build_workspace_vault(
-        self, source_dir: Path, key: bytes, carried=None, skip_top: frozenset = frozenset()
+        self,
+        source_dir: Path,
+        key: bytes,
+        carried=None,
+        skip_top: frozenset = frozenset(),
+        sealed: Optional[list] = None,
     ) -> Tuple[bytes, int]:
         """Pack and encrypt the workspace; nothing is written (gitlab#396).
 
@@ -1326,6 +1394,9 @@ class USBDriveCreator:
                 one - or one that would need a carried file to be a directory,
                 or the other way round - is not sealed (it stays on the drive).
             skip_top: Names directly in ``source_dir`` that are left out.
+            sealed: A list that receives ``(name, st_dev, st_ino, st_size,
+                st_mtime_ns)`` of every loose file that went into the vault
+                unchanged (gitlab#397).
 
         Returns:
             ``(vault bytes, number of files in it)``.
@@ -1348,21 +1419,36 @@ class USBDriveCreator:
             info.uname = info.gname = ""
             return info
 
-        file_count = 0
-        taken = set()  # member names
-        taken_dirs = set()  # every directory those names need
+        import unicodedata
 
-        def clashes(name: str) -> bool:
+        file_count = 0
+        # Member names and every directory they need - exactly as written, and
+        # folded (gitlab#397): FAT / exFAT, macOS and Windows hold "Notes.txt"
+        # and "notes.txt" as ONE file, so an archive with both would lose one
+        # of them on unlock there.
+        taken = {False: set(), True: set()}
+        taken_dirs = {False: set(), True: set()}
+
+        def spelled(name: str, folded: bool) -> str:
+            return unicodedata.normalize("NFC", name).casefold() if folded else name
+
+        def clashes(name: str, folded: bool = False) -> bool:
             # the same name, a file where a directory is needed, or the reverse:
             # an archive holding both could not be unlocked completely
+            name = spelled(name, folded)
             parts = name.split("/")
             ancestors = {"/".join(parts[:i]) for i in range(1, len(parts))}
-            return name in taken or name in taken_dirs or bool(ancestors & taken)
+            return (
+                name in taken[folded]
+                or name in taken_dirs[folded]
+                or bool(ancestors & taken[folded])
+            )
 
         def take(name: str) -> None:
-            parts = name.split("/")
-            taken.add(name)
-            taken_dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
+            for folded in (False, True):
+                parts = spelled(name, folded).split("/")
+                taken[folded].add("/".join(parts))
+                taken_dirs[folded].update("/".join(parts[:i]) for i in range(1, len(parts)))
 
         buf = io.BytesIO()
         try:
@@ -1395,16 +1481,35 @@ class USBDriveCreator:
                             take(member.name)
                             file_count += 1
                 for name, handle, size in self._iter_workspace_files(source_dir, skip_top=skip_top):
-                    if clashes(name):
+                    # A carried name is compared as written among the carried
+                    # ones (they come out of one vault); a loose file gives way
+                    # to a carried one also when only case or Unicode form
+                    # tell them apart.
+                    if carried is not None and clashes(name, folded=True):
                         logger.warning(
                             "The loose workspace file %r has the name of a file in the "
                             "vault that is carried over (or needs one of them to be a "
-                            "directory); the loose file is not sealed.",
+                            "directory; names are compared without regard to case); the "
+                            "loose file is not sealed.",
                             name,
                         )
                         continue
                     tar.addfile(entry(name, size), handle)
                     take(name)
+                    if sealed is not None:
+                        # after the read: a file that grew, shrank or was
+                        # written to since is not what the vault holds
+                        after = os.fstat(handle.fileno())
+                        if after.st_size == size:
+                            sealed.append(
+                                (
+                                    name,
+                                    after.st_dev,
+                                    after.st_ino,
+                                    after.st_size,
+                                    after.st_mtime_ns,
+                                )
+                            )
                     file_count += 1
             nonce = os.urandom(self.NONCE_LENGTH)
             # Encrypt straight from the archive's own buffer (no getvalue():
@@ -1431,7 +1536,85 @@ class USBDriveCreator:
         # written through, and no chmod by path follows (gitlab#391).
         self._write_drive_file(vault_path, blob)
 
-    def _seal_workspace_vault(self, source_dir: Path, vault_path: Path, key: bytes) -> int:
+    def _seal_and_clear(self, source_dir: Path, vault_path: Path, key: bytes) -> Tuple[int, int]:
+        """Seal ``source_dir`` into the vault and remove what was sealed (gitlab#397).
+
+        ``crypt.py seal`` used to remove the whole directory afterwards - and
+        with it whatever the seal had not taken: a file created while the
+        seal was running, a FIFO, a link. Now exactly the files that are in
+        the vault are removed (each only if it still is the file that was
+        read), then the directories that are empty.
+
+        Args:
+            source_dir: The directory with the loose files (``data/unlocked``).
+            vault_path: Destination path for the encrypted vault.
+            key: The 32-byte AES-256 key derived from the master password.
+
+        Returns:
+            ``(files sealed, files and links left below source_dir)``; with 0
+            left the directory itself is gone.
+        """
+        sealed: list = []
+        count = self._seal_workspace_vault(source_dir, vault_path, key, sealed=sealed)
+        for name, device, inode, size, modified in sealed:
+            path = source_dir / name
+            try:
+                entry = os.lstat(path)
+                # Still the file that was read, with the content that was
+                # read: same file (where the file system numbers them), same
+                # size, not written to since.
+                same = (
+                    stat.S_ISREG(entry.st_mode)
+                    and not self._is_link_like(entry)
+                    and (entry.st_size, entry.st_mtime_ns) == (size, modified)
+                    and (
+                        not (inode and entry.st_ino)
+                        or (entry.st_dev, entry.st_ino) == (device, inode)
+                    )
+                )
+                if same:
+                    os.unlink(path)
+            except OSError:
+                continue
+
+        def clear(directory: str) -> int:
+            # What is left below: files, FIFOs, links and junctions (never
+            # entered). Directories that became empty go.
+            remaining = 0
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                return 1
+            for entry_name in names:
+                below = os.path.join(directory, entry_name)
+                try:
+                    entry = os.lstat(below)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(entry.st_mode) and not self._is_link_like(entry):
+                    inside = clear(below)
+                    if inside:
+                        remaining += inside
+                        continue
+                    try:
+                        os.rmdir(below)
+                    except OSError:
+                        remaining += 1
+                else:
+                    remaining += 1
+            return remaining
+
+        left = clear(str(source_dir))
+        if not left:
+            try:
+                os.rmdir(source_dir)
+            except OSError:
+                pass
+        return count, left
+
+    def _seal_workspace_vault(
+        self, source_dir: Path, vault_path: Path, key: bytes, sealed: Optional[list] = None
+    ) -> int:
         """Seal the workspace's regular files into an authenticated vault.
 
         :meth:`_build_workspace_vault` packs and encrypts everything first;
@@ -1463,6 +1646,7 @@ class USBDriveCreator:
             source_dir,
             key,
             skip_top=self._WORKSPACE_NON_VAULT_NAMES if seals_workspace_root else frozenset(),
+            sealed=sealed,
         )
         self._commit_workspace_vault(vault_path, blob)
         return file_count
@@ -2394,7 +2578,12 @@ def _load_workspace_key(script_dir):
         eprint(str(e))
         sys.exit(1)
     try:
-        key = creator._derive_encryption_key(secure_pw, hash_config, salt)
+        # opening=True: an existing drive keeps opening the way it always did
+        key = creator._derive_encryption_key(secure_pw, hash_config, salt, opening=True)
+    except Exception as e:
+        # the key derivation failed for good: say so, no traceback
+        eprint("Refusing: %s" % e)
+        sys.exit(1)
     finally:
         del secure_pw
     # gitlab#368: this helper never runs the integrity verifier, and the
@@ -2502,9 +2691,14 @@ def run_seal(script_dir, workspace_dir):
         if not unlocked.is_dir():
             eprint("Nothing to seal: no data/unlocked/ directory. Run 'unlock' first.")
             sys.exit(1)
-        n = creator._seal_workspace_vault(unlocked, vault_path, key)
-        _shutil.rmtree(unlocked, ignore_errors=True)
+        # exactly the sealed files are removed, not the whole directory
+        n, left = creator._seal_and_clear(unlocked, vault_path, key)
         eprint("Sealed %d file(s) into %s and removed the loose plaintext." % (n, vault_path.name))
+        if left:
+            eprint(
+                "%d entry(ies) in data/unlocked were not sealed (created or changed during "
+                "the seal, or no regular files) and were left where they are." % left
+            )
     finally:
         try:
             secure_memzero(key)
@@ -3054,6 +3248,11 @@ if __name__ == "__main__":
                             "type": file_path.suffix,
                         }
 
+                    except USBCreationError:
+                        # gitlab#397: a file that cannot be read (replaced by
+                        # a link, oversized) must not just be missing from the
+                        # manifest - it could then change without a trace.
+                        raise
                     except Exception as e:
                         logger.warning(f"Failed to hash file {file_path}: {e}")
 

@@ -1880,6 +1880,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `encrypt --for` together with `--quick` / `--standard` / `--paranoid` /
     `--template` says that the template's key-derivation settings are not
     used there.
+- **Residuals of gitlab#396: fail-closed drive key derivation, derive-password
+  without a stretching stage, rekey and recovery slots, seal clean-up**
+  (gitlab#397).
+  - The portable drive's key derivation **fails closed**: when the configured
+    hash/KDF chain raised (a missing module, a failing stage) the key was
+    silently derived with PBKDF2 instead - a drive sealed, or probed, with
+    less work than its configuration says. Creating a drive now fails in
+    that case; PBKDF2 is used only where no hash configuration is given.
+    Opening an existing drive differs by release: **1.4.10 keeps the
+    stand-in** there, with a warning, so that a drive an earlier release
+    created through that fallback still opens; **1.5.0 fails closed** when
+    opening too (such a drive opens there only with
+    `config/hash_config.json` taken out of the way).
+  - `derive-password` without a password-stretching stage
+    (`--enable-argon2` / `--enable-scrypt` / `--enable-balloon` /
+    `--enable-randomx`) derives from hash rounds only, which does not slow
+    down guessing the password. **Release 1.5.0 refuses** such a command
+    line; **release 1.4.10 prints a warning** (also under `--quiet`) and
+    derives the same value as before. `--enable-scrypt` without `--scrypt-n`
+    ended in an internal error (releases up to 1.4.9 skipped the stage
+    silently); it is now refused with a message that asks for `--scrypt-n`.
+  - `rekey` of an envelope file that cannot take the header-only path
+    (options that change the encryption or key derivation) re-encrypts the
+    file in full; the result is not an envelope file and does not carry the
+    source's recovery slots. That happened without a word. It now prints a
+    note, and **refuses when the source has recovery slots** unless
+    `--allow-drop-recovery` (API: `allow_drop_recovery=True`) confirms it -
+    decided on the header, before the old password is tried. Add new slots
+    afterwards with `add-recovery`.
+  - The drive's `crypt.py seal` removed the whole `data/unlocked` directory
+    after sealing, including what the seal had not taken (a file written
+    or changed while it ran, a FIFO, a link). It now removes exactly the
+    files that are in the vault as they were read, and the directories that
+    became empty, and says how many entries stay.
+  - Re-creation: a loose file gives way to a carried vault file also when
+    only case (or Unicode form) tells the names apart; a drive file the hash
+    manifest cannot read stops the creation instead of being left out of
+    the manifest; a vault that cannot be opened because the salt file is not
+    a regular file, the key derivation failed or memory ran out says so
+    instead of blaming the password.
 - **Portable drive script printed `{expression}` text** (gitlab#395). The
   generated `crypt.py` kept doubled braces in eight messages, so it printed
   e.g. `{Path(input_file).name}` instead of the file name.

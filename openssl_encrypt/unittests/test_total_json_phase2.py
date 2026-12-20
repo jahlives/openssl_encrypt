@@ -117,7 +117,18 @@ class TestDeriveAndGeneratePassword(unittest.TestCase):
     def test_derive_password_json_envelope(self):
         data = _ok_data(
             self,
-            ["derive-password", "--output-length", "16"] + _FAST + ["--json"],
+            [
+                "derive-password",
+                "--enable-scrypt",
+                "--scrypt-rounds",
+                "1",
+                "--scrypt-n",
+                "1024",
+                "--output-length",
+                "16",
+            ]
+            + _FAST
+            + ["--json"],
             env={"OPENSSL_ENCRYPT_PASSWORD": "base-password"},
         )
         self.assertEqual(data["format"], "hex")
@@ -125,7 +136,18 @@ class TestDeriveAndGeneratePassword(unittest.TestCase):
 
     def test_derive_password_json_refuses_raw(self):
         code, out, err = _run(
-            ["derive-password", "--output-length", "16", "--output-format", "raw"]
+            [
+                "derive-password",
+                "--enable-scrypt",
+                "--scrypt-rounds",
+                "1",
+                "--scrypt-n",
+                "1024",
+                "--output-length",
+                "16",
+                "--output-format",
+                "raw",
+            ]
             + _FAST
             + ["--json"],
             env={"OPENSSL_ENCRYPT_PASSWORD": "base-password"},
@@ -156,6 +178,11 @@ class TestCapabilitiesRegistration(unittest.TestCase):
             "shred",
             "create-usb",
             "derive-password",
+            "--enable-scrypt",
+            "--scrypt-rounds",
+            "1",
+            "--scrypt-n",
+            "1024",
             "generate-password",
         ):
             if endpoint not in manifest["commands"]:
