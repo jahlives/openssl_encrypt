@@ -1392,10 +1392,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for Whirlpool when the module was missing — or even mid-chain on a
   Whirlpool error — with only a warning, deriving a different key than the
   metadata claims (the gitlab#288 fail-open class). Both paths now fail
-  closed with `KeyDerivationError`; the decrypt-only recovery hatch
-  `OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK=1` reproduces the
-  byte-exact legacy substitution (the original fallback code is unchanged,
-  only gated) so files written that way decrypt one last time. Separately,
+  closed with `KeyDerivationError` when a key is derived for writing.
+  Decryption reproduces the byte-exact legacy substitution on its own, with
+  a warning, so files written that way keep decrypting (the environment
+  variable `OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK`, which gated
+  this during development, has no effect). Separately,
   `sha384`, `sha224`, `sha3-384`, `sha3-224`, `blake2s` and `shake128` have
   live CLI flags and are recorded into metadata but were **never executed by
   any derivation path on any release** — new encryption, `derive-password`,
