@@ -361,21 +361,15 @@ class TestNativePathFailsClosed(unittest.TestCase):
         self.assertIn("Unsupported encryption_data cipher", str(ctx.exception))
         cipher.AESGCM.assert_not_called()
 
-    def test_decrypt_refuses_unknown_label_without_touching_aes_gcm(self):
+    def test_decrypt_reads_unknown_label_as_aes_gcm_with_a_warning(self):
+        """Maintainer rule 2026-12-20: nothing 1.4.9 decrypts may stop decrypting on the 1.4 line: releases up to 1.4.9
+        read a label they did not know as AES-GCM (and wrote AES-GCM under
+        it). Encryption stays refused (test above)."""
         cipher = self.PQCipher("ML-KEM-768", quiet=True, encryption_data=UNKNOWN_LABEL)
-        cipher.AESGCM = mock.MagicMock()
-        with self.assertRaises(ValueError) as ctx:
-            cipher.decrypt(self.aes_gcm_blob, self.private_key)
-        self.assertIn("Unsupported encryption_data cipher", str(ctx.exception))
-        cipher.AESGCM.assert_not_called()
-
-    def test_refusal_is_not_announced_as_a_fallback(self):
-        cipher = self.PQCipher("ML-KEM-768", quiet=False, encryption_data=UNKNOWN_LABEL)
         err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(ValueError) as ctx:
-            cipher.decrypt(self.aes_gcm_blob, self.private_key)
-        self.assertIn("Unsupported encryption_data cipher", str(ctx.exception))
-        self.assertNotIn("falling back", err.getvalue())
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cipher.decrypt(self.aes_gcm_blob, self.private_key), b"payload")
+        self.assertIn("reading it as AES-GCM", err.getvalue())
 
     def test_w24_label_is_handled_as_this_line_documents(self):
         cipher = self.PQCipher("ML-KEM-768", quiet=True, encryption_data=W24_LABEL)
@@ -426,9 +420,10 @@ class TestCliMlKemPathKeepsW24Aliases(unittest.TestCase):
                 same = self.Cipher("ML-KEM-768", quiet=True, encryption_data=label)
                 self.assertEqual(same.decrypt(blob, self.private_key), b"payload")
 
-    def test_unknown_label_is_refused_by_the_adapter(self):
+    def test_unknown_label_is_refused_by_the_adapter_when_encrypting(self):
+        cipher = self.Cipher("ML-KEM-768", quiet=True, encryption_data=UNKNOWN_LABEL)
         with self.assertRaises(ValueError):
-            self.Cipher("ML-KEM-768", quiet=True, encryption_data=UNKNOWN_LABEL)
+            cipher.encrypt(b"payload", self.public_key)
 
 
 class TestKeyIdIsSanitised(unittest.TestCase):

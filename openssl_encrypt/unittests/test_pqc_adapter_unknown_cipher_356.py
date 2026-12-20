@@ -46,9 +46,12 @@ class TestUnknownDataCipherRefused(unittest.TestCase):
         except Exception as e:  # pragma: no cover
             raise unittest.SkipTest(f"{cls.KEM} not available: {e}")
 
-    def test_constructor_refuses_an_unknown_label(self):
+    def test_constructor_takes_an_unknown_string_label(self):
+        """The object is built for decryption too (maintainer rule 2026-12-20: nothing 1.4.9 decrypts may stop decrypting on the 1.4 line);
+        encrypt() refuses the label, decrypt() reads it as AES-GCM."""
+        cipher = ExtendedPQCipher(self.KEM, quiet=True, encryption_data=UNKNOWN)
         with self.assertRaises(ValueError):
-            ExtendedPQCipher(self.KEM, quiet=True, encryption_data=UNKNOWN)
+            cipher.encrypt(b"data", self.pub)
 
     def test_encrypt_refuses_an_unknown_label_without_touching_aes_gcm(self):
         cipher = ExtendedPQCipher(self.KEM, quiet=True)
@@ -58,15 +61,46 @@ class TestUnknownDataCipherRefused(unittest.TestCase):
             cipher.encrypt(b"data", self.pub)
         cipher.AESGCM.assert_not_called()
 
-    def test_decrypt_refuses_an_unknown_label_without_touching_aes_gcm(self):
+    def test_decrypt_reads_an_unknown_label_as_aes_gcm_and_says_so(self):
+        """Releases up to 1.4.9 wrote AES-GCM bytes under any label they did not
+        know and read them back the same way; such a file has to keep
+        decrypting here (maintainer rule 2026-12-20: nothing 1.4.9 decrypts may stop decrypting on the 1.4 line).
+        """
+        import contextlib
+        import io
+
         honest = ExtendedPQCipher(self.KEM, quiet=True)
         blob = honest.encrypt(b"data", self.pub)
-        cipher = ExtendedPQCipher(self.KEM, quiet=True)
-        cipher.encryption_data = UNKNOWN  # e.g. taken from a crafted header
-        cipher.AESGCM = mock.MagicMock()
-        with self.assertRaises(ValueError):
+        cipher = ExtendedPQCipher(self.KEM, quiet=True, encryption_data=UNKNOWN)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cipher.decrypt(blob, self.priv), b"data")
+        self.assertIn("reading it as AES-GCM", err.getvalue())
+        self.assertIn(UNKNOWN, err.getvalue())
+
+    def test_bytes_that_are_not_aes_gcm_still_fail_under_an_unknown_label(self):
+        honest = ExtendedPQCipher(self.KEM, quiet=True, encryption_data="chacha20-poly1305")
+        blob = honest.encrypt(b"data", self.pub)
+        cipher = ExtendedPQCipher(self.KEM, quiet=True, encryption_data=UNKNOWN)
+        import contextlib
+        import io
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(Exception):
+                cipher.decrypt(blob, self.priv)
+
+    def test_a_hostile_label_is_escaped_in_the_warning(self):
+        import contextlib
+        import io
+
+        honest = ExtendedPQCipher(self.KEM, quiet=True)
+        blob = honest.encrypt(b"data", self.pub)
+        cipher = ExtendedPQCipher(self.KEM, quiet=True, encryption_data="x\x1b[2J" + "A" * 200)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
             cipher.decrypt(blob, self.priv)
-        cipher.AESGCM.assert_not_called()
+        self.assertNotIn("\x1b", err.getvalue())
+        self.assertNotIn("A" * 60, err.getvalue())
 
     def test_refusal_does_not_echo_the_label_as_a_fallback_warning(self):
         cipher = ExtendedPQCipher(self.KEM, quiet=True)

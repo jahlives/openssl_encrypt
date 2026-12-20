@@ -44,7 +44,12 @@ class TestRule(unittest.TestCase):
             self.check(EncryptionAlgorithm.AES_GCM, label)
             self.check("fernet", label)
         self.check(None, "threefish-512")
-        self.check(EncryptionAlgorithm.ML_KEM_768_HYBRID, None)
+
+    def test_any_other_value_is_no_data_cipher_either(self):
+        for odd in ("rot13-gcm", "", None, 7):
+            with self.subTest(value=odd):
+                with self.assertRaises(ValueError):
+                    self.check(EncryptionAlgorithm.ML_KEM_768_HYBRID, odd)
 
     def test_the_reader_keeps_the_aliases(self):
         """What keeps existing files decryptable: the dispatch still takes the

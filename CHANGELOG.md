@@ -1975,6 +1975,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `derive-password --enable-scrypt` without `--scrypt-n`: the refusal on
     the 1.4 line names the way to the value 1.4.9 derived (leave out
     `--scrypt-rounds`).
+- **1.4.x: a PQC hybrid file with an unknown data-cipher label decrypts
+  again** (compatibility with 1.4.9). Releases up to 1.4.9 read a data-cipher
+  label they did not know as AES-GCM (and wrote AES-GCM bytes under it), so
+  such a file - written through the API - decrypted there. The fail-closed
+  dispatch of gitlab#356 / gitlab#363 refused it on this line. Decryption
+  takes such a label as AES-GCM again and prints a warning; the AEAD still
+  authenticates the bytes. Encryption with an unknown label stays refused,
+  now before anything is written. (Release 1.5 refuses the label on
+  decryption too.)
 - **1.4.x: PQC hybrid files are no longer written under a data-cipher name
   that is AES-GCM in disguise** (gitlab#315). The PQC hybrid writer of this
   line has no Threefish, Fernet or Camellia data cipher; with

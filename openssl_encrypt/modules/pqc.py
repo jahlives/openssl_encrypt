@@ -67,6 +67,22 @@ W24_MISLABELLED_14X_LABELS = frozenset(
 W24_AES_GCM_ALIAS_LABELS = W24_MISLABELLED_14X_LABELS - frozenset(PQC_DATA_CIPHERS)
 
 
+def unknown_label_warning(label) -> None:
+    """Say that a PQC data-cipher label is read as AES-GCM (1.4 line, decryption only).
+
+    Args:
+        label: The label from the file header (untrusted: escaped and cut).
+    """
+    message = (
+        "WARNING: this file records the PQC data cipher "
+        f"'{sanitize_for_display(str(label))[:40]}', which this release does not "
+        "know; reading it as AES-GCM, as releases up to 1.4.9 did. Re-encrypt the "
+        "file (release 1.5 refuses such a label)."
+    )
+    logger.warning(message)
+    eprint(message)
+
+
 def public_key_part(private_key: bytes) -> bytes:
     """
     Extract a deterministic public-key-like value from a private key.
@@ -584,6 +600,15 @@ class PQCipher:
         if isinstance(self.encryption_data, str) and (
             self.encryption_data in W24_AES_GCM_ALIAS_LABELS
         ):
+            return self.AESGCM(symmetric_key)
+        if operation == "decryption" and isinstance(self.encryption_data, str):
+            # 1.4 line (maintainer rule 2026-12-20: nothing 1.4.9 decrypts may
+            # stop decrypting here). Releases up to 1.4.9 READ any label they
+            # did not know as AES-GCM, and wrote AES-GCM bytes under it, so a
+            # file whose header carries such a label (written through the API)
+            # decrypted there. AES-GCM authenticates: bytes that are not
+            # AES-GCM under this key still fail. Encryption stays refused.
+            unknown_label_warning(self.encryption_data)
             return self.AESGCM(symmetric_key)
         shown = sanitize_for_display(str(self.encryption_data))[:40]
         raise ValueError(

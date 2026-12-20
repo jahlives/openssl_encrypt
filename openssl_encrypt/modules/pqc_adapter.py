@@ -20,7 +20,7 @@ from .algorithm_warnings import (
 from .crypt_utils import eprint, sanitize_for_display
 from .pqc import PQC_DATA_CIPHERS, W24_AES_GCM_ALIAS_LABELS
 from .pqc import PQCAlgorithm as CorePQCAlgorithm
-from .pqc import PQCipher, normalize_algorithm_name
+from .pqc import PQCipher, normalize_algorithm_name, unknown_label_warning
 from .pqc_liboqs import (
     LIBOQS_AVAILABLE,
     PQAlgorithm,
@@ -216,7 +216,13 @@ class ExtendedPQCipher(PQCipher):
                 f"Note: PQC data cipher label '{sanitize_for_display(encryption_data)[:40]}' is "
                 "AES-GCM on 1.4.x (W-24)"
             )
-        if not isinstance(dispatch, str) or dispatch not in SUPPORTED_DATA_CIPHERS:
+        # A label that is no string is never a label of a file. An unknown
+        # STRING label is not refused here any more: the object is built for
+        # decryption too, and releases up to 1.4.9 read such a file as AES-GCM
+        # (maintainer rule 2026-12-20: nothing 1.4.9 decrypts may stop
+        # decrypting on this line). encrypt() refuses it, decrypt() reads it
+        # as AES-GCM with a warning.
+        if not isinstance(dispatch, str):
             shown = sanitize_for_display(str(encryption_data))[:40]
             raise ValueError(
                 f"Unsupported encryption_data cipher '{shown}' for PQC hybrid encryption; "
@@ -530,9 +536,13 @@ class ExtendedPQCipher(PQCipher):
                         cipher = self.AESSIV(symmetric_key)
                     elif self._dispatch_cipher == "aes-ocb3":
                         cipher = self.AESOCB3(symmetric_key)
+                    elif isinstance(self.encryption_data, str):
+                        # Decryption on the 1.4 line: an unknown label is read
+                        # as AES-GCM, as releases up to 1.4.9 did (see __init__).
+                        # The AEAD still authenticates the bytes.
+                        unknown_label_warning(self.encryption_data)
+                        cipher = self.AESGCM(symmetric_key)
                     else:
-                        # gitlab#356: fail closed — never substitute AES-GCM for a label
-                        # this adapter does not know (cf. gitlab#295 in pqc.py).
                         secure_memzero(symmetric_key)
                         raise ValueError(
                             "Unsupported encryption_data cipher "

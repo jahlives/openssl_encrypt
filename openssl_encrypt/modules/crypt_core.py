@@ -1361,7 +1361,8 @@ def _reject_w24_pqc_data_cipher(algorithm, encryption_data) -> None:
         encryption_data: The requested data cipher of a PQC hybrid.
 
     Raises:
-        ValueError: A PQC hybrid algorithm with one of the W-24 labels.
+        ValueError: A PQC hybrid algorithm with one of the W-24 labels, or
+            with any other value that is no data cipher of this line.
     """
     name = getattr(algorithm, "value", algorithm)
     if not isinstance(name, str) or not name.endswith("-hybrid"):
@@ -1370,7 +1371,14 @@ def _reject_w24_pqc_data_cipher(algorithm, encryption_data) -> None:
         from .pqc import PQC_DATA_CIPHERS, W24_AES_GCM_ALIAS_LABELS
     except ImportError:
         return
-    if isinstance(encryption_data, str) and encryption_data in W24_AES_GCM_ALIAS_LABELS:
+    if not isinstance(encryption_data, str) or encryption_data not in PQC_DATA_CIPHERS:
+        if not (isinstance(encryption_data, str) and encryption_data in W24_AES_GCM_ALIAS_LABELS):
+            # any other label: never a cipher here (the reader of this line
+            # still takes it as AES-GCM for files that carry it)
+            raise ValueError(
+                "Refusing to encrypt with an unknown --encryption-data value and a "
+                f"post-quantum hybrid algorithm; use one of {', '.join(PQC_DATA_CIPHERS)}."
+            )
         raise ValueError(
             f"Refusing to encrypt with --encryption-data {encryption_data} and a "
             "post-quantum hybrid algorithm: this release line has no such data cipher "
