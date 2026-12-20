@@ -109,6 +109,31 @@ def _init_debug_state():
         _debug_state.initialized = True
 
 
+# Detailed error text without raw-exception passthrough. Off unless a caller
+# switches it on by calling set_error_details(): the test suite does (its
+# assertions read the details), a program embedding this module may. Never
+# from the environment - the PYTEST_CURRENT_TEST switch this replaces made
+# any process with that variable set behave differently (gitlab#338).
+_error_details = [False]
+
+
+def set_error_details(enabled) -> None:
+    """Include the detail text in SecureError messages (process-wide).
+
+    Unlike ``set_debug_mode`` this does not make exceptions pass through
+    unwrapped; it only decides whether the message carries the details.
+
+    Args:
+        enabled (bool): Whether messages carry their details.
+    """
+    _error_details[0] = bool(enabled)
+
+
+def error_details_enabled() -> bool:
+    """True when messages carry their details (``set_error_details`` or debug mode)."""
+    return bool(_error_details[0]) or get_debug_mode()
+
+
 def set_debug_mode(enabled):
     """
     Enable or disable debug mode for raw exception passthrough.
@@ -283,9 +308,11 @@ class SecureError(Exception):
         self.details = details
         self.original_exception = original_exception
 
-        # Detailed text only under pytest or an explicit --debug
-        # (set_debug_mode); never from a DEBUG environment variable (gitlab#343).
-        self.debug_mode = os.environ.get("PYTEST_CURRENT_TEST") is not None or get_debug_mode()
+        # Detailed text only with an explicit --debug (set_debug_mode) or an
+        # explicit set_error_details(True); never from an environment
+        # variable (gitlab#343; the PYTEST_CURRENT_TEST switch is gone,
+        # gitlab#338 - the test suite calls set_error_details).
+        self.debug_mode = error_details_enabled()
 
         # Build the error message based on environment
         if self.debug_mode and details:
@@ -426,68 +453,22 @@ def secure_error_handler(func=None, error_category=None):
                 raise
 
             except ValueError as e:
-                # Special handling for test cases, but with timing protections
-                if os.environ.get(
-                    "PYTEST_CURRENT_TEST"
-                ) is not None and "Invalid file format:" in str(e):
-                    # Add consistent timing jitter to mask any timing differences
-                    # This ensures even test cases don't leak timing information
-                    add_timing_jitter()
-                    # Create a new standardized error that's safe for tests
-                    error_message = "Invalid file format detected"
-                    # In test mode, we'll wrap the original exception in a ValidationError
-                    # This maintains compatibility while ensuring consistent handling
-                    if os.environ.get("PASS_THROUGH_TEST_ERRORS") == "1":
-                        # Only if explicitly requested will we pass through raw errors
-                        raise
-                    # Otherwise use secure error handling even in tests
-                    raise ValidationError(error_message, original_exception=e)
-
                 # Otherwise, assume validation error for ValueError
                 # Add jitter before raising standardized error
                 add_timing_jitter()
 
                 # Get details only in debug mode
-                details = (
-                    str(e)
-                    if (os.environ.get("PYTEST_CURRENT_TEST") is not None or get_debug_mode())
-                    else None
-                )
+                details = str(e) if error_details_enabled() else None
 
                 raise ValidationError(details=details, original_exception=e)
 
             except Exception as e:
-                # Special handling for test environment with improved security
-                if os.environ.get("PYTEST_CURRENT_TEST") is not None:
-                    # Secure handling of InvalidToken for wrong password tests
-                    if e.__class__.__name__ == "InvalidToken":
-                        # Add consistent timing jitter
-                        add_timing_jitter()
-                        # Create a standardized authentication error for consistency
-                        # This better masks timing differences between error paths
-                        if os.environ.get("PASS_THROUGH_TEST_ERRORS") == "1":
-                            # Only pass through raw errors if explicitly requested
-                            raise
-                        # Otherwise wrap in a secure authentication error
-                        raise AuthenticationError("Authentication failed", original_exception=e)
-
-                    # Allow FileNotFoundError to pass through for directory tests
-                    if isinstance(e, FileNotFoundError):
-                        # Add jitter before re-raising
-                        add_timing_jitter()
-                        # Re-raise the original exception for test compatibility
-                        raise
-
                 # Generic exception handling with appropriate categorization
                 # Add jitter before raising standardized error
                 add_timing_jitter()
 
                 # Get details only in debug mode
-                details = (
-                    str(e)
-                    if (os.environ.get("PYTEST_CURRENT_TEST") is not None or get_debug_mode())
-                    else None
-                )
+                details = str(e) if error_details_enabled() else None
 
                 # Choose the appropriate error type based on the provided category
                 # or infer it from context

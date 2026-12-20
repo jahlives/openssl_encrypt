@@ -10216,15 +10216,11 @@ def main_with_args(args=None):
                     except KeyError:
                         pass  # Already cleared
 
-                    # Skip validation in test mode
-                    in_test_mode = os.environ.get("PYTEST_CURRENT_TEST") is not None
-
                     # Validate password strength if policy is enabled, not in force mode, and not in test mode
                     if (
                         args.action == "encrypt"  # gitlab#322: never gate an EXISTING credential
                         and args.password_policy != "none"
                         and not args.force_password
-                        and not in_test_mode
                     ):
                         try:
                             # Create policy with user-specified parameters
@@ -10273,15 +10269,12 @@ def main_with_args(args=None):
 
                 # If password provided as argument
                 elif args.password:
-                    # Skip validation in test mode
-                    in_test_mode = os.environ.get("PYTEST_CURRENT_TEST") is not None
 
                     # Validate password strength if policy is enabled, not in force mode, and not in test mode
                     if (
                         args.action == "encrypt"  # gitlab#322: never gate an EXISTING credential
                         and args.password_policy != "none"
                         and not args.force_password
-                        and not in_test_mode
                     ):
                         try:
                             # Create policy with user-specified parameters
@@ -10356,14 +10349,12 @@ def main_with_args(args=None):
                             if pwd1 == pwd2:
                                 # Validate password if policy is enabled, not forced, and not in test mode
                                 valid_password = True
-                                in_test_mode = os.environ.get("PYTEST_CURRENT_TEST") is not None
 
                                 if (
                                     args.action
                                     == "encrypt"  # gitlab#322: never gate an EXISTING credential
                                     and args.password_policy != "none"
                                     and not args.force_password
-                                    and not in_test_mode
                                 ):
                                     try:
                                         # Create policy with user-specified parameters

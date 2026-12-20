@@ -571,6 +571,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Production code no longer behaves differently when `PYTEST_CURRENT_TEST`
+  is set** (gitlab#338, gitlab#351). The variable - which any process can
+  carry - switched off the three password-policy gates of `encrypt`, added
+  the detail text to error messages, let raw exceptions and a different
+  exception type through in several places, and made the writer store a
+  16-byte nonce where 12 are used. All of these switches are gone; the
+  test suite asks for what it needs explicitly (`set_error_details`,
+  `--force-password`, `OPENSSL_ENCRYPT_TESTING=1` for the trust callback
+  used by tests). A PQC hybrid file whose recorded content hash did not match used
+  to "bypass" the check outside the test suite and hand back empty
+  content; that is an integrity error now, as for every other algorithm.
 - **Header- and error-derived text is escaped before it is printed**
   (gitlab#339, gitlab#385). The remote pepper plugin name and the cascade
   cipher chain from a file header, the PQC data-cipher label in the

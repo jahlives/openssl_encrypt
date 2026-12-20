@@ -2867,10 +2867,15 @@ class TestErrorMessageConsistency(unittest.TestCase):
         self.assertTrue(str(memory_error).startswith("Security memory operation failed"))
 
         # In production mode, debug details should not be included
-        with patch.dict("os.environ", {}, clear=True):  # Simulate production
+        from openssl_encrypt.modules.crypt_errors import set_error_details
+
+        set_error_details(False)  # production default; the suite's conftest switches it on
+        try:
             validation_error = ValidationError("debug details")
             self.assertEqual(str(validation_error), "Security validation check failed")
             self.assertNotIn("debug details", str(validation_error))
+        finally:
+            set_error_details(True)
 
 
 class TestAdvancedTestingFramework(unittest.TestCase):

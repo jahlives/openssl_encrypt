@@ -335,7 +335,7 @@ class SecureMemoryAllocator:
         # (crypt_errors.set_debug_mode); never a DEBUG env var (gitlab#343).
         from .crypt_errors import get_debug_mode
 
-        self.debug_mode = get_debug_mode() or os.environ.get("PYTEST_CURRENT_TEST") is not None
+        self.debug_mode = get_debug_mode()
         self.quiet = not self.debug_mode  # Quiet mode is the opposite of debug mode
 
         # Memory-locking status, surfaced to callers regardless of debug mode

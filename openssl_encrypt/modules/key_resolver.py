@@ -269,7 +269,7 @@ def silent_trust_callback(bundle: "PublicKeyBundle") -> bool:
     Raises:
         RuntimeError: If called outside of a test environment
     """
-    if not os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("OPENSSL_ENCRYPT_TESTING"):
+    if os.environ.get("OPENSSL_ENCRYPT_TESTING") != "1":
         raise RuntimeError(
             "silent_trust_callback is only allowed in test environments. "
             "Set OPENSSL_ENCRYPT_TESTING=1 to override."

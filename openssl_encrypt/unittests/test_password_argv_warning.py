@@ -32,6 +32,7 @@ class TestPasswordArgvWarning(unittest.TestCase):
                     dst,
                     "-p",
                     "secretpass",
+                    "--force-password",  # a fixture password, not a policy test
                     "--quiet",
                 ],
                 capture_output=True,

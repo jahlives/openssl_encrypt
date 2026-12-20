@@ -40,12 +40,16 @@ def _env(debug_value):
     environment = {k: v for k, v in os.environ.items() if k not in ("DEBUG", "PYTEST_CURRENT_TEST")}
     if debug_value is not None:
         environment["DEBUG"] = debug_value
+    from openssl_encrypt.modules.crypt_errors import set_error_details
+
     with mock.patch.dict(os.environ, environment, clear=True):
         reset_debug_mode()
+        set_error_details(False)  # the suite's conftest switches details on
         try:
             yield
         finally:
             reset_debug_mode()
+            set_error_details(True)
 
 
 @secure_decrypt_error_handler

@@ -6,10 +6,19 @@ Provides per-test isolation for process-global state that would otherwise leak
 between tests sharing a pytest-xdist worker process.
 """
 
+import os
+
 import pytest
 
-from openssl_encrypt.modules.crypt_errors import set_debug_mode
+from openssl_encrypt.modules.crypt_errors import set_debug_mode, set_error_details
 from openssl_encrypt.modules.debug_redaction import set_show_secrets
+
+# gitlab#338: production code no longer looks at PYTEST_CURRENT_TEST. What the
+# suite needs from it is requested explicitly here: error messages that carry
+# their details (the assertions read them), and the named opt-in of the
+# keyserver trust callback used by tests (inherited by CLI subprocesses).
+set_error_details(True)
+os.environ.setdefault("OPENSSL_ENCRYPT_TESTING", "1")
 
 
 @pytest.fixture(autouse=True)
@@ -32,6 +41,7 @@ def _reset_debug_mode():
     """
     set_debug_mode(False)
     set_show_secrets(False)
+    set_error_details(True)
     yield
 
 

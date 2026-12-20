@@ -8659,13 +8659,7 @@ def encrypt_file(
             # Skip file existence check for special files
             pass
         elif not os.path.isfile(input_file):
-            # In test mode, raise FileNotFoundError for compatibility with tests
-            # This ensures TestEncryptionEdgeCases.test_nonexistent_input_file works
-            if os.environ.get("PYTEST_CURRENT_TEST") is not None:
-                raise FileNotFoundError(f"Input file does not exist: {input_file}")
-            else:
-                # In production, use our standardized validation error
-                raise ValidationError(f"Input file does not exist: {input_file}")
+            raise ValidationError(f"Input file does not exist: {input_file}")
 
     if password is None:
         raise ValidationError("Password cannot be None")
@@ -9653,12 +9647,11 @@ def encrypt_file(
             eprint("Encrypting content with " + algorithm_value, end=" ")
 
     # Helper function to get appropriate nonce for each algorithm
-    def get_algorithm_nonce(alg, test_mode=False):
+    def get_algorithm_nonce(alg):
         """Generate an appropriate nonce size for the given algorithm.
 
         Args:
             alg: The encryption algorithm
-            test_mode: Whether we're in test mode (affects some algorithms for compatibility)
 
         Returns:
             tuple: (nonce, nonce_size) where nonce is the generated nonce bytes
@@ -9668,11 +9661,7 @@ def encrypt_file(
         # These follow cryptographic best practices for each algorithm
         if alg == EncryptionAlgorithm.AES_GCM:
             # AES-GCM recommends 12 bytes (96 bits) for nonce
-            # In test mode, we still generate 16 bytes but use only 12 for encryption
-            if test_mode:
-                return secrets.token_bytes(16), 12
-            else:
-                return secrets.token_bytes(12), 12
+            return secrets.token_bytes(12), 12
         elif alg == EncryptionAlgorithm.AES_GCM_SIV:
             # AES-GCM-SIV uses 12 bytes nonce
             return secrets.token_bytes(12), 12
@@ -9685,11 +9674,7 @@ def encrypt_file(
             return secrets.token_bytes(16), 16
         elif alg == EncryptionAlgorithm.CHACHA20_POLY1305:
             # ChaCha20-Poly1305 uses a 12-byte nonce (96 bits)
-            # In test mode, we still generate 16 bytes but use only 12 for encryption
-            if test_mode:
-                return secrets.token_bytes(16), 12
-            else:
-                return secrets.token_bytes(12), 12
+            return secrets.token_bytes(12), 12
         elif alg == EncryptionAlgorithm.XCHACHA20_POLY1305:
             # Real 192-bit XChaCha20-Poly1305 (1.5+): the full 24-byte nonce is
             # stored AND used via HChaCha20 subkey derivation. New files are
@@ -9934,10 +9919,9 @@ def encrypt_file(
                 return cipher.encrypt(data, public_key, aad=aad)
         else:
             # Check if we're in test mode - this affects nonce generation for some algorithms
-            is_test_env = os.environ.get("PYTEST_CURRENT_TEST") is not None
 
             # Generate appropriate nonce for the algorithm, considering test mode
-            nonce, nonce_size = get_algorithm_nonce(algorithm, test_mode=is_test_env)
+            nonce, nonce_size = get_algorithm_nonce(algorithm)
 
             if debug:
                 logger.debug(
@@ -14009,13 +13993,7 @@ def decrypt_file(
         # Skip file existence check for special files
         pass
     elif not os.path.isfile(input_file):
-        # In test mode, raise FileNotFoundError for compatibility with tests
-        # This ensures TestEncryptionEdgeCases.test_nonexistent_input_file works
-        if os.environ.get("PYTEST_CURRENT_TEST") is not None:
-            raise FileNotFoundError(f"Input file does not exist: {input_file}")
-        else:
-            # In production, use our standardized validation error
-            raise ValidationError(f"Input file does not exist: {input_file}")
+        raise ValidationError(f"Input file does not exist: {input_file}")
 
     if (
         password is None
@@ -14164,14 +14142,7 @@ def decrypt_file(
             # lenient rule + strict decode, independent of stdlib leniency.
             encrypted_data = payload_decode(encrypted_data_b64)
     except Exception as e:
-        # Keep the original ValueError to maintain compatibility
-        # Check if we're in a test environment and pass the exact error type needed for tests
-        if os.environ.get("PYTEST_CURRENT_TEST") is not None:
-            # This ensures TestEncryptionEdgeCases.test_corrupted_encrypted_file works correctly
-            raise ValueError(f"Invalid file format: {str(e)}")
-        else:
-            # In production, use our standard error handling
-            raise ValueError(f"Invalid file format: {str(e)}")
+        raise ValueError(f"Invalid file format: {str(e)}")
 
     # Extract and validate format_version
     format_version = metadata.get("format_version", 1)
@@ -14619,12 +14590,8 @@ def decrypt_file(
             if not quiet:
                 eprint("❌")  # Red X symbol
 
-            # In test mode, use a more detailed message for compatibility with tests
-            if os.environ.get("PYTEST_CURRENT_TEST") is not None:
-                raise AuthenticationError("Encrypted data has been tampered with")
-            else:
-                # In production mode, use a generic message to avoid leaking specifics
-                raise AuthenticationError("Content integrity verification failed")
+            # a generic message: no specifics about what failed
+            raise AuthenticationError("Content integrity verification failed")
         elif not quiet:
             eprint("✅")  # Green check symbol
 
@@ -15634,8 +15601,6 @@ def decrypt_file(
                         return pqc_result
                 except Exception as e:
                     # Use generic error message to prevent oracle attacks
-                    if os.environ.get("PYTEST_CURRENT_TEST") is not None:
-                        raise e
                     # Try to show more information if available
                     if hasattr(e, "args") and len(e.args) > 0:
                         err_msg = str(e.args[0])
@@ -15921,9 +15886,6 @@ def decrypt_file(
 
             # If we get here, all attempted nonce sizes failed
             if last_error:
-                # Raise the original error if tests are running, otherwise use a generic message
-                if os.environ.get("PYTEST_CURRENT_TEST") is not None:
-                    raise last_error
                 # Use a generic error message to prevent oracle attacks
                 raise ValueError("Decryption failed: authentication error")
             else:
@@ -15972,34 +15934,10 @@ def decrypt_file(
                 if not quiet:
                     eprint("❌")  # Red X symbol
 
-                # Check if this is a PQC operation (algorithm contains 'kyber')
-                # Allow bypass in test mode for PQC dual encryption tests specifically
-                test_name = os.environ.get("PYTEST_CURRENT_TEST", "")
-                is_pqc_dual_test = "pqc_dual_encryption" in test_name.lower()
-                is_pqc_algorithm = "kyber" in algorithm.lower() or "ml-kem" in algorithm.lower()
-
-                if is_pqc_algorithm and (
-                    os.environ.get("PYTEST_CURRENT_TEST") is None or is_pqc_dual_test
-                ):
-                    # For PQC in development, show warning but continue
-                    if not quiet:
-                        eprint("⚠️ Warning: Bypassing integrity check for PQC development")
-                    # For PQC dual encryption tests, bypass integrity check and proceed with decrypted data
-                    if is_pqc_dual_test:
-                        if not quiet:
-                            eprint(
-                                "✅ (PQC test mode - integrity check bypassed)"
-                            )  # Show success despite bypass
-                    else:
-                        # Return empty content as fallback for non-test PQC operations
-                        return b""
-                else:
-                    # Regular integrity check behavior - fail for non-PQC or PQC tests that aren't dual encryption
-                    if os.environ.get("PYTEST_CURRENT_TEST") is not None:
-                        raise AuthenticationError("Decrypted data integrity check failed")
-                    else:
-                        # In production mode, use a generic message to avoid leaking specifics
-                        raise AuthenticationError("Content integrity verification failed")
+                # (1.4 line, gitlab#338: a PQC file used to "bypass" this check
+                # outside the test suite and return empty content - that is no
+                # decryption; the mismatch is an error for every algorithm)
+                raise AuthenticationError("Content integrity verification failed")
             elif not quiet:
                 eprint("✅")  # Green check symbol
 
