@@ -531,5 +531,115 @@ class TestCustomListBounds(unittest.TestCase):
         self.assertTrue(checker.is_common_password("from-the-pipe"))
 
 
+class TestWordListReader(unittest.TestCase):
+    """gitlab#351 second review: bounded lines, one read per process."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pol351l-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        saved = dict(password_policy.CommonPasswordChecker._LOADED_LISTS)
+        password_policy.CommonPasswordChecker._LOADED_LISTS.clear()
+        self.addCleanup(password_policy.CommonPasswordChecker._LOADED_LISTS.update, saved)
+        self.addCleanup(password_policy.CommonPasswordChecker._LOADED_LISTS.clear)
+
+    @staticmethod
+    def _lines(data: bytes, block: int = 1024 * 1024):
+        handle = io.BytesIO(data)
+        real_read = handle.read
+        handle.read = lambda _size=-1: real_read(block)
+        return list(password_policy.CommonPasswordChecker._list_lines(handle, 1 << 30))
+
+    def test_line_endings_as_in_text_mode(self):
+        data = b"alpha\nbravo\r\ncharlie\rdelta\n\nlast"
+        expected = [b"alpha", b"bravo", b"charlie", b"delta", b"", b"last"]
+        for block in (1, 2, 3, 5, 7, 1024):
+            with self.subTest(block=block):
+                self.assertEqual(self._lines(data, block), expected)
+
+    def test_a_line_ending_split_across_two_reads_is_one_ending(self):
+        self.assertEqual(self._lines(b"ab\r\ncd", 3), [b"ab", b"cd"])
+        self.assertEqual(self._lines(b"ab\r\rcd", 3), [b"ab", b"", b"cd"])
+
+    def test_overlong_lines_are_dropped_and_the_rest_is_kept(self):
+        longest = password_policy.CommonPasswordChecker.MAX_LIST_LINE_BYTES
+        data = b"before\n" + b"x" * (longest + 1) + b"\nexact" + b"y" * (longest - 5) + b"\nafter"
+        for block in (64, 4096, 1024 * 1024):
+            with self.subTest(block=block):
+                lines = self._lines(data, block)
+                self.assertEqual(lines[0], b"before")
+                self.assertEqual(len(lines[1]), longest)
+                self.assertEqual(lines[2], b"after")
+                self.assertEqual(len(lines), 3)
+
+    def test_a_list_without_line_endings_is_read_in_linear_time(self):
+        import time
+
+        data = b"z" * (48 * 1024 * 1024)
+        started = time.monotonic()
+        self.assertEqual(self._lines(data), [])
+        # the quadratic reader copied ~1 GiB for this input (tens of seconds)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_regular_list_is_read_once_and_again_after_it_changed(self):
+        path = os.path.join(self.tmp, "words.txt")
+        with open(path, "w") as handle:
+            handle.write("Correct-Horse-1\n")
+        real_open = os.open
+        opened = []
+
+        def counting_open(target, *args, **kwargs):
+            if target == path:
+                opened.append(target)
+            return real_open(target, *args, **kwargs)
+
+        with mock.patch("os.open", side_effect=counting_open):
+            first = password_policy.CommonPasswordChecker(path)
+            second = password_policy.CommonPasswordChecker(path)
+            self.assertEqual(len(opened), 1)
+            self.assertTrue(first.is_common_password("Correct-Horse-1"))
+            self.assertTrue(second.is_common_password("Correct-Horse-1"))
+            with open(path, "w") as handle:
+                handle.write("Another-Entry-22\nand-one-more-333\n")
+            third = password_policy.CommonPasswordChecker(path)
+            self.assertEqual(len(opened), 2)
+            self.assertTrue(third.is_common_password("Another-Entry-22"))
+            self.assertFalse(third.is_common_password("Correct-Horse-1"))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_a_pipe_is_read_once_and_applies_to_every_check(self):
+        if password_policy.PASSWORD_LIST_MUST_BE_REGULAR:
+            self.skipTest("this line refuses a list that is not a regular file")
+        import threading
+
+        path = os.path.join(self.tmp, "words.fifo")
+        os.mkfifo(path)
+
+        def feed():
+            with open(path, "w") as handle:
+                handle.write("Piped-Entry-4444\n")
+
+        writer = threading.Thread(target=feed, daemon=True)
+        writer.start()
+        first = password_policy.CommonPasswordChecker(path)
+        writer.join(10)
+        # nobody writes any more: a second open would block for ever
+        second = password_policy.CommonPasswordChecker(path)
+        self.assertTrue(first.is_common_password("Piped-Entry-4444"))
+        self.assertTrue(second.is_common_password("Piped-Entry-4444"))
+
+    def test_a_source_that_gives_nothing_is_not_a_loaded_list(self):
+        if password_policy.PASSWORD_LIST_MUST_BE_REGULAR:
+            self.skipTest("this line refuses a list that is not a regular file")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            first = password_policy.CommonPasswordChecker(os.devnull)
+            second = password_policy.CommonPasswordChecker(os.devnull)
+        self.assertIn("is not used", err.getvalue())
+        self.assertEqual(err.getvalue().count("is not used"), 2)
+        # the default lists stand in, as the warning says
+        self.assertTrue(first.is_common_password("password"))
+        self.assertTrue(second.is_common_password("password"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -513,17 +513,32 @@ class CommonPasswordChecker:
                 self._load_embedded_passwords()
                 self.loaded_at_least_one = True
 
-    @staticmethod
-    def _list_lines(handle, limit: int):
+    #: Longest line of a word list that is looked at; longer ones are dropped
+    #: (no password policy accepts or needs a multi-kilobyte "common password").
+    MAX_LIST_LINE_BYTES = 4096
+
+    #: Lists already read in this process, by path as given: the digests, or
+    #: ``None`` for a source that is not a regular file and could not be used.
+    #: One run builds the policy several times (second password, main
+    #: password, keystore password); a pipe can be read only once and must
+    #: apply to every one of those checks (gitlab#351).
+    _LOADED_LISTS: dict = {}
+
+    @classmethod
+    def _list_lines(cls, handle, limit: int, counter: Optional[list] = None):
         """Yield the lines of a word list read as bytes, with a size bound.
 
         Lines end at LF, CR or CRLF, as they did when the list was read in
-        text mode. The file is read in blocks, so a list without any line
-        ending never becomes one unbounded read.
+        text mode. The file is read in blocks and only the new block is
+        scanned, so a list without any line ending is neither one unbounded
+        read nor copied over and over; a line longer than
+        :attr:`MAX_LIST_LINE_BYTES` is dropped.
 
         Args:
             handle: The list, opened in binary mode.
             limit: Most bytes that may be read.
+            counter: If given, a one-element list that receives the number of
+                bytes read.
 
         Yields:
             One line (bytes, without its line ending) at a time.
@@ -533,17 +548,40 @@ class CommonPasswordChecker:
         """
         seen = 0
         carry = b""
+        dropping = False  # inside a line that already exceeded the bound
+        after_cr = False  # the previous block ended in CR: a leading LF belongs to it
+        longest = cls.MAX_LIST_LINE_BYTES
         while True:
             block = handle.read(1024 * 1024)
             if not block:
                 break
             seen += len(block)
+            if counter is not None:
+                counter[0] = seen
             if seen > limit:
                 raise ValueError(f"larger than {limit} bytes")
-            pieces = (carry + block).replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
-            carry = pieces.pop()
-            yield from pieces
-        if carry:
+            if after_cr and block.startswith(b"\n"):
+                block = block[1:]
+            after_cr = block.endswith(b"\r")
+            pieces = block.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+            last = pieces.pop()
+            if pieces:
+                # the first piece completes the line carried over
+                if not dropping and len(carry) + len(pieces[0]) <= longest:
+                    yield carry + pieces[0]
+                carry = b""
+                dropping = False
+                for piece in pieces[1:]:
+                    if len(piece) <= longest:
+                        yield piece
+            if dropping:
+                continue
+            if len(carry) + len(last) > longest:
+                carry = b""
+                dropping = True
+            else:
+                carry += last
+        if carry and not dropping:
             yield carry
 
     def _load_password_list(self, path: str) -> bool:
@@ -556,6 +594,7 @@ class CommonPasswordChecker:
         password than the list contains (gitlab#351). Where
         :data:`PASSWORD_LIST_MUST_BE_REGULAR` is set the list has to be a
         regular file; otherwise a pipe is read as before, within the bounds.
+        A list is read once per process (see :attr:`_LOADED_LISTS`).
 
         Args:
             path: Path to the password file
@@ -563,7 +602,28 @@ class CommonPasswordChecker:
         Returns:
             bool: True when the file was read to its end.
         """
+        # A regular file is identified by what it is now, so a list that was
+        # rewritten is read again; anything else can be read only once.
+        key = (str(path),)
+        try:
+            before = os.stat(path)
+            if stat.S_ISREG(before.st_mode):
+                key += (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        except OSError:
+            pass
+        if key in self._LOADED_LISTS:
+            cached = self._LOADED_LISTS[key]
+            if cached is None:
+                eprint(
+                    "Warning: Could not load common password list from "
+                    f"{sanitize_for_display(str(path))}: it could be read only once and "
+                    "gave no list"
+                )
+                return False
+            self._take(cached)
+            return True
         hashes = set()
+        regular = True
         try:
             flags = os.O_RDONLY
             if PASSWORD_LIST_MUST_BE_REGULAR:
@@ -572,11 +632,13 @@ class CommonPasswordChecker:
             fd = os.open(path, flags)
             with os.fdopen(fd, "rb") as f:
                 size = os.fstat(f.fileno())
-                if PASSWORD_LIST_MUST_BE_REGULAR and not stat.S_ISREG(size.st_mode):
+                regular = stat.S_ISREG(size.st_mode)
+                if PASSWORD_LIST_MUST_BE_REGULAR and not regular:
                     raise ValueError("not a regular file")
-                if stat.S_ISREG(size.st_mode) and size.st_size > MAX_PASSWORD_LIST_BYTES:
+                if regular and size.st_size > MAX_PASSWORD_LIST_BYTES:
                     raise ValueError(f"larger than {MAX_PASSWORD_LIST_BYTES} bytes")
-                for raw in self._list_lines(f, MAX_PASSWORD_LIST_BYTES):
+                counter = [0]
+                for raw in self._list_lines(f, MAX_PASSWORD_LIST_BYTES, counter):
                     try:
                         password = raw.decode("utf-8").strip()
                     except UnicodeDecodeError:
@@ -586,19 +648,33 @@ class CommonPasswordChecker:
                         hashes.add(hashlib.sha256(password.encode("utf-8")).digest())
                         if len(hashes) > MAX_PASSWORD_LIST_ENTRIES:
                             raise ValueError(f"more than {MAX_PASSWORD_LIST_ENTRIES} entries")
+                if not regular and counter[0] == 0:
+                    # a pipe that was already drained, or that nobody wrote to:
+                    # "loaded, no entries" would silently switch the list off
+                    raise ValueError("it gave no data")
         except Exception as e:
             # Don't raise exception if loading fails - just continue with what we have
             eprint(
                 "Warning: Could not load common password list from "
                 f"{sanitize_for_display(str(path))}: {sanitize_for_display(str(e))}"
             )
+            if not regular:
+                # it cannot be read again; opening it once more could block
+                self._LOADED_LISTS[key] = None
             return False
-        if self.password_hashes:
+        self._LOADED_LISTS[key] = frozenset(hashes) if len(hashes) < 100000 else hashes
+        self._take(self._LOADED_LISTS[key])
+        return True
+
+    def _take(self, hashes) -> None:
+        """Add an already loaded list to this checker without copying a large one."""
+        if self.password_hashes or isinstance(hashes, frozenset):
             self.password_hashes.update(hashes)
         else:
-            # no second copy of a large list
+            # A large list is shared, not copied. What later gets added to it
+            # (other lists, the embedded baseline) only ever adds passwords
+            # that every checker treats as common anyway.
             self.password_hashes = hashes
-        return True
 
     def _load_embedded_passwords(self) -> None:
         """Load the embedded password list."""
