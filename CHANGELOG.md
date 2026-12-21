@@ -1767,6 +1767,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The version module names the same license as the package metadata**
+  (gitlab#338). `openssl_encrypt.version` still said MIT; the project
+  license is Hippocratic-3.0, as `setup.py` and the Flatpak metadata
+  already state.
+
 - **Files with Whirlpool rounds written on a system without the whirlpool
   module decrypt again without a setting** (1.4 line; gitlab#294 follow-up).
   Releases up to 1.4.9 put SHA-512 in place of a Whirlpool stage that
