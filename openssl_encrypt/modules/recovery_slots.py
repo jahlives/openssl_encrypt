@@ -511,7 +511,9 @@ def _pqc_kek(shared_secret: bytes, salt: bytes) -> bytes:
         length=32,
         salt=bytes(salt),
         info=_PQC_INFO,
-    ).derive(bytes(shared_secret))
+    ).derive(
+        shared_secret
+    )  # gitlab#381: accepts the wipeable buffer, no copy
 
 
 def build_pqc_slot(
@@ -538,14 +540,12 @@ def build_pqc_slot(
 
     wrapper = PasswordWrapper(kem_algorithm, quiet=True)
     encapsulated_key, shared_secret = wrapper.encapsulate(recipient_public_key)
-    shared = bytearray(shared_secret)
     kek = None
     try:
         salt = secrets.token_bytes(_RECOVERY_SLOT_SALT_BYTES)
-        kek = bytearray(_pqc_kek(bytes(shared), salt))
+        kek = bytearray(_pqc_kek(shared_secret, salt))
         wrapped = wrap_dek(bytes(dek), kek)
     finally:
-        secure_memzero(shared)
         secure_memzero(shared_secret)  # gitlab#379: the KEM result is wipeable now
         if kek is not None:
             secure_memzero(kek)
@@ -590,13 +590,11 @@ def unlock_pqc_slot(slot: dict, recipient_private_key: bytes) -> bytearray:
     shared_secret = wrapper.decapsulate(
         base64.b64decode(params["encapsulated_key"]), recipient_private_key
     )
-    shared = bytearray(shared_secret)
     kek = None
     try:
-        kek = bytearray(_pqc_kek(bytes(shared), base64.b64decode(params["salt"])))
+        kek = bytearray(_pqc_kek(shared_secret, base64.b64decode(params["salt"])))
         return unwrap_dek(base64.b64decode(slot["wrap"]), kek)
     finally:
-        secure_memzero(shared)
         secure_memzero(shared_secret)  # gitlab#379: the KEM result is wipeable now
         if kek is not None:
             secure_memzero(kek)

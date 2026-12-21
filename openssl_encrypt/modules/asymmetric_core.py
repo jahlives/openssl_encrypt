@@ -37,6 +37,10 @@ class PasswordWrapperError(Exception):
     pass
 
 
+# The shortest shared secret a supported KEM produces (ML-KEM: 32 bytes).
+MIN_SHARED_SECRET_BYTES = 32
+
+
 class PasswordWrapper:
     """
     KEM-based password wrapping for asymmetric encryption.
@@ -234,6 +238,9 @@ class PasswordWrapper:
             raise TypeError("Shared secret must be bytes or bytearray")
         if encapsulated_key is not None and not isinstance(encapsulated_key, bytes):
             raise TypeError("Encapsulated key must be bytes")
+        # gitlab#381: never derive a wrap key from a truncated or empty secret
+        if len(shared_secret) < MIN_SHARED_SECRET_BYTES:
+            raise PasswordWrapperError("Shared secret is too short to wrap a password")
 
         # Derive AES-256 key from shared secret
         # Use HKDF-style derivation with domain separation
@@ -608,7 +615,7 @@ def wrap_password_for_recipient(
         # Wrap shared secret in SecureBytes
         with SecureBytes(shared_secret_raw) as shared_secret:
             # Wrap password
-            encrypted_password = wrapper.wrap_password(password, bytes(shared_secret))
+            encrypted_password = wrapper.wrap_password(password, shared_secret)
 
         return encapsulated_key, encrypted_password
 
@@ -651,7 +658,7 @@ def unwrap_password_for_recipient(
         # Wrap shared secret in SecureBytes
         with SecureBytes(shared_secret_raw) as shared_secret:
             # Unwrap password
-            password = wrapper.unwrap_password(encrypted_password, bytes(shared_secret))
+            password = wrapper.unwrap_password(encrypted_password, shared_secret)
 
         return password
 
@@ -684,7 +691,7 @@ if __name__ == "__main__":
         encapsulated_key, shared_secret_raw = wrapper.encapsulate(recipient_pubkey)
 
         with SecureBytes(shared_secret_raw) as shared_secret:
-            encrypted_password = wrapper.wrap_password(bytes(secure_password), bytes(shared_secret))
+            encrypted_password = wrapper.wrap_password(bytes(secure_password), shared_secret)
 
     eprint(f"Encapsulated key: {len(encapsulated_key)} bytes")
     eprint(f"Encrypted password: {len(encrypted_password)} bytes")
@@ -694,7 +701,7 @@ if __name__ == "__main__":
         shared_secret_raw2 = wrapper.decapsulate(encapsulated_key, priv_crypto.get_bytes())
 
         with SecureBytes(shared_secret_raw2) as shared_secret2:
-            password_recovered = wrapper.unwrap_password(encrypted_password, bytes(shared_secret2))
+            password_recovered = wrapper.unwrap_password(encrypted_password, shared_secret2)
 
     # Verify (wrap recovered password in SecureBytes for secure cleanup)
     with SecureBytes(password_recovered) as recovered:

@@ -7660,7 +7660,7 @@ def decrypt_file_asymmetric(
                 # Unwrap password
                 password_unwrapped = wrapper.unwrap_password(
                     encrypted_password,
-                    bytes(password_secure),
+                    password_secure,
                     encapsulated_key=encapsulated_key,
                     wrap_version=wrap_version,
                 )
@@ -7970,7 +7970,7 @@ def encrypt_file_asymmetric(
                     with SecureBytes(shared_secret_raw) as shared_secret:
                         encrypted_password = wrapper.wrap_password(
                             bytes(secure_password),
-                            bytes(shared_secret),
+                            shared_secret,
                             encapsulated_key=encapsulated_key,
                         )
 
