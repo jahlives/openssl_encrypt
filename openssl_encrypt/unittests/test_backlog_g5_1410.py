@@ -112,3 +112,131 @@ class TestUnknownDataCipherLabelIsRefusedEarly(unittest.TestCase):
         blob = writer.encrypt(b"payload", public_key)
         reader = pqc_module.PQCipher("ML-KEM-768", quiet=True, encryption_data="rot13-gcm")
         self.assertEqual(reader.decrypt(blob, private_key), b"payload")
+
+
+def _streamed_file(directory: str, data: bytes):
+    """Write ``data`` as a streamed payload; returns what a decryptor needs."""
+    import base64
+    import json
+    import secrets
+
+    from openssl_encrypt.modules.streaming import StreamingEncryptor
+
+    key = secrets.token_bytes(32)
+    plain = os.path.join(directory, "plain.bin")
+    with open(plain, "wb") as handle:
+        handle.write(data)
+    encrypted = os.path.join(directory, "plain.enc")
+    encryptor = StreamingEncryptor(key=key, algorithm="aes-gcm", chunk_size=1024)
+    chunk_count = encryptor.get_chunk_count(len(data))
+    metadata = {
+        "format_version": 12,
+        "streaming": {
+            "enabled": True,
+            "chunk_size": 1024,
+            "chunk_count": chunk_count,
+            "nonce_prefix": base64.b64encode(encryptor.nonce_prefix).decode("ascii"),
+        },
+        "encryption": {"cascade": False, "algorithm": "aes-gcm"},
+    }
+    metadata_b64 = base64.b64encode(json.dumps(metadata).encode("utf-8"))
+    encryptor.encrypt_file(plain, encrypted, metadata_b64, chunk_count, quiet=True)
+    os.unlink(plain)
+    return encrypted, key, metadata_b64, encryptor.nonce_prefix, chunk_count
+
+
+class TestStreamingPartIsOverwrittenBeforeRemoval(unittest.TestCase):
+    """gitlab#384 item 2: a discarded ``.part`` is shredded, not just unlinked."""
+
+    def setUp(self) -> None:
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory(prefix="g5-part-")
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = self._tmp.name
+
+    def _decrypt_recording_discards(self, corrupt_offset_from_end: int):
+        from openssl_encrypt.modules import streaming
+        from openssl_encrypt.modules.streaming import StreamingDecryptor
+
+        encrypted, key, metadata_b64, nonce_prefix, chunk_count = _streamed_file(
+            self.tmp, os.urandom(5000)
+        )
+        with open(encrypted, "r+b") as handle:
+            handle.seek(-corrupt_offset_from_end, os.SEEK_END)
+            byte = handle.read(1)
+            handle.seek(-1, os.SEEK_CUR)
+            handle.write(bytes([byte[0] ^ 0xFF]))
+        seen = []
+        real_shred = streaming_shred_target()
+
+        def recording_shred(path, passes=3, quiet=False, secure_mode=False):
+            with open(path, "rb") as staged:
+                seen.append((os.path.basename(path), len(staged.read()), passes, quiet))
+            return real_shred(path, passes=passes, quiet=quiet, secure_mode=secure_mode)
+
+        output = os.path.join(self.tmp, "out.bin")
+        decryptor = StreamingDecryptor(
+            key=key, algorithm="aes-gcm", nonce_prefix=nonce_prefix, chunk_size=1024
+        )
+        with mock.patch("openssl_encrypt.modules.crypt_utils.secure_shred_file", recording_shred):
+            with self.assertRaises(Exception):
+                decryptor.decrypt_file(encrypted, output, metadata_b64, chunk_count, quiet=True)
+        self.assertTrue(hasattr(streaming, "_discard_staged_plaintext"))
+        return seen, output
+
+    def test_part_is_shredded_after_a_trailer_failure(self) -> None:
+        seen, output = self._decrypt_recording_discards(corrupt_offset_from_end=1)
+        self.assertEqual(len(seen), 1, seen)
+        name, staged_bytes, passes, quiet = seen[0]
+        self.assertTrue(name.endswith(".part"))
+        self.assertEqual(staged_bytes, 5000)  # all plaintext was staged, unverified
+        self.assertEqual((passes, quiet), (1, True))
+        self.assertEqual(os.listdir(self.tmp), ["plain.enc"])
+        self.assertFalse(os.path.exists(output))
+
+    def test_part_is_shredded_after_a_mid_stream_failure(self) -> None:
+        # a byte inside the last chunk's ciphertext: the first chunks are staged
+        seen, output = self._decrypt_recording_discards(corrupt_offset_from_end=60)
+        self.assertEqual(len(seen), 1, seen)
+        self.assertTrue(seen[0][0].endswith(".part"))
+        self.assertGreater(seen[0][1], 0)
+        self.assertEqual(os.listdir(self.tmp), ["plain.enc"])
+        self.assertFalse(os.path.exists(output))
+
+    def test_part_is_removed_when_the_shredder_declines(self) -> None:
+        from openssl_encrypt.modules import streaming
+
+        staged = os.path.join(self.tmp, "x.part")
+        with open(staged, "wb") as handle:
+            handle.write(b"plaintext")
+        with mock.patch(
+            "openssl_encrypt.modules.crypt_utils.secure_shred_file", return_value=False
+        ):
+            streaming._discard_staged_plaintext(staged)
+        self.assertFalse(os.path.exists(staged))
+        streaming._discard_staged_plaintext(staged)  # already gone: no error
+        streaming._discard_staged_plaintext(None)
+
+    def test_successful_decryption_is_unchanged(self) -> None:
+        from openssl_encrypt.modules.streaming import StreamingDecryptor
+
+        data = os.urandom(5000)
+        encrypted, key, metadata_b64, nonce_prefix, chunk_count = _streamed_file(self.tmp, data)
+        output = os.path.join(self.tmp, "out.bin")
+        decryptor = StreamingDecryptor(
+            key=key, algorithm="aes-gcm", nonce_prefix=nonce_prefix, chunk_size=1024
+        )
+        self.assertTrue(
+            decryptor.decrypt_file(encrypted, output, metadata_b64, chunk_count, quiet=True)
+        )
+        with open(output, "rb") as handle:
+            self.assertEqual(handle.read(), data)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["out.bin", "plain.enc"])
+
+
+def streaming_shred_target():
+    """The real shredder (looked up late so the patch above can wrap it)."""
+    from openssl_encrypt.modules import crypt_utils
+
+    return crypt_utils.secure_shred_file

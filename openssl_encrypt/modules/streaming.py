@@ -337,6 +337,31 @@ def decrypt_chunk(
         raise DecryptionError("Chunk decryption failed", original_exception=e)
 
 
+def _discard_staged_plaintext(path: Optional[str]) -> None:
+    """Overwrite and remove a staged plaintext ``.part`` (gitlab#384).
+
+    The staged file holds decrypted data that was not (or not yet) verified;
+    unlinking alone left it recoverable from the disk. The shredder never
+    follows a link; if it declines, the entry is at least removed.
+
+    Args:
+        path: The staged file, or None when nothing was staged.
+    """
+    if path is None or not os.path.lexists(path):
+        return
+    try:
+        from .crypt_utils import secure_shred_file
+
+        if secure_shred_file(path, passes=1, quiet=True):
+            return
+    except Exception:  # nosec B110 - fall through to the plain removal
+        pass
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def should_use_streaming(
     file_size: int,
     algorithm: str,
@@ -908,19 +933,14 @@ class StreamingDecryptor:
                 if fout is not None:
                     fout.close()
                     fout = None
-                if tmp_path is not None and os.path.exists(tmp_path):
-                    os.remove(tmp_path)
+                _discard_staged_plaintext(tmp_path)
                 raise
             finally:
                 if fout is not None:
                     fout.close()
 
         def _discard_staged_output() -> None:
-            if tmp_path is not None and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+            _discard_staged_plaintext(tmp_path)
 
         if chunk_index != expected_chunk_count:
             _discard_staged_output()
