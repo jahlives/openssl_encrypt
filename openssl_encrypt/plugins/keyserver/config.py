@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import stat  # gitlab#377
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -486,7 +487,14 @@ class KeyserverConfig:
                 raise ConfigError("the keyserver data directory is not a directory")
             if hasattr(os, "geteuid") and directory.stat().st_uid != os.geteuid():
                 raise ConfigError("the keyserver data directory belongs to another user")
-            if not check_permissions(directory, PermissionLevel.OWNER_FULL):
+            # On Windows without pywin32 the permission helpers fall back to
+            # os.chmod and a directory never reports mode 0700 there, so the
+            # mode cannot be the test (the helpers warn about the degraded
+            # protection themselves); everywhere else it is.
+            from openssl_encrypt.modules import file_permissions as _permissions
+
+            mode_is_meaningful = not (sys.platform == "win32" and not _permissions._HAS_WIN32)
+            if mode_is_meaningful and not check_permissions(directory, PermissionLevel.OWNER_FULL):
                 raise ConfigError("the keyserver data directory is accessible to other users")
             for number in range(100):
                 target = directory / ("client_id" if number == 0 else f"client_id.{number}")

@@ -224,6 +224,10 @@ class _RequestWatch:
 
     def __init__(self, budget_seconds: float) -> None:
         self.expired = False
+        # Set when the request is over: a timer that fires at that moment
+        # must not shut down a socket that has gone back to the pool and
+        # may already serve a later request.
+        self._finished = False
         self._lock = threading.Lock()
         self._sockets: list = []
         self._timer = threading.Timer(budget_seconds, self._expire)
@@ -240,6 +244,7 @@ class _RequestWatch:
         self._timer.cancel()
         self._local.watch = self._previous
         with self._lock:
+            self._finished = True
             self._sockets.clear()
 
     @classmethod
@@ -249,6 +254,8 @@ class _RequestWatch:
         if watch is None or sock is None:
             return
         with watch._lock:
+            if watch._finished:
+                return
             if watch.expired:
                 cls._shut(sock)
             elif not any(known is sock for known in watch._sockets):
@@ -262,11 +269,16 @@ class _RequestWatch:
             pass
 
     def _expire(self) -> None:
+        # Everything under the lock (shutdown does not block): __exit__
+        # either sees the sockets shut, or marks the request finished first
+        # and nothing is shut at all.
         with self._lock:
+            if self._finished:
+                return
             self.expired = True
             sockets, self._sockets = self._sockets, []
-        for sock in sockets:
-            self._shut(sock)
+            for sock in sockets:
+                self._shut(sock)
 
 
 def _watched_pool_class(base_pool: type) -> type:
@@ -280,7 +292,10 @@ def _watched_pool_class(base_pool: type) -> type:
     class WatchedConnection(base_conn):  # type: ignore[misc,valid-type]
         def _new_conn(self):  # type: ignore[no-untyped-def]
             sock = super()._new_conn()
-            _RequestWatch.note(sock)  # covers the TLS handshake
+            # Covers the TCP phase. A TLS handshake is bounded by the socket
+            # timeouts only: wrapping detaches this object, so shutting it
+            # down then has no effect; the wrapped socket is noted in connect().
+            _RequestWatch.note(sock)
             return sock
 
         def connect(self):  # type: ignore[no-untyped-def]

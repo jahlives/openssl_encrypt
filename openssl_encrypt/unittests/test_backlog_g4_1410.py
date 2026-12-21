@@ -449,6 +449,30 @@ class TestKeyserverRequestHasATotalTimeBudget(unittest.TestCase):
         for _ in range(3):  # the second and third re-use the pooled connection
             self.assertEqual(session.get(base + "/small", timeout=10).content, b'{"ok": true}')
 
+    def test_a_timer_that_fires_after_the_request_ended_shuts_nothing(self):
+        """Third review: the socket may be back in the pool, serving a later request."""
+        sock = mock.Mock()
+        watch = ksmod._RequestWatch(3600)
+        with watch:
+            ksmod._RequestWatch.note(sock)
+        watch._expire()  # the timer racing the end of the request
+        sock.shutdown.assert_not_called()
+        self.assertFalse(watch.expired)
+        ksmod._RequestWatch.note(sock)  # no request is watched any more
+        sock.shutdown.assert_not_called()
+
+    def test_a_timer_that_fires_during_the_request_shuts_its_sockets(self):
+        sock = mock.Mock()
+        watch = ksmod._RequestWatch(3600)
+        with watch:
+            ksmod._RequestWatch.note(sock)
+            watch._expire()
+            sock.shutdown.assert_called_once()
+            late = mock.Mock()
+            ksmod._RequestWatch.note(late)  # a reconnect after the budget is spent
+            late.shutdown.assert_called_once()
+        self.assertTrue(watch.expired)
+
     def test_the_budget_is_connect_plus_twice_the_read_timeout(self):
         self.assertEqual(ksmod._request_budget_seconds((10, 30)), 70.0)
         self.assertEqual(ksmod._request_budget_seconds(7), 21.0)
@@ -722,6 +746,29 @@ class TestKeyserverConfigAndCache(unittest.TestCase):
             os.chmod(self.tmp, 0o700)
         self.assertIn("accessible to other users", str(caught.exception))
         self.assertFalse((self.tmp / "client_id").exists())
+
+    def test_the_mode_test_is_skipped_where_modes_mean_nothing(self):
+        """Third review: Windows without pywin32 never reports 0700, so never saved."""
+        from types import SimpleNamespace
+
+        from openssl_encrypt.modules import file_permissions
+
+        config = self._config()
+        os.chmod(self.tmp, 0o755)
+        try:
+            with mock.patch.object(
+                ks_config, "sys", SimpleNamespace(platform="win32")
+            ), mock.patch.object(file_permissions, "_HAS_WIN32", False):
+                saved = config.save_client_id("a" * 32)
+            self.assertEqual(saved.read_text(), "a" * 32 + "\n")
+            # with pywin32 (or on any other platform) the mode test applies
+            with mock.patch.object(
+                ks_config, "sys", SimpleNamespace(platform="win32")
+            ), mock.patch.object(file_permissions, "_HAS_WIN32", True):
+                with self.assertRaises(ConfigError):
+                    config.save_client_id("b" * 32)
+        finally:
+            os.chmod(self.tmp, 0o700)
 
     def test_a_failed_write_leaves_no_partial_client_id_file(self):
         config = self._config()
