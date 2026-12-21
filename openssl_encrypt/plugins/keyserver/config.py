@@ -366,12 +366,32 @@ class KeyserverConfig:
             "cert_fingerprints": self.cert_fingerprints,
         }
 
-        try:
-            with open(config_path, "w") as f:
-                json.dump(data, f, indent=2)
+        # gitlab#419: written like the credential files beside it - to a
+        # sibling created exclusively, owner-only and without following a
+        # link, then renamed into place. A plain open() followed a link at the
+        # name and left the file at the umask's mode until the chmod.
+        import secrets
 
-            # Set restrictive permissions
-            os.chmod(config_path, 0o600)
+        from openssl_encrypt.modules.file_permissions import create_secure_file
+
+        sibling = config_path.with_name(f".{config_path.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            try:
+                fd = create_secure_file(sibling, PermissionLevel.OWNER_ONLY, exclusive=True)
+                with os.fdopen(fd, "w") as f:
+                    json.dump(data, f, indent=2)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
+                os.replace(sibling, config_path)
+            except BaseException:
+                try:
+                    os.unlink(sibling)
+                except OSError:
+                    pass
+                raise
 
             logger.info(f"Saved keyserver config to {config_path}")
 
