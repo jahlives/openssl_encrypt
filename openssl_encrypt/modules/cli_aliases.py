@@ -123,7 +123,9 @@ class CLIAliasProcessor:
             help="Choose encryption algorithm family: "
             + ", ".join(
                 [f"{alias}={full}" for alias, full in self.config.ALGORITHM_ALIASES.items()]
-            ),
+            )
+            + ". Selects the algorithm like --algorithm does (an --algorithm you give "
+            "wins); 'fernet' needs an explicit key-derivation option.",
         )
 
         # Post-quantum aliases
@@ -135,7 +137,11 @@ class CLIAliasProcessor:
             "--quantum-safe",
             choices=list(self.config.PQC_ALIASES.keys()),
             help="Enable post-quantum encryption: "
-            + ", ".join([f"{alias}={full}" for alias, full in self.config.PQC_ALIASES.items()]),
+            + ", ".join([f"{alias}={full}" for alias, full in self.config.PQC_ALIASES.items()])
+            + ". Selects that hybrid as the algorithm; it needs a place for the private "
+            "key (--pqc-store-key, --pqc-keyfile with --pqc-gen-key, or --keystore) and "
+            "is refused without one. The hqc family is read-only: pq-alternative is "
+            "refused for new files.",
         )
 
         # Use case aliases group
@@ -315,8 +321,36 @@ def apply_alias_overrides(
     # Create a copy of args to avoid modifying the original
     modified_args = argparse.Namespace(**vars(args))
 
-    # Apply overrides, but only if the original argument wasn't explicitly set
+    # gitlab#411: the algorithm an alias stands for. "pqc_algorithm" was set
+    # on the namespace and read by nothing, and "algorithm" was only applied
+    # when the attribute was None - it never is (the parser default is
+    # "fernet") - so no alias ever selected its algorithm: --quantum-safe
+    # pq-high wrote a file without any post-quantum part. An alias now selects
+    # the algorithm like --algorithm does (so a profile's cascade does not
+    # replace it); an --algorithm the user typed still wins.
+    wanted = overrides.get("pqc_algorithm") or overrides.get("algorithm")
+    if wanted and not getattr(modified_args, "algorithm_explicit", False):
+        if (
+            overrides.get("pqc_algorithm")
+            and overrides.get("algorithm")
+            and getattr(modified_args, "encryption_data", None) in (None, "aes-gcm")
+        ):
+            # the symmetric part of the alias becomes the hybrid's data cipher
+            try:
+                from .pqc import PQC_CLI_DATA_CIPHERS
+
+                if overrides["algorithm"] in PQC_CLI_DATA_CIPHERS:
+                    modified_args.encryption_data = overrides["algorithm"]
+            except ImportError:
+                pass
+        modified_args.algorithm = wanted
+        modified_args.algorithm_explicit = True
+        modified_args.algorithm_from_alias = True
+
+    # Apply the other overrides, but only if the original argument wasn't explicitly set
     for key, value in overrides.items():
+        if key in ("algorithm", "pqc_algorithm"):
+            continue
         # Don't override explicit user settings
         if not hasattr(modified_args, key) or getattr(modified_args, key) is None:
             setattr(modified_args, key, value)

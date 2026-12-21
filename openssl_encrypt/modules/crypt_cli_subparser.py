@@ -778,7 +778,7 @@ def setup_encrypt_parser(subparser):
         action="store_true",
         help="Use standard security configuration (default). Its two-layer cascade "
         "(aes-256-gcm, then chacha20-poly1305) is used unless --algorithm names an "
-        "algorithm.",
+        "algorithm other than 'fernet' (the parser default, which the cascade replaces).",
     )
     template_group.add_argument(
         "--paranoid", action="store_true", help="Use maximum security configuration"
@@ -1492,7 +1492,7 @@ def setup_rekey_parser(subparser):
         action="store_true",
         help="Use standard security configuration (default). Its two-layer cascade "
         "(aes-256-gcm, then chacha20-poly1305) is used unless --algorithm names an "
-        "algorithm.",
+        "algorithm other than 'fernet' (the parser default, which the cascade replaces).",
     )
     template_group.add_argument(
         "--paranoid", action="store_true", help="Use maximum security configuration"
@@ -1511,9 +1511,14 @@ def setup_rekey_parser(subparser):
         type=str,
         action=ExplicitAlgorithmAction,  # gitlab#411
         default=None,
-        help="New encryption algorithm (default: inherit from file). An algorithm "
-        "given here is used as it is, also with --standard or without any "
-        "key-derivation option. Choices: " + ", ".join(sorted(all_algorithms)),
+        help="New encryption algorithm. Given here it is used as it is, also with "
+        "--standard or without any key-derivation option. Without it and without a "
+        "key-derivation option the default profile decides: its two-layer cascade "
+        "(aes-256-gcm, then chacha20-poly1305) and its key derivation are written, "
+        "whatever the source used; with a key-derivation option the source's algorithm "
+        "is kept. rekey writes symmetric files only: a post-quantum hybrid is refused "
+        "as target, and a hybrid source needs an explicit --algorithm. "
+        "Choices: " + ", ".join(sorted(all_algorithms)),
     )
 
     # Add extended algorithm help
