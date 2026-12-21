@@ -1,0 +1,11 @@
+# The auditor the CI job flatpak-dependency-audit runs (gitlab#388).
+# Installed hash-checked (--require-hashes --no-deps), like the resolver in
+# requirements-lockcheck.txt: the job runs with the pipeline's credentials, so what it
+# installs is fixed here and not whatever the index serves on that day.
+# The hash pin fixes the artifacts, not their quality: bump only to releases that have
+# been public for at least a week, and move the cut-off below with them.
+# Regenerate from the repository root (Python 3.13 is what the job's image runs):
+#   uv pip compile --generate-hashes --python-version 3.13 \
+#       --exclude-newer 2026-12-14T00:00:00Z \
+#       --output-file flatpak/requirements-audit.txt flatpak/requirements-audit.in
+pip-audit==2.10.1
