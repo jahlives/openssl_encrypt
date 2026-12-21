@@ -5698,7 +5698,7 @@ def _streaming_size_option(args, attr: str, flag: str) -> Optional[int]:
         flag: Its spelling, for the message.
 
     Returns:
-        The size in bytes, or None when the option was not given.
+        The size in bytes, or None when the option was not given or is 0.
     """
     text = getattr(args, attr, None)
     if text is None or text == "":
@@ -5714,6 +5714,12 @@ def _streaming_size_option(args, attr: str, flag: str) -> Optional[int]:
             f"Invalid {flag}: expected a size such as 512K, 1M or 4M (a number of "
             "bytes, or a number followed by K, M or G; 0 for the default)"
         )
+        eprint(f"ERROR: {message}")
+        if getattr(args, "json", False):
+            from .json_output import document_emitted, emit_json_error
+
+            if not document_emitted():
+                emit_json_error(message)
         _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
         sys.exit(1)
     return size or None
@@ -6633,15 +6639,42 @@ def _derive_password_fallback_runs(stages: list, args) -> bool:
 
 
 # gitlab#398: the least work a stretching stage of ``derive-password`` must do.
-# Argon2 always runs with time cost 3 and 65536 KiB here and RandomX has no
-# cost option that lowers its work, so only scrypt and Balloon can be turned
-# down to nothing (``--scrypt-n 2``, ``--balloon-space-cost 16``).
-# scrypt: 128 * N * r bytes of memory, at least 16 MiB (N 16384 with r 8).
+# Argon2 always runs with time cost 3 and 65536 KiB here, so only scrypt,
+# Balloon and (through its output length) RandomX can be turned down.
+# scrypt: 128 * N * r bytes of memory, at least 16 MiB (N 16384 with r 8),
+# and N at least 1024 whatever r is (N is the work factor, r only the block).
+_DERIVE_PASSWORD_MIN_SCRYPT_N = 1024
 _DERIVE_PASSWORD_MIN_SCRYPT_N_TIMES_R = 16384 * 8
-# Balloon: the space cost below which the stage itself warns, and at least the
-# work of the default time cost on that space.
-_DERIVE_PASSWORD_MIN_BALLOON_SPACE = 16384
-_DERIVE_PASSWORD_MIN_BALLOON_WORK = 3 * 16384
+# Balloon: one instance holds space_cost blocks of 32 bytes and makes
+# time_cost passes over them; --balloon-parallelism runs that many instances
+# and combines them, which multiplies the time but not the memory an attacker
+# needs at once. The floor is the tool's own memory-hard default for one
+# instance - 65536 blocks (2 MiB) and 3 passes - whatever the parallelism.
+# (A floor of 16 MiB per instance, like scrypt's, would refuse that default
+# and take several seconds per derivation in this implementation.)
+_DERIVE_PASSWORD_BALLOON_BLOCK_BYTES = 32
+_DERIVE_PASSWORD_MIN_BALLOON_STATE_BYTES = 65536 * 32
+_DERIVE_PASSWORD_MIN_BALLOON_TIME = 3
+# RandomX: --randomx-hash-len cuts the stage's output (and with it the value,
+# RandomX being the last stage): below 32 bytes it is no stage with real work.
+_DERIVE_PASSWORD_MIN_RANDOMX_HASH_LEN = 32
+
+
+def _derive_password_int(args, name: str, default: int) -> int:
+    """An integer option of a derive-password run; ``default`` when it is none."""
+    value = getattr(args, name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def _derive_password_randomx_truncated(args) -> bool:
+    """Whether an enabled RandomX stage has its output cut below 32 bytes."""
+    if not getattr(args, "enable_randomx", False):
+        return False
+    return (
+        _derive_password_int(args, "randomx_hash_len", 32) < _DERIVE_PASSWORD_MIN_RANDOMX_HASH_LEN
+    )
 
 
 def _derive_password_stages_under_floor(args) -> list:
@@ -6654,39 +6687,57 @@ def _derive_password_stages_under_floor(args) -> list:
         list: ``(stage, description)`` pairs for stages that really run but
         below the minimum work; empty when there are none.
     """
-
-    def number(name, default):
-        value = getattr(args, name, default)
-        if isinstance(value, bool) or not isinstance(value, int):
-            return default
-        return value
-
     unrun = _derive_password_zero_round_stages(args)
     weak = []
     if getattr(args, "enable_scrypt", False) and "scrypt" not in unrun:
-        n, r = number("scrypt_n", 0), number("scrypt_r", 8)
-        if n > 0 and n * max(r, 0) < _DERIVE_PASSWORD_MIN_SCRYPT_N_TIMES_R:
+        n = _derive_password_int(args, "scrypt_n", 0)
+        r = _derive_password_int(args, "scrypt_r", 8)
+        if n > 0 and (
+            n < _DERIVE_PASSWORD_MIN_SCRYPT_N
+            or n * max(r, 0) < _DERIVE_PASSWORD_MIN_SCRYPT_N_TIMES_R
+        ):
             weak.append(
                 (
                     "scrypt",
                     f"scrypt with --scrypt-n {n} and --scrypt-r {r} (the minimum is "
-                    "--scrypt-n 16384 with --scrypt-r 8, about 16 MiB of memory)",
+                    "--scrypt-n 16384 with --scrypt-r 8, about 16 MiB of memory, and "
+                    "never an N below 1024)",
                 )
             )
     if getattr(args, "enable_balloon", False) and "balloon" not in unrun:
-        space, time_cost = number("balloon_space_cost", 65536), number("balloon_time_cost", 3)
+        space = _derive_password_int(args, "balloon_space_cost", 65536)
+        time_cost = _derive_password_int(args, "balloon_time_cost", 3)
+        parallelism = _derive_password_int(args, "balloon_parallelism", 4)
+        state = max(space, 0) * _DERIVE_PASSWORD_BALLOON_BLOCK_BYTES
         if (
-            space < _DERIVE_PASSWORD_MIN_BALLOON_SPACE
-            or space * max(time_cost, 0) < _DERIVE_PASSWORD_MIN_BALLOON_WORK
+            state < _DERIVE_PASSWORD_MIN_BALLOON_STATE_BYTES
+            or time_cost < _DERIVE_PASSWORD_MIN_BALLOON_TIME
+            or parallelism < 1
         ):
             weak.append(
                 (
                     "balloon",
-                    f"Balloon with --balloon-space-cost {space} and --balloon-time-cost "
-                    f"{time_cost} (the minimum is --balloon-space-cost 16384 with "
-                    "--balloon-time-cost 3)",
+                    f"Balloon with --balloon-space-cost {space} ({state} bytes of state "
+                    f"per instance), --balloon-time-cost {time_cost} and "
+                    f"--balloon-parallelism {parallelism} (the minimum is "
+                    "--balloon-space-cost 65536, 2 MiB of state per instance, with "
+                    "--balloon-time-cost 3; the parallelism does not add to the memory "
+                    "an attacker needs)",
                 )
             )
+    if (
+        getattr(args, "enable_randomx", False)
+        and "randomx" not in unrun
+        and _derive_password_randomx_truncated(args)
+    ):
+        weak.append(
+            (
+                "randomx",
+                f"RandomX with --randomx-hash-len "
+                f"{_derive_password_int(args, 'randomx_hash_len', 32)} (its output is cut "
+                "below 32 bytes)",
+            )
+        )
     return weak
 
 
@@ -6694,8 +6745,9 @@ def _derive_password_floor_message(args) -> Optional[str]:
     """What to say when nothing in a ``derive-password`` run stretches enough (gitlab#398).
 
     A stage below the minimum is no finding next to one that does real work
-    (Argon2 or RandomX with rounds, or scrypt / Balloon at or above the
-    minimum): the value is then as hard to guess as that stage makes it.
+    (Argon2 with rounds, RandomX with rounds and its full output, or scrypt /
+    Balloon at or above the minimum): the value is then as hard to guess as
+    that stage makes it.
 
     Args:
         args: The parsed command-line namespace of the run.
@@ -6729,41 +6781,47 @@ def _derive_password_floor_message(args) -> Optional[str]:
     )
 
 
-def _derived_value_shows_password(derived, password) -> bool:
-    """Whether a derived value starts with the password itself (gitlab#398).
+def _derived_value_shows_password(derived, password, minimum: int = 4) -> bool:
+    """Whether a derived value starts with the password itself (gitlab#407).
 
     Measured on v1.4.9: a RandomX stage that is enabled without rounds, in a
     run without hash rounds, leaves the key material as it came in - the
-    "derived" value is the password followed by the salt, cut to the output
+    "derived" value is the password followed by the salt (and, with a
+    hardware token, by bytes of the token's response), cut to the output
     length. Checked on the result, so it holds whatever the cause.
 
     Args:
         derived: The value about to be printed.
         password: The password of the run (``str`` or bytes-like).
+        minimum: The least number of leading bytes that must agree. Below
+            four bytes a match can be chance (one in 256 per byte); the line
+            that only warns compares a shorter password in full.
 
     Returns:
-        bool: True when at least four leading bytes of the value are the
-        password's (the whole value, or the whole password).
+        bool: True when the leading bytes of the value are the password's
+        (the whole value, or the whole password).
     """
     import hmac
 
     if isinstance(password, str):
         password = password.encode("utf-8", "surrogateescape")
     try:
-        shown, secret = bytes(derived), bytes(password)
-    except (TypeError, ValueError):
+        # views, not copies: nothing of either secret is left behind here
+        shown, secret = memoryview(derived), memoryview(password)
+    except TypeError:
         return False
     length = min(len(shown), len(secret))
-    if length < 4:
+    if length < max(int(minimum), 1):
         return False
     return hmac.compare_digest(shown[:length], secret[:length])
 
 
 _DERIVED_VALUE_IS_INPUT_TEXT = (
     "the value this command line derives is NOT derived at all: it is the password "
-    "itself (followed by the salt), unhashed. A stage that is enabled without its "
-    "rounds option does this when no hash rounds are given. Whoever holds this value "
-    "holds the password: change the password and what the value protected."
+    "itself (followed by the salt and, with --hsm, by bytes of the hardware token's "
+    "response), unhashed. A stage that is enabled without its rounds option does "
+    "this when no hash rounds are given. Whoever holds this value holds the "
+    "password: change the password and what the value protected."
 )
 
 
@@ -6873,8 +6931,8 @@ def _derive_password_option_problems(args) -> list:
 
     Returns:
         list: ``(kind, text)`` pairs, in a fixed order. ``kind`` is
-        ``"scrypt-without-n"``, ``"unapplied"``, ``"fixed-argon2"`` or
-        ``"fixed-balloon"``.
+        ``"scrypt-without-n"``, ``"randomx-truncated"``, ``"unapplied"``,
+        ``"fixed-argon2"`` or ``"fixed-balloon"``.
     """
     problems = []
     # gitlab#397: an enabled scrypt stage has no cost factor here unless
@@ -6899,6 +6957,17 @@ def _derive_password_option_problems(args) -> list:
                     ),
                 )
             )
+    if _derive_password_randomx_truncated(args):
+        problems.append(
+            (
+                "randomx-truncated",
+                f"--randomx-hash-len {_derive_password_int(args, 'randomx_hash_len', 32)} "
+                "cuts the output of the RandomX stage - the last stage of derive-password "
+                "- and with it the derived value, to fewer than 32 bytes, whatever the "
+                "other stages did. Use --output-length for a shorter value and leave "
+                "--randomx-hash-len at 32.",
+            )
+        )
     unapplied = _derive_password_unapplied_options(args)
     if unapplied:
         parts = [f"{flag} (no {enable})" if enable else flag for flag, enable in unapplied]
@@ -10266,16 +10335,45 @@ def main_with_args(args=None):
             # memoryview avoids an intermediate immutable slice copy.
             derived = bytearray(memoryview(key)[:output_length])
 
-            # gitlab#398: never hand out the password as its own "derived" value
-            # without a word (1.4 line: said, the value stays what 1.4.9 printed)
-            if _derived_value_shows_password(derived, derive_password):
+            # gitlab#407: never hand out the password as its own "derived" value
+            # without a word (1.4 line: said - also in the --json document -
+            # and the value stays what 1.4.9 printed)
+            if _derived_value_shows_password(
+                derived, derive_password, 4 if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES else 1
+            ):
                 if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
                     eprint(f"Error: {_DERIVED_VALUE_IS_INPUT_TEXT}")
+                    if getattr(args, "json", False):
+                        from .json_output import emit_json_error
+
+                        emit_json_error("derive-password refused: the value is not derived")
                     sys.exit(1)
                 eprint(
                     f"WARNING: {_DERIVED_VALUE_IS_INPUT_TEXT} (Release 1.5.0 "
                     "refuses this command line.)"
                 )
+                from .json_output import add_warning
+
+                add_warning(_DERIVED_VALUE_IS_INPUT_TEXT)
+
+            # gitlab#398: a value shorter than --output-length (a stage cut it)
+            if len(derived) < output_length:
+                _short = (
+                    f"the derived value has {len(derived)} bytes, fewer than the "
+                    f"{output_length} of --output-length: a stage cut it "
+                    "(--randomx-hash-len?)."
+                )
+                if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+                    eprint(f"Error: {_short}")
+                    if getattr(args, "json", False):
+                        from .json_output import emit_json_error
+
+                        emit_json_error("derive-password refused: " + _short)
+                    sys.exit(1)
+                eprint(f"WARNING: {_short} (Release 1.5.0 refuses this command line.)")
+                from .json_output import add_warning
+
+                add_warning(_short)
 
             # Output the derived key
             _json_rc = 0

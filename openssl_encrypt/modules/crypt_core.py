@@ -1577,6 +1577,56 @@ def _reject_w24_pqc_data_cipher(algorithm, encryption_data) -> None:
         )
 
 
+# gitlab#398: ``hash_len`` of the RandomX stage cuts the stage's output. Below
+# 32 bytes the stage contributes fewer bits than the key has (with hash_len 1,
+# eight). The 1.5 line refuses to WRITE that; the 1.4 line keeps writing what
+# release 1.4.9 wrote and says so. Existing files are read on both lines.
+RANDOMX_TRUNCATED_OUTPUT_REFUSED = False
+RANDOMX_MIN_HASH_LEN = 32
+
+
+def _reject_truncated_randomx_output(hash_config) -> None:
+    """Refuse (1.5 line) or warn about (1.4 line) a RandomX output below 32 bytes.
+
+    Args:
+        hash_config: The caller-supplied hash/KDF configuration.
+
+    Raises:
+        UserFacingRefusal: On the line that refuses, for an enabled RandomX
+            stage whose ``hash_len`` is an integer below 32.
+    """
+    if not isinstance(hash_config, dict):
+        return
+    records = [hash_config.get("randomx")]
+    derivation = hash_config.get("derivation_config")
+    if isinstance(derivation, dict) and isinstance(derivation.get("kdf_config"), dict):
+        records.append(derivation["kdf_config"].get("randomx"))
+    for record in records:
+        if not isinstance(record, dict) or not record.get("enabled", False):
+            continue
+        hash_len = record.get("hash_len", RANDOMX_MIN_HASH_LEN)
+        if isinstance(hash_len, bool) or not isinstance(hash_len, int):
+            continue
+        if hash_len >= RANDOMX_MIN_HASH_LEN:
+            continue
+        text = (
+            f"the RandomX stage is asked for an output of {hash_len} bytes "
+            f"(--randomx-hash-len): below {RANDOMX_MIN_HASH_LEN} bytes the stage adds "
+            "fewer bits to the key than the key has."
+        )
+        if RANDOMX_TRUNCATED_OUTPUT_REFUSED:
+            raise UserFacingRefusal(
+                f"Refusing to encrypt: {text} Leave --randomx-hash-len at "
+                f"{RANDOMX_MIN_HASH_LEN}."
+            )
+        # not gated on quiet: this is about what the key is worth
+        eprint(
+            f"WARNING: {text} Release 1.5.0 refuses this; leave --randomx-hash-len at "
+            f"{RANDOMX_MIN_HASH_LEN}."
+        )
+        return
+
+
 def _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode) -> None:
     """Every refusal of a KDF parameter the independent path would record but not apply.
 
@@ -1596,6 +1646,7 @@ def _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode) -> N
     """
     _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode)
     _reject_unapplied_hkdf_algorithm(hash_config, format_version, xor_mode)
+    _reject_truncated_randomx_output(hash_config)
     if not _routes_independent_xor(format_version, xor_mode):
         _reject_zero_pass_kdf_rounds(hash_config)
 

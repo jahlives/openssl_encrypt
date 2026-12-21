@@ -511,7 +511,7 @@ class TestDerivePasswordCommand(unittest.TestCase):
         """No false refusal: --enable-balloon itself sets the legacy use_balloon
         attribute before this action runs."""
         for extra in (
-            ("--enable-balloon", "--balloon-rounds", "1", "--balloon-space-cost", "16384"),
+            ("--enable-balloon", "--balloon-rounds", "1", "--balloon-space-cost", "65536"),
             ("--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "16384"),
             (*SCRYPT_STAGE, "--enable-hkdf"),
             (*SCRYPT_STAGE, "--enable-hkdf", "--hkdf-rounds", "2", "--hkdf-algorithm", "sha512"),
