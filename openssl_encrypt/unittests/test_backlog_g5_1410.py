@@ -385,6 +385,206 @@ class TestStagedPlaintextIsDiscardedThroughItsDescriptor(unittest.TestCase):
         os.unlink(output)
 
 
+class TestNothingStagedIsLeftAfterALateFailure(unittest.TestCase):
+    """gitlab#384 review: failures after the last chunk discard the staged data too."""
+
+    def setUp(self) -> None:
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory(prefix="g5-late-")
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = self._tmp.name
+        self.data = b"\x5a" * 5000
+
+    def _decrypt(self):
+        import contextlib
+        import io
+
+        from openssl_encrypt.modules.streaming import StreamingDecryptor
+
+        encrypted, key, metadata_b64, nonce_prefix, chunk_count = _streamed_file(
+            self.tmp, self.data
+        )
+        output = os.path.join(self.tmp, "out.bin")
+        decryptor = StreamingDecryptor(
+            key=key, algorithm="aes-gcm", nonce_prefix=nonce_prefix, chunk_size=1024
+        )
+        err = io.StringIO()
+        caught = None
+        with contextlib.redirect_stderr(err):
+            try:
+                decryptor.decrypt_file(encrypted, output, metadata_b64, chunk_count, quiet=True)
+            except BaseException as error:  # noqa: B036 - the test inspects it
+                caught = error
+        return caught, err.getvalue(), output
+
+    def _leftovers(self):
+        return sorted(name for name in os.listdir(self.tmp) if name.endswith(".part"))
+
+    def _open_descriptors(self):
+        return set(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+
+    def _capture_kept_copy(self):
+        """Hard-link the staged file right before it is discarded, to read it afterwards."""
+        from openssl_encrypt.modules import streaming
+
+        real_discard = streaming._StagedPlaintext.discard
+        kept = os.path.join(self.tmp, "kept")
+
+        def discard(staged):
+            if staged.path is not None and not os.path.exists(kept):
+                os.link(staged.path, kept)
+            return real_discard(staged)
+
+        patcher = mock.patch.object(streaming._StagedPlaintext, "discard", discard)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return kept
+
+    def test_a_failing_final_flush_discards_the_staged_data(self) -> None:
+        import io
+
+        kept = self._capture_kept_copy()
+        real_close = io.BufferedWriter.close
+        failed = []
+
+        class FailingWriter(io.BufferedWriter):
+            def close(self):
+                if not failed:
+                    failed.append(True)
+                    real_close(self)
+                    raise OSError(28, "No space left on device")
+                return real_close(self)
+
+        real_fdopen = os.fdopen
+
+        def fdopen(fd, mode="r", *args, **kwargs):
+            if mode == "wb":
+                return FailingWriter(io.FileIO(fd, "w"))
+            return real_fdopen(fd, mode, *args, **kwargs)
+
+        before = self._open_descriptors()
+        with mock.patch("openssl_encrypt.modules.streaming.os.fdopen", fdopen):
+            caught, text, output = self._decrypt()
+        self.assertIsInstance(caught, OSError)
+        self.assertTrue(failed)
+        self.assertFalse(os.path.exists(output))
+        self.assertEqual(self._leftovers(), [])
+        with open(kept, "rb") as handle:
+            self.assertEqual(handle.read(), bytes(len(self.data)))
+        if before is not None:
+            self.assertEqual(self._open_descriptors(), before)
+
+    def test_a_failing_rename_discards_the_staged_data(self) -> None:
+        kept = self._capture_kept_copy()
+        before = self._open_descriptors()
+        with mock.patch(
+            "openssl_encrypt.modules.streaming.os.replace", side_effect=OSError(13, "denied")
+        ):
+            caught, text, output = self._decrypt()
+        self.assertIsInstance(caught, OSError)
+        self.assertFalse(os.path.exists(output))
+        self.assertEqual(self._leftovers(), [])
+        with open(kept, "rb") as handle:
+            self.assertEqual(handle.read(), bytes(len(self.data)))
+        if before is not None:
+            self.assertEqual(self._open_descriptors(), before)
+
+    def test_an_interrupt_after_the_last_chunk_discards_the_staged_data(self) -> None:
+        from openssl_encrypt.modules.streaming import StreamingDecryptor
+
+        with mock.patch.object(
+            StreamingDecryptor, "_derive_hmac_key", side_effect=KeyboardInterrupt()
+        ):
+            caught, text, output = self._decrypt()
+        self.assertIsInstance(caught, KeyboardInterrupt)
+        self.assertFalse(os.path.exists(output))
+        self.assertEqual(self._leftovers(), [])
+
+    def test_a_staged_file_swapped_before_the_rename_is_not_installed(self) -> None:
+        from openssl_encrypt.modules import streaming
+        from openssl_encrypt.modules.crypt_errors import DecryptionError
+
+        real_commit = streaming._StagedPlaintext.commit
+        planted = []
+
+        def commit(staged):
+            os.rename(staged.path, staged.path + ".moved")
+            with open(staged.path, "wb") as handle:
+                handle.write(b"planted by somebody else")
+            planted.append(staged.path)
+            return real_commit(staged)
+
+        with mock.patch.object(streaming._StagedPlaintext, "commit", commit):
+            caught, text, output = self._decrypt()
+        self.assertIsInstance(caught, DecryptionError)
+        self.assertFalse(os.path.exists(output))
+        # the planted file is not ours: left alone and reported
+        with open(planted[0], "rb") as handle:
+            self.assertEqual(handle.read(), b"planted by somebody else")
+        self.assertIn("was replaced by something else", text)
+        # ours was overwritten through its descriptor although its name moved
+        with open(planted[0] + ".moved", "rb") as handle:
+            self.assertEqual(handle.read(), bytes(len(self.data)))
+
+    def test_a_filesystem_without_stable_inode_numbers_still_decrypts(self) -> None:
+        from openssl_encrypt.modules import streaming
+
+        real_lstat = streaming._StagedPlaintext._lstat_name
+        counter = [0]
+
+        def unstable(staged):
+            st = real_lstat(staged)
+            if st is None:
+                return None
+            counter[0] += 1
+            values = list(st)
+            values[1] = st.st_ino + 1000 + counter[0]  # st_ino differs at every look
+            return os.stat_result(values)
+
+        with mock.patch.object(streaming._StagedPlaintext, "_lstat_name", unstable):
+            caught, text, output = self._decrypt()
+        self.assertIsNone(caught, text)
+        with open(output, "rb") as handle:
+            self.assertEqual(handle.read(), self.data)
+        self.assertEqual(self._leftovers(), [])
+
+    def test_without_a_second_descriptor_the_removal_is_reported(self) -> None:
+        from openssl_encrypt.modules import streaming
+
+        real_dup = os.dup
+
+        def dup(fd):
+            raise OSError(24, "Too many open files")
+
+        with mock.patch("openssl_encrypt.modules.streaming.os.dup", dup):
+            with mock.patch(
+                "openssl_encrypt.modules.streaming.os.replace", side_effect=OSError(13, "denied")
+            ):
+                caught, text, output = self._decrypt()
+        del real_dup
+        self.assertIsInstance(caught, OSError)
+        self.assertEqual(self._leftovers(), [])
+        self.assertIn("removed without being overwritten", text)
+
+    def test_the_overwrite_works_without_positional_writes(self) -> None:
+        from openssl_encrypt.modules import streaming
+
+        target = os.path.join(self.tmp, "x.bin")
+        staged = streaming._StagedPlaintext(target)
+        handle = staged.open()
+        handle.write(b"secret" * 100)
+        handle.close()
+        kept = os.path.join(self.tmp, "kept")
+        os.link(staged.path, kept)
+        with mock.patch.object(streaming.os, "pwrite", create=True, new=None):
+            # hasattr() must be False: delete the attribute for the call
+            del streaming.os.pwrite
+            staged.discard()
+        with open(kept, "rb") as handle:
+            self.assertEqual(handle.read(), bytes(600))
+
+
 class TestXChaChaLabelWithATwelveByteNonce(unittest.TestCase):
     """gitlab#385 review: what releases up to 1.4.9 wrote through the ChaCha20
     fallback is the same bytes the XChaCha class produces for a 12-byte nonce,

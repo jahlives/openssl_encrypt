@@ -372,6 +372,10 @@ class _StagedPlaintext:
         self.path: Optional[str] = None
         self._kept_fd: Optional[int] = None
         self._identity: Optional[Tuple[int, int]] = None
+        # False on a filesystem whose inode numbers differ between two looks
+        # at the same file (some FUSE mounts): the name is then trusted as in
+        # releases before the identity check existed.
+        self._identity_reliable = False
 
     def open(self):
         """Create the staged file (0600, exclusive) and return it open for writing."""
@@ -397,13 +401,28 @@ class _StagedPlaintext:
         try:
             st = os.fstat(fd)
             self._identity = (st.st_dev, st.st_ino)
-            if os.name == "posix":
-                # A second descriptor of the same file: the writer below is
-                # closed before the data is verified, the discard needs one.
-                self._kept_fd = os.dup(fd)
+            named = self._lstat_name()
+            self._identity_reliable = (
+                named is not None and (named.st_dev, named.st_ino) == self._identity
+            )
+        except OSError:
+            self._identity_reliable = False
+        try:
+            # A second descriptor of the same file: the writer below is
+            # closed before the data is verified, the discard needs one.
+            self._kept_fd = os.dup(fd)
         except OSError:
             self._kept_fd = None
         return os.fdopen(fd, "wb")
+
+    def _lstat_name(self) -> Optional[os.stat_result]:
+        """``lstat`` of the staged name, or None when the name is gone."""
+        try:
+            if self.dir_fd is None:
+                return os.lstat(self.path)
+            return os.stat(self.path, dir_fd=self.dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
 
     def _close_kept(self) -> None:
         fd, self._kept_fd = self._kept_fd, None
@@ -414,53 +433,79 @@ class _StagedPlaintext:
                 pass
 
     def commit(self) -> None:
-        """Rename the verified data onto the destination."""
-        try:
-            if self.dir_fd is None:
-                os.replace(self.path, self.output_file)
-            else:
-                os.replace(
-                    self.path,
-                    os.path.basename(self.output_file),
-                    src_dir_fd=self.dir_fd,
-                    dst_dir_fd=self.dir_fd,
-                )
-        finally:
-            self._close_kept()
+        """Rename the verified data onto the destination.
 
-    def _overwrite(self) -> None:
-        """Overwrite what was written, through the kept descriptor."""
+        Raises:
+            DecryptionError: The staged name no longer leads to the file that
+                was written (somebody replaced it), so nothing is installed.
+            OSError: The rename failed. In both cases the caller discards.
+        """
+        if self._identity_reliable and self._still_ours() is not True:
+            raise DecryptionError(
+                "The staged output was replaced during decryption; nothing was written"
+            )
+        if os.name != "posix" and self._kept_fd is not None:
+            # an open second handle blocks the rename there
+            self._close_kept()
+        if self.dir_fd is None:
+            os.replace(self.path, self.output_file)
+        else:
+            os.replace(
+                self.path,
+                os.path.basename(self.output_file),
+                src_dir_fd=self.dir_fd,
+                dst_dir_fd=self.dir_fd,
+            )
+        self.path = None
+        self._close_kept()
+
+    def _overwrite(self) -> bool:
+        """Overwrite what was written, through the kept descriptor.
+
+        Returns:
+            True when the data was overwritten completely, False when there
+            is no descriptor to do it through or the overwrite did not finish.
+        """
         fd = self._kept_fd
         if fd is None:
-            return
+            return False
         try:
             st = os.fstat(fd)
-            if stat.S_ISREG(st.st_mode):
-                zeros = bytes(_STAGED_OVERWRITE_CHUNK)
-                offset = 0
-                while offset < st.st_size:
-                    count = min(_STAGED_OVERWRITE_CHUNK, st.st_size - offset)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            zeros = bytes(_STAGED_OVERWRITE_CHUNK)
+            positional = hasattr(os, "pwrite")
+            offset = 0
+            if not positional:
+                os.lseek(fd, 0, os.SEEK_SET)
+            while offset < st.st_size:
+                count = min(_STAGED_OVERWRITE_CHUNK, st.st_size - offset)
+                if positional:
                     written = os.pwrite(fd, zeros[:count], offset)
-                    if written <= 0:
-                        break
-                    offset += written
-                os.fsync(fd)
+                else:
+                    written = os.write(fd, zeros[:count])
+                if written <= 0:
+                    return False
+                offset += written
+            os.fsync(fd)
+            return True
         except BaseException:  # nosec B110
             # An interrupt or I/O error during the overwrite must neither
             # replace the error being reported nor keep the name on disk.
-            pass
+            return False
 
     def _still_ours(self) -> Optional[bool]:
         """Whether the name still leads to the staged file (None: the name is gone)."""
         try:
-            if self.dir_fd is None:
-                st = os.lstat(self.path)
-            else:
-                st = os.stat(self.path, dir_fd=self.dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return None
+            st = self._lstat_name()
         except OSError:
             return False
+        if st is None:
+            return None
+        if not self._identity_reliable:
+            # No stable identity on this filesystem: a regular file under the
+            # name is taken for ours, as before the check existed.
+            return stat.S_ISREG(st.st_mode)
         return self._identity is not None and (st.st_dev, st.st_ino) == self._identity
 
     def discard(self) -> None:
@@ -473,9 +518,12 @@ class _StagedPlaintext:
         if path is None:
             return
         try:
-            self._overwrite()
+            overwritten = self._overwrite()
             ours = self._still_ours()
             problem = None
+            if os.name != "posix":
+                # an open second handle blocks the removal there
+                self._close_kept()
             if ours is False:
                 problem = "was replaced by something else during decryption and was left in place"
             elif ours:
@@ -486,6 +534,9 @@ class _StagedPlaintext:
                         os.unlink(path, dir_fd=self.dir_fd)
                 except OSError:
                     problem = "could not be removed; it may hold unverified decrypted data"
+                else:
+                    if not overwritten:
+                        problem = "was removed without being overwritten first"
             if problem is not None:
                 from .crypt_utils import eprint, sanitize_for_display
 
@@ -1058,6 +1109,13 @@ class StreamingDecryptor:
 
                     chunk_index += 1
 
+                if fout is not None:
+                    # Closed here, inside the try: a final flush that fails
+                    # (disk full) must discard the staged data like any other
+                    # mid-stream failure (gitlab#384).
+                    closing, fout = fout, None
+                    closing.close()
+
             except BaseException:
                 # Mid-stream failure: discard the staged output so no
                 # partial plaintext is left behind (#96)
@@ -1076,49 +1134,60 @@ class StreamingDecryptor:
                 if fout is not None:
                     fout.close()
 
-        def _discard_staged_output() -> None:
-            if staged is not None:
-                staged.discard()
-
-        if chunk_index != expected_chunk_count:
-            _discard_staged_output()
-            raise AuthenticationError(
-                f"Decrypted {chunk_index} chunks, expected {expected_chunk_count}"
-            )
-
-        # Verify trailer HMAC
-        hmac_key = self._derive_hmac_key()
+        # gitlab#384: from here to the rename every failure - a check that
+        # does not hold, an interrupt, a rename that fails - discards the
+        # staged data instead of leaving it under its name.
         try:
-            tag_concatenation = b"".join(chunk_tags)
-            computed_hmac = hmac_module.new(hmac_key, tag_concatenation, hashlib.sha256).digest()
-        finally:
-            secure_memzero(hmac_key)
 
-        if not hmac_module.compare_digest(computed_hmac, trailer_hmac):
-            # Discard the staged, unverified output (#96)
-            _discard_staged_output()
-            raise AuthenticationError(
-                "Trailer HMAC verification failed: file integrity compromised"
-            )
+            def _discard_staged_output() -> None:
+                if staged is not None:
+                    staged.discard()
 
-        # Verify original hash if provided
-        if original_hash:
-            if hash_ctx is not None:
-                computed_hash = hash_ctx.hexdigest()
-            else:
-                full_plaintext = b"".join(decrypted_chunks) if decrypted_chunks else b""
-                computed_hash = hashlib.sha256(full_plaintext).hexdigest()
-            if computed_hash != original_hash:
+            if chunk_index != expected_chunk_count:
                 _discard_staged_output()
-                raise AuthenticationError("Original content hash mismatch after decryption")
+                raise AuthenticationError(
+                    f"Decrypted {chunk_index} chunks, expected {expected_chunk_count}"
+                )
 
-        # Return result
-        if output_file is None:
-            return b"".join(decrypted_chunks) if decrypted_chunks else b""
+            # Verify trailer HMAC
+            hmac_key = self._derive_hmac_key()
+            try:
+                tag_concatenation = b"".join(chunk_tags)
+                computed_hmac = hmac_module.new(
+                    hmac_key, tag_concatenation, hashlib.sha256
+                ).digest()
+            finally:
+                secure_memzero(hmac_key)
 
-        # All verifications passed: move the staged output into place
-        # atomically (same directory, so same filesystem)
-        staged.commit()
+            if not hmac_module.compare_digest(computed_hmac, trailer_hmac):
+                # Discard the staged, unverified output (#96)
+                _discard_staged_output()
+                raise AuthenticationError(
+                    "Trailer HMAC verification failed: file integrity compromised"
+                )
+
+            # Verify original hash if provided
+            if original_hash:
+                if hash_ctx is not None:
+                    computed_hash = hash_ctx.hexdigest()
+                else:
+                    full_plaintext = b"".join(decrypted_chunks) if decrypted_chunks else b""
+                    computed_hash = hashlib.sha256(full_plaintext).hexdigest()
+                if computed_hash != original_hash:
+                    _discard_staged_output()
+                    raise AuthenticationError("Original content hash mismatch after decryption")
+
+            # Return result
+            if output_file is None:
+                return b"".join(decrypted_chunks) if decrypted_chunks else b""
+
+            # All verifications passed: move the staged output into place
+            # atomically (same directory, so same filesystem)
+            staged.commit()
+        except BaseException:
+            if staged is not None and staged.path is not None:
+                staged.discard()
+            raise
         return True
 
 
