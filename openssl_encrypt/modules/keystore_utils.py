@@ -1111,6 +1111,18 @@ def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=Non
             keystore_lock.enter_context(keystore_write_lock(args.keystore))
             keystore = PQCKeystore(args.keystore)
             if not os.path.exists(args.keystore):
+                # gitlab#351: the password of a keystore that is being created
+                from .password_policy import check_additional_new_password
+
+                if not check_additional_new_password(
+                    keystore_password,
+                    "Keystore password",
+                    force=bool(getattr(args, "force_password", False)),
+                    quiet=bool(getattr(args, "quiet", False)),
+                ):
+                    raise KeystoreRefusal(
+                        "the new keystore password does not meet the password policy"
+                    )
                 if not getattr(args, "quiet", False):
                     eprint(f"Creating new keystore: {args.keystore}")
                 keystore.create_keystore(keystore_password, KeystoreSecurityLevel.STANDARD)

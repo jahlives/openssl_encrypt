@@ -5674,6 +5674,29 @@ def _check_new_password_policy(args, password: str, what: str) -> bool:
     return False
 
 
+def _gate_additional_new_password(args, password, what: str) -> None:
+    """Apply the password policy to a new second / keystore password (gitlab#351).
+
+    Exits through :func:`_exit_policy_refusal` on the line that refuses; on the
+    line that only warns it returns after the warning.
+
+    Args:
+        args: The parsed command line (policy options, ``--force-password``).
+        password: The new password (``str`` or ``bytes``).
+        what: Name used in messages.
+    """
+    from .password_policy import check_additional_new_password
+
+    if not check_additional_new_password(
+        password,
+        what,
+        force=getattr(args, "force_password", False),
+        policy=_password_policy_from_args(args),
+        quiet=getattr(args, "quiet", False),
+    ):
+        _exit_policy_refusal(args)
+
+
 def main():
     """
     Main function that handles the command-line interface.
@@ -8005,6 +8028,10 @@ def main_with_args(args=None):
         # stderr, and SystemExit is sys.exit's underlying mechanism.
         eprint(f"ERROR: {e}")
         raise SystemExit(2)
+    if _hidden_second_password is not None and getattr(args, "action", None) == "encrypt":
+        # gitlab#351: a NEW second password; decrypt's is never checked. This
+        # line warns only.
+        _gate_additional_new_password(args, _hidden_second_password, "Second password")
 
     # Consume $OPENSSL_ENCRYPT_SIGNER_PASSPHRASE here, right after argument
     # handling and alongside the second-password consume above -- BEFORE the
@@ -12531,6 +12558,9 @@ def main_with_args(args=None):
                                         raise ValueError("Keystore passwords do not match")
 
                                 _remember_keystore_password(args, keystore_password)
+                                _gate_additional_new_password(
+                                    args, keystore_password, "Keystore password"
+                                )
 
                                 # Create the keystore
                                 keystore = PQCKeystore(args.keystore)
@@ -13187,6 +13217,9 @@ def main_with_args(args=None):
                                     raise ValueError("Keystore passwords do not match")
 
                             _remember_keystore_password(args, keystore_password)
+                            _gate_additional_new_password(
+                                args, keystore_password, "Keystore password"
+                            )
 
                             # Create the keystore
                             keystore = PQCKeystore(args.keystore)

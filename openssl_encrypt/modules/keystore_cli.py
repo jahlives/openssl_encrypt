@@ -2102,6 +2102,12 @@ def main():
     parser.add_argument("--keystore", help="Path to the keystore file", default="keystore.pqc")
     parser.add_argument("--keystore-password", help="Password for the keystore")
     parser.add_argument("--keystore-password-file", help="File containing the keystore password")
+    parser.add_argument(
+        "--force-password",
+        action="store_true",
+        help="Accept a new keystore, key or USB master password that does not meet "
+        "the password policy (not recommended)",
+    )
     parser.add_argument("--quiet", action="store_true", help="Suppress non-error output")
 
     # Subcommands
@@ -2303,6 +2309,9 @@ def main():
                     eprint("Passwords do not match")
                     return 1
 
+            if _new_password_refused(args, keystore_password, "Keystore password"):
+                return 1
+
             # Create keystore
             keystore = PQCKeystore(args.keystore)
             keystore.create_keystore(keystore_password, security_level)
@@ -2405,6 +2414,9 @@ def main():
                 eprint("New passwords do not match")
                 return 1
 
+            if _new_password_refused(args, new_password, "New keystore password"):
+                return 1
+
             # Load keystore
             keystore = PQCKeystore(args.keystore)
 
@@ -2469,6 +2481,9 @@ def main():
 
                 if new_password != confirm:
                     eprint("New passwords do not match")
+                    return 1
+
+                if _new_password_refused(args, new_password, "New key password"):
                     return 1
 
             # Change key password
@@ -2908,6 +2923,27 @@ def _build_hash_config_from_args(args):
     return hash_config
 
 
+def _new_password_refused(args, password, what: str) -> bool:
+    """Whether a new keystore / key / USB password must be refused (gitlab#351).
+
+    Args:
+        args: The parsed ``keystore`` command line.
+        password: The new password.
+        what: Name used in messages.
+
+    Returns:
+        True when the command must stop (the reason is already printed).
+    """
+    from .password_policy import check_additional_new_password
+
+    return not check_additional_new_password(
+        password,
+        what,
+        force=bool(getattr(args, "force_password", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+    )
+
+
 def handle_create_usb_command(args):
     """Handle create-usb command"""
     if not USB_AVAILABLE:
@@ -2928,6 +2964,9 @@ def handle_create_usb_command(args):
 
         if not usb_password:
             eprint("USB master password is required")
+            return 1
+
+        if _new_password_refused(args, usb_password, "USB master password"):
             return 1
 
         eprint(f"Creating portable USB drive at: {args.usb_path}")

@@ -806,3 +806,65 @@ if __name__ == "__main__":
 
     eprint("\nDetailed feedback:")
     eprint(policy.generate_feedback(args.password))
+
+
+#: gitlab#351: whether a NEW second, keystore, keystore-key or USB master
+#: password that fails the policy is refused (the 1.5 line) or only warned
+#: about (the 1.4 line, where scripts that set such passwords keep working).
+ENFORCE_ADDITIONAL_PASSWORD_POLICY = False
+
+
+def check_additional_new_password(
+    password,
+    what: str,
+    force: bool = False,
+    policy: Optional["PasswordPolicy"] = None,
+    quiet: bool = False,
+) -> bool:
+    """Check a NEW password other than the main encryption password (gitlab#351).
+
+    For passwords that will protect newly written data: the hidden-header
+    second password on encrypt, a keystore password on creation or change, a
+    separate keystore key password, the USB master password. Never call it for
+    a password that opens existing data.
+
+    Only canned policy text is printed; the password and its strength figure
+    never are.
+
+    Args:
+        password: The candidate (``str``, ``bytes`` or ``bytearray``).
+        what: Name used in messages, e.g. ``"Keystore password"``.
+        force: The user passed ``--force-password``.
+        policy: Policy to apply; the standard policy when omitted.
+        quiet: Suppress the warning in warn-only mode. A refusal is always printed.
+
+    Returns:
+        True when the caller may continue: the password meets the policy, it
+        is forced, or this line only warns. False when the caller must stop.
+    """
+    if force:
+        return True
+    if isinstance(password, (bytes, bytearray)):
+        text = bytes(password).decode("utf-8", "surrogateescape")
+    else:
+        text = str(password)
+    if policy is None:
+        policy = PasswordPolicy(policy_level="standard")
+    valid, messages = policy.validate_password(text, quiet=True)
+    if valid:
+        return True
+    informational = ("Password strength:", "Password weakness:")
+    reasons = [msg for msg in messages or [] if not msg.startswith(informational)]
+    if ENFORCE_ADDITIONAL_PASSWORD_POLICY:
+        for msg in reasons:
+            eprint(f"{what} validation failed: {msg}")
+        eprint("Use --force-password to bypass validation (not recommended)")
+        return False
+    if not quiet:
+        for msg in reasons:
+            eprint(f"Warning: {what} is weak: {msg}")
+        eprint(
+            f"Warning: {what} does not meet the password policy. This release continues; "
+            "the 1.5 line refuses such a password unless --force-password is given."
+        )
+    return True
