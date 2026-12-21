@@ -422,6 +422,59 @@ class TestForceAndPolicyOptions(unittest.TestCase):
             self.assertIn("args=args", inspect.getsource(function), function.__name__)
 
 
+class TestConfirmedPromptWithAnUnusablePolicy(unittest.TestCase):
+    """Third review: the confirmed encrypt prompt must not ask again for ever."""
+
+    def test_the_prompt_is_asked_once(self):
+        from openssl_encrypt.modules import crypt_cli
+
+        tmp = tempfile.mkdtemp(prefix="pol351p-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        plain = os.path.join(tmp, "p.txt")
+        with open(plain, "w") as handle:
+            handle.write("confirmed prompt\n")
+        out = os.path.join(tmp, "p.enc")
+        asked = []
+
+        def answer(prompt="", *args, **kwargs):
+            asked.append(prompt)
+            if len(asked) > 6:
+                raise AssertionError("the prompt keeps coming back")
+            return STRONG
+
+        argv = [
+            "crypt",
+            "encrypt",
+            "-i",
+            plain,
+            "-o",
+            out,
+            "--algorithm",
+            "aes-gcm",
+            "--custom-password-list",
+            os.path.join(tmp, "no-such-list.txt"),
+        ]
+        err = io.StringIO()
+        environment = {k: v for k, v in os.environ.items() if k != "CRYPT_PASSWORD"}
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(
+            crypt_cli.getpass, "getpass", answer
+        ), mock.patch.dict(os.environ, environment, clear=True), contextlib.redirect_stderr(
+            err
+        ), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            try:
+                code = crypt_cli.main()
+            except SystemExit as exit_error:
+                code = exit_error.code
+        self.assertEqual(len(asked), 2, err.getvalue()[-1500:])
+        if ENFORCES:
+            self.assertEqual(code, 1, err.getvalue()[-1500:])
+            self.assertFalse(os.path.exists(out))
+        else:
+            self.assertTrue(os.path.exists(out), err.getvalue()[-1500:])
+
+
 class TestLiveUsbCommand(_Cli):
     """The command users run: ``openssl-encrypt create-usb``."""
 

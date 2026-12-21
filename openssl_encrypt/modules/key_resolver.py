@@ -248,6 +248,14 @@ def _ask_on_the_terminal(prompt: str, shown_first: str = "") -> Optional[str]:
         with io.TextIOWrapper(raw, encoding="utf-8", errors="replace") as terminal:
             terminal.write(shown_first + prompt)
             terminal.flush()
+            try:
+                # Keys typed before the question was shown (type-ahead, or a
+                # paste meant for another prompt) are not an answer to it.
+                import termios
+
+                termios.tcflush(descriptor, termios.TCIFLUSH)
+            except Exception:  # nosec B110 - no termios here, or not a terminal
+                pass
             return terminal.readline().rstrip("\r\n")
     except (OSError, ValueError):
         return None
