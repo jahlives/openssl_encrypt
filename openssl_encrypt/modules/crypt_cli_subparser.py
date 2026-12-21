@@ -2291,6 +2291,13 @@ def setup_recover_parser(subparser):
         "(or set OPENSSL_ENCRYPT_RECOVERY_PASSPHRASE to supply it non-interactively)",
     )
     subparser.add_argument(
+        "--allow-high-kdf-cost",
+        action="store_true",
+        help="Permit a recovery whose key-derivation parameters (summed over the "
+        "file's recovery-passphrase slots) exceed the time or memory safety "
+        "ceiling. Only use for files you trust.",
+    )
+    subparser.add_argument(
         "--json",
         action="store_true",
         help="Emit the result as JSON on stdout (human output otherwise goes to stderr)",

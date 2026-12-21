@@ -1213,6 +1213,8 @@ def recover_cli(args) -> None:
         input_file=args.input,
         output_file=args.output,
         quiet=getattr(args, "quiet", False),
+        # gitlab#339: the refusal of an expensive slot set names this flag
+        allow_high_kdf_cost=bool(getattr(args, "allow_high_kdf_cost", False)),
         **kwargs,
     )
     if getattr(args, "json", False):
