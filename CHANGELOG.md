@@ -1927,7 +1927,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keystore password and fail later without saying why; it now prints the
   reason (never file content) and exits with status 1. Without `--quiet`
   the 1.5 line stops the same way, while the 1.4 line keeps the prompt
-  that 1.4.9 fell back to. The other `--*-password-file` options of the
+  that 1.4.9 fell back to, and a quiet decryption on the 1.4 line goes on
+  with a warning as 1.4.9 went on silently. The other `--*-password-file` options of the
   keystore commands report a failure without quoting file content.
 
 - **The version module names the same license as the package metadata**
