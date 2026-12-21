@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""Command-line residuals of gitlab#404, gitlab#398 and gitlab#405.
+
+gitlab#404
+    ``encrypt`` accepts ``--chunk-size``, ``--no-streaming`` and
+    ``--streaming-threshold`` (only the legacy single parser defined them).
+gitlab#398
+    ``derive-password``: a stretching stage that runs with next to no work is
+    refused on the 1.5 line and warned about on the 1.4 line; the PBKDF2
+    fallback claim of the 1.4 line follows what v1.4.9 does; a "derived" value
+    that is the password itself is never printed without a word. ``rekey``:
+    the refusal for a file with recovery slots says why the header-only path
+    is not taken.
+gitlab#405
+    One policy builder for the main encrypt gates; an unusable custom
+    common-password list is reported as such in the ``--json`` document; the
+    recovery passphrase policy honours the options that adjust the level.
+"""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+from openssl_encrypt.modules import crypt_cli, crypt_core, password_policy, recovery_slots
+from openssl_encrypt.modules.crypt_core import EncryptionAlgorithm, encrypt_file
+from openssl_encrypt.modules.crypt_errors import ValidationError
+from openssl_encrypt.modules.recovery_slots import generate_recovery_code
+
+# Line constant: the 1.5 line refuses what the 1.4 line only warns about.
+REFUSES = crypt_cli.DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES
+# Line constant: a custom common-password list that cannot be read stops the
+# run on the 1.5 line; the 1.4 line says so and uses the built-in lists.
+LIST_MUST_LOAD = password_policy.CUSTOM_PASSWORD_LIST_MUST_LOAD
+
+PASSWORD = "Residuals-HA-Strong-Password-1!"
+SALT_HEX = "000102030405060708090a0b0c0d0e0f"
+TINY_ARGON2 = {
+    "enabled": True,
+    "time_cost": 1,
+    "memory_cost": 8192,
+    "parallelism": 1,
+    "hash_len": 32,
+    "type": 2,
+    "rounds": 1,
+}
+
+
+def _run_cli(argv, env=None):
+    out, err = io.StringIO(), io.StringIO()
+    old_argv = sys.argv
+    sys.argv = ["crypt.py", *argv]
+    patched = dict(os.environ)
+    patched.pop("PYTEST_CURRENT_TEST", None)
+    patched.pop("CRYPT_PASSWORD", None)
+    patched.update(env or {})
+    try:
+        from openssl_encrypt.modules.json_output import reset_emitted
+
+        reset_emitted()
+        with mock.patch.dict(os.environ, patched, clear=True):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    crypt_cli.main()
+                    code = 0
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        sys.argv = old_argv
+    return code, out.getvalue(), err.getvalue()
+
+
+def _derive_args(**given):
+    """A derive-password namespace with every stage off unless given."""
+    values = {f"enable_{stage}": False for stage in ("argon2", "scrypt", "balloon", "randomx")}
+    values["enable_hkdf"] = False
+    values.update(given)
+    return types.SimpleNamespace(**values)
+
+
+class TestEncryptStreamingOptions(unittest.TestCase):
+    """gitlab#404 item 1."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.src = os.path.join(self.tmp, "plain.bin")
+        with open(self.src, "wb") as handle:
+            handle.write(os.urandom(300 * 1024))
+
+    def _encrypt(self, *options):
+        out = os.path.join(self.tmp, f"out{len(os.listdir(self.tmp))}.enc")
+        seen = {}
+        real = crypt_core.encrypt_file
+
+        def spy(*args, **kwargs):
+            for name in ("chunk_size", "no_streaming", "streaming_threshold"):
+                seen[name] = kwargs.get(name)
+            return real(*args, **kwargs)
+
+        with mock.patch.object(crypt_cli, "encrypt_file", side_effect=spy):
+            code, _stdout, err = _run_cli(
+                ["encrypt", "-i", self.src, "-o", out, "--quick", *options],
+                {"CRYPT_PASSWORD": PASSWORD},
+            )
+        return code, err, seen, out
+
+    def _streaming_header(self, path):
+        return crypt_core.extract_file_metadata(path)["metadata"].get("streaming")
+
+    def test_the_three_options_are_accepted_and_reach_the_encryption(self):
+        code, err, seen, out = self._encrypt("--chunk-size", "64K", "--streaming-threshold", "100K")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen["chunk_size"], 64 * 1024)
+        self.assertEqual(seen["streaming_threshold"], 100 * 1024)
+        self.assertFalse(seen["no_streaming"])
+        header = self._streaming_header(out)
+        self.assertIsInstance(header, dict, "a file above the threshold is streamed")
+        self.assertEqual(header["chunk_size"], 64 * 1024)
+
+    def test_the_file_written_with_them_decrypts(self):
+        code, err, _seen, out = self._encrypt(
+            "--chunk-size", "64K", "--streaming-threshold", "100K"
+        )
+        self.assertEqual(code, 0, err)
+        back = os.path.join(self.tmp, "back.bin")
+        code, _stdout, err = _run_cli(
+            ["decrypt", "-i", out, "-o", back], {"CRYPT_PASSWORD": PASSWORD}
+        )
+        self.assertEqual(code, 0, err)
+        with open(back, "rb") as got, open(self.src, "rb") as want:
+            self.assertEqual(got.read(), want.read())
+
+    def test_no_streaming_wins_over_the_threshold(self):
+        code, err, seen, out = self._encrypt("--streaming-threshold", "100K", "--no-streaming")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(seen["no_streaming"])
+        self.assertFalse(self._streaming_header(out))
+
+    def test_without_them_a_small_file_is_not_streamed(self):
+        code, err, seen, out = self._encrypt()
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(seen["chunk_size"])
+        self.assertIsNone(seen["streaming_threshold"])
+        self.assertFalse(self._streaming_header(out))
+
+    def test_a_value_that_is_no_positive_size_is_refused(self):
+        for option, value in (
+            ("--chunk-size", "many"),
+            ("--chunk-size", " "),
+            ("--chunk-size", "-4"),
+            ("--chunk-size", "K"),
+            ("--streaming-threshold", "0"),
+            ("--streaming-threshold", "1X"),
+        ):
+            with self.subTest(option=option, value=value):
+                code, err, seen, out = self._encrypt(f"{option}={value}")
+                self.assertEqual(code, 1, err)
+                self.assertIn(f"Invalid {option}", err)
+                self.assertEqual(seen, {}, "nothing was encrypted")
+                self.assertFalse(os.path.exists(out))
+
+    def test_a_chunk_size_no_reader_accepts_is_still_refused(self):
+        code, err, _seen, out = self._encrypt("--chunk-size", "1", "--streaming-threshold", "1K")
+        self.assertNotEqual(code, 0)
+        self.assertIn("chunk size", err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_helper(self):
+        read = crypt_cli._streaming_size_option
+        self.assertIsNone(read(types.SimpleNamespace(), "chunk_size", "--chunk-size"))
+        self.assertIsNone(read(types.SimpleNamespace(chunk_size=""), "chunk_size", "--chunk-size"))
+        args = types.SimpleNamespace(chunk_size="2m")
+        self.assertEqual(read(args, "chunk_size", "--chunk-size"), 2 * 1024 * 1024)
+
+
+class TestDerivePasswordWorkFloor(unittest.TestCase):
+    """gitlab#398 item 6."""
+
+    def test_which_stages_are_under_the_floor(self):
+        under = crypt_cli._derive_password_stages_under_floor
+        names = lambda args: [stage for stage, _text in under(args)]  # noqa: E731
+        scrypt = dict(enable_scrypt=True, scrypt_rounds=1, scrypt_r=8)
+        self.assertEqual(names(_derive_args(scrypt_n=2, **scrypt)), ["scrypt"])
+        self.assertEqual(names(_derive_args(scrypt_n=8192, **scrypt)), ["scrypt"])
+        self.assertEqual(names(_derive_args(scrypt_n=16384, **scrypt)), [])
+        # the memory is N * r: a larger block size makes up for a smaller N
+        self.assertEqual(
+            names(_derive_args(enable_scrypt=True, scrypt_rounds=1, scrypt_n=8192, scrypt_r=16)), []
+        )
+        self.assertEqual(
+            names(_derive_args(enable_scrypt=True, scrypt_rounds=1, scrypt_n=16384, scrypt_r=1)),
+            ["scrypt"],
+        )
+        balloon = dict(enable_balloon=True, balloon_rounds=1)
+        self.assertEqual(
+            names(_derive_args(balloon_space_cost=16, balloon_time_cost=1, **balloon)), ["balloon"]
+        )
+        self.assertEqual(
+            names(_derive_args(balloon_space_cost=16384, balloon_time_cost=1, **balloon)),
+            ["balloon"],
+        )
+        self.assertEqual(
+            names(_derive_args(balloon_space_cost=16384, balloon_time_cost=3, **balloon)), []
+        )
+        self.assertEqual(
+            names(_derive_args(balloon_space_cost=65536, balloon_time_cost=1, **balloon)), []
+        )
+        # the parser defaults are above the floor
+        self.assertEqual(names(_derive_args(**balloon)), [])
+
+    def test_a_stage_that_does_not_run_is_not_this_finding(self):
+        args = _derive_args(enable_scrypt=True, scrypt_rounds=0, scrypt_n=2)
+        self.assertEqual(crypt_cli._derive_password_stages_under_floor(args), [])
+        self.assertIsNone(crypt_cli._derive_password_floor_message(args))
+
+    def test_no_finding_next_to_a_stage_that_does_real_work(self):
+        weak = dict(enable_scrypt=True, scrypt_rounds=1, scrypt_n=2, scrypt_r=8)
+        message = crypt_cli._derive_password_floor_message
+        self.assertIn("--scrypt-n 2", message(_derive_args(**weak)))
+        self.assertIsNone(message(_derive_args(enable_argon2=True, argon2_rounds=1, **weak)))
+        self.assertIsNone(message(_derive_args(enable_randomx=True, randomx_rounds=1, **weak)))
+        # ... but a second stage that does not run, or is weak itself, is no help
+        self.assertIsNotNone(message(_derive_args(enable_argon2=True, argon2_rounds=0, **weak)))
+        self.assertIsNotNone(
+            message(
+                _derive_args(
+                    enable_balloon=True,
+                    balloon_rounds=1,
+                    balloon_space_cost=16,
+                    balloon_time_cost=1,
+                    **weak,
+                )
+            )
+        )
+
+    def test_the_text_names_the_minimum_and_never_a_secret(self):
+        text = crypt_cli._derive_password_floor_message(
+            _derive_args(enable_scrypt=True, scrypt_rounds=1, scrypt_n=2, scrypt_r=8)
+        )
+        self.assertIn("--scrypt-n 16384", text)
+        self.assertIn("1.4.x" if REFUSES else "Release 1.5.0 refuses", text)
+
+    def _derive(self, *options):
+        return _run_cli(["derive-password", "--password", PASSWORD, "--salt", SALT_HEX, *options])
+
+    def test_on_the_command_line(self):
+        for options in (
+            ("--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "2"),
+            (
+                "--enable-balloon",
+                "--balloon-rounds",
+                "1",
+                "--balloon-space-cost",
+                "16",
+                "--balloon-time-cost",
+                "1",
+            ),
+        ):
+            with self.subTest(options=options):
+                code, stdout, err = self._derive(*options)
+                self.assertIn("below the minimum work", err)
+                self.assertNotIn(PASSWORD, err)
+                if REFUSES:
+                    self.assertEqual(code, 1, err)
+                    self.assertEqual(stdout.strip(), "")
+                    self.assertIn("Error:", err)
+                else:
+                    # the 1.4 line keeps deriving the value release 1.4.9 derived
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(len(stdout.strip()), 64)
+                    self.assertIn("WARNING:", err)
+
+    def test_the_14_line_values_are_the_ones_of_release_149(self):
+        if REFUSES:
+            self.skipTest("the 1.5 line refuses these command lines")
+        # measured on the v1.4.9 tag with this password and salt
+        code, stdout, err = _run_cli(
+            [
+                "derive-password",
+                "--password",
+                "Xk9-vTq2-LmPw7-zR4d",
+                "--salt",
+                SALT_HEX,
+                "--enable-scrypt",
+                "--scrypt-rounds",
+                "1",
+                "--scrypt-n",
+                "2",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            stdout.strip(), "f04c567050de78f04cc06135f921e90e4b6f346a5a870e41adb4b7c444f8fbd4"
+        )
+
+    def test_costs_at_the_floor_pass_without_the_finding(self):
+        code, stdout, err = self._derive(
+            "--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "16384"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("below the minimum work", err)
+        self.assertEqual(len(stdout.strip()), 64)
+
+
+class TestDerivePasswordFallbackClaim(unittest.TestCase):
+    """gitlab#398 item 7: what v1.4.9 does, measured on the tag."""
+
+    def test_rule(self):
+        runs = crypt_cli._derive_password_fallback_runs
+        zero = crypt_cli._derive_password_zero_round_stages
+        cases = (
+            # an Argon2 / scrypt / Balloon stage without rounds, alone
+            (dict(enable_scrypt=True, scrypt_rounds=0), True),
+            (dict(enable_argon2=True, argon2_rounds=0), True),
+            # HKDF plays no part, with or without rounds
+            (dict(enable_scrypt=True, scrypt_rounds=0, enable_hkdf=True, hkdf_rounds=1), True),
+            (dict(enable_scrypt=True, scrypt_rounds=0, enable_hkdf=True, hkdf_rounds=0), True),
+            # hkdf alone asks for no fallback
+            (dict(enable_hkdf=True, hkdf_rounds=0), False),
+            # an enabled RandomX stage stops it, even without rounds
+            (
+                dict(enable_argon2=True, argon2_rounds=0, enable_randomx=True, randomx_rounds=0),
+                False,
+            ),
+            (dict(enable_randomx=True, randomx_rounds=0), False),
+            # a stage that really runs: no fallback
+            (
+                dict(enable_argon2=True, argon2_rounds=1, enable_scrypt=True, scrypt_rounds=0),
+                False,
+            ),
+        )
+        for given, expected in cases:
+            with self.subTest(given=given):
+                args = _derive_args(**given)
+                self.assertIs(runs(zero(args), args), expected)
+        self.assertFalse(runs(["scrypt"], None))
+
+    def test_the_fallback_value_next_to_hkdf_on_the_14_line(self):
+        if REFUSES:
+            self.skipTest("the 1.5 line has no PBKDF2 fallback and refuses the command line")
+        # v1.4.9: --enable-hkdf --enable-scrypt gives the PBKDF2 fallback value
+        code, stdout, err = _run_cli(
+            [
+                "derive-password",
+                "--password",
+                "Xk9-vTq2-LmPw7-zR4d",
+                "--salt",
+                SALT_HEX,
+                "--enable-hkdf",
+                "--enable-scrypt",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            stdout.strip(), "6542ffe8936cd018074e63e01bfb53579fe2d84df0832f6e1413f6fb03bfc32a"
+        )
+        self.assertIn("PBKDF2 fallback", err)
+        self.assertNotIn("no password-stretching stage is enabled", err)
+
+
+class TestDerivedValueThatIsThePassword(unittest.TestCase):
+    """gitlab#398: a zero-round RandomX stage leaves the password as the "value"."""
+
+    def test_helper(self):
+        shows = crypt_cli._derived_value_shows_password
+        self.assertTrue(shows(bytearray(b"secret-password\x00\x01"), "secret-password"))
+        self.assertTrue(shows(b"secret-p", b"secret-password"))
+        self.assertTrue(shows(b"secret-password", bytearray(b"secret-password")))
+        self.assertFalse(shows(b"\x8f" * 32, "secret-password"))
+        self.assertFalse(shows(b"sec", "secret-password"), "too short to tell")
+        self.assertFalse(shows(b"abc" + b"\x00" * 29, "abc"), "too short to tell")
+        self.assertFalse(shows(b"", ""))
+        self.assertFalse(shows(None, "secret-password"))
+
+    def test_the_run_on_the_command_line(self):
+        code, stdout, err = _run_cli(
+            ["derive-password", "--password", PASSWORD, "--salt", SALT_HEX, "--enable-randomx"]
+        )
+        self.assertNotIn(PASSWORD, err)
+        if REFUSES:
+            self.assertEqual(code, 1, err)
+            self.assertEqual(stdout.strip(), "")
+        else:
+            # release 1.4.9 printed this value; it is kept, and now said
+            self.assertEqual(code, 0, err)
+            self.assertTrue(stdout.strip().startswith(PASSWORD.encode().hex()))
+            self.assertIn("it is the password itself", err)
+
+    def test_the_guard_refuses_where_the_line_refuses(self):
+        if not REFUSES:
+            self.skipTest("the 1.4 line warns (previous test)")
+        # the cause is refused earlier on this line; the guard is the backstop
+        with mock.patch.object(
+            crypt_core, "generate_key", return_value=(PASSWORD.encode() + b"\x00" * 32, None, None)
+        ):
+            code, stdout, err = _run_cli(
+                [
+                    "derive-password",
+                    "--password",
+                    PASSWORD,
+                    "--salt",
+                    SALT_HEX,
+                    "--enable-argon2",
+                    "--argon2-rounds",
+                    "1",
+                ]
+            )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(stdout.strip(), "")
+        self.assertIn("it is the password itself", err)
+        self.assertNotIn(PASSWORD, err)
+
+
+class TestRekeyRefusalSaysWhy(unittest.TestCase):
+    """gitlab#398 item 8."""
+
+    FLAGS = dict(
+        requested_algorithm=False,
+        requested_derivation=False,
+        hardware_token=False,
+        pepper=False,
+        parallel_kdf=False,
+        pqc_key=False,
+        weak_format=False,
+        format_version=14,
+    )
+
+    def test_reasons(self):
+        why = crypt_core._rekey_full_reencrypt_reasons
+        self.assertIn("the file's own header", why(**self.FLAGS))
+        self.assertIn("hardware token", why(**{**self.FLAGS, "hardware_token": True}))
+        text = why(**{**self.FLAGS, "requested_algorithm": True, "parallel_kdf": True})
+        self.assertIn("an algorithm was given", text)
+        self.assertIn("parallel key derivation", text)
+        self.assertIn("rewrites only the header", text)
+        text = why(**{**self.FLAGS, "weak_format": True, "format_version": 10})
+        self.assertIn("format version 10", text)
+
+    def test_the_refusal_of_rekey_file(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        src = os.path.join(tmp, "plain")
+        with open(src, "wb") as handle:
+            handle.write(b"gitlab#398\n")
+        source = os.path.join(tmp, "slots.enc")
+        encrypt_file(
+            src,
+            source,
+            PASSWORD.encode(),
+            quiet=True,
+            algorithm=EncryptionAlgorithm.AES_GCM,
+            hash_config={"sha256": 2, "argon2": dict(TINY_ARGON2)},
+            envelope=True,
+            recovery_credentials=[{"type": "recovery_code", "code": generate_recovery_code()}],
+        )
+        before = open(source, "rb").read()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(Exception):
+                crypt_core.rekey_file(
+                    source,
+                    os.path.join(tmp, "new.enc"),
+                    PASSWORD.encode(),
+                    b"Residuals-HA-Other-Password!",
+                    quiet=True,
+                    new_algorithm="aes-gcm",
+                )
+        text = err.getvalue()
+        self.assertEqual(text.count("--allow-drop-recovery"), 1, text)
+        self.assertIn("an algorithm was given", text)
+        self.assertNotIn("hardware token", text)
+        self.assertEqual(open(source, "rb").read(), before)
+        self.assertFalse(os.path.exists(os.path.join(tmp, "new.enc")))
+
+
+class TestOnePolicyBuilder(unittest.TestCase):
+    """gitlab#405: the main encrypt gates and the --json text."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.src = os.path.join(self.tmp, "plain")
+        with open(self.src, "wb") as handle:
+            handle.write(b"gitlab#405\n")
+        self.out = os.path.join(self.tmp, "out.enc")
+
+    def _encrypt(self, password, *options, by="env"):
+        argv = ["encrypt", "-i", self.src, "-o", self.out, "--quick", *options]
+        env = {}
+        if by == "env":
+            env["CRYPT_PASSWORD"] = password
+        else:
+            argv += ["--password", password]
+        return _run_cli(argv, env)
+
+    def test_the_builder_is_the_shared_one(self):
+        args = types.SimpleNamespace(
+            password_policy="basic",
+            min_password_length=21,
+            min_password_entropy=None,
+            strict_strength=False,
+            disable_common_password_check=True,
+            custom_password_list=None,
+        )
+        with mock.patch(
+            "openssl_encrypt.modules.password_policy.policy_from_args", return_value="shared"
+        ) as shared:
+            self.assertEqual(crypt_cli._password_policy_from_args(args), "shared")
+        shared.assert_called_once_with(args)
+        policy = crypt_cli._password_policy_from_args(args)
+        self.assertEqual(policy.min_length, 21)
+        self.assertFalse(policy.check_common_passwords)
+
+    def test_the_options_still_decide_on_both_sources(self):
+        for by in ("env", "argument"):
+            with self.subTest(by=by):
+                code, _stdout, err = self._encrypt(PASSWORD, "--min-password-length", "64", by=by)
+                self.assertEqual(code, 1, err)
+                self.assertIn("too short", err)
+                self.assertIn("--force-password", err)
+                self.assertNotIn(PASSWORD, err)
+                self.assertFalse(os.path.exists(self.out))
+                code, _stdout, err = self._encrypt(PASSWORD, by=by)
+                self.assertEqual(code, 0, err)
+                os.unlink(self.out)
+
+    def test_an_unusable_custom_list_is_named_in_the_json_document(self):
+        missing = os.path.join(self.tmp, "no-such-list")
+        for by in ("env", "argument"):
+            with self.subTest(by=by):
+                code, stdout, err = self._encrypt(
+                    PASSWORD, "--custom-password-list", missing, "--json", by=by
+                )
+                if not LIST_MUST_LOAD:
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("is not used", err)
+                    os.unlink(self.out)
+                    continue
+                self.assertEqual(code, 1, err)
+                document = json.loads(stdout.strip().splitlines()[-1])
+                self.assertEqual(document["status"], "error")
+                self.assertIn("cannot be applied", document["error"]["message"])
+                self.assertNotIn("does not meet", document["error"]["message"])
+                self.assertNotIn(PASSWORD, stdout + err)
+                self.assertFalse(os.path.exists(self.out))
+
+    def test_a_refused_password_keeps_its_json_text(self):
+        code, stdout, err = self._encrypt("short", "--json")
+        self.assertEqual(code, 1, err)
+        document = json.loads(stdout.strip().splitlines()[-1])
+        self.assertEqual(document["error"]["message"], "password does not meet the password policy")
+
+    def test_the_prompt_stops_on_an_unusable_list_instead_of_asking_for_ever(self):
+        missing = os.path.join(self.tmp, "no-such-list")
+        asked = []
+
+        def prompt(text=""):
+            asked.append(text)
+            if len(asked) > 2:
+                raise AssertionError("asked again")
+            return PASSWORD
+
+        with mock.patch("getpass.getpass", side_effect=prompt):
+            code, _stdout, err = _run_cli(
+                ["encrypt", "-i", self.src, "-o", self.out, "--quick"]
+                + ["--custom-password-list", missing]
+            )
+        self.assertEqual(len(asked), 2)
+        if not LIST_MUST_LOAD:
+            self.assertEqual(code, 0, err)
+            self.assertIn("is not used", err)
+            return
+        self.assertEqual(code, 1, err)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_a_weak_password_at_the_prompt_is_asked_for_again(self):
+        answers = iter(["short", "short", PASSWORD, PASSWORD])
+        with mock.patch("getpass.getpass", side_effect=lambda text="": next(answers)):
+            code, _stdout, err = _run_cli(["encrypt", "-i", self.src, "-o", self.out, "--quick"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("--force-password", err)
+        self.assertTrue(os.path.exists(self.out))
+
+
+class TestRecoveryPassphrasePolicyOptions(unittest.TestCase):
+    """gitlab#405: the options that adjust the level are honoured."""
+
+    GOOD = "Recovery-HA-Passphrase-405-x!"
+
+    def _args(self, **given):
+        values = dict(force_password=False, password_policy="standard")
+        values.update(given)
+        return types.SimpleNamespace(**values)
+
+    def _check(self, value, **given):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                result = recovery_slots._policy_checked_passphrase(
+                    value, "test", self._args(**given)
+                )
+            except ValidationError:
+                result = None
+        return result, err.getvalue()
+
+    def test_the_level_alone_is_what_it_was(self):
+        self.assertEqual(self._check(self.GOOD)[0], self.GOOD)
+        result, err = self._check("weak")
+        self.assertIsNone(result)
+        self.assertIn("standard password policy", err)
+        self.assertNotIn("entropy:", err)
+
+    def test_minimum_length(self):
+        result, err = self._check(self.GOOD, min_password_length=64)
+        self.assertIsNone(result)
+        self.assertIn("too short", err)
+        self.assertNotIn(self.GOOD, err)
+
+    def test_minimum_entropy(self):
+        result, _err = self._check(self.GOOD, min_password_entropy=100000.0)
+        self.assertIsNone(result)
+
+    def test_custom_list(self):
+        listed = os.path.join(tempfile.mkdtemp(), "list.txt")
+        self.addCleanup(shutil.rmtree, os.path.dirname(listed), ignore_errors=True)
+        with open(listed, "w", encoding="utf-8") as handle:
+            handle.write(self.GOOD + "\n")
+        result, err = self._check(self.GOOD, custom_password_list=listed)
+        self.assertIsNone(result)
+        self.assertNotIn(self.GOOD, err)
+
+    def test_an_unusable_custom_list_stops_and_says_so(self):
+        result, err = self._check(self.GOOD, custom_password_list="/nonexistent/list-405")
+        if not LIST_MUST_LOAD:
+            self.assertEqual(result, self.GOOD)
+            self.assertIn("is not used", err)
+            return
+        self.assertIsNone(result)
+        self.assertIn("cannot be applied", err)
+        self.assertIn("--force-password", err)
+
+    def test_force_and_none(self):
+        self.assertEqual(self._check("weak", force_password=True)[0], "weak")
+        # "none" is no escape hatch: it is read as the standard level
+        self.assertIsNone(self._check("weak", password_policy="none")[0])
+        with self.assertRaises(ValueError):
+            recovery_slots._policy_checked_passphrase("   ", "test", self._args())
+
+    def test_add_recovery_offers_the_options(self):
+        import argparse
+
+        from openssl_encrypt.modules.crypt_cli_subparser import setup_add_recovery_parser
+
+        parser = argparse.ArgumentParser()
+        setup_add_recovery_parser(parser)
+        args = parser.parse_args(
+            ["-i", "a", "-o", "b", "--add-passphrase", "--min-password-length", "30"]
+            + ["--min-password-entropy", "90", "--strict-strength"]
+            + ["--disable-common-password-check", "--custom-password-list", "/x"]
+        )
+        self.assertEqual(args.min_password_length, 30)
+        self.assertEqual(args.min_password_entropy, 90.0)
+        self.assertTrue(args.strict_strength)
+        self.assertTrue(args.disable_common_password_check)
+        self.assertEqual(args.custom_password_list, "/x")
+
+
+if __name__ == "__main__":
+    unittest.main()

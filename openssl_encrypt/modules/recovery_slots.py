@@ -970,8 +970,6 @@ def _policy_checked_passphrase(value, source, args=None):
     if args is None or getattr(args, "force_password", False):
         return value
 
-    from .password_policy import validate_password
-
     level = getattr(args, "password_policy", None) or "standard"
     # "none" is treated as "standard", not as an escape hatch. main_with_args
     # back-fills password_policy="standard" for namespaces that lack the
@@ -988,11 +986,42 @@ def _policy_checked_passphrase(value, source, args=None):
     # figure is raw search space while the gate is character classes. Telling
     # someone their passphrase is strong and refusing it in the same breath
     # points them straight at --force-password.
-    valid, messages = validate_password(value, policy_level=level, quiet=True)
-    if valid:
-        return value
+    # gitlab#405: the level alone used to be applied; the options that adjust
+    # it (--min-password-length, --min-password-entropy, --strict-strength,
+    # --disable-common-password-check, --custom-password-list) are honoured
+    # like they are for the main password.
+    import types
 
     from .crypt_errors import ValidationError
+    from .password_policy import policy_from_args
+
+    selected = types.SimpleNamespace(
+        password_policy=level,
+        **{
+            name: getattr(args, name, None)
+            for name in (
+                "min_password_length",
+                "min_password_entropy",
+                "strict_strength",
+                "disable_common_password_check",
+                "custom_password_list",
+            )
+        },
+    )
+    try:
+        policy = policy_from_args(selected)
+    except ValidationError:
+        # e.g. a custom common-password list that cannot be used; the reason
+        # was printed where it was found
+        eprint(
+            f"Recovery passphrase ({source}) cannot be checked: the selected password "
+            "policy cannot be applied"
+        )
+        eprint("  Use --force-password to add it anyway (not recommended).")
+        raise
+    valid, messages = policy.validate_password(value, quiet=True)
+    if valid:
+        return value
 
     # Unconditional, including under --quiet: a refusal the user cannot see
     # the reason for is a refusal they will bypass. The messages are canned
@@ -1002,7 +1031,8 @@ def _policy_checked_passphrase(value, source, args=None):
     # on a stream that reaches scrollback and the GUI's debug log.
     eprint(f"Recovery passphrase ({source}) does not meet the {level} password policy:")
     for message in messages:
-        eprint(f"  - {message}")
+        if not message.startswith(("Password strength:", "Password weakness:")):
+            eprint(f"  - {message}")
     eprint(
         "  A recovery slot is another wrapping of the same file key, so the "
         "file is only as strong as its weakest slot."

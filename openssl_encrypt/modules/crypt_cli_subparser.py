@@ -2364,6 +2364,34 @@ def setup_add_recovery_parser(subparser):
         default="standard",
         help="Policy level the new recovery passphrase must meet (default: standard)",
     )
+    # gitlab#405: the options that adjust the level, as on encrypt and rekey
+    # (the level alone was applied to a recovery passphrase before).
+    subparser.add_argument(
+        "--min-password-length",
+        type=_non_echoing_int,
+        metavar="N",
+        help="Minimum recovery passphrase length (overrides policy level)",
+    )
+    subparser.add_argument(
+        "--min-password-entropy",
+        type=_non_echoing_float,
+        metavar="BITS",
+        help="Minimum recovery passphrase entropy in bits (overrides policy level)",
+    )
+    subparser.add_argument(
+        "--strict-strength",
+        action="store_true",
+        help="Gate on the pattern-aware strength estimate instead of raw entropy",
+    )
+    subparser.add_argument(
+        "--disable-common-password-check",
+        action="store_true",
+        help="Disable checking the recovery passphrase against common password lists",
+    )
+    subparser.add_argument(
+        "--custom-password-list",
+        help="Path to a custom common-password list (augments the built-in list)",
+    )
     subparser.add_argument("--input", "-i", required=True, help="Existing envelope file")
     subparser.add_argument("--output", "-o", required=True, help="Output file with the new slot")
     subparser.add_argument("-p", "--password", help="Password to unlock the file")

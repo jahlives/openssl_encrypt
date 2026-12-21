@@ -5718,18 +5718,51 @@ def _streaming_size_option(args, attr: str, flag: str) -> Optional[int]:
 
 
 def _password_policy_from_args(args) -> PasswordPolicy:
-    """Build the PasswordPolicy selected by the policy option group."""
-    params = {}
-    if getattr(args, "min_password_length", None) is not None:
-        params["min_length"] = args.min_password_length
-    if getattr(args, "min_password_entropy", None) is not None:
-        params["min_entropy"] = args.min_password_entropy
-    params["strict_strength"] = getattr(args, "strict_strength", False)
-    if getattr(args, "disable_common_password_check", False):
-        params["check_common_passwords"] = False
-    if getattr(args, "custom_password_list", None):
-        params["common_passwords_path"] = args.custom_password_list
-    return PasswordPolicy(policy_level=getattr(args, "password_policy", "standard"), **params)
+    """Build the PasswordPolicy selected by the policy option group.
+
+    One builder for every gate (gitlab#405): the main encrypt gates used to
+    assemble the same parameters inline, three times.
+    """
+    from .password_policy import policy_from_args
+
+    return policy_from_args(args)
+
+
+_POLICY_REFUSED_TEXT = "password does not meet the password policy"
+_POLICY_UNUSABLE_TEXT = (
+    "the selected password policy cannot be applied (see the error output for the reason)"
+)
+
+
+def _main_password_policy_problem(args, password: str) -> Optional[str]:
+    """Check the NEW main password of an encrypt run against the selected policy.
+
+    Prints the policy's reasons (canned text only, never the password or its
+    strength figure). The caller adds the ``--force-password`` hint and
+    decides whether to stop or to ask again.
+
+    Args:
+        args: The parsed command line.
+        password: The candidate.
+
+    Returns:
+        None when the password is accepted, otherwise the one-line reason for
+        the ``--json`` error document: the password was refused, or
+        (gitlab#405) the policy itself cannot be applied, e.g. an unusable
+        custom common-password list.
+    """
+    try:
+        policy = _password_policy_from_args(args)
+    except crypt_errors.ValidationError:
+        # the reason was printed where it was found
+        eprint("Password cannot be checked: the selected password policy cannot be applied")
+        args._policy_refusal_text = _POLICY_UNUSABLE_TEXT
+        return _POLICY_UNUSABLE_TEXT
+    try:
+        _raise_policy_refusal(policy, password)
+    except crypt_errors.ValidationError:
+        return _POLICY_REFUSED_TEXT
+    return None
 
 
 def _raise_policy_refusal(policy: PasswordPolicy, password: str) -> None:
@@ -5762,7 +5795,8 @@ def _exit_policy_refusal(args) -> None:
         from .json_output import document_emitted, emit_json_error
 
         if not document_emitted():
-            emit_json_error("password does not meet the password policy")
+            # gitlab#405: a policy that cannot be applied is not a weak password
+            emit_json_error(getattr(args, "_policy_refusal_text", None) or _POLICY_REFUSED_TEXT)
     # gitlab#359: the explicit -o reservation is released here as well as at
     # process exit, so an in-process caller sees the retry unblocked too.
     _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
@@ -5787,6 +5821,7 @@ def _check_new_password_policy(args, password: str, what: str) -> bool:
         # was printed where it was found
         eprint(f"{what} cannot be checked: the selected password policy cannot be applied")
         eprint("Use --force-password to bypass validation (not recommended)")
+        args._policy_refusal_text = _POLICY_UNUSABLE_TEXT
         return False
     valid, messages = policy.validate_password(password, quiet=True)
     if valid:
@@ -5815,10 +5850,22 @@ def _gate_additional_new_password(args, password, what: str) -> None:
     """
     from .password_policy import check_additional_new_password
 
+    force = getattr(args, "force_password", False)
+    policy = None
+    if not force:
+        try:
+            policy = _password_policy_from_args(args)
+        except crypt_errors.ValidationError:
+            # the selected policy cannot be built (its reason is already printed)
+            eprint(f"{what} validation failed: the password policy cannot be applied")
+            eprint("Use --force-password to bypass validation (not recommended)")
+            args._policy_refusal_text = _POLICY_UNUSABLE_TEXT
+            _exit_policy_refusal(args)
     if not check_additional_new_password(
         password,
         what,
-        force=getattr(args, "force_password", False),
+        force=force,
+        policy=policy,  # built above; args is not looked at again
         args=args,
         quiet=getattr(args, "quiet", False),
     ):
@@ -10736,40 +10783,10 @@ def main_with_args(args=None):
                         and args.password_policy != "none"
                         and not args.force_password
                     ):
-                        try:
-                            # Create policy with user-specified parameters
-                            policy_params = {}
-
-                            # Override policy settings with custom parameters if provided
-                            if args.min_password_length is not None:
-                                policy_params["min_length"] = args.min_password_length
-
-                            if args.min_password_entropy is not None:
-                                policy_params["min_entropy"] = args.min_password_entropy
-                            policy_params["strict_strength"] = getattr(
-                                args, "strict_strength", False
-                            )
-
-                            if args.disable_common_password_check:
-                                policy_params["check_common_passwords"] = False
-
-                            if args.custom_password_list:
-                                policy_params["common_passwords_path"] = args.custom_password_list
-
-                            # Create policy
-                            policy = PasswordPolicy(
-                                policy_level=args.password_policy, **policy_params
-                            )
-
-                            # Validate the password (will raise ValidationError if invalid)
-                            _raise_policy_refusal(policy, env_password)
-
-                        except crypt_errors.ValidationError:
-                            # Always display password strength information before validation failure
-                            # gitlab#322: no strength/entropy figure for a refused credential (it
-                            # inverts to the candidate's character classes; users retry variants).
-                            # gitlab#322: the reason and the override are not silenced by
-                            # --quiet; a bare exit 1 is indistinguishable from a wrong password.
+                        # gitlab#322: the reason and the override are not silenced by
+                        # --quiet; a bare exit 1 is indistinguishable from a wrong password.
+                        _policy_problem = _main_password_policy_problem(args, env_password)
+                        if _policy_problem:
                             eprint("Use --force-password to bypass validation (not recommended)")
                             _exit_policy_refusal(args)
 
@@ -10790,40 +10807,10 @@ def main_with_args(args=None):
                         and args.password_policy != "none"
                         and not args.force_password
                     ):
-                        try:
-                            # Create policy with user-specified parameters
-                            policy_params = {}
-
-                            # Override policy settings with custom parameters if provided
-                            if args.min_password_length is not None:
-                                policy_params["min_length"] = args.min_password_length
-
-                            if args.min_password_entropy is not None:
-                                policy_params["min_entropy"] = args.min_password_entropy
-                            policy_params["strict_strength"] = getattr(
-                                args, "strict_strength", False
-                            )
-
-                            if args.disable_common_password_check:
-                                policy_params["check_common_passwords"] = False
-
-                            if args.custom_password_list:
-                                policy_params["common_passwords_path"] = args.custom_password_list
-
-                            # Create policy
-                            policy = PasswordPolicy(
-                                policy_level=args.password_policy, **policy_params
-                            )
-
-                            # Validate the password (will raise ValidationError if invalid)
-                            _raise_policy_refusal(policy, args.password)
-
-                        except crypt_errors.ValidationError:
-                            # Always display password strength information before validation failure
-                            # gitlab#322: no strength/entropy figure for a refused credential (it
-                            # inverts to the candidate's character classes; users retry variants).
-                            # gitlab#322: the reason and the override are not silenced by
-                            # --quiet; a bare exit 1 is indistinguishable from a wrong password.
+                        # gitlab#322: the reason and the override are not silenced by
+                        # --quiet; a bare exit 1 is indistinguishable from a wrong password.
+                        _policy_problem = _main_password_policy_problem(args, args.password)
+                        if _policy_problem:
                             eprint("Use --force-password to bypass validation (not recommended)")
                             _exit_policy_refusal(args)
 
@@ -10870,41 +10857,20 @@ def main_with_args(args=None):
                                     and args.password_policy != "none"
                                     and not args.force_password
                                 ):
-                                    try:
-                                        # Create policy with user-specified parameters
-                                        policy_params = {}
-
-                                        # Override policy settings with custom parameters if provided
-                                        if args.min_password_length is not None:
-                                            policy_params["min_length"] = args.min_password_length
-
-                                        if args.min_password_entropy is not None:
-                                            policy_params["min_entropy"] = args.min_password_entropy
-                                        policy_params["strict_strength"] = getattr(
-                                            args, "strict_strength", False
-                                        )
-
-                                        if args.disable_common_password_check:
-                                            policy_params["check_common_passwords"] = False
-
-                                        if args.custom_password_list:
-                                            policy_params["common_passwords_path"] = (
-                                                args.custom_password_list
-                                            )
-
-                                        # Create policy and validate password
-                                        policy = PasswordPolicy(
-                                            policy_level=args.password_policy,
-                                            **policy_params,
-                                        )
-                                        _raise_policy_refusal(
-                                            policy, pwd1.decode("utf-8", "surrogateescape")
-                                        )
-
-                                    except crypt_errors.ValidationError:
-                                        # gitlab#322: no strength/entropy figure for a refused
-                                        # credential (it inverts to the candidate's character
-                                        # classes; users retry variants).
+                                    # gitlab#322: no strength/entropy figure for a refused
+                                    # credential (it inverts to the candidate's character
+                                    # classes; users retry variants).
+                                    _policy_problem = _main_password_policy_problem(
+                                        args, pwd1.decode("utf-8", "surrogateescape")
+                                    )
+                                    if _policy_problem == _POLICY_UNUSABLE_TEXT:
+                                        # A policy that cannot be built (an unusable custom
+                                        # list) is the same for every password: stop, do not
+                                        # ask again for ever.
+                                        secure_memzero(pwd1)
+                                        secure_memzero(pwd2)
+                                        _exit_policy_refusal(args)
+                                    if _policy_problem:
                                         eprint(
                                             "Use --force-password to bypass validation (not recommended)"
                                         )
