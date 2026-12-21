@@ -371,11 +371,16 @@ def get_keystore_password(args) -> str:
                 pass
         except Exception:  # the advisory check above must never decide the outcome
             pass
-        # gitlab#339: a file that cannot be read stops the command; it is not
-        # answered with a prompt (or, under --quiet, silently).
-        from .crypt_utils import read_keystore_password_file
+        # This line keeps what 1.4.9 did with a file that cannot be read: a
+        # warning (unless --quiet) and the prompt below, so a decryption that
+        # worked there keeps working. The warning never quotes file bytes.
+        from .crypt_utils import PasswordFileUnreadable, keystore_password_file_text
 
-        return read_keystore_password_file(args.keystore_password_file)
+        try:
+            return keystore_password_file_text(args.keystore_password_file)
+        except PasswordFileUnreadable as error:
+            if not getattr(args, "quiet", False):
+                eprint(f"Warning: {error}")
 
     # For decryption operations, we should always prompt for a separate keystore password
     # rather than reusing the file password, as they could be different

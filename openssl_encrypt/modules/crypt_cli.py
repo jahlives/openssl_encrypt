@@ -190,7 +190,7 @@ def _read_detection_prefix(input_file: str) -> bytes:
         return f.read(_DETECT_PREFIX_CAP)
 
 
-def _read_header_for_asymmetric_probe(handle) -> bytes:
+def _read_header_for_asymmetric_probe(handle) -> bytearray:
     """Read a file's header (through its first colon) for the asymmetric probe.
 
     The 1.4 line never capped the size of an asymmetric header: releases up
@@ -207,17 +207,19 @@ def _read_header_for_asymmetric_probe(handle) -> bytes:
         ``:`` at all, everything that was read (the old ``---ENCRYPTED_DATA---``
         layout and anything unrecognised, as before).
     """
-    pieces = []
+    # One growing buffer, returned as it is: joining a list of pieces would
+    # hold the header twice at the end, where 1.4.9 held it once.
+    header = bytearray()
     while True:
         chunk = handle.read(_DETECT_PREFIX_CAP // 4)
         if not chunk:
             break
         position = chunk.find(b":")
         if position >= 0:
-            pieces.append(chunk[: position + 1])
+            header += memoryview(chunk)[: position + 1]
             break
-        pieces.append(chunk)
-    return b"".join(pieces)
+        header += chunk
+    return header
 
 
 def _detect_metadata_loads(metadata_json):
@@ -5447,24 +5449,33 @@ def _claim_explicit_output(args, second_password=None) -> Optional[str]:
     return out_s
 
 
-def _keystore_password_from_file(path: str) -> str:
-    """Read the keystore password from ``--keystore-password-file`` or stop.
+def _keystore_password_from_file(path: str, args=None) -> str:
+    """Read the keystore password from ``--keystore-password-file``.
 
-    gitlab#339: a file that could not be read used to be answered with an
-    interactive prompt, and with ``--quiet`` with nothing at all -- the run
-    went on with no keystore password. A password source the user named
-    explicitly is never replaced by another one: the reason is printed
-    regardless of ``--quiet`` and the command exits with status 1.
+    This line keeps what 1.4.9 did when the file cannot be read, because a
+    run that worked there must keep working: without ``--quiet`` a warning
+    and the interactive prompt. Under ``--quiet`` 1.4.9 went on without a
+    keystore password and failed later without a word; that case stops here
+    with the reason (gitlab#339). The warning holds the path and the
+    operating system's reason only, never bytes of the file.
 
     Args:
         path: The value of ``--keystore-password-file``.
+        args: The parsed command line (for ``quiet``).
 
     Returns:
-        str: The file's content without surrounding whitespace.
+        str: The password.
     """
-    from .crypt_utils import read_keystore_password_file
+    from .crypt_utils import PasswordFileUnreadable, keystore_password_file_text
 
-    return read_keystore_password_file(path)
+    try:
+        return keystore_password_file_text(path)
+    except PasswordFileUnreadable as error:
+        if getattr(args, "quiet", False):
+            eprint(f"Error: {error}")
+            sys.exit(1)
+        eprint(f"Warning: {error}")
+        return getpass.getpass("Enter keystore password: ")
 
 
 def _abort_keystore_encrypt(error: Exception) -> None:
@@ -12662,9 +12673,9 @@ def main_with_args(args=None):
                                     hasattr(args, "keystore_password_file")
                                     and args.keystore_password_file
                                 ):
-                                    # gitlab#339: an unreadable file stops the run (see the helper).
+                                    # gitlab#339: an unreadable file is handled by the helper.
                                     keystore_password = _keystore_password_from_file(
-                                        args.keystore_password_file
+                                        args.keystore_password_file, args
                                     )
                                 else:
                                     keystore_password = getpass.getpass(
@@ -12705,9 +12716,9 @@ def main_with_args(args=None):
                         elif (
                             hasattr(args, "keystore_password_file") and args.keystore_password_file
                         ):
-                            # gitlab#339: an unreadable file stops the run (see the helper).
+                            # gitlab#339: an unreadable file is handled by the helper.
                             keystore_password = _keystore_password_from_file(
-                                args.keystore_password_file
+                                args.keystore_password_file, args
                             )
                         else:
                             keystore_password = getpass.getpass("Enter keystore password: ")
@@ -13323,9 +13334,9 @@ def main_with_args(args=None):
                                 hasattr(args, "keystore_password_file")
                                 and args.keystore_password_file
                             ):
-                                # gitlab#339: an unreadable file stops the run (see the helper).
+                                # gitlab#339: an unreadable file is handled by the helper.
                                 keystore_password = _keystore_password_from_file(
-                                    args.keystore_password_file
+                                    args.keystore_password_file, args
                                 )
                             else:
                                 keystore_password = getpass.getpass("Enter new keystore password: ")
@@ -13362,9 +13373,9 @@ def main_with_args(args=None):
                     if hasattr(args, "keystore_password") and args.keystore_password:
                         keystore_password = args.keystore_password
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
-                        # gitlab#339: an unreadable file stops the run (see the helper).
+                        # gitlab#339: an unreadable file is handled by the helper.
                         keystore_password = _keystore_password_from_file(
-                            args.keystore_password_file
+                            args.keystore_password_file, args
                         )
                     else:
                         keystore_password = getpass.getpass("Enter keystore password: ")
@@ -14474,9 +14485,9 @@ def main_with_args(args=None):
                         elif (
                             hasattr(args, "keystore_password_file") and args.keystore_password_file
                         ):
-                            # gitlab#339: an unreadable file stops the run (see the helper).
+                            # gitlab#339: an unreadable file is handled by the helper.
                             keystore_password = _keystore_password_from_file(
-                                args.keystore_password_file
+                                args.keystore_password_file, args
                             )
                         else:
                             keystore_password = getpass.getpass("Enter keystore password: ")
@@ -14719,9 +14730,9 @@ def main_with_args(args=None):
                     if hasattr(args, "keystore_password") and args.keystore_password:
                         keystore_password = args.keystore_password
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
-                        # gitlab#339: an unreadable file stops the run (see the helper).
+                        # gitlab#339: an unreadable file is handled by the helper.
                         keystore_password = _keystore_password_from_file(
-                            args.keystore_password_file
+                            args.keystore_password_file, args
                         )
                     else:
                         keystore_password = getpass.getpass("Enter keystore password: ")
@@ -14910,9 +14921,9 @@ def main_with_args(args=None):
                     if hasattr(args, "keystore_password") and args.keystore_password:
                         keystore_password = args.keystore_password
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
-                        # gitlab#339: an unreadable file stops the run (see the helper).
+                        # gitlab#339: an unreadable file is handled by the helper.
                         keystore_password = _keystore_password_from_file(
-                            args.keystore_password_file
+                            args.keystore_password_file, args
                         )
                     else:
                         keystore_password = getpass.getpass("Enter keystore password: ")

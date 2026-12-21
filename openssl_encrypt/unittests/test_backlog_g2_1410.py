@@ -151,6 +151,13 @@ class TestPassphraseSlotCostGate(unittest.TestCase):
         self.assertEqual(slots, before)
 
 
+def _is_14_line() -> bool:
+    """The 1.4 line keeps 1.4.9's prompt after an unreadable keystore password file."""
+    from openssl_encrypt.modules import pqc as pqc_module
+
+    return hasattr(pqc_module, "W24_AES_GCM_ALIAS_LABELS")
+
+
 def _crypt_cli_source() -> str:
     path = os.path.join(REPO_ROOT, "openssl_encrypt", "modules", "crypt_cli.py")
     with open(path, encoding="utf-8") as handle:
@@ -164,6 +171,29 @@ class TestKeystorePasswordFileFailureStops(unittest.TestCase):
         from openssl_encrypt.modules import crypt_cli, crypt_utils
 
         missing = os.path.join(tempfile.mkdtemp(), "no-such-file")
+        if _is_14_line():
+            from types import SimpleNamespace
+
+            # 1.4.9 warned and prompted; a run that worked there keeps working
+            with mock.patch.object(crypt_cli, "eprint") as printed, mock.patch.object(
+                crypt_cli.getpass, "getpass", return_value="typed-in"
+            ) as prompt:
+                value = crypt_cli._keystore_password_from_file(
+                    missing, SimpleNamespace(quiet=False)
+                )
+            self.assertEqual(value, "typed-in")
+            prompt.assert_called_once_with("Enter keystore password: ")
+            message = printed.call_args[0][0]
+            self.assertTrue(message.startswith("Warning: cannot read the keystore password file"))
+            # under --quiet 1.4.9 went on without a password and failed mutely
+            with mock.patch.object(crypt_cli, "eprint") as printed, mock.patch.object(
+                crypt_cli.getpass, "getpass", side_effect=AssertionError("prompted")
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    crypt_cli._keystore_password_from_file(missing, SimpleNamespace(quiet=True))
+            self.assertEqual(caught.exception.code, 1)
+            self.assertIn("cannot read the keystore password file", printed.call_args[0][0])
+            return
         with mock.patch.object(crypt_utils, "eprint") as printed, mock.patch.object(
             crypt_cli.getpass, "getpass", side_effect=AssertionError("prompted")
         ):
@@ -238,7 +268,20 @@ class TestKeystorePasswordFileFailureStops(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(workdir, "out.enc")))
 
     def test_encrypt_stops_without_quiet(self) -> None:
-        self._assert_stopped(*self._encrypt_with_missing_keystore_password_file())
+        result, workdir = self._encrypt_with_missing_keystore_password_file()
+        if _is_14_line():
+            # as on 1.4.9: a warning, then the prompt (which finds no terminal
+            # here and ends the run); the reason is the sanitised one
+            if "cannot read the keystore password file" not in result.stderr and re.search(
+                r"liboqs|not available|not supported|unsupported algorithm", result.stderr, re.I
+            ):
+                self.skipTest("ML-KEM is not available in this environment")
+            self.assertIn("Warning: cannot read the keystore password file", result.stderr)
+            self.assertNotIn("Failed to read keystore password from file", result.stderr)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(workdir, "out.enc")))
+            return
+        self._assert_stopped(result, workdir)
 
     def test_encrypt_stops_with_quiet(self) -> None:
         self._assert_stopped(*self._encrypt_with_missing_keystore_password_file("--quiet"))
@@ -379,6 +422,23 @@ class TestEveryKeystorePasswordFileReaderStops(unittest.TestCase):
             args = SimpleNamespace(
                 keystore_password=None, keystore_password_file=missing, quiet=quiet
             )
+            if _is_14_line():
+                # 1.4.9 warned (unless --quiet) and prompted on this path, which
+                # is the one decryption takes: it keeps doing so
+                with self.subTest(quiet=quiet), mock.patch.object(
+                    keystore_utils, "eprint"
+                ) as printed, mock.patch.object(
+                    keystore_utils.getpass, "getpass", return_value="typed-in"
+                ):
+                    self.assertEqual(keystore_utils.get_keystore_password(args), "typed-in")
+                    if quiet:
+                        printed.assert_not_called()
+                    else:
+                        message = printed.call_args[0][0]
+                        self.assertTrue(
+                            message.startswith("Warning: cannot read the keystore password file")
+                        )
+                continue
             with self.subTest(quiet=quiet), mock.patch.object(
                 crypt_utils, "eprint"
             ) as printed, mock.patch.object(
@@ -413,6 +473,83 @@ class TestEveryKeystorePasswordFileReaderStops(unittest.TestCase):
         message = printed.call_args[0][0]
         self.assertIn("cannot read the keystore password file", message)
         self.assertIn("No such file or directory", message)
+
+    def test_a_fallback_warning_never_quotes_the_file(self) -> None:
+        """Both lines: whatever is printed for an undecodable file holds no byte of it."""
+        from types import SimpleNamespace
+
+        from openssl_encrypt.modules import crypt_utils, keystore_utils
+
+        real_open = open
+
+        def utf8_open(path, mode="r", *args, **kwargs):
+            if mode == "r" and "encoding" in kwargs and kwargs["encoding"] is None:
+                kwargs["encoding"] = "utf-8"
+            return real_open(path, mode, *args, **kwargs)
+
+        args = SimpleNamespace(
+            keystore_password=None, keystore_password_file=self._unreadable(), quiet=False
+        )
+        printed = []
+        with mock.patch.object(crypt_utils, "open", utf8_open, create=True), mock.patch.object(
+            crypt_utils, "eprint", printed.append
+        ), mock.patch.object(keystore_utils, "eprint", printed.append), mock.patch.object(
+            keystore_utils.getpass, "getpass", return_value="typed-in"
+        ):
+            try:
+                keystore_utils.get_keystore_password(args)
+            except SystemExit:
+                pass
+        text = "\n".join(str(item) for item in printed)
+        self.assertIn("the content is not valid text", text)
+        for fragment in ("secret", "0xff", "\\xff", "position", "codec"):
+            self.assertNotIn(fragment, text)
+
+    def test_the_other_password_files_use_the_same_reader(self) -> None:
+        from openssl_encrypt.modules import crypt_utils
+
+        with self.assertRaises(crypt_utils.PasswordFileUnreadable) as caught:
+            crypt_utils.password_file_text(self._unreadable(), "key password", encoding="utf-8")
+        message = str(caught.exception)
+        self.assertIn("cannot read the key password file", message)
+        for fragment in ("secret", "0xff", "\\xff", "position", "codec"):
+            self.assertNotIn(fragment, message)
+        path = os.path.join(REPO_ROOT, "openssl_encrypt", "modules", "keystore_cli.py")
+        with open(path, encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertNotIn("open(args.key_password_file", source)
+        self.assertNotIn("open(args.password_file", source)
+        self.assertEqual(source.count("password_file_text(args.key_password_file"), 3)
+        self.assertEqual(source.count("password_file_text(args.password_file"), 2)
+
+    def test_a_usb_password_file_that_cannot_be_read_ends_the_command(self) -> None:
+        from types import SimpleNamespace
+
+        from openssl_encrypt.modules import keystore_cli
+
+        if not getattr(keystore_cli, "USB_AVAILABLE", False):
+            self.skipTest("USB helper not available")
+        args = SimpleNamespace(
+            password=None,
+            password_file=self._unreadable(),
+            usb_path=os.path.join(tempfile.mkdtemp(), "usb"),
+            security_profile="standard",
+            force_password=True,
+            quiet=True,
+        )
+        real_reader = keystore_cli.password_file_text
+        printed = []
+        with mock.patch.object(
+            keystore_cli,
+            "password_file_text",
+            lambda path, what="password": real_reader(path, what, encoding="utf-8"),
+        ), mock.patch.object(keystore_cli, "eprint", printed.append), mock.patch(
+            "getpass.getpass", side_effect=AssertionError("prompted")
+        ):
+            self.assertEqual(keystore_cli.handle_verify_usb_command(args), 1)
+        text = "\n".join(str(item) for item in printed)
+        self.assertIn("cannot read the USB password file", text)
+        self.assertNotIn("secret", text)
 
     def test_no_module_reads_the_file_on_its_own(self) -> None:
         modules = os.path.join(REPO_ROOT, "openssl_encrypt", "modules")

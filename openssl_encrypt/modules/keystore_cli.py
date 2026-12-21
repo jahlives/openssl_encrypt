@@ -38,7 +38,7 @@ from .crypt_errors import (
     KeystorePasswordError,
     KeystoreVersionError,
 )
-from .crypt_utils import eprint, sanitize_for_display
+from .crypt_utils import PasswordFileUnreadable, eprint, password_file_text, sanitize_for_display
 from .secure_memory import SecureBytes, secure_memzero
 
 # Keystore paths already reported as readable by others (one warning per path).
@@ -2561,10 +2561,10 @@ def main():
             if not current_uses_master:
                 if args.key_password_file:
                     try:
-                        with open(args.key_password_file, "r") as f:
-                            old_password = f.read().strip()
-                    except Exception as e:
-                        eprint(f"Error reading key password file: {sanitize_for_display(str(e))}")
+                        old_password = password_file_text(args.key_password_file, "key password")
+                    except PasswordFileUnreadable as error:
+                        # path and operating-system reason only, never file bytes
+                        eprint(f"Error: {error}")
                         return 1
                 else:
                     old_password = getpass.getpass("Enter current key password: ")
@@ -2717,8 +2717,7 @@ def handle_export_qr_command(args, keystore_password):
         # Get key password if needed
         key_password = None
         if args.key_password_file:
-            with open(args.key_password_file, "r") as f:
-                key_password = f.read().strip()
+            key_password = password_file_text(args.key_password_file, "key password")
 
         # Export key data
         eprint(f"Exporting key '{args.key_id}' to QR code...")
@@ -2802,8 +2801,7 @@ def handle_import_qr_command(args, keystore_password):
                 f"Enter password for key '{sanitize_for_display(str(original_key_name))[:120]}': "
             )
         elif args.key_password_file:
-            with open(args.key_password_file, "r") as f:
-                key_password = f.read().strip()
+            key_password = password_file_text(args.key_password_file, "key password")
 
         # Parse tags
         tags = []
@@ -3058,8 +3056,7 @@ def handle_create_usb_command(args):
         if args.password:
             usb_password = args.password
         elif args.password_file:
-            with open(args.password_file, "r") as f:
-                usb_password = f.read().strip()
+            usb_password = password_file_text(args.password_file, "USB password")
         else:
             usb_password = getpass.getpass("Enter master password for USB encryption: ")
 
@@ -3172,8 +3169,7 @@ def handle_verify_usb_command(args):
         if args.password:
             usb_password = args.password
         elif args.password_file:
-            with open(args.password_file, "r") as f:
-                usb_password = f.read().strip()
+            usb_password = password_file_text(args.password_file, "USB password")
         else:
             usb_password = getpass.getpass("Enter master password for USB verification: ")
 

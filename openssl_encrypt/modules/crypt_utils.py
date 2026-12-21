@@ -78,11 +78,36 @@ class PasswordFileUnreadable(Exception):
     """
 
 
+def password_file_text(path, what: str = "password", encoding: Optional[str] = None) -> str:
+    """Read a password from a file the user named.
+
+    Args:
+        path: The file.
+        what: Which password it holds, for the message (``"keystore password"``).
+        encoding: Text encoding; the locale's when omitted (as before).
+
+    Returns:
+        The file's content without surrounding whitespace.
+
+    Raises:
+        PasswordFileUnreadable: The file cannot be opened, read or decoded.
+            The message never quotes bytes of the file.
+    """
+    try:
+        with open(path, "r", encoding=encoding) as handle:
+            return handle.read().strip()
+    except (OSError, ValueError) as error:
+        # Only the path and the operating system's reason are shown; a
+        # decoding error would quote bytes of the file.
+        reason = getattr(error, "strerror", None) or "the content is not valid text"
+        raise PasswordFileUnreadable(
+            f"cannot read the {what} file "
+            f"'{sanitize_for_display(str(path))}': {sanitize_for_display(str(reason))}"
+        ) from None
+
+
 def keystore_password_file_text(path, encoding: Optional[str] = None) -> str:
     """Read the keystore password from the file the user named.
-
-    gitlab#339: a password source the user named explicitly is never replaced
-    by another one (a prompt, or no password at all) when it cannot be read.
 
     Args:
         path: The value of ``--keystore-password-file``.
@@ -94,17 +119,7 @@ def keystore_password_file_text(path, encoding: Optional[str] = None) -> str:
     Raises:
         PasswordFileUnreadable: The file cannot be opened, read or decoded.
     """
-    try:
-        with open(path, "r", encoding=encoding) as handle:
-            return handle.read().strip()
-    except (OSError, ValueError) as error:
-        # Only the path and the operating system's reason are shown; a
-        # decoding error would quote bytes of the file.
-        reason = getattr(error, "strerror", None) or "the content is not valid text"
-        raise PasswordFileUnreadable(
-            f"cannot read the keystore password file "
-            f"'{sanitize_for_display(str(path))}': {sanitize_for_display(str(reason))}"
-        ) from None
+    return password_file_text(path, "keystore password", encoding)
 
 
 def read_keystore_password_file(path, encoding: Optional[str] = None) -> str:

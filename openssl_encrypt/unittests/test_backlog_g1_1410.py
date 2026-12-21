@@ -274,6 +274,23 @@ class TestAsymmetricProbeReadsAHeaderOfAnySize(unittest.TestCase):
         )
         self.assertEqual(crypt_cli._read_header_for_asymmetric_probe(io.BytesIO(b"")), b"")
 
+    def test_the_header_is_held_once(self) -> None:
+        """Review: one growing buffer, not a list of pieces joined at the end."""
+        import tracemalloc
+
+        header = b"A" * (6 * 1024 * 1024)
+        stream = io.BytesIO(header + b":payload")
+        tracemalloc.start()
+        try:
+            content = crypt_cli._read_header_for_asymmetric_probe(stream)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(content), len(header) + 1)
+        self.assertIsInstance(content, bytearray)
+        # the header once, plus one read piece and the buffer's growth slack
+        self.assertLess(peak, int(len(header) * 1.6))
+
     def test_an_asymmetric_header_beyond_the_prefix_still_reaches_the_asymmetric_path(
         self,
     ) -> None:
