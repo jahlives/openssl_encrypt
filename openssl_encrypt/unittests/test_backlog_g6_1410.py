@@ -183,6 +183,18 @@ class TestRefusalReasonsReachTheUser:
             crypt_core._unwrap_remote_pepper(b"password", blob, "name")
         assert not isinstance(opening.value, KeyDerivationRefusal)
         assert "Argon2" not in str(opening.value)
+        # second review: encryption opens the blob too, and names the reason
+        with pytest.raises(KeyDerivationRefusal) as encrypting:
+            crypt_core._unwrap_remote_pepper(b"password", blob, "name", decrypting=False)
+        assert "Argon2 is required" in str(encrypting.value)
+        core_source = ast.unparse(
+            next(
+                node
+                for node in ast.parse(open(crypt_core.__file__, encoding="utf-8").read()).body
+                if isinstance(node, ast.FunctionDef) and node.name == "encrypt_file"
+            )
+        )
+        assert "decrypting=False" in core_source
 
     def test_a_refused_rekey_keeps_its_reason(self, generic_errors, tmp_path) -> None:
         from openssl_encrypt.modules import crypt_core

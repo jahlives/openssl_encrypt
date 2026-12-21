@@ -8222,7 +8222,11 @@ def _wrap_remote_pepper(password: bytes, pepper: bytes, pepper_name: str) -> byt
 
 
 def _unwrap_remote_pepper(
-    password: bytes, blob: bytes, pepper_name: str, format_version: int = None
+    password: bytes,
+    blob: bytes,
+    pepper_name: str,
+    format_version: int = None,
+    decrypting: bool = True,
 ) -> bytearray:
     """Open a wrapped remote pepper, auto-detecting v2 vs. legacy format.
 
@@ -8230,6 +8234,15 @@ def _unwrap_remote_pepper(
     salt and the ``pepper_name`` AAD. Legacy blobs (no magic) fall back to the
     pre-1.4.9 unsalted :func:`_derive_pepper_key` path (read-only compatibility);
     ``format_version`` selects HKDF (>= 12) vs. SHA-256 (< 12) there.
+
+    Args:
+        password: The password the blob is sealed under.
+        blob: The wrapped pepper as the server returned it.
+        pepper_name: The pepper's name (bound as AAD in v2 blobs).
+        format_version: Selects the legacy wrap-key derivation for old blobs.
+        decrypting: The caller is decrypting a file. Encryption opens the blob
+            too, and there a missing Argon2 is named as the reason; while
+            decrypting it stays the generic failure (gitlab#341, gitlab#403).
 
     Returns:
         The plaintext pepper in a wipeable ``bytearray`` (caller zeroizes).
@@ -8248,7 +8261,7 @@ def _unwrap_remote_pepper(
         ciphertext_with_tag = blob[off:]
         if len(salt) != _PEPPER_WRAP_V2_SALT_LEN or len(nonce) != _PEPPER_WRAP_V2_NONCE_LEN:
             raise KeyDerivationError("Invalid v2 wrapped-pepper blob (truncated header)")
-        wrap_key = _derive_pepper_wrap_key_v2(password, salt, opening=True)
+        wrap_key = _derive_pepper_wrap_key_v2(password, salt, opening=decrypting)
         try:
             return bytearray(
                 AESGCM(bytes(wrap_key)).decrypt(
@@ -9005,6 +9018,7 @@ def encrypt_file(
                             encrypted_pepper_data,
                             pepper_name,
                             format_version=format_version,
+                            decrypting=False,
                         )
                     except KeyDerivationError:
                         raise
