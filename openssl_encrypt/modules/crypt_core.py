@@ -63,10 +63,13 @@ from .algorithm_warnings import (
 from .crypt_errors import (  # Error handling imports are at the top of file
     AuthenticationError,
     DecryptionError,
+    DecryptionRefusal,
     EncryptionError,
     InternalError,
     KeyDerivationError,
+    KeyDerivationRefusal,
     RekeyError,
+    UserFacingRefusal,
     ValidationError,
     constant_time_compare,
     secure_decrypt_error_handler,
@@ -789,7 +792,7 @@ def _reject_unapplied_hash_rounds(hash_config) -> None:
         if isinstance(rounds, bool) or not isinstance(rounds, int):
             continue
         if rounds > 0:
-            raise ValueError(
+            raise UserFacingRefusal(
                 f"Refusing to encrypt with {name} rounds: no key-derivation "
                 f"path executes the {name} hash stage (gitlab#294), so the "
                 f"rounds would be recorded in metadata as a work factor that "
@@ -803,7 +806,7 @@ def _reject_unapplied_hash_rounds(hash_config) -> None:
         and wp_rounds > 0
         and not WHIRLPOOL_AVAILABLE
     ):
-        raise ValueError(
+        raise UserFacingRefusal(
             "Refusing to encrypt with whirlpool rounds: the whirlpool module "
             "is not installed, and the chain would silently substitute "
             "SHA-512 while recording whirlpool in metadata (gitlab#294). "
@@ -1159,7 +1162,7 @@ def _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode) -> None:
         if _is_single_pass_rounds(rounds):
             continue
         flag = _KDF_ROUNDS_CLI_FLAG[name]
-        raise ValueError(
+        raise UserFacingRefusal(
             f"Refusing to encrypt with {name} rounds={rounds!r}: the independent-XOR "
             f"derivation (format_version {format_version}) runs the {name} stage "
             f"exactly once and never reads its rounds (gitlab#337), so the value "
@@ -1227,7 +1230,7 @@ def _reject_zero_pass_kdf_rounds(hash_config) -> None:
             if "rounds" not in cfg or _is_positive_round_count(cfg["rounds"]):
                 continue
             flag = _KDF_ROUNDS_CLI_FLAG[name]
-            raise ValueError(
+            raise UserFacingRefusal(
                 f"Refusing to encrypt with an enabled {name} stage whose rounds is not "
                 f"an integer of at least 1: the sequential chain would run the stage "
                 f"zero times (or fail) while the file records it as enabled "
@@ -1288,13 +1291,13 @@ def _reject_unapplied_hkdf_algorithm(hash_config, format_version, xor_mode) -> N
             # would be recorded just the same.
             if algorithm in SEQUENTIAL_HKDF_ALGORITHMS:
                 continue
-            raise ValueError(
+            raise UserFacingRefusal(
                 f"Refusing to encrypt with hkdf algorithm={algorithm!r}: the sequential "
                 f"chain implements only {', '.join(SEQUENTIAL_HKDF_ALGORITHMS)} and would "
                 f"silently run sha256 for any other name while recording the value "
                 f"(gitlab#387). Use one of these with `--hkdf-algorithm`."
             )
-        raise ValueError(
+        raise UserFacingRefusal(
             f"Refusing to encrypt with hkdf algorithm={algorithm!r}: the independent-XOR "
             f"derivation (format_version {format_version}) always runs the hkdf stage as "
             f"HKDF-SHA256 and never reads the algorithm member (gitlab#387), so the value "
@@ -1516,7 +1519,7 @@ def _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_m
     for section in sections:
         stage = section.get("hkdf")
         if isinstance(stage, dict) and stage.get("enabled", False):
-            raise ValueError(
+            raise UserFacingRefusal(
                 "Refusing to encrypt with the fernet algorithm and an hkdf stage on the "
                 "sequential key derivation: with that stage the derived key is not put "
                 "into the text form Fernet needs, so the encryption cannot work "
@@ -1560,11 +1563,11 @@ def _reject_w24_pqc_data_cipher(algorithm, encryption_data) -> None:
         if not (isinstance(encryption_data, str) and encryption_data in W24_AES_GCM_ALIAS_LABELS):
             # any other label: never a cipher here (the reader of this line
             # still takes it as AES-GCM for files that carry it)
-            raise ValueError(
+            raise UserFacingRefusal(
                 "Refusing to encrypt with an unknown --encryption-data value and a "
                 f"post-quantum hybrid algorithm; use one of {', '.join(PQC_DATA_CIPHERS)}."
             )
-        raise ValueError(
+        raise UserFacingRefusal(
             f"Refusing to encrypt with --encryption-data {encryption_data} and a "
             "post-quantum hybrid algorithm: this release line has no such data cipher "
             "for hybrids and used to write AES-256-GCM under that name (gitlab#315). "
@@ -4199,7 +4202,7 @@ def generate_key_independent_xor(
                     # errors propagate). In the parallel executor this exception
                     # re-raises out of future.result(), preserving fail-closed.
                     logger.warning(f"RandomX KDF enabled but unavailable: {e}")
-                    raise KeyDerivationError(
+                    raise KeyDerivationRefusal(
                         "RandomX KDF is enabled but unavailable; refusing to derive a "
                         "weaker key. Install RandomX support or disable RandomX in the "
                         f"KDF configuration. ({e})"
@@ -6452,82 +6455,6 @@ def convert_metadata_v4_to_v5(metadata, encryption_data="aes-gcm"):
     return v5_metadata
 
 
-def convert_metadata_v4_to_v3(metadata):
-    """
-    Convert metadata format from version 4 to version 3 (for backward compatibility).
-
-    Args:
-        metadata (dict): Metadata in format version 4
-
-    Returns:
-        dict: Metadata in format version 3
-    """
-    # Create version 3 format
-    old_metadata = {
-        "format_version": 3,
-        "salt": metadata["derivation_config"]["salt"],
-        "hash_config": {},
-        # F8 (gitlab#245): original_hash is no longer written; guard the read so
-        # this legacy downgrade converter tolerates its absence (matches the
-        # guarded convert_metadata_v3_to_v4 sibling).
-        "original_hash": metadata.get("hashes", {}).get("original_hash", ""),
-        "encrypted_hash": metadata.get("hashes", {}).get("encrypted_hash", ""),
-        "algorithm": metadata["encryption"]["algorithm"],
-    }
-
-    # Convert nested hash_config to flat format for v3
-    hash_config = metadata["derivation_config"].get("hash_config", {})
-    # Mark this hash_config as coming from decryption metadata
-    hash_config["_is_from_decryption_metadata"] = True
-    for algo, config in hash_config.items():
-        if isinstance(config, dict) and "rounds" in config:
-            old_metadata["hash_config"][algo] = config["rounds"]
-        else:
-            # Fallback for any non-nested values (shouldn't happen, but just in case)
-            old_metadata["hash_config"][algo] = config
-
-    # Extract pbkdf2 iterations if present
-    kdf_config = metadata["derivation_config"].get("kdf_config", {})
-    if "pbkdf2" in kdf_config and isinstance(kdf_config["pbkdf2"], dict):
-        old_metadata["pbkdf2_iterations"] = kdf_config["pbkdf2"].get("rounds", 100000)
-
-    # Extract scrypt config if present
-    if "scrypt" in kdf_config:
-        old_metadata["scrypt"] = kdf_config["scrypt"]
-
-    # Extract argon2 config if present
-    if "argon2" in kdf_config:
-        old_metadata["argon2"] = kdf_config["argon2"]
-
-    # Extract balloon config if present
-    if "balloon" in kdf_config:
-        old_metadata["balloon"] = kdf_config["balloon"]
-
-    # Extract dual encryption flag if present
-    if "dual_encryption" in kdf_config:
-        old_metadata["dual_encryption"] = kdf_config["dual_encryption"]
-
-    # Extract PQC keystore key ID if present
-    if "pqc_keystore_key_id" in kdf_config:
-        old_metadata["pqc_keystore_key_id"] = kdf_config["pqc_keystore_key_id"]
-
-    # Move PQC-related fields from encryption section
-    encryption = metadata["encryption"]
-    pqc_fields = [
-        "pqc_public_key",
-        "pqc_private_key",
-        "pqc_key_salt",
-        "pqc_key_encrypted",
-        "pqc_dual_encrypt_key",
-    ]
-
-    for field in pqc_fields:
-        if field in encryption:
-            old_metadata[field] = encryption[field]
-
-    return old_metadata
-
-
 # gitlab#324: challenge-response pepper binding recorded under encryption.hsm_config.
 _HSM_DERIVATION_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 # The plugins that speak the binding contract: _CR_FAMILY_PLUGIN_IDS (hsm_cr_pepper).
@@ -8231,7 +8158,7 @@ def _pepper_wrap_aad(pepper_name: str) -> bytes:
 def _derive_pepper_wrap_key_v2(password: bytes, salt: bytes) -> bytearray:
     """Argon2id wrap key for the v2 remote-pepper blob (memory-hard, salted)."""
     if not ARGON2_AVAILABLE:
-        raise KeyDerivationError(
+        raise KeyDerivationRefusal(
             "Argon2 is required to seal or open a remote pepper (v2 wrap); "
             "install the argon2-cffi dependency."
         )
@@ -8599,7 +8526,7 @@ def encrypt_file(
     # The escape hatch exists solely so the legacy-format regression tests can
     # still produce v8/v10 fixtures on purpose.
     if format_version in _UNSAFE_SEQUENTIAL_XOR_VERSIONS and not allow_insecure_legacy_xor:
-        raise ValueError(
+        raise UserFacingRefusal(
             f"Refusing to encrypt a new file with format_version={format_version}: "
             "the v8/v10 sequential-XOR derivation cancels the last KDF stage "
             "(cost bypass) and is decrypt-only. Use the default, 9, or 13."
@@ -8612,7 +8539,7 @@ def encrypt_file(
     # whose semantics were never specified. Mirrors the decrypt-side bound;
     # raised before any archiving/temp files, like the refusal above.
     if _explicit_format_version and format_version > LATEST_STABLE_FORMAT_VERSION:
-        raise ValueError(
+        raise UserFacingRefusal(
             f"Refusing to encrypt with unknown future format_version="
             f"{format_version}: the highest supported write format is "
             f"{LATEST_STABLE_FORMAT_VERSION}. Omit format_version to use "
@@ -8659,7 +8586,7 @@ def encrypt_file(
     # produce a file no other release can read. Raised here, before any
     # archiving/temp files, like the refusals above.
     if _explicit_format_version and format_version < 7:
-        raise ValueError(
+        raise UserFacingRefusal(
             f"Refusing to encrypt a new file with format_version={format_version}: "
             "format versions below 7 are read-only (legacy BLAKE3 key stretching). "
             "Omit format_version to use the current default "
@@ -14488,7 +14415,7 @@ def decrypt_file(
         and not pqc_private_key
         and not allow_unencrypted_pqc_key
     ):
-        raise DecryptionError(
+        raise DecryptionRefusal(
             "Refusing to decrypt: the file embeds an unencrypted post-quantum "
             "private key (pqc_key_encrypted is not set), which would let it "
             "decrypt under any password. Re-encrypt the file, or pass "
@@ -14872,7 +14799,7 @@ def decrypt_file(
                     and not encrypted_pepper_data.startswith(_PEPPER_WRAP_V2_MAGIC)
                 ):
                     if os.environ.get("OPENSSL_ENCRYPT_ALLOW_LEGACY_PEPPER_WRAP") != "1":
-                        raise KeyDerivationError(
+                        raise KeyDerivationRefusal(
                             "This file records its remote pepper as sealed with "
                             "the hardened v2 wrap, but the server returned a "
                             "legacy-format blob — a possible downgrade by the "
@@ -15995,6 +15922,12 @@ def decrypt_file(
             if not constant_time_compare(computed_hash, original_hash):
                 if not quiet:
                     eprint("❌")  # Red X symbol
+
+                # gitlab#403: content that failed its integrity check is not kept;
+                # a mutable buffer is wiped, an immutable one is released.
+                if isinstance(decrypted_data, (bytearray, memoryview)):
+                    secure_memzero(decrypted_data, full_verification=False)
+                decrypted_data = None
 
                 # (1.4 line, gitlab#338: a PQC file used to "bypass" this check
                 # outside the test suite and return empty content - that is no

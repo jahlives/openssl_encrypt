@@ -3,7 +3,6 @@ openssl_encrypt - Secure file encryption and decryption package
 """
 
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -25,7 +24,10 @@ _dependencies_checked = False
 def _check_and_build_dependencies():
     """
     Check if liboqs dependencies are installed with correct versions.
-    If not, and if we're in development mode, offer to build them.
+
+    An import only reports: it never asks a question on the terminal and
+    never runs a build (gitlab#338). The build script is named so that the
+    user can run it deliberately.
     """
     global _dependencies_checked
 
@@ -85,39 +87,6 @@ def _check_and_build_dependencies():
         print(f"  {build_script}", file=sys.stderr)
         print("\nOr install automatically with:", file=sys.stderr)
         print(f"  python {package_path / 'setup.py'} develop", file=sys.stderr)
-
-        # For interactive sessions, offer to build automatically
-        if sys.stdin.isatty() and not os.environ.get("CI"):
-            print(
-                "\nWould you like to build dependencies now? (y/N): ",
-                end="",
-                file=sys.stderr,
-                flush=True,
-            )
-            try:
-                response = input().strip().lower()
-                if response in ("y", "yes"):
-                    print("\nBuilding dependencies...", file=sys.stderr)
-                    env = os.environ.copy()
-                    env["LIBOQS_INSTALL_PREFIX"] = os.path.expanduser("~/.local")
-                    env["LIBOQS_VERSION"] = REQUIRED_LIBOQS_VERSION
-                    env["LIBOQS_PYTHON_VERSION"] = REQUIRED_LIBOQS_PYTHON_VERSION
-
-                    try:
-                        subprocess.check_call(["/bin/bash", str(build_script)], env=env)
-                        print("\n✓ Dependencies built successfully!", file=sys.stderr)
-                        print(
-                            "Please restart your Python session to use the new libraries.",
-                            file=sys.stderr,
-                        )
-                    except subprocess.CalledProcessError as e:
-                        print(f"\n✗ Build failed: {e}", file=sys.stderr)
-                        print(
-                            "Please install manually (see INSTALLATION.md)",
-                            file=sys.stderr,
-                        )
-            except (EOFError, KeyboardInterrupt):
-                print("\nSkipping automatic build.", file=sys.stderr)
     else:
         print("\nPlease install liboqs dependencies manually:", file=sys.stderr)
         print(f"  liboqs {REQUIRED_LIBOQS_VERSION}", file=sys.stderr)

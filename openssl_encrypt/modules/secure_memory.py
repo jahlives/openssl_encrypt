@@ -331,7 +331,7 @@ class SecureMemoryAllocator:
         self.has_minherit = False
         self.supports_madv_dontdump = False
 
-        # Debug mode (disabled by default): pytest or an explicit --debug
+        # Debug mode (disabled by default): only an explicit --debug
         # (crypt_errors.set_debug_mode); never a DEBUG env var (gitlab#343).
         from .crypt_errors import get_debug_mode
 

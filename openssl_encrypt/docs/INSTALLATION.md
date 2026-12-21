@@ -714,15 +714,14 @@ The package automatically checks dependencies when imported:
 import openssl_encrypt  # Checks dependencies on first import
 ```
 
-If dependencies are missing:
-- **Non-interactive**: Shows warning message with installation instructions
-- **Interactive terminal**: Offers to build dependencies automatically
+If dependencies are missing, a warning with installation instructions is
+printed on stderr and the import goes on. The import never asks a question
+and never starts a build; where `scripts/build_local_deps.sh` exists, the
+warning names it so that it can be run deliberately:
   ```
   WARNING: liboqs dependencies not satisfied
   ✗ liboqs not found via pkg-config
   ✗ liboqs-python not installed
-
-  Would you like to build dependencies now? (y/N):
   ```
 
 This check runs once per Python process and can be disabled with `SKIP_LIBOQS_CHECK=1`.

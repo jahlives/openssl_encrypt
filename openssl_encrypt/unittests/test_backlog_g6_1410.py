@@ -1,0 +1,357 @@
+"""Regression tests for the residual batch G6 (gitlab#338 / #351 / #402 / #403)."""
+
+import ast
+import os
+import subprocess
+import sys
+
+import pytest
+
+from openssl_encrypt.modules import crypt_errors, password_policy
+from openssl_encrypt.modules.crypt_errors import (
+    DecryptionError,
+    DecryptionRefusal,
+    KeyDerivationError,
+    KeyDerivationRefusal,
+    RefusalError,
+    UserFacingRefusal,
+    ValidationError,
+    secure_encrypt_error_handler,
+)
+
+PACKAGE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(PACKAGE)
+ON_15_LINE = password_policy.CUSTOM_PASSWORD_LIST_MUST_LOAD
+STRONG = "Xk9#mQ2$vLp7@wRz4!tN"
+
+
+def _source(relative_path: str) -> str:
+    with open(os.path.join(PACKAGE, relative_path), encoding="utf-8") as handle:
+        return handle.read()
+
+
+@pytest.fixture
+def generic_errors():
+    """Run with the error details switched off, as a user without --debug."""
+    before = crypt_errors.error_details_enabled()
+    crypt_errors.set_error_details(False)
+    try:
+        yield
+    finally:
+        crypt_errors.set_error_details(before)
+
+
+def _cli(*arguments: str, **environment: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ, SKIP_LIBOQS_CHECK="1", **environment)
+    return subprocess.run(
+        [sys.executable, "-m", "openssl_encrypt.crypt", *arguments],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        cwd=REPO_ROOT,
+        env=env,
+    )
+
+
+class TestImportNeverPromptsOrBuilds:
+    """gitlab#338: importing the package only reports missing libraries."""
+
+    def test_no_prompt_and_no_build_in_the_package_init(self) -> None:
+        tree = ast.parse(_source("__init__.py"))
+        names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        imported = {
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+        }
+        assert "input" not in names
+        assert "subprocess" not in imported
+
+    def test_dead_metadata_downgrade_helper_is_gone(self) -> None:
+        from openssl_encrypt.modules import crypt_core
+
+        assert not hasattr(crypt_core, "convert_metadata_v4_to_v3")
+
+    @pytest.mark.skipif(not ON_15_LINE, reason="the 1.4 line still ships setup_whirlpool")
+    def test_post_install_does_not_import_a_removed_module(self) -> None:
+        assert "setup_whirlpool" not in _source("post_install.py")
+
+
+class TestRefusalReasonsReachTheUser:
+    """gitlab#403: a refused request says why without --debug."""
+
+    def test_a_user_facing_refusal_keeps_its_text(self, generic_errors) -> None:
+        @secure_encrypt_error_handler
+        def refuse():
+            raise UserFacingRefusal("Refusing to encrypt with this: reason")
+
+        with pytest.raises(RefusalError) as caught:
+            refuse()
+        assert str(caught.value) == "Refusing to encrypt with this: reason"
+        assert isinstance(caught.value, ValidationError)
+
+    def test_any_other_value_error_stays_generic(self, generic_errors) -> None:
+        @secure_encrypt_error_handler
+        def fail():
+            raise ValueError("internal detail 0x1234")
+
+        with pytest.raises(ValidationError) as caught:
+            fail()
+        assert "internal detail" not in str(caught.value)
+        assert not isinstance(caught.value, RefusalError)
+
+    def test_refusals_before_any_secret_is_tested_keep_their_text(self, generic_errors) -> None:
+        assert str(KeyDerivationRefusal("RandomX KDF is enabled but unavailable")) == (
+            "RandomX KDF is enabled but unavailable"
+        )
+        assert str(DecryptionRefusal("Refusing to decrypt: reason")) == (
+            "Refusing to decrypt: reason"
+        )
+        assert isinstance(KeyDerivationRefusal("x"), KeyDerivationError)
+        assert isinstance(DecryptionRefusal("x"), DecryptionError)
+
+    def test_ordinary_failures_stay_generic(self, generic_errors) -> None:
+        assert "secret detail" not in str(KeyDerivationError("secret detail"))
+        assert "secret detail" not in str(DecryptionError("secret detail"))
+
+    def test_the_named_refusals_use_the_visible_classes(self) -> None:
+        core = _source("modules/crypt_core.py")
+        for opening in (
+            'raise KeyDerivationRefusal(\n                        "RandomX KDF is enabled but unavailable;',
+            'raise KeyDerivationRefusal(\n            "Argon2 is required to seal or open a remote pepper',
+            'raise KeyDerivationRefusal(\n                            "This file records its remote pepper',
+            'raise DecryptionRefusal(\n            "Refusing to decrypt: the file embeds an unencrypted',
+        ):
+            assert opening in core, opening
+        assert 'raise ValueError(\n            f"Refusing to encrypt' not in core
+        assert 'raise ValueError(\n                f"Refusing to encrypt' not in core
+
+    def test_encrypt_names_the_stage_that_is_never_run(self, tmp_path) -> None:
+        source = tmp_path / "plain.txt"
+        source.write_text("content")
+        result = _cli(
+            "encrypt",
+            "-i",
+            str(source),
+            "-o",
+            str(tmp_path / "out.enc"),
+            "--force-password",
+            "--sha384-rounds",
+            "10",
+            CRYPT_PASSWORD=STRONG,
+        )
+        assert "Refusing to encrypt with sha384 rounds" in result.stderr
+        assert not (tmp_path / "out.enc").exists()
+
+    def test_content_that_failed_its_hash_check_is_released(self) -> None:
+        core = _source("modules/crypt_core.py")
+        position = core.index("decrypted_data = None\n")
+        following = core[position : position + 900]
+        assert 'raise AuthenticationError("Content integrity verification failed")' in following
+
+
+class TestCustomPasswordList:
+    """gitlab#351: the custom common-password list is bounded user input."""
+
+    def test_a_listed_password_is_found(self, tmp_path) -> None:
+        words = tmp_path / "words.txt"
+        words.write_bytes(b"zebra-crossing-77\nshort\n")
+        checker = password_policy.CommonPasswordChecker(str(words))
+        assert checker.is_common_password("zebra-crossing-77")
+
+    def test_a_line_that_is_no_text_is_skipped_not_repaired(self, tmp_path) -> None:
+        words = tmp_path / "words.txt"
+        words.write_bytes(b"caf\xe9-password\nreal-entry-123\n")
+        checker = password_policy.CommonPasswordChecker(str(words))
+        # errors="ignore" used to store "caf-password", an entry the list does not hold
+        assert not checker.is_common_password("caf-password")
+        assert checker.is_common_password("real-entry-123")
+
+    def test_a_list_over_the_bound_is_not_loaded(self, tmp_path, monkeypatch, capsys) -> None:
+        words = tmp_path / "words.txt"
+        words.write_bytes(b"listed-entry-1\n" * 64)
+        monkeypatch.setattr(password_policy, "MAX_PASSWORD_LIST_BYTES", 100)
+        checker = password_policy.CommonPasswordChecker.__new__(
+            password_policy.CommonPasswordChecker
+        )
+        checker.password_hashes = set()
+        assert checker._load_password_list(str(words)) is False
+        assert checker.password_hashes == set()
+        assert "larger than 100 bytes" in capsys.readouterr().err
+
+    def test_the_path_is_escaped_in_the_message(self, tmp_path, capsys) -> None:
+        missing = str(tmp_path / "no\x1b[31mlist.txt")
+        checker = password_policy.CommonPasswordChecker.__new__(
+            password_policy.CommonPasswordChecker
+        )
+        checker.password_hashes = set()
+        assert checker._load_password_list(missing) is False
+        assert "\x1b" not in capsys.readouterr().err
+
+    def test_a_missing_custom_list_is_not_replaced_without_a_word(self, tmp_path, capsys) -> None:
+        missing = str(tmp_path / "absent.txt")
+        if ON_15_LINE:
+            with pytest.raises(ValidationError):
+                password_policy.CommonPasswordChecker(missing)
+            assert "cannot be used" in capsys.readouterr().err
+        else:
+            checker = password_policy.CommonPasswordChecker(missing)
+            assert checker.loaded_at_least_one
+            assert "is not used" in capsys.readouterr().err
+
+    def test_a_directory_is_no_list(self, tmp_path) -> None:
+        checker = password_policy.CommonPasswordChecker.__new__(
+            password_policy.CommonPasswordChecker
+        )
+        checker.password_hashes = set()
+        assert checker._load_password_list(str(tmp_path)) is False
+
+
+class TestLoosenedPolicyIsNamed:
+    """gitlab#351: an override that weakens the selected level is said."""
+
+    def test_a_lower_minimum_is_recorded_and_printed(self, capsys) -> None:
+        password_policy._NOTES_PRINTED.clear()
+        policy = password_policy.PasswordPolicy(policy_level="paranoid", min_length=1)
+        assert policy.loosened == ["minimum length 1 instead of 16"]
+        assert "weaker than its level 'paranoid'" in capsys.readouterr().err
+
+    def test_a_stricter_override_is_not_a_loosening(self, capsys) -> None:
+        password_policy._NOTES_PRINTED.clear()
+        policy = password_policy.PasswordPolicy(policy_level="standard", min_length=40)
+        assert policy.loosened == []
+        assert "weaker" not in capsys.readouterr().err
+
+    def test_switching_the_common_check_off_is_named(self) -> None:
+        policy = password_policy.PasswordPolicy(
+            policy_level="standard", check_common_passwords=False
+        )
+        assert policy.loosened == ["common-password check switched off"]
+
+    def test_a_list_without_a_check_is_named(self, tmp_path, capsys) -> None:
+        password_policy._NOTES_PRINTED.clear()
+        words = tmp_path / "words.txt"
+        words.write_text("listed-entry-1\n")
+        password_policy.PasswordPolicy(policy_level="minimal", common_passwords_path=str(words))
+        assert "custom common-password list is not used" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not ON_15_LINE, reason="1.5 line only")
+class TestLine15Only:
+    def test_derive_password_refuses_policy_options_it_never_applied(self) -> None:
+        result = _cli(
+            "derive-password",
+            "--password-policy",
+            "paranoid",
+            "--enable-argon2",
+            CRYPT_PASSWORD=STRONG,
+        )
+        assert result.returncode == 1
+        assert "derive-password applies no password policy" in result.stderr
+        assert "--password-policy" in result.stderr
+        assert result.stdout == ""
+
+    def test_main_with_args_has_no_local_import_of_sys(self) -> None:
+        tree = ast.parse(_source("modules/crypt_cli.py"))
+        function = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "main_with_args"
+        )
+        local_imports = [
+            node.lineno
+            for node in ast.walk(function)
+            if isinstance(node, ast.Import) and any(alias.name == "sys" for alias in node.names)
+        ]
+        assert local_imports == []
+
+    def test_a_share_file_that_is_no_text_is_a_share_error(self, tmp_path) -> None:
+        from openssl_encrypt.modules.secret_sharing import SecretSharingError, Share
+
+        path = tmp_path / "share.json"
+        path.write_bytes(b"\xff\xfe\x00binary")
+        with pytest.raises(SecretSharingError) as caught:
+            Share.from_file(str(path))
+        assert "not UTF-8" in str(caught.value)
+
+    def test_help_labels_hqc_hybrids_as_read_only(self) -> None:
+        subparser = _source("modules/crypt_cli_subparser.py")
+        for level in (128, 192, 256):
+            assert (
+                f'"HQC-{level} hybrid mode (historical files only: encrypting is refused)"'
+                in subparser
+            )
+
+
+# Written by release 1.4.9 with PYTEST_CURRENT_TEST set (its test-mode writer
+# stored a 16-byte nonce for these ciphers; decryption uses the first 12).
+# Password: the STRONG constant above. Plaintext: NONCE16_PLAINTEXT.
+NONCE16_PLAINTEXT = b"sixteen-byte nonce vector\n"
+NONCE16_FILES = {
+    "aes-gcm": (
+        "eyJmb3JtYXRfdmVyc2lvbiI6IDE0LCAibW9kZSI6ICJzeW1tZXRyaWMiLCAiZGVyaXZhdGlvbl9jb25maWciOiB7"
+        "InNhbHQiOiAieDYrcWorSndnajdjdElyNk1ZVnlZdz09IiwgImhhc2hfY29uZmlnIjogeyJzaGE1MTIiOiB7InJv"
+        "dW5kcyI6IDB9LCAic2hhMjU2IjogeyJyb3VuZHMiOiAxMDAwfSwgInNoYTNfMjU2IjogeyJyb3VuZHMiOiAwfSwg"
+        "InNoYTNfNTEyIjogeyJyb3VuZHMiOiAxMDAwMH0sICJibGFrZTJiIjogeyJyb3VuZHMiOiAwfSwgInNoYWtlMjU2"
+        "IjogeyJyb3VuZHMiOiAwfSwgIndoaXJscG9vbCI6IHsicm91bmRzIjogMH19LCAia2RmX2NvbmZpZyI6IHsicGJr"
+        "ZGYyIjogeyJyb3VuZHMiOiAxMDAwMH0sICJzY3J5cHQiOiB7ImVuYWJsZWQiOiBmYWxzZSwgIm4iOiAxMjgsICJy"
+        "IjogOCwgInAiOiAxLCAicm91bmRzIjogMTAwMH0sICJhcmdvbjIiOiB7ImVuYWJsZWQiOiBmYWxzZSwgInRpbWVf"
+        "Y29zdCI6IDIsICJtZW1vcnlfY29zdCI6IDY1NTM2LCAicGFyYWxsZWxpc20iOiA0LCAiaGFzaF9sZW4iOiAzMiwg"
+        "InR5cGUiOiAyLCAicm91bmRzIjogMTB9fX0sICJoYXNoZXMiOiB7fSwgImVuY3J5cHRpb24iOiB7ImFsZ29yaXRo"
+        "bSI6ICJhZXMtZ2NtIiwgImVuY3J5cHRpb25fZGF0YSI6ICJhZXMtZ2NtIn0sICJhZWFkX2JpbmRpbmciOiB0cnVl"
+        "LCAieG9yX21vZGUiOiAiaW5kZXBlbmRlbnQiLCAiZW5jcnlwdGVkX2F0IjogIjIwMjYtMTItMjFUMDk6MjE6MDJa"
+        "In0=:STOcbzEjDNdsJ62jBc/Z0TiwNZR4hC4GkovfWpeQHgnsT0/dZG3+do6ueurvGhQXpqn8qq1aOpElYw=="
+    ),
+    "chacha20-poly1305": (
+        "eyJmb3JtYXRfdmVyc2lvbiI6IDE0LCAibW9kZSI6ICJzeW1tZXRyaWMiLCAiZGVyaXZhdGlvbl9jb25maWciOiB7"
+        "InNhbHQiOiAiOFVnaGgvQzhhUlV1WHU0bzR4SHFRZz09IiwgImhhc2hfY29uZmlnIjogeyJzaGE1MTIiOiB7InJv"
+        "dW5kcyI6IDB9LCAic2hhMjU2IjogeyJyb3VuZHMiOiAxMDAwfSwgInNoYTNfMjU2IjogeyJyb3VuZHMiOiAwfSwg"
+        "InNoYTNfNTEyIjogeyJyb3VuZHMiOiAxMDAwMH0sICJibGFrZTJiIjogeyJyb3VuZHMiOiAwfSwgInNoYWtlMjU2"
+        "IjogeyJyb3VuZHMiOiAwfSwgIndoaXJscG9vbCI6IHsicm91bmRzIjogMH19LCAia2RmX2NvbmZpZyI6IHsicGJr"
+        "ZGYyIjogeyJyb3VuZHMiOiAxMDAwMH0sICJzY3J5cHQiOiB7ImVuYWJsZWQiOiBmYWxzZSwgIm4iOiAxMjgsICJy"
+        "IjogOCwgInAiOiAxLCAicm91bmRzIjogMTAwMH0sICJhcmdvbjIiOiB7ImVuYWJsZWQiOiBmYWxzZSwgInRpbWVf"
+        "Y29zdCI6IDIsICJtZW1vcnlfY29zdCI6IDY1NTM2LCAicGFyYWxsZWxpc20iOiA0LCAiaGFzaF9sZW4iOiAzMiwg"
+        "InR5cGUiOiAyLCAicm91bmRzIjogMTB9fX0sICJoYXNoZXMiOiB7fSwgImVuY3J5cHRpb24iOiB7ImFsZ29yaXRo"
+        "bSI6ICJjaGFjaGEyMC1wb2x5MTMwNSIsICJlbmNyeXB0aW9uX2RhdGEiOiAiY2hhY2hhMjAtcG9seTEzMDUifSwg"
+        "ImFlYWRfYmluZGluZyI6IHRydWUsICJ4b3JfbW9kZSI6ICJpbmRlcGVuZGVudCIsICJlbmNyeXB0ZWRfYXQiOiAi"
+        "MjAyNi0xMi0yMVQwOToyMTowN1oifQ==:o5ORJx6WkX93dxauKDfYdFdrBCPfQqqO2dO+cNoA5Bnth1jGsLhkvNw"
+        "HNFiDbm/2EmECFX3S5lB8DQ=="
+    ),
+}
+
+
+class TestSixteenByteStoredNonceStillDecrypts:
+    """gitlab#403: files written under pytest by releases up to 1.4.9."""
+
+    @pytest.mark.parametrize("algorithm", sorted(NONCE16_FILES))
+    def test_file_with_a_sixteen_byte_stored_nonce_decrypts(self, algorithm, tmp_path) -> None:
+        import base64
+
+        text = NONCE16_FILES[algorithm]
+        body = base64.b64decode(text.split(":", 1)[1])
+        # 26 bytes of content + 16 bytes of tag + a 16-byte stored nonce
+        assert len(body) == len(NONCE16_PLAINTEXT) + 16 + 16
+        source = tmp_path / "vector.enc"
+        source.write_text(text)
+        target = tmp_path / "vector.txt"
+        result = _cli(
+            "decrypt", "-i", str(source), "-o", str(target), "--quiet", CRYPT_PASSWORD=STRONG
+        )
+        assert result.returncode == 0, result.stderr
+        assert target.read_bytes() == NONCE16_PLAINTEXT
+
+
+class TestWorkerNoticesADeadHost:
+    """gitlab#402: a worker re-parented before the death signal was armed stops."""
+
+    def test_the_real_parent_is_the_host(self) -> None:
+        from openssl_encrypt.modules.plugin_system import plugin_sandbox
+
+        assert plugin_sandbox._host_is_gone(os.getppid()) is False
+        assert plugin_sandbox._host_is_gone(None) is False
+
+    def test_another_parent_means_the_host_is_gone(self) -> None:
+        from openssl_encrypt.modules.plugin_system import plugin_sandbox
+
+        assert plugin_sandbox._host_is_gone(os.getppid() + 1) is True

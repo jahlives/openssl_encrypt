@@ -312,10 +312,15 @@ class SecureError(Exception):
         # explicit set_error_details(True); never from an environment
         # variable (gitlab#343; the PYTEST_CURRENT_TEST switch is gone,
         # gitlab#338 - the test suite calls set_error_details).
-        self.debug_mode = error_details_enabled()
+        self.debug_mode = error_details_enabled() or bool(
+            getattr(type(self), "ALWAYS_DETAILED", False)
+        )
 
         # Build the error message based on environment
-        if self.debug_mode and details:
+        if self.debug_mode and details and getattr(type(self), "PLAIN_DETAILS", False):
+            # gitlab#403: a refusal the user has to act on is its own text
+            message = str(details)
+        elif self.debug_mode and details:
             message = DEBUG_ERROR_MESSAGES[category].format(details=details)
         else:
             message = STANDARD_ERROR_MESSAGES[category]
@@ -372,6 +377,43 @@ class KeyDerivationError(SecureError):
 
     def __init__(self, details=None, original_exception=None):
         super().__init__(ErrorCategory.KEY_DERIVATION, details, original_exception)
+
+
+class UserFacingRefusal(ValueError):
+    """A request that is refused for a reason the user has to act on.
+
+    gitlab#403. Raised for facts about the REQUEST (an option that no reader
+    would honour, a stage that is never run) - never for anything that
+    depends on a password or on key material. The error handlers turn it into
+    :class:`RefusalError`, whose text is shown without ``--debug``; a plain
+    ``ValueError`` keeps ending as the generic validation message.
+    """
+
+
+class RefusalError(ValidationError):
+    """A refused request; the reason is always part of the message."""
+
+    ALWAYS_DETAILED = True
+    PLAIN_DETAILS = True
+
+
+class KeyDerivationRefusal(KeyDerivationError):
+    """A key derivation that is refused before any secret is tested.
+
+    Used for conditions of the environment or of data received from a server
+    (a missing library, a downgraded pepper blob) - facts that are the same
+    for every password, so showing them is no oracle (gitlab#403).
+    """
+
+    ALWAYS_DETAILED = True
+    PLAIN_DETAILS = True
+
+
+class DecryptionRefusal(DecryptionError):
+    """A decryption refused on the header alone, before any key is derived."""
+
+    ALWAYS_DETAILED = True
+    PLAIN_DETAILS = True
 
 
 class MemoryError(SecureError):
@@ -456,6 +498,10 @@ def secure_error_handler(func=None, error_category=None):
                 # Otherwise, assume validation error for ValueError
                 # Add jitter before raising standardized error
                 add_timing_jitter()
+
+                if isinstance(e, UserFacingRefusal):
+                    # gitlab#403: the reason of a refused request reaches the user
+                    raise RefusalError(details=str(e), original_exception=e)
 
                 # Get details only in debug mode
                 details = str(e) if error_details_enabled() else None
