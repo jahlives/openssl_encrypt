@@ -4485,10 +4485,21 @@ def handle_keyserver_command(args):
                         "WARNING: the client ID could not be saved to a file: "
                         f"{sanitize_for_display(save_error)}"
                     )
-                if client_id_file is None or sys.stderr.isatty():
+                if sys.stderr.isatty():
                     eprint(f"Client ID:   {sanitize_for_display(client_id)}")
-                else:
+                elif client_id_file is not None:
                     eprint("Client ID:   [written to the file below, not shown here]")
+                elif _show_on_terminal_only(f"Client ID:   {sanitize_for_display(client_id)}\n"):
+                    eprint("Client ID:   [shown on the terminal only]")
+                else:
+                    # Neither a file nor a terminal: it is not put into output
+                    # that may be captured. The server keeps only a keyed hash
+                    # of the ID and cannot show it again.
+                    eprint(
+                        "Client ID:   [NOT SHOWN: it could not be stored and there is no "
+                        "terminal. The server cannot show it again; the saved tokens work "
+                        "until they expire, then register again.]"
+                    )
                 if client_id_file is not None:
                     eprint(f"ID File:     {sanitize_for_display(str(client_id_file))}")
                 eprint("             (keep it secret: it is enough to log in to this account)")
@@ -6023,6 +6034,28 @@ def _normalise_dual_encrypt_key(args) -> None:
             "Use --key-id to name a keystore key."
         )
         args.dual_encrypt_key = True
+
+
+def _show_on_terminal_only(text: str) -> bool:
+    """Write ``text`` to the controlling terminal, never to a redirected stream.
+
+    Args:
+        text: What to show (already sanitised for display).
+
+    Returns:
+        True when it was written to a terminal, False when there is none.
+    """
+    try:
+        fd = os.open("/dev/tty", os.O_WRONLY | getattr(os, "O_NOCTTY", 0))
+    except (OSError, AttributeError):
+        return False
+    try:
+        os.write(fd, text.encode("utf-8", "replace"))
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def _apply_hsm_device_choice(args) -> None:

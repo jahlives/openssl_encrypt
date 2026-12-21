@@ -24,7 +24,9 @@ import base64
 import hashlib
 import logging
 import re
+import socket
 import ssl
+import threading
 import time
 from typing import List, Optional, Set
 from urllib.parse import quote, urlsplit
@@ -32,6 +34,7 @@ from urllib.parse import quote, urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.exceptions import HTTPError as _Urllib3HTTPError
+from urllib3.exceptions import ReadTimeoutError as _Urllib3ReadTimeoutError
 from urllib3.exceptions import SSLError as _Urllib3SSLError
 
 from ...modules.crypt_utils import eprint, sanitize_for_display
@@ -171,11 +174,187 @@ def _body_chunks(response):
         except NotImplementedError:
             yield from response.iter_content(_RESPONSE_CHUNK_BYTES)
             return
+        except (_Urllib3ReadTimeoutError, socket.timeout) as error:
+            # reported as a timeout, like one that hits before the headers
+            raise requests.exceptions.ReadTimeout(error) from error
         except (_Urllib3HTTPError, OSError) as error:
             raise requests.exceptions.ConnectionError(error) from error
         if not chunk:
             return
         yield chunk
+
+
+def _request_budget_seconds(timeout) -> float:
+    """Total time one request may take from connect to the last body byte.
+
+    The socket timeouts restart with every byte received, so a server that
+    sends a byte at a time - in the status line, in headers, in an endless
+    row of interim responses or in chunked trailers, none of which count as
+    body - could hold a request open for hours. The watchdog below ends the
+    request after this budget: the connect timeout, plus the read timeout
+    once for the headers and once for the body.
+
+    Args:
+        timeout: The ``timeout`` of the request: a number, a
+            ``(connect, read)`` pair, or ``None``.
+
+    Returns:
+        The budget in seconds.
+    """
+    connect = timeout[0] if isinstance(timeout, tuple) and len(timeout) == 2 else timeout
+    if not (
+        isinstance(connect, (int, float))
+        and not isinstance(connect, bool)
+        and 0 < connect < float("inf")
+    ):
+        connect = _DEFAULT_BODY_SECONDS
+    return float(connect) + 2 * _body_budget_seconds(timeout)
+
+
+class _RequestWatch:
+    """Ends one request when its time budget is spent (gitlab#381 review).
+
+    The connections of the request register their sockets here; when the
+    timer fires, every registered socket is shut down, which makes the read
+    the request is blocked in return at once. The request then fails and
+    :meth:`_BoundedSession.send` reports it as a timeout.
+    """
+
+    _local = threading.local()
+
+    def __init__(self, budget_seconds: float) -> None:
+        self.expired = False
+        self._lock = threading.Lock()
+        self._sockets: list = []
+        self._timer = threading.Timer(budget_seconds, self._expire)
+        self._timer.daemon = True
+        self._previous = None
+
+    def __enter__(self) -> "_RequestWatch":
+        self._previous = getattr(self._local, "watch", None)
+        self._local.watch = self
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self._timer.cancel()
+        self._local.watch = self._previous
+        with self._lock:
+            self._sockets.clear()
+
+    @classmethod
+    def note(cls, sock) -> None:
+        """Register a socket of the request running in this thread, if one is watched."""
+        watch = getattr(cls._local, "watch", None)
+        if watch is None or sock is None:
+            return
+        with watch._lock:
+            if watch.expired:
+                cls._shut(sock)
+            elif not any(known is sock for known in watch._sockets):
+                watch._sockets.append(sock)
+
+    @staticmethod
+    def _shut(sock) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:  # nosec B110 - already closed, or not a socket
+            pass
+
+    def _expire(self) -> None:
+        with self._lock:
+            self.expired = True
+            sockets, self._sockets = self._sockets, []
+        for sock in sockets:
+            self._shut(sock)
+
+
+def _watched_pool_class(base_pool: type) -> type:
+    """A subclass of ``base_pool`` whose connections report their sockets.
+
+    Built on whatever pool class the manager already uses (plain, pinned,
+    SOCKS), so nothing about how connections are made or verified changes.
+    """
+    base_conn = base_pool.ConnectionCls
+
+    class WatchedConnection(base_conn):  # type: ignore[misc,valid-type]
+        def _new_conn(self):  # type: ignore[no-untyped-def]
+            sock = super()._new_conn()
+            _RequestWatch.note(sock)  # covers the TLS handshake
+            return sock
+
+        def connect(self):  # type: ignore[no-untyped-def]
+            try:
+                return super().connect()
+            finally:
+                _RequestWatch.note(getattr(self, "sock", None))
+
+        def send(self, data, *args, **kwargs):  # type: ignore[no-untyped-def]
+            # also reached for a connection re-used from the pool
+            result = super().send(data, *args, **kwargs)
+            _RequestWatch.note(getattr(self, "sock", None))
+            return result
+
+    class WatchedConnectionPool(base_pool):  # type: ignore[misc,valid-type]
+        ConnectionCls = WatchedConnection
+        _oe_watched = True
+
+    return WatchedConnectionPool
+
+
+def _watch_manager(manager: object) -> None:
+    """Make the pools of a urllib3 manager use watched connections (best effort).
+
+    ``pool_classes_by_scheme`` is a urllib3 internal. Where it is missing the
+    watchdog still covers the body through the response's own connection.
+    """
+    existing = getattr(manager, "pool_classes_by_scheme", None)
+    if not isinstance(existing, dict):
+        return
+    updated = {}
+    changed = False
+    for scheme, pool_class in existing.items():
+        if getattr(pool_class, "_oe_watched", False) or not hasattr(pool_class, "ConnectionCls"):
+            updated[scheme] = pool_class
+            continue
+        updated[scheme] = _watched_pool_class(pool_class)
+        changed = True
+    if changed:
+        # Rebind (never mutate): the manager shares the module-level dict.
+        manager.pool_classes_by_scheme = updated  # type: ignore[attr-defined]
+
+
+def _watch_adapter(adapter: object) -> None:
+    """Install watched connections on an adapter's managers, once."""
+    if getattr(adapter, "_oe_watched", False):
+        return
+    _watch_manager(getattr(adapter, "poolmanager", None))
+    for manager in list(getattr(adapter, "proxy_manager", {}).values()):
+        _watch_manager(manager)
+    original = getattr(adapter, "proxy_manager_for", None)
+    if callable(original):
+
+        def proxy_manager_for(proxy, **proxy_kwargs):  # type: ignore[no-untyped-def]
+            manager = original(proxy, **proxy_kwargs)
+            _watch_manager(manager)
+            return manager
+
+        adapter.proxy_manager_for = proxy_manager_for  # type: ignore[attr-defined]
+    try:
+        adapter._oe_watched = True  # type: ignore[attr-defined]
+    except Exception:  # nosec B110 - an adapter that takes no attributes
+        pass
+
+
+def _response_socket(response):  # type: ignore[no-untyped-def]
+    """The socket a streamed response is read from, or None."""
+    raw = getattr(response, "raw", None)
+    for name in ("connection", "_connection"):
+        connection = getattr(raw, name, None)
+        sock = getattr(connection, "sock", None)
+        if isinstance(sock, socket.socket):
+            return sock
+    return None
 
 
 def _read_bounded_body(response, budget_seconds: float = _DEFAULT_BODY_SECONDS) -> None:
@@ -254,8 +433,30 @@ class _BoundedSession(requests.Session):
         follow = kwargs.pop("allow_redirects", True)
         kwargs["stream"] = True
         request.headers["Accept-Encoding"] = "identity"
-        response = super().send(request, allow_redirects=False, **kwargs)
-        _read_bounded_body(response, _body_budget_seconds(kwargs.get("timeout")))
+        timeout = kwargs.get("timeout")
+        try:
+            _watch_adapter(self.get_adapter(request.url))
+        except Exception:  # nosec B110 - an unknown scheme is reported by send below
+            pass
+        response = None
+        with _RequestWatch(_request_budget_seconds(timeout)) as watch:
+            try:
+                response = super().send(request, allow_redirects=False, **kwargs)
+                _RequestWatch.note(_response_socket(response))
+                _read_bounded_body(response, _body_budget_seconds(timeout))
+            except BaseException as error:
+                if response is not None:
+                    response.close()
+                if watch.expired and isinstance(error, Exception):
+                    # whatever the shut-down socket made the transport raise
+                    raise requests.exceptions.ReadTimeout(
+                        "Keyserver request exceeded its time budget"
+                    ) from None
+                raise
+            if watch.expired:
+                # the timer fired between the last read and here
+                response.close()
+                raise requests.exceptions.ReadTimeout("Keyserver request exceeded its time budget")
         if follow and response.is_redirect:
             raise requests.exceptions.TooManyRedirects("Exceeded 0 redirects.", response=response)
         return response

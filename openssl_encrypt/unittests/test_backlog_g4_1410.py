@@ -341,6 +341,143 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 pass
 
 
+class _StallingServer:
+    """A raw TCP server that answers every connection with a never-ending part of a response."""
+
+    def __init__(self, mode: str) -> None:
+        import socket as socket_module
+
+        self.mode = mode
+        self.listener = socket_module.socket()
+        self.listener.setsockopt(socket_module.SOL_SOCKET, socket_module.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(8)
+        self.port = self.listener.getsockname()[1]
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        self.listener.settimeout(0.2)
+        while not self.stop.is_set():
+            try:
+                connection, _address = self.listener.accept()
+            except OSError:
+                continue
+            threading.Thread(target=self._answer, args=(connection,), daemon=True).start()
+
+    def _answer(self, connection) -> None:
+        try:
+            connection.settimeout(5)
+            connection.recv(65536)
+            if self.mode == "header-drip":
+                connection.sendall(b"HTTP/1.1 200 OK\r\n")
+                while not self.stop.is_set():
+                    connection.sendall(b"X-Pad: y\r\n")
+                    time.sleep(0.05)
+            elif self.mode == "interim":
+                while not self.stop.is_set():
+                    connection.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    time.sleep(0.05)
+            else:  # trailers after a complete chunked body
+                connection.sendall(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n"
+                )
+                while not self.stop.is_set():
+                    connection.sendall(b"X-Trailer: y\r\n")
+                    time.sleep(0.05)
+        except OSError:
+            pass
+        finally:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self.stop.set()
+        self.thread.join(2)
+        self.listener.close()
+
+
+class TestKeyserverRequestHasATotalTimeBudget(unittest.TestCase):
+    """Review: bytes that are not body (headers, interim responses, trailers) count too."""
+
+    def _run(self, mode: str):
+        server = _StallingServer(mode)
+        self.addCleanup(server.close)
+        session = ksmod._BoundedSession()
+        session.trust_env = False
+        self.addCleanup(session.close)
+        before = {thread.ident for thread in threading.enumerate()}
+        started = time.monotonic()
+        with mock.patch.object(ksmod, "_request_budget_seconds", return_value=1.0):
+            with self.assertRaises(requests.exceptions.Timeout) as caught:
+                session.get(f"http://127.0.0.1:{server.port}/x", timeout=10)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 8, mode)
+        self.assertGreaterEqual(elapsed, 0.9, mode)
+        self.assertIn("time budget", str(caught.exception))
+        time.sleep(0.2)
+        timers = [
+            thread
+            for thread in threading.enumerate()
+            if isinstance(thread, threading.Timer) and thread.ident not in before
+        ]
+        self.assertEqual(timers, [])
+
+    def test_headers_sent_a_line_at_a_time(self):
+        with mock.patch("http.client._MAXHEADERS", 10**9):
+            self._run("header-drip")
+
+    def test_an_endless_row_of_interim_responses(self):
+        self._run("interim")
+
+    def test_endless_chunked_trailers(self):
+        self._run("trailers")
+
+    def test_an_ordinary_request_is_not_disturbed(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        session = ksmod._BoundedSession()
+        session.trust_env = False
+        self.addCleanup(session.close)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        for _ in range(3):  # the second and third re-use the pooled connection
+            self.assertEqual(session.get(base + "/small", timeout=10).content, b'{"ok": true}')
+
+    def test_the_budget_is_connect_plus_twice_the_read_timeout(self):
+        self.assertEqual(ksmod._request_budget_seconds((10, 30)), 70.0)
+        self.assertEqual(ksmod._request_budget_seconds(7), 21.0)
+        default = ksmod._DEFAULT_BODY_SECONDS
+        self.assertEqual(ksmod._request_budget_seconds(None), 3 * default)
+
+    def test_a_read_timeout_in_the_body_is_reported_as_a_timeout(self):
+        class _Raw:
+            def read1(self, amount, decode_content=False):
+                raise ksmod._Urllib3ReadTimeoutError(None, "/x", "Read timed out.")
+
+        response = mock.Mock()
+        response.raw = _Raw()
+        with self.assertRaises(requests.exceptions.Timeout):
+            list(ksmod._body_chunks(response))
+
+    def test_the_watch_composes_with_certificate_pinning(self):
+        adapter = ksmod.CertPinningAdapter(["ab" * 32])
+        ksmod._watch_adapter(adapter)
+        pool_class = adapter.poolmanager.pool_classes_by_scheme["https"]
+        self.assertTrue(pool_class._oe_watched)
+        self.assertEqual(pool_class._oe_pins, adapter._pins)
+        names = [cls.__name__ for cls in pool_class.ConnectionCls.__mro__]
+        self.assertIn("WatchedConnection", names)
+        self.assertIn("PinnedHTTPSConnection", names)
+        ksmod._watch_adapter(adapter)  # idempotent
+        self.assertIs(adapter.poolmanager.pool_classes_by_scheme["https"], pool_class)
+
+
 class TestKeyserverTransferIsBounded(unittest.TestCase):
     """Item 7: the cap limits what is received, not only what is parsed."""
 
@@ -574,6 +711,92 @@ class TestKeyserverConfigAndCache(unittest.TestCase):
         third = config.save_client_id("c" * 32)
         self.assertEqual(third, self.tmp / "client_id.3")
         self.assertFalse(outside.exists())
+
+    def test_the_client_id_is_not_written_into_a_directory_others_can_use(self):
+        config = self._config()
+        os.chmod(self.tmp, 0o777)
+        try:
+            with self.assertRaises(ConfigError) as caught:
+                config.save_client_id("a" * 32)
+        finally:
+            os.chmod(self.tmp, 0o700)
+        self.assertIn("accessible to other users", str(caught.exception))
+        self.assertFalse((self.tmp / "client_id").exists())
+
+    def test_a_failed_write_leaves_no_partial_client_id_file(self):
+        config = self._config()
+        with mock.patch.object(ks_config.os, "fsync", side_effect=OSError(28, "No space left")):
+            with self.assertRaises(ConfigError):
+                config.save_client_id("a" * 32)
+        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith("client_id")], [])
+
+    def test_an_unsaved_client_id_never_reaches_captured_output(self):
+        config = self._config()
+        plugin = mock.Mock()
+        plugin.register.return_value = self._registration()
+        args = SimpleNamespace(keyserver_action="register", server=None, email=None)
+        for terminal_available in (False, True):
+            with self.subTest(terminal_available=terminal_available):
+                err = io.StringIO()
+                err.isatty = lambda: False
+                shown = []
+
+                def show(text):
+                    if terminal_available:
+                        shown.append(text)
+                    return terminal_available
+
+                with mock.patch.object(
+                    ksmod, "KeyserverPlugin", return_value=plugin
+                ), mock.patch.object(
+                    KeyserverConfig, "from_file", return_value=config
+                ), mock.patch.object(
+                    KeyserverConfig, "save_client_id", side_effect=ConfigError("no")
+                ), mock.patch.object(
+                    crypt_cli, "_show_on_terminal_only", show
+                ), mock.patch.object(
+                    sys, "stderr", err
+                ):
+                    crypt_cli.handle_keyserver_command(args)
+                self.assertNotIn("cd94f345a0067203e01212fb4fa9ff8b", err.getvalue())
+                if terminal_available:
+                    self.assertIn("cd94f345a0067203e01212fb4fa9ff8b", shown[0])
+                    self.assertIn("shown on the terminal only", err.getvalue())
+                else:
+                    self.assertIn("NOT SHOWN", err.getvalue())
+
+    def test_showing_on_the_terminal_reports_whether_there_is_one(self):
+        with mock.patch.object(crypt_cli.os, "open", side_effect=OSError(6, "no tty")):
+            self.assertFalse(crypt_cli._show_on_terminal_only("x"))
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        with mock.patch.object(crypt_cli.os, "open", return_value=write_end):
+            self.assertTrue(crypt_cli._show_on_terminal_only("hello"))
+        self.assertEqual(os.read(read_end, 16), b"hello")
+
+    def test_settings_above_the_limits(self):
+        cases = {
+            "connect_timeout_seconds": (10**6, 3600),
+            "read_timeout_seconds": (float("inf"), 3600),
+            "cache_max_entries": (10**9, 1_000_000),
+        }
+        for name, (value, bound) in cases.items():
+            with self.subTest(name=name):
+                if IS_15_LINE:
+                    with self.assertRaises(ConfigError):
+                        self._config(**{name: value})
+                    continue
+                # 1.4.x: 1.4.9 had no upper bound, so the file keeps loading
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    config = self._config(**{name: value})
+                self.assertEqual(getattr(config, name), bound)
+                self.assertIn("above the limit", err.getvalue())
+        for name in cases:
+            with self.subTest(refused=name):
+                for bad in (0, -5, float("-inf")):
+                    with self.assertRaises(ConfigError):
+                        self._config(**{name: bad})
 
     def _register_anonymously(self, isatty):
         config = self._config()

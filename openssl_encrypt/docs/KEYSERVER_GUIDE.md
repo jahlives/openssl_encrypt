@@ -178,6 +178,10 @@ a private file (`client_id`, mode `0600`, next to the token file; a numbered
 name such as `client_id.1` if one exists already) and the command prints that
 path. The ID itself is shown only when the command runs in a terminal; when
 its output goes to a pipe or a log file, only the path is printed.
+If the file cannot be written (the data directory must belong to you and be
+closed to other users), the ID is shown on the terminal only; without a
+terminal it is not shown at all, and you register again once the saved tokens
+have expired, because the server keeps only a keyed hash of the ID.
 
 **With a specific server:**
 

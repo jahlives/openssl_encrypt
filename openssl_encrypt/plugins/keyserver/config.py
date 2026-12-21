@@ -168,6 +168,11 @@ class KeyserverConfig:
             ("cache_max_entries", 1_000_000),
         ):
             value = getattr(self, name)
+            if value is True:
+                # 1.4.9 compared it like the number 1 and loaded the file
+                eprint(f"WARNING: keyserver setting {name} must be a number; using 1")
+                value = 1
+                setattr(self, name, value)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ConfigError(f"{name} must be a number")
             if name.startswith("cache_") and not isinstance(value, int):
@@ -191,7 +196,13 @@ class KeyserverConfig:
             if value <= 0:
                 raise ConfigError(f"{name} must be positive")
             if value > upper:
-                raise ConfigError(f"{name} must not exceed {upper}")
+                # 1.4.9 had no upper bound and loaded such a file: the value
+                # is brought down to the bound with a warning, not refused.
+                eprint(
+                    f"WARNING: keyserver setting {name} is above the limit; "
+                    f"using {upper} instead of {value!r}"
+                )
+                setattr(self, name, upper)
         # gitlab#323: "pinning on" without pins would silently run unpinned,
         # and a malformed pin must be a readable configuration error rather
         # than a traceback from the adapter.
@@ -457,22 +468,47 @@ class KeyserverConfig:
         Raises:
             ConfigError: If no file could be created.
         """
-        from openssl_encrypt.modules.file_permissions import create_secure_file
+        from openssl_encrypt.modules.file_permissions import (
+            check_permissions,
+            create_secure_directory,
+            create_secure_file,
+        )
 
         directory = self.api_token_file.expanduser().parent
         try:
-            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not directory.exists():
+                create_secure_directory(directory, level=PermissionLevel.OWNER_FULL)
+            # A credential is only written into a directory that is ours and
+            # that nobody else can write to or list (review): elsewhere the
+            # names could be occupied to force the value onto the screen, or
+            # the file replaced.
+            if directory.is_symlink() or not directory.is_dir():
+                raise ConfigError("the keyserver data directory is not a directory")
+            if hasattr(os, "geteuid") and directory.stat().st_uid != os.geteuid():
+                raise ConfigError("the keyserver data directory belongs to another user")
+            if not check_permissions(directory, PermissionLevel.OWNER_FULL):
+                raise ConfigError("the keyserver data directory is accessible to other users")
             for number in range(100):
                 target = directory / ("client_id" if number == 0 else f"client_id.{number}")
                 try:
                     fd = create_secure_file(target, PermissionLevel.OWNER_ONLY, exclusive=True)
                 except FileExistsError:
                     continue
-                with os.fdopen(fd, "wb") as f:
-                    f.write(client_id.encode("utf-8") + b"\n")
-                    f.flush()
-                    os.fsync(f.fileno())
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(client_id.encode("utf-8") + b"\n")
+                        f.flush()
+                        os.fsync(f.fileno())
+                except BaseException:
+                    # never leave an empty or partial credential file behind
+                    try:
+                        target.unlink()
+                    except OSError:
+                        pass
+                    raise
                 return target
+        except ConfigError as e:
+            raise ConfigError(f"Failed to save the client id: {e}") from None
         except Exception as e:
             raise ConfigError(f"Failed to save the client id: {e}")
         raise ConfigError("Failed to save the client id: too many client id files exist")
