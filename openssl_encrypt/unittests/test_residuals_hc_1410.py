@@ -68,6 +68,7 @@ class TestInterruptedInstallNeverZeroesTheOutput(_StagedCase):
         self.assertEqual(self._read(self.output), DATA)
         self.assertEqual(self._read(part), b"planted")
         self.assertIn("left in place", text)
+        self.assertIn(os.path.basename(part), text)
         self.assertIsNone(staged._kept_fd)
 
     def test_the_output_reached_through_another_name_is_not_zeroed(self) -> None:
@@ -249,7 +250,117 @@ class TestAStagedFileMovedAway(_StagedCase):
                 staged.commit()
         text = self._discard(staged)
         self.assertEqual(self._read(self.output), DATA)
+        # no claim that it could not be installed: the output is there
+        self.assertNotIn("could not be installed", text)
+        self.assertIn("uncertain", text)
+        self.assertIn("out.bin", text)
+
+    def test_an_error_after_the_rename_happened_does_not_zero_the_output(self) -> None:
+        """Review S1: a network filesystem may report EIO for a rename it did."""
+        staged, part = self._staged()
+        staged._identity_reliable = False
+        real_replace = os.replace
+
+        def replace(src, dst, **kwargs):
+            real_replace(src, dst, **kwargs)
+            raise OSError(5, "Input/output error")
+
+        with mock.patch.object(streaming.os, "replace", replace):
+            with self.assertRaises(OSError):
+                staged.commit()
+        text = self._discard(staged)
+        self.assertEqual(self._read(self.output), DATA)
+        self.assertIn("uncertain", text)
+        self.assertIsNone(staged._kept_fd)
+
+    def test_an_error_with_something_else_under_the_name_does_not_zero(self) -> None:
+        staged, part = self._staged()
+        staged._identity_reliable = False
+        real_replace = os.replace
+
+        def replace(src, dst, **kwargs):
+            real_replace(src, dst, **kwargs)
+            os.symlink(self.output, part)
+            raise OSError(5, "Input/output error")
+
+        with mock.patch.object(streaming.os, "replace", replace):
+            with self.assertRaises(OSError):
+                staged.commit()
+        self._discard(staged)
+        self.assertEqual(self._read(self.output), DATA)
+        self.assertTrue(os.path.islink(part))
+
+    def test_a_name_that_cannot_be_looked_at_is_not_taken_for_moved(self) -> None:
+        """Review S2: only "not found" means moved away."""
+        staged, part = self._staged()
+        staged._identity_reliable = False
+        os.link(part, os.path.join(self.tmp, "kept"))
+        real_lstat = streaming._StagedPlaintext._lstat_name
+        calls = []
+
+        def lstat(this):
+            calls.append(1)
+            if len(calls) == 1:
+                raise PermissionError(13, "denied")
+            return real_lstat(this)
+
+        with mock.patch.object(streaming._StagedPlaintext, "_lstat_name", lstat):
+            with self.assertRaises(DecryptionError):
+                staged.commit()
+            self.assertFalse(staged._moved_away)
+            self._discard(staged)
+        self.assertFalse(os.path.lexists(self.output))
+        self.assertFalse(os.path.lexists(part))
+        self.assertEqual(self._read(os.path.join(self.tmp, "kept")), bytes(len(DATA)))
+
+    def test_gone_after_the_rename_and_not_the_output_is_reported(self) -> None:
+        """Review I1."""
+        staged, part = self._staged()
+        self.assertTrue(staged._identity_reliable)
+        staged._installing = True
+        moved = part + ".elsewhere"
+        os.rename(part, moved)
+        text = self._discard(staged)
         self.assertIn("moved away", text)
+        self.assertEqual(self._read(moved), DATA)  # left alone
+        self.assertIsNone(staged._kept_fd)
+
+
+@unittest.skipUnless(os.name == "posix", "descriptor semantics of POSIX")
+class TestCommitWithoutIdentityComparesWhatItCan(_StagedCase):
+    """Review I2: size and link count of the file under the staged name."""
+
+    def test_another_regular_file_of_a_different_size_is_refused(self) -> None:
+        staged, part = self._staged()
+        staged._identity_reliable = False
+        os.rename(part, part + ".moved")
+        with open(part, "wb") as handle:
+            handle.write(b"planted")
+        with self.assertRaises(DecryptionError):
+            staged.commit()
+        self.assertFalse(os.path.lexists(self.output))
+
+    def test_a_file_with_a_second_name_is_refused(self) -> None:
+        staged, part = self._staged()
+        staged._identity_reliable = False
+        os.link(part, os.path.join(self.tmp, "second"))
+        with self.assertRaises(DecryptionError):
+            staged.commit()
+        self.assertFalse(os.path.lexists(self.output))
+
+    def test_without_a_descriptor_the_comparison_is_skipped(self) -> None:
+        staged, part = self._staged()
+        staged._identity_reliable = False
+        staged._close_kept()
+        staged.commit()
+        self.assertEqual(self._read(self.output), DATA)
+
+    def test_a_renumbered_file_is_still_installed(self) -> None:
+        staged, part = self._staged()
+        self.assertTrue(staged._identity_reliable)
+        staged._identity = (staged._identity[0], staged._identity[1] + 12345)
+        staged.commit()
+        self.assertEqual(self._read(self.output), DATA)
 
 
 class TestWatchdog(unittest.TestCase):
@@ -435,6 +546,34 @@ class TestClientIdDirectoryThatCannotBeChecked(unittest.TestCase):
             self.assertEqual(text.count("cannot be checked"), 1, text)
             self.assertNotIn("a" * 32, text)
 
+    def test_token_and_password_writers_warn_too(self) -> None:
+        pytest.importorskip("requests")
+        from pathlib import Path
+
+        from openssl_encrypt.modules import file_permissions
+        from openssl_encrypt.plugins.keyserver import config as kscfg
+
+        for writer in ("save_api_token", "save_refresh_token", "save_password"):
+            with self.subTest(writer=writer), tempfile.TemporaryDirectory(prefix="hc-ks-") as tmp:
+                os.chmod(tmp, 0o700)
+                cfg = kscfg.KeyserverConfig()
+                cfg.api_token_file = Path(tmp) / "token"
+                cfg.refresh_token_file = Path(tmp) / "refresh"
+                cfg.password_file = Path(tmp) / "password"
+                err = io.StringIO()
+                with mock.patch.object(
+                    kscfg, "_UNCHECKED_DATA_DIR_WARNED", False
+                ), mock.patch.object(kscfg.sys, "platform", "win32"), mock.patch.object(
+                    file_permissions, "_HAS_WIN32", False
+                ), contextlib.redirect_stderr(
+                    err
+                ):
+                    getattr(cfg, writer)("Abc-" + "d" * 28)
+                    getattr(cfg, writer)("Abc-" + "e" * 28)
+                text = err.getvalue()
+                self.assertEqual(text.count("cannot be checked"), 1, text)
+                self.assertNotIn("d" * 28, text)
+
     def test_no_warning_where_the_directory_is_checked(self) -> None:
         pytest.importorskip("requests")
         from pathlib import Path
@@ -475,7 +614,11 @@ class TestTrustQuestion(unittest.TestCase):
 
             @staticmethod
             def getwch():
-                events.append(("drop", pending.pop(0)))
+                if pending:
+                    events.append(("drop", pending.pop(0)))
+                    return None
+                events.append(("read", None))
+                return typed.pop(0)
 
         class FakeStdin:
             @staticmethod
@@ -484,8 +627,10 @@ class TestTrustQuestion(unittest.TestCase):
 
             @staticmethod
             def readline():
-                events.append(("read", None))
-                return "no\r\n"
+                raise AssertionError("standard input is not the console")
+
+        # "nx", backspace, an arrow key, "o", Enter
+        typed = ["n", "x", "\b", "\xe0", "K", "o", "\r", "y"]
 
         source = None
         for name in dir(key_resolver):
@@ -499,10 +644,41 @@ class TestTrustQuestion(unittest.TestCase):
         ), mock.patch.object(key_resolver.sys, "stdin", FakeStdin):
             answer = source("shown\n", "Trust? ")
         self.assertEqual(answer, "no")
+        self.assertEqual(typed, ["y"])  # nothing read past Enter
+        echoed = "".join(c for kind, c in events if kind == "put")
+        self.assertTrue(echoed.endswith("nx\b \bo\r\n"), repr(echoed))
         kinds = [kind for kind, _ in events]
         self.assertEqual(kinds.count("drop"), 2)
-        self.assertLess(max(i for i, k in enumerate(kinds) if k == "put"), kinds.index("drop"))
+        self.assertLess(kinds.index("drop"), kinds.index("read"))
+        self.assertIn("put", kinds[: kinds.index("drop")])
         self.assertLess(max(i for i, k in enumerate(kinds) if k == "drop"), kinds.index("read"))
+
+    def test_windows_ctrl_c_interrupts(self) -> None:
+        from openssl_encrypt.modules import key_resolver
+
+        class FakeMsvcrt:
+            @staticmethod
+            def putwch(character):
+                pass
+
+            @staticmethod
+            def kbhit():
+                return False
+
+            @staticmethod
+            def getwch():
+                return "\x03"
+
+        class FakeStdin:
+            @staticmethod
+            def isatty():
+                return True
+
+        with mock.patch.dict(sys.modules, {"msvcrt": FakeMsvcrt}), mock.patch.object(
+            key_resolver.sys, "platform", "win32"
+        ), mock.patch.object(key_resolver.sys, "stdin", FakeStdin):
+            with self.assertRaises(KeyboardInterrupt):
+                key_resolver._ask_on_the_terminal("Trust? ")
 
     @unittest.skipUnless(os.name == "posix", "termios")
     def test_termios_is_imported_before_the_question_is_written(self) -> None:

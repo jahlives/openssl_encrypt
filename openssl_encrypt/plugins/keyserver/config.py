@@ -434,6 +434,7 @@ class KeyserverConfig:
 
         try:
             token_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _warn_unchecked_data_dir(token_file.parent)
             # gitlab#374 review round 4: a credential file is never created at umask
             # permissions and never written through a symlink (create_secure_file =
             # O_NOFOLLOW + fchmod, like every other credential file)
@@ -496,8 +497,7 @@ class KeyserverConfig:
             mode_is_meaningful = not (sys.platform == "win32" and not _permissions._HAS_WIN32)
             if mode_is_meaningful and not check_permissions(directory, PermissionLevel.OWNER_FULL):
                 raise ConfigError("the keyserver data directory is accessible to other users")
-            if not mode_is_meaningful:
-                _warn_unchecked_data_dir(directory)
+            _warn_unchecked_data_dir(directory)
             for number in range(100):
                 target = directory / ("client_id" if number == 0 else f"client_id.{number}")
                 try:
@@ -580,6 +580,7 @@ class KeyserverConfig:
 
         try:
             token_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _warn_unchecked_data_dir(token_file.parent)
             # gitlab#374 review round 4: a credential file is never created at umask
             # permissions and never written through a symlink (create_secure_file =
             # O_NOFOLLOW + fchmod, like every other credential file)
@@ -659,6 +660,7 @@ class KeyserverConfig:
 
         try:
             pw_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _warn_unchecked_data_dir(pw_file.parent)
 
             # gitlab#374 review: never let the cleartext password exist at umask
             # permissions, not even between create and chmod; O_NOFOLLOW +
@@ -697,6 +699,9 @@ _UNCHECKED_DATA_DIR_WARNED = False
 def _warn_unchecked_data_dir(directory: Path) -> None:
     """Say once that nobody checked who can reach the data directory.
 
+    Does nothing where the directory can be checked (anywhere but Windows
+    without pywin32). Called by every writer of a credential file.
+
     gitlab#405: on Windows without pywin32 neither the owner nor the access
     list of the directory can be examined before a credential is written
     into it.
@@ -705,8 +710,15 @@ def _warn_unchecked_data_dir(directory: Path) -> None:
         directory: The keyserver data directory.
     """
     global _UNCHECKED_DATA_DIR_WARNED
-    if _UNCHECKED_DATA_DIR_WARNED:
+    if _UNCHECKED_DATA_DIR_WARNED or sys.platform != "win32":
         return
+    try:
+        from openssl_encrypt.modules import file_permissions as _permissions
+
+        if _permissions._HAS_WIN32:
+            return
+    except Exception:  # nosec B110 - the helpers are unavailable: nothing was checked
+        pass
     _UNCHECKED_DATA_DIR_WARNED = True
     eprint(
         "WARNING: the access rights of the keyserver data directory "

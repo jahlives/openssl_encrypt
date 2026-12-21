@@ -469,16 +469,28 @@ class _StagedPlaintext:
             # never taken for ours unless a regular file sits under it: a
             # link or directory put there is not renamed onto the output
             # (gitlab#405).
+            refusal = "The staged output was replaced during decryption; nothing was written"
             try:
                 named = self._lstat_name()
             except OSError:
-                named = None
-            if named is None or not stat.S_ISREG(named.st_mode):
-                if named is None:
-                    self._moved_away = True
-                raise DecryptionError(
-                    "The staged output was replaced during decryption; nothing was written"
-                )
+                # the name could not be looked at: it is not known to be
+                # gone, so the ordinary discard applies
+                raise DecryptionError(refusal) from None
+            if named is None:
+                self._moved_away = True
+                raise DecryptionError(refusal)
+            if not stat.S_ISREG(named.st_mode):
+                raise DecryptionError(refusal)
+            if self._kept_fd is not None:
+                # What can still be compared without an identity: the file
+                # under the name has the size of the one that was written
+                # and no second name.
+                try:
+                    kept_size: Optional[int] = os.fstat(self._kept_fd).st_size
+                except OSError:
+                    kept_size = None
+                if kept_size is not None and (named.st_size != kept_size or named.st_nlink != 1):
+                    raise DecryptionError(refusal)
         if os.name != "posix" and self._kept_fd is not None:
             # an open second handle blocks the rename there
             self._close_kept()
@@ -499,12 +511,23 @@ class _StagedPlaintext:
             self._moved_away = True
             raise
         except OSError:
-            # The rename was refused, so the staged file is not the output.
-            # With a usable identity discard() verifies that itself; without
-            # one this answer is all there is, and the file is discarded as
-            # after any other failure instead of being left behind.
+            # With a usable identity discard() finds out itself whether the
+            # staged file became the output. Without one: an error does not
+            # prove that nothing was renamed (a network filesystem may
+            # report one after the server did it). Only a regular file still
+            # under the staged name shows that the rename did not happen;
+            # that file is then discarded as after any other failure. In
+            # every other case nothing is overwritten through the
+            # descriptor, which may be the installed output by now.
             if not self._identity_reliable:
-                self._installing = False
+                try:
+                    still = self._lstat_name()
+                except OSError:
+                    still = None
+                if still is not None and stat.S_ISREG(still.st_mode):
+                    self._installing = False
+                else:
+                    self._moved_away = True
             raise
         self.path = None
         self._close_kept()
@@ -588,12 +611,38 @@ class _StagedPlaintext:
         """Say that the staged file left its name before it could be installed."""
         from .crypt_utils import eprint, sanitize_for_display
 
-        shown = os.path.basename(self.path) if self.path else "file"
+        shown = sanitize_for_display(os.path.basename(self.path) if self.path else "file")
+        if self._installing and self._output_may_be_the_result():
+            target = sanitize_for_display(os.path.basename(self.output_file))
+            eprint(
+                f"Warning: the staged output {shown} is no longer under its name and it is "
+                f"uncertain whether it was installed; check the output file {target}."
+            )
+            return
         eprint(
-            f"Warning: the staged output {sanitize_for_display(shown)} was moved away during "
+            f"Warning: the staged output {shown} was moved away during "
             "decryption and could not be installed; a copy of the decrypted data may remain "
             "under another name."
         )
+
+    def _output_may_be_the_result(self) -> bool:
+        """Whether a regular file of the written size sits under the output name."""
+        fd = self._kept_fd
+        if fd is None:
+            return False
+        try:
+            kept = os.fstat(fd)
+            if self.dir_fd is None:
+                out = os.lstat(self.output_file)
+            else:
+                out = os.stat(
+                    os.path.basename(self.output_file),
+                    dir_fd=self.dir_fd,
+                    follow_symlinks=False,
+                )
+        except (OSError, ValueError):
+            return False
+        return stat.S_ISREG(out.st_mode) and out.st_size == kept.st_size
 
     def discard(self) -> None:
         """Overwrite and remove the staged file; never raises.
@@ -641,15 +690,25 @@ class _StagedPlaintext:
             except BaseException:  # nosec B110
                 named = False
             if named is not True:
+                try:
+                    if named is None:
+                        # Gone from its name. Where that can be told and the
+                        # file is not the output either, it was moved
+                        # somewhere else: say so, and leave it.
+                        if self._identity_reliable and self._kept_is_output() is False:
+                            self._warn_moved_away()
+                    else:
+                        from .crypt_utils import eprint, sanitize_for_display
+
+                        shown = sanitize_for_display(os.path.basename(path))
+                        eprint(
+                            f"Warning: the staged output {shown} of the interrupted "
+                            "decryption could not be checked and was left in place."
+                        )
+                except BaseException:  # nosec B110
+                    pass
                 self.path = None
                 self._close_kept()
-                if named is not None:
-                    from .crypt_utils import eprint
-
-                    eprint(
-                        "Warning: the staged output of the interrupted decryption could "
-                        "not be checked and was left in place."
-                    )
                 return
         try:
             overwritten = self._overwrite()

@@ -241,7 +241,32 @@ def _ask_on_the_terminal(prompt: str, shown_first: str = "") -> Optional[str]:
                     msvcrt.getwch()
             except Exception:  # nosec B110 - no console input to drop
                 pass
-            return sys.stdin.readline().rstrip("\r\n")
+            # Read from the console itself, key by key: a redirected or
+            # replaced standard input is never the answer.
+            typed: list = []
+            while True:
+                key = msvcrt.getwch()
+                if key in ("\r", "\n"):
+                    msvcrt.putwch("\r")
+                    msvcrt.putwch("\n")
+                    break
+                if key == "\x03":
+                    raise KeyboardInterrupt()
+                if key == "\x1a" and not typed:
+                    break  # end of input
+                if key in ("\x00", "\xe0"):
+                    msvcrt.getwch()  # second half of a function or arrow key
+                    continue
+                if key in ("\b", "\x7f"):
+                    if typed:
+                        typed.pop()
+                        for character in "\b \b":
+                            msvcrt.putwch(character)
+                    continue
+                if key.isprintable() and len(typed) < 1024:
+                    typed.append(key)
+                    msvcrt.putwch(key)
+            return "".join(typed)
         except Exception:
             return None
     try:

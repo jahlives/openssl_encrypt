@@ -596,10 +596,21 @@ class TestTrustIsConfirmedAtTheTerminal:
             os.execv(sys.executable, [sys.executable, "-c", script])
         shown = b""
         answered = False
+        repeats = 0
         try:
             while True:
-                ready, _, _ = select.select([master], [], [], 120)
+                ready, _, _ = select.select([master], [], [], 3 if answered else 120)
                 if not ready:
+                    # The prompt drops whatever was typed before it finished
+                    # showing the question; an answer sent the moment the
+                    # question appeared can be among that. Type it again.
+                    if answered and repeats < 40:
+                        repeats += 1
+                        try:
+                            os.write(master, answer)
+                        except OSError:
+                            break
+                        continue
                     break
                 try:
                     data = os.read(master, 4096)
