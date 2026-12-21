@@ -824,8 +824,9 @@ def _confined_worker_main(blob, result_sink, log_sink=None):
     try:
         if multiprocessing.parent_process() is None:
             raise RuntimeError("the confined worker entry point runs in the spawned worker only")
-        # gitlab#402: before the document (the plugin's context) is in this
-        # process, its memory is closed to the user's other processes
+        # gitlab#402: before the document is parsed (the blob with the
+        # plugin's context is in this process already), the worker's memory
+        # is closed to the user's other processes
         os_sandbox.set_dumpable(False)
         if os.name == "posix":
             keep = [result_sink.fileno()]
