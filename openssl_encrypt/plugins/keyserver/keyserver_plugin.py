@@ -25,11 +25,13 @@ import hashlib
 import logging
 import re
 import ssl
+import time
 from typing import List, Optional, Set
 from urllib.parse import quote, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import HTTPError as _Urllib3HTTPError
 from urllib3.exceptions import SSLError as _Urllib3SSLError
 
 from ...modules.crypt_utils import eprint, sanitize_for_display
@@ -56,6 +58,9 @@ logger = logging.getLogger(__name__)
 # checks below still run on what was read, before any decoding or parsing.
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _RESPONSE_CHUNK_BYTES = 64 * 1024
+# gitlab#381 review: the read timeout restarts with every byte, so a body is
+# also given a total time. Without a configured read timeout this is the budget.
+_DEFAULT_BODY_SECONDS = 60.0
 
 # gitlab#354 review: a token the server hands us is written verbatim into a
 # credential file; bound it and require a string.
@@ -127,18 +132,69 @@ class _ResponseTooLarge(requests.exceptions.RequestException):
     """A server response body exceeded ``_MAX_RESPONSE_BYTES`` in transfer."""
 
 
-def _read_bounded_body(response) -> None:
+class _ResponseRefused(requests.exceptions.RequestException):
+    """A server response this client does not read (encoding, time budget)."""
+
+
+def _body_budget_seconds(timeout) -> float:
+    """Total time a response body may take, from the request's timeout.
+
+    Args:
+        timeout: The ``timeout`` of the request: a number, a
+            ``(connect, read)`` pair, or ``None``.
+
+    Returns:
+        The read timeout when one is configured, else the default budget.
+    """
+    read = timeout[1] if isinstance(timeout, tuple) and len(timeout) == 2 else timeout
+    if isinstance(read, (int, float)) and not isinstance(read, bool) and 0 < read < float("inf"):
+        return float(read)
+    return _DEFAULT_BODY_SECONDS
+
+
+def _body_chunks(response):
+    """Yield the raw body in pieces, each after at most one network read.
+
+    ``iter_content`` waits until a whole chunk has arrived, so a server that
+    sends a byte at a time would hold the caller for hours between two looks
+    at the clock. ``read1`` returns what one read delivered. Transport errors
+    are raised the way ``requests`` raises them.
+    """
+    raw = getattr(response, "raw", None)
+    read1 = getattr(raw, "read1", None)
+    if read1 is None:
+        yield from response.iter_content(_RESPONSE_CHUNK_BYTES)
+        return
+    while True:
+        try:
+            chunk = read1(_RESPONSE_CHUNK_BYTES, decode_content=False)
+        except NotImplementedError:
+            yield from response.iter_content(_RESPONSE_CHUNK_BYTES)
+            return
+        except (_Urllib3HTTPError, OSError) as error:
+            raise requests.exceptions.ConnectionError(error) from error
+        if not chunk:
+            return
+        yield chunk
+
+
+def _read_bounded_body(response, budget_seconds: float = _DEFAULT_BODY_SECONDS) -> None:
     """Read a streamed response body, refusing more than the cap (gitlab#381).
 
     The body is stored where ``response.content`` finds it, so every caller
-    keeps working unchanged. ``iter_content`` yields DECODED chunks, so a
-    compressed body is bounded by its expanded size.
+    keeps working unchanged. A body with a content encoding is refused
+    unread: the session asks for ``identity``, and bounding a compressed body
+    by its expanded size would depend on the urllib3 version in use. The whole
+    body must arrive within ``budget_seconds`` (checked after every network
+    read; a single read is still limited by the read timeout).
 
     Args:
         response: A ``requests.Response`` obtained with ``stream=True``.
+        budget_seconds: Total time the body may take.
 
     Raises:
         _ResponseTooLarge: The declared or the received size is above the cap.
+        _ResponseRefused: Content encoding in use, or the time budget is spent.
     """
     declared = _declared_length(response)
     if declared is not None and declared > _MAX_RESPONSE_BYTES:
@@ -146,16 +202,29 @@ def _read_bounded_body(response) -> None:
         raise _ResponseTooLarge(
             f"Keyserver response too large ({declared} bytes; limit {_MAX_RESPONSE_BYTES})"
         )
+    encoding = ""
+    try:
+        encoding = response.headers.get("Content-Encoding") or ""
+    except Exception:  # not a mapping
+        encoding = ""
+    if isinstance(encoding, bytes):
+        encoding = encoding.decode("ascii", "replace")
+    if str(encoding).strip().lower() not in ("", "identity"):
+        response.close()
+        raise _ResponseRefused("Keyserver response uses a content encoding; refused unread")
+    deadline = time.monotonic() + budget_seconds
     chunks = []
     received = 0
     try:
-        for chunk in response.iter_content(_RESPONSE_CHUNK_BYTES):
+        for chunk in _body_chunks(response):
             received += len(chunk)
             if received > _MAX_RESPONSE_BYTES:
                 raise _ResponseTooLarge(
                     f"Keyserver response too large (more than {_MAX_RESPONSE_BYTES} bytes)"
                 )
             chunks.append(chunk)
+            if time.monotonic() > deadline:
+                raise _ResponseRefused("Keyserver response took too long to arrive")
     except BaseException:
         response.close()  # drop the connection; the rest of the body is never read
         raise
@@ -167,19 +236,26 @@ def _read_bounded_body(response) -> None:
 class _BoundedSession(requests.Session):
     """A session whose responses are never larger than the cap (gitlab#381).
 
-    Every request is sent with ``stream=True`` and its body is read through
-    :func:`_read_bounded_body` before the response is handed back. Redirects
-    are not followed here either: ``requests`` reads a redirect response's
-    whole body before it applies ``max_redirects``, so the redirect check is
-    made on the bounded response instead (the session never follows one,
-    gitlab#323).
+    Every request is sent with ``stream=True`` and ``Accept-Encoding:
+    identity``, and its body is read through :func:`_read_bounded_body` before
+    the response is handed back. Redirects are never followed, and
+    ``requests`` is kept from even looking for one: its redirect machinery
+    reads a redirect response's whole body, without a limit, before it applies
+    ``max_redirects`` -- also when the caller asked for no redirects. With no
+    redirect target reported that code never runs, and the redirect check is
+    made on the bounded response instead (gitlab#323).
     """
+
+    def get_redirect_target(self, resp):  # type: ignore[no-untyped-def]
+        """Report no redirect target, so ``requests`` never drains the body."""
+        return None
 
     def send(self, request, **kwargs):  # type: ignore[no-untyped-def]
         follow = kwargs.pop("allow_redirects", True)
         kwargs["stream"] = True
+        request.headers["Accept-Encoding"] = "identity"
         response = super().send(request, allow_redirects=False, **kwargs)
-        _read_bounded_body(response)
+        _read_bounded_body(response, _body_budget_seconds(kwargs.get("timeout")))
         if follow and response.is_redirect:
             raise requests.exceptions.TooManyRedirects("Exceeded 0 redirects.", response=response)
         return response
@@ -195,6 +271,32 @@ def _bounded_json(response):
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{1,%d}" % _MAX_TOKEN_CHARS)  # fullmatch
+
+# gitlab#381 review: a client id the server hands us is shown to the user and
+# written to a credential file. The server issues 32 hex characters and accepts
+# at most 255 on login; nothing outside this alphabet is a client id.
+_CLIENT_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,255}")  # fullmatch
+
+
+def _server_client_id(data: dict, required: bool = True) -> Optional[str]:
+    """The ``client_id`` field of server JSON, validated.
+
+    Args:
+        data: The decoded response object.
+        required: Whether a missing field is an error.
+
+    Returns:
+        The client id, or None when it is absent and not required.
+
+    Raises:
+        NetworkError: The field is malformed, or missing although required.
+    """
+    client_id = data.get("client_id")
+    if client_id is None and not required:
+        return None
+    if not isinstance(client_id, str) or not _CLIENT_ID_RE.fullmatch(client_id):
+        raise NetworkError("Keyserver returned an invalid client_id")
+    return client_id
 
 
 def _server_token(data: dict, key: str) -> Optional[str]:
@@ -1157,6 +1259,7 @@ class KeyserverPlugin(BasePlugin):
                     # a 200 without a token is not a registration (review)
                     raise AuthenticationError("Registration response carried no access token")
                 refresh_token = _server_token(data, "refresh_token")  # before any save
+                _server_client_id(data)  # shown and stored by the caller
                 self.config.save_api_token(access_token)
                 # Save refresh token if provided
                 if refresh_token:
@@ -1301,6 +1404,7 @@ class KeyserverPlugin(BasePlugin):
                 refresh_token = _server_token(status_data, "refresh_token")
                 if not access_token:
                     raise NetworkError("Registration confirmed without an access token")
+                _server_client_id(status_data, required=False)
                 self.config.save_api_token(access_token)
                 # Save refresh token if provided
                 if refresh_token:

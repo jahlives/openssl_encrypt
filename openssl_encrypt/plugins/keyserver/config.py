@@ -174,9 +174,14 @@ class KeyserverConfig:
                 # gitlab#381: a TTL in whole seconds and an entry count are
                 # integers. Earlier releases took a float here, so it is
                 # rounded down (at least 1) with a warning, not refused.
-                if value != value or value in (float("inf"), float("-inf")):
-                    raise ConfigError(f"{name} must be a finite number")
-                coerced = max(1, int(value)) if value > 0 else int(value)
+                if value == float("-inf"):
+                    raise ConfigError(f"{name} must be positive")
+                if value != value or value == float("inf"):
+                    # 1.4.9 loaded such a file (the cache then never hit, or
+                    # never expired); it keeps loading, with the default.
+                    coerced = type(self).__dataclass_fields__[name].default
+                else:
+                    coerced = max(1, int(value)) if value > 0 else int(value)
                 eprint(
                     f"WARNING: keyserver setting {name} must be an integer; "
                     f"using {coerced} instead of {value!r}"
@@ -433,6 +438,44 @@ class KeyserverConfig:
         except Exception as e:
             logger.error(f"Failed to save API token: {e}")
             raise ConfigError(f"Failed to save API token: {e}")
+
+    def save_client_id(self, client_id: str) -> Path:
+        """Write a newly issued client id to a private file of its own.
+
+        gitlab#381 review: the client id alone is enough to log in, so it is
+        not printed where output may be captured. The file is created
+        exclusively (never through a link, never over an existing file) with
+        mode 0600 next to the token file; an earlier account's file is kept
+        and a numbered name is used instead.
+
+        Args:
+            client_id: The client id the server issued.
+
+        Returns:
+            The path of the file that was written.
+
+        Raises:
+            ConfigError: If no file could be created.
+        """
+        from openssl_encrypt.modules.file_permissions import create_secure_file
+
+        directory = self.api_token_file.expanduser().parent
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for number in range(100):
+                target = directory / ("client_id" if number == 0 else f"client_id.{number}")
+                try:
+                    fd = create_secure_file(target, PermissionLevel.OWNER_ONLY, exclusive=True)
+                except FileExistsError:
+                    continue
+                with os.fdopen(fd, "wb") as f:
+                    f.write(client_id.encode("utf-8") + b"\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                return target
+        except Exception as e:
+            raise ConfigError(f"Failed to save the client id: {e}")
+        raise ConfigError("Failed to save the client id: too many client id files exist")
 
     def clear_api_token(self) -> bool:
         """

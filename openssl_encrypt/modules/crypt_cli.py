@@ -4425,7 +4425,10 @@ def handle_keyserver_command(args):
                 # gitlab#381: the client id alone yields tokens, and this flow
                 # delivers it in the welcome email -- so the terminal shows it
                 # through the redaction chokepoint, as `keyserver login` does
-                eprint("Client ID:   " + debug_secret("", str(result["client_id"])))
+                eprint(
+                    "Client ID:   "
+                    + sanitize_for_display(debug_secret("", str(result.get("client_id", ""))))
+                )
                 eprint("             (sent to you in the welcome email; keep it secret)")
                 eprint(f"Token Type:  {sanitize_for_display(result.get('token_type', 'Bearer'))}")
                 eprint(f"Token File:  {config.api_token_file}")
@@ -4437,10 +4440,27 @@ def handle_keyserver_command(args):
 
                 eprint("\n✓ Successfully registered with keyserver")
                 eprint("=" * 60)
-                # Shown in clear on purpose: an anonymous registration has no
-                # other way to hand the client id to the user, and it is
-                # needed for `keyserver login` once the tokens have expired.
-                eprint(f"Client ID:   {sanitize_for_display(result['client_id'])}")
+                # An anonymous registration has no welcome email: this is the
+                # only time the client id reaches the user, and it is needed
+                # for `keyserver login` once the tokens have expired. It is
+                # enough to log in, so it goes to a private file; the terminal
+                # shows it only when a person is looking at it, never when
+                # stderr is a pipe or a log (gitlab#381 review).
+                client_id = str(result["client_id"])
+                try:
+                    client_id_file = config.save_client_id(client_id)
+                except Exception as save_error:
+                    client_id_file = None
+                    eprint(
+                        "WARNING: the client ID could not be saved to a file: "
+                        f"{sanitize_for_display(save_error)}"
+                    )
+                if client_id_file is None or sys.stderr.isatty():
+                    eprint(f"Client ID:   {sanitize_for_display(client_id)}")
+                else:
+                    eprint("Client ID:   [written to the file below, not shown here]")
+                if client_id_file is not None:
+                    eprint(f"ID File:     {sanitize_for_display(str(client_id_file))}")
                 eprint("             (keep it secret: it is enough to log in to this account)")
                 eprint(f"Expires:     {sanitize_for_display(result['expires_at'])}")
                 eprint(f"Token Type:  {sanitize_for_display(result['token_type'])}")
@@ -4527,7 +4547,10 @@ def handle_keyserver_command(args):
             eprint("=" * 60)
             # the client id alone yields tokens: it goes through the single
             # redaction chokepoint (fingerprint unless --debug --unsafe-show-secrets)
-            eprint("Client ID:     " + debug_secret("", str(result.get("client_id", client_id))))
+            eprint(
+                "Client ID:     "
+                + sanitize_for_display(debug_secret("", str(result.get("client_id", client_id))))
+            )
             eprint(f"Token Type:    {sanitize_for_display(result.get('token_type', 'Bearer'))}")
             eprint(f"Token File:    {config.api_token_file}")
             eprint(f"Refresh File:  {config.refresh_token_file}")

@@ -172,6 +172,13 @@ openssl-encrypt keyserver register
 
 Returns immediately with tokens. No email required.
 
+An anonymous registration has no welcome email, so this is the only time you
+get the client ID. It is enough to log in to the account, so it is written to
+a private file (`client_id`, mode `0600`, next to the token file; a numbered
+name such as `client_id.1` if one exists already) and the command prints that
+path. The ID itself is shown only when the command runs in a terminal; when
+its output goes to a pipe or a log file, only the path is printed.
+
 **With a specific server:**
 
 ```bash
@@ -557,7 +564,7 @@ When an authenticated request receives a `401 Unauthorized`:
 | Access token expired (<60 min) | Auto-refreshed transparently | None |
 | Active within 7 days | Refresh token slides forward | None |
 | Inactive 7+ days | Both tokens expired | `keyserver login <client_id>` |
-| Lost client_id | Cannot recover | Re-register with email |
+| Lost client_id | Cannot recover (an anonymous registration saved it in the `client_id` file) | Re-register with email |
 
 **Keep your client_id safe.** It's the only way to re-authenticate if both tokens expire.
 
@@ -916,8 +923,15 @@ print(f"Cleared {cleared} entries")
 The keyserver is treated as untrusted input:
 
 - A response body is limited to 1 MiB **while it is received**; a larger or
-  endless body is cut off and reported as an error.
+  endless body is cut off and reported as an error. This includes the body
+  of a redirect response.
+- A compressed response is refused unread (the client asks for
+  `Accept-Encoding: identity`), so the limit always counts real bytes.
+- The whole body must arrive within the read timeout
+  (`read_timeout_seconds`); a server that sends a byte at a time is cut off.
 - Redirects are never followed.
+- A client ID the server issues must consist of letters, digits, `_`, `.` or
+  `-` (at most 255 characters).
 - Tokens the server issues must be plain token strings (at most 8192
   characters, no whitespace or control characters) before they are stored.
 - A proof-of-possession challenge must carry a 64-digit hexadecimal nonce and
