@@ -510,7 +510,8 @@ class TestKeystoreCliOutputIsSanitised(unittest.TestCase):
         from openssl_encrypt.modules import keystore_cli
 
         shown = keystore_cli._shown("a" * 200 + "b" * 50)
-        self.assertEqual(shown, "a" * 200 + "...(+50 chars)")
+        # gitlab#385: the cut also carries a short fingerprint of the whole value
+        self.assertRegex(shown, "^" + "a" * 200 + r"\.\.\.\(\+50 chars, sha256:[0-9a-f]{8}\)$")
         self.assertNotEqual(shown, keystore_cli._shown("a" * 200 + "c" * 51))
         self.assertEqual(keystore_cli._shown("a" * 200), "a" * 200)
 

@@ -1,14 +1,17 @@
-"""Keystore residuals of the final 1.4.10 batch (gitlab#382, #381 item 11).
+"""Keystore residuals of the final 1.4.10 batch (gitlab#382, #381 item 11, #385).
 
 Covers: serialised and atomic keystore writes, refusal of a save over a file
 somebody else replaced, the state of an object after an interrupted password
 change, the keystore options of the ``encrypt`` / ``decrypt`` sub-commands,
 the cap on dual-encrypted key candidates, the single keystore password
-prompt and the reasons ``encrypt`` prints when it aborts.
+prompt, the reasons ``encrypt`` prints when it aborts, and the keyfile
+messages.
 """
 
 import argparse
+import base64
 import errno
+import json
 import os
 import subprocess
 import sys
@@ -270,6 +273,19 @@ class TestChangeMasterPassword:
         assert _keys_on_disk(path) == {key_id}
 
 
+class TestShownAndDeadCode:
+    def test_long_values_with_the_same_start_and_length_print_differently(self):
+        first = keystore_cli._shown("a" * 200 + "b" * 50)
+        second = keystore_cli._shown("a" * 200 + "c" * 50)
+        assert first != second
+        assert first.startswith("a" * 200 + "...(+50 chars, sha256:")
+        assert keystore_cli._shown("short") == "short"
+
+    def test_the_unused_delete_fallback_is_gone(self):
+        assert not hasattr(keystore_cli, "secure_delete_file")
+        assert callable(keystore_cli.eprint)
+
+
 def _cli(*argv, cwd):
     env = dict(os.environ, PYTHONPATH=REPO_ROOT)
     return subprocess.run(
@@ -436,3 +452,56 @@ class TestAbortReason:
         with pytest.raises(keystore_utils.KeystoreRefusal) as info:
             keystore_utils.check_keystore_encrypt_options(args)
         assert "ml-kem" in info.value.reason
+
+
+def _keyfile(tmp_path, document) -> str:
+    path = tmp_path / "key.pqc"
+    path.write_text(json.dumps(document))
+    return str(path)
+
+
+class TestKeyfileMessages:
+    def test_a_missing_kdf_package_is_not_reported_as_a_wrong_password(self, tmp_path, capsys):
+        from openssl_encrypt.modules import pqc_keyfile
+
+        path = _keyfile(
+            tmp_path,
+            {
+                "public_key": base64.b64encode(b"p" * 32).decode(),
+                "private_key": base64.b64encode(b"n" * 12 + b"c" * 48).decode(),
+                "key_encrypted": True,
+                "key_salt": base64.b64encode(b"s" * 16).decode(),
+                "key_kdf": pqc_keyfile.new_pqc_keyfile_kdf(),
+            },
+        )
+        args = argparse.Namespace(pqc_keyfile=path, quiet=True, verbose=False)
+        with mock.patch.object(keystore_utils.getpass, "getpass", return_value="pw"), mock.patch(
+            "openssl_encrypt.modules.pqc_keyfile.derive_pqc_keyfile_key",
+            side_effect=ImportError("No module named 'argon2'"),
+        ):
+            result = keystore_utils.get_pqc_key_for_decryption(args)
+        assert result == (None, None, None)
+        shown = capsys.readouterr().err
+        assert "argon2-cffi" in shown
+        assert "wrong password" not in shown
+
+    def test_an_unencrypted_keyfile_is_used_with_a_warning(self, tmp_path, capsys):
+        path = _keyfile(
+            tmp_path,
+            {
+                "public_key": base64.b64encode(b"p" * 32).decode(),
+                "private_key": base64.b64encode(b"k" * 64).decode(),
+            },
+        )
+        args = argparse.Namespace(pqc_keyfile=path, quiet=False, verbose=False)
+        keypair, private_key, key_id = keystore_utils.get_pqc_key_for_decryption(args)
+        assert keypair == (b"p" * 32, b"k" * 64) and private_key == b"k" * 64 and key_id is None
+        assert "WARNING: Using legacy unencrypted private key" in capsys.readouterr().err
+
+    def test_the_command_line_readers_name_the_missing_package_too(self):
+        from openssl_encrypt.modules import crypt_cli
+
+        text = crypt_cli._keyfile_unwrap_failure_text(ImportError("No module named 'argon2'"))
+        assert "argon2-cffi" in text and "Wrong password" not in text
+        text = crypt_cli._keyfile_unwrap_failure_text(ValueError("bad \x1b[31m tag"))
+        assert "Wrong password?" in text and "\x1b" not in text

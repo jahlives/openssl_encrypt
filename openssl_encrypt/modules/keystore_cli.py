@@ -38,6 +38,8 @@ from .crypt_errors import (
     KeystorePasswordError,
     KeystoreVersionError,
 )
+from .crypt_utils import eprint, sanitize_for_display
+from .secure_memory import SecureBytes, secure_memzero
 
 # Keystore paths already reported as readable by others (one warning per path).
 _EXPOSED_KEYSTORES_REPORTED: set = set()
@@ -69,26 +71,6 @@ def _warn_if_keystore_is_exposed(keystore_path: str) -> None:
     )
 
 
-# Import secure_delete_file only if it's available
-try:
-    from .crypt_utils import eprint, secure_delete_file
-except ImportError:
-    # Define a simple fallback if not available
-    def secure_delete_file(file_path, passes=3, quiet=False):
-        """Simple fallback for secure file deletion"""
-        try:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-            return True
-        except Exception as e:
-            if not quiet:
-                eprint(f"Error deleting file {file_path}: {e}")
-            return False
-
-
-from .crypt_utils import sanitize_for_display
-from .secure_memory import SecureBytes, secure_memzero
-
 _SHOWN_MAX = 200
 
 
@@ -101,14 +83,18 @@ def _shown(value: object) -> str:
     Returns:
         The value as text with terminal control sequences escaped. A value
         longer than 200 characters is cut and the cut is marked with the number
-        of characters left out, so a shortened key ID is recognisable as such.
-        (Two values sharing their first 200 characters and their length still
-        print alike; ``--json`` shows every value in full.)
+        of characters left out and a short SHA-256 fingerprint of the whole
+        value, so a shortened key ID is recognisable as such and two long
+        values that share their beginning and their length still print
+        differently (gitlab#385). ``--json`` shows every value in full.
     """
     text = str(value)
     hidden = len(text) - _SHOWN_MAX
     if hidden > 0:
-        return f"{sanitize_for_display(text[:_SHOWN_MAX])}...(+{hidden} chars)"
+        fingerprint = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+        return (
+            f"{sanitize_for_display(text[:_SHOWN_MAX])}...(+{hidden} chars, sha256:{fingerprint})"
+        )
     return sanitize_for_display(text)
 
 

@@ -601,6 +601,10 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
                             )
 
                         return pqc_keypair, pqc_private_key, None
+                    except ImportError:
+                        # gitlab#385: a missing KDF package is not a wrong
+                        # password; shown even with --quiet, like other errors
+                        eprint(MISSING_KEYFILE_KDF_MESSAGE)
                     except Exception as e:
                         if not getattr(args, "quiet", False):
                             eprint(
@@ -618,6 +622,8 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
                     pqc_private_key = private_key
 
                     if not getattr(args, "quiet", False):
+                        # gitlab#385: same warning as the command-line reader
+                        eprint("WARNING: Using legacy unencrypted private key from keyfile")
                         eprint(
                             f"Using key from PQC keyfile: {sanitize_for_display(str(args.pqc_keyfile))}"
                         )

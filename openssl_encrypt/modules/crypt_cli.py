@@ -12198,7 +12198,7 @@ def main_with_args(args=None):
                                 if not args.quiet:
                                     eprint("Successfully decrypted private key from keyfile")
                             except Exception as e:
-                                eprint(f"Error decrypting private key: {e}. Wrong password?")
+                                eprint(_keyfile_unwrap_failure_text(e))
                                 eprint("Will proceed with only the public key.")
                                 private_key = None
                         else:
@@ -14293,9 +14293,7 @@ def main_with_args(args=None):
                                                 "Successfully decrypted private key from keyfile"
                                             )
                                     except Exception as e:
-                                        eprint(
-                                            f"Error decrypting private key: {e}. Wrong password?"
-                                        )
+                                        eprint(_keyfile_unwrap_failure_text(e))
                                         eprint("Decryption may fail without a valid private key.")
                                         pqc_private_key = None
                                 else:
@@ -14486,7 +14484,7 @@ def main_with_args(args=None):
                                     if not args.quiet:
                                         eprint("Successfully decrypted private key from keyfile")
                                 except Exception as e:
-                                    eprint(f"Error decrypting private key: {e}. Wrong password?")
+                                    eprint(_keyfile_unwrap_failure_text(e))
                                     eprint("Decryption may fail without a valid private key.")
                                     pqc_private_key = None
                             else:
@@ -14732,7 +14730,7 @@ def main_with_args(args=None):
                                     if not args.quiet:
                                         eprint("Successfully decrypted private key from keyfile")
                                 except Exception as e:
-                                    eprint(f"Error decrypting private key: {e}. Wrong password?")
+                                    eprint(_keyfile_unwrap_failure_text(e))
                                     eprint("Decryption may fail without a valid private key.")
                                     pqc_private_key = None
                             else:
