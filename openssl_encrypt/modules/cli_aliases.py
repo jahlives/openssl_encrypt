@@ -272,12 +272,18 @@ class CLIAliasProcessor:
 
         return "\n".join(help_lines)
 
-    def validate_alias_combinations(self, args: argparse.Namespace) -> List[str]:
+    def validate_alias_combinations(
+        self, args: argparse.Namespace, writing: bool = True
+    ) -> List[str]:
         """
         Validate that alias combinations make sense and don't conflict.
 
         Args:
             args: Parsed command line arguments
+            writing: Whether the run writes a file with these settings
+                (``encrypt``). Only then the checks of gitlab#411 for sources
+                that select different things apply; for every other action
+                the result is what it was before.
 
         Returns:
             List of validation error messages (empty if valid)
@@ -309,6 +315,14 @@ class CLIAliasProcessor:
         # weaker template, --quantum-safe pq-high --algorithm aes-gcm no
         # post-quantum part at all.
         chosen: Dict[str, Dict[str, str]] = {"algorithm": {}, "pqc_algorithm": {}, "template": {}}
+        # the template options themselves are sources too: --max-security
+        # --quick wrote the quick key derivation under a help text that
+        # promises the paranoid one
+        for flag in ("quick", "standard", "paranoid"):
+            if getattr(args, flag, False) is True:
+                chosen["template"][f"--{flag}"] = flag
+        if isinstance(getattr(args, "template", None), str) and args.template:
+            chosen["template"][f"--template {args.template}"] = args.template
         if active_security_aliases:
             # A security level brings a template and only a DEFAULT algorithm:
             # --crypto-family (the symmetric cipher), --quantum-safe (the KEM)
@@ -339,13 +353,20 @@ class CLIAliasProcessor:
             "pqc_algorithm": "post-quantum algorithms",
             "template": "templates",
         }
+        if not writing:
+            chosen = {key: {} for key in chosen}
         for key, sources in chosen.items():
             if len(set(sources.values())) > 1:
+                if key == "template" and all(
+                    flag.startswith(("--quick", "--standard", "--paranoid", "--template"))
+                    for flag in sources
+                ):
+                    continue  # no alias involved: the template options decide as before
                 detail = ", ".join(f"{flag} ({value})" for flag, value in sources.items())
                 errors.append(
                     f"Aliases select different {labels[key]}: {detail}. Give one of them."
                 )
-        if getattr(args, "algorithm_explicit", False) and chosen["pqc_algorithm"]:
+        if writing and getattr(args, "algorithm_explicit", False) and chosen["pqc_algorithm"]:
             typed = getattr(args, "algorithm", None)
             for flag, value in chosen["pqc_algorithm"].items():
                 if typed != value:
@@ -372,7 +393,7 @@ def create_alias_processor() -> CLIAliasProcessor:
 
 
 def apply_alias_overrides(
-    args: argparse.Namespace, overrides: Dict[str, Any]
+    args: argparse.Namespace, overrides: Dict[str, Any], writing: bool = True
 ) -> argparse.Namespace:
     """
     Apply alias overrides to parsed arguments.
@@ -386,6 +407,13 @@ def apply_alias_overrides(
     """
     # Create a copy of args to avoid modifying the original
     modified_args = argparse.Namespace(**vars(args))
+
+    if not writing:
+        # not an encryption: exactly what this function did before gitlab#411
+        for key, value in overrides.items():
+            if not hasattr(modified_args, key) or getattr(modified_args, key) is None:
+                setattr(modified_args, key, value)
+        return modified_args
 
     # gitlab#411: the algorithm an alias stands for. "pqc_algorithm" was set
     # on the namespace and read by nothing, and "algorithm" was only applied
@@ -401,6 +429,23 @@ def apply_alias_overrides(
     typed = getattr(modified_args, "algorithm_explicit", None)
     if typed is None:
         typed = getattr(modified_args, "algorithm", None) not in (None, "", "fernet")
+    if (
+        wanted
+        and typed
+        and overrides.get("pqc_algorithm")
+        and overrides.get("algorithm")
+        and getattr(modified_args, "algorithm", None) == overrides["pqc_algorithm"]
+        and not getattr(modified_args, "encryption_data_explicit", False)
+    ):
+        # the user typed the very hybrid the alias stands for: the alias still
+        # brings its data cipher
+        try:
+            from .pqc import PQC_CLI_DATA_CIPHERS
+
+            if overrides["algorithm"] in PQC_CLI_DATA_CIPHERS:
+                modified_args.encryption_data = overrides["algorithm"]
+        except ImportError:
+            pass
     if wanted and not typed:
         if (
             overrides.get("pqc_algorithm")
@@ -441,11 +486,20 @@ def add_cli_aliases(parser: argparse.ArgumentParser) -> CLIAliasProcessor:
 def process_cli_aliases(
     args: argparse.Namespace, processor: CLIAliasProcessor
 ) -> Tuple[argparse.Namespace, List[str]]:
-    """Process CLI aliases and return modified args plus any validation errors."""
-    errors = processor.validate_alias_combinations(args)
+    """Process CLI aliases and return modified args plus any validation errors.
+
+    The aliases describe how a file is WRITTEN. For ``encrypt`` they select
+    their algorithm and template, and combinations that contradict each other
+    are refused (gitlab#411). For every other action (decrypt, info, ...)
+    they are what they were before that: only the two original combination
+    checks run, and an alias fills attributes that are missing or None - it
+    never selects an algorithm and never refuses a file from being read.
+    """
+    writing = getattr(args, "action", None) == "encrypt"
+    errors = processor.validate_alias_combinations(args, writing=writing)
     if errors:
         return args, errors
 
     overrides = processor.process_aliases(args)
-    modified_args = apply_alias_overrides(args, overrides)
+    modified_args = apply_alias_overrides(args, overrides, writing=writing)
     return modified_args, []

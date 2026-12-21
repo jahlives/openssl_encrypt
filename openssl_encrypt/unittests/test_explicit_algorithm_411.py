@@ -693,6 +693,7 @@ class TestAliases(_Case):
         parser.add_argument("--algorithm", action=ExplicitAlgorithmAction, default="fernet")
         parser.add_argument("--template", default=None)
         parser.add_argument("--encryption-data", default=None)
+        parser.set_defaults(action="encrypt")  # the aliases select only for an encryption
         processor = add_cli_aliases(parser)
         args, errors = process_cli_aliases(parser.parse_args(given.pop("argv")), processor)
         self.assertEqual(errors, [])
@@ -835,6 +836,7 @@ class TestAliases(_Case):
         parser.add_argument("--algorithm", action=ExplicitAlgorithmAction, default="fernet")
         parser.add_argument("--template", default=None)
         parser.add_argument("--encryption-data", action=ExplicitValueAction, default="aes-gcm")
+        parser.set_defaults(action="encrypt")
         processor = add_cli_aliases(parser)
         for typed in ("aes-gcm", "chacha20-poly1305"):
             args, errors = process_cli_aliases(
@@ -871,26 +873,127 @@ class TestAliases(_Case):
         return code, err, seen
 
     def test_on_the_command_line(self):
-        code, err, seen = self._legacy("--crypto-family", "chacha")
-        if code == 2:
-            # this release line routes every command to the sub-command
-            # parsers, which do not define the aliases: a usage error, never a
-            # file that is something else
-            self.assertEqual(seen, {})
-            return
+        # an alias flag before the command reaches the parser that defines them
+        code, err, seen = self._legacy("--crypto-family", "chacha", "--secure")
         self.assertEqual(code, 0, err)
         self.assertEqual(seen.get("algorithm"), "chacha20-poly1305")
         self.assertFalse(seen.get("cascade"))
         # a hybrid needs a place for its private key (gitlab#410)
-        code, err, seen = self._legacy("--quantum-safe", "pq-high")
+        code, err, seen = self._legacy("--quantum-safe", "pq-high", "--secure")
         self.assertEqual(code, 1, err)
         self.assertEqual(seen, {})
         self.assertIn("--pqc-store-key", err)
-        # the Fernet family cannot end in the profile's cascade
-        code, err, seen = self._legacy("--crypto-family", "fernet")
+        # the Fernet family never ends in another cipher
+        code, err, seen = self._legacy("--crypto-family", "fernet", "--secure")
         self.assertEqual(code, 1, err)
         self.assertEqual(seen, {})
         self.assertIn("--crypto-family fernet", err)
+        self.assertIn("instead of Fernet", err)
+
+    def test_a_fernet_alias_with_a_key_derivation_of_its_own_is_written(self):
+        # the configuration step takes its custom branch for each of these; the
+        # refusal is decided by that branch, not predicted before it
+        for options in (
+            ("--argon2-rounds", "3"),
+            ("--use-argon2",),
+            ("--sha512-rounds", "5"),
+            ("--scrypt-rounds", "1", "--scrypt-n", "16384"),
+            ("--argon2-preset", "low"),
+            ("--enable-argon2", "--argon2-rounds", "1"),
+        ):
+            with self.subTest(options=options):
+                code, err, seen = self._legacy("--crypto-family", "fernet", *options)
+                if code == 2:
+                    continue  # a form this release line's routing does not accept
+                self.assertEqual(code, 0, err)
+                self.assertEqual(seen.get("algorithm"), "fernet")
+                self.assertFalse(seen.get("cascade"))
+
+    def test_alias_errors_under_json_are_one_error_document(self):
+        with mock.patch.object(crypt_cli, "encrypt_file", return_value=True):
+            code, stdout, err = _run_cli(
+                ["--json", "--crypto-family", "chacha", "--for-personal"]
+                + ["encrypt", "-i", self.src, "-o", self.enc],
+                {"CRYPT_PASSWORD": PASSWORD},
+            )
+        if os.path.exists(self.enc):
+            os.unlink(self.enc)
+        self.assertEqual(code, 1, err)
+        self.assertIn("Aliases select different algorithms", err)
+        lines = [line for line in stdout.strip().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, stdout)
+        document = json.loads(lines[0])
+        self.assertEqual(document["status"], "error")
+        self.assertIn("different algorithms", document["error"]["message"])
+
+    def test_a_template_option_that_differs_from_the_alias_is_refused(self):
+        for argv, refused in (
+            (("--max-security", "--quick"), True),
+            (("--for-personal", "--paranoid"), True),
+            (("--secure", "--template", "quick"), True),
+            (("--fast", "--standard"), True),
+            (("--secure", "--standard"), False),
+            (("--max-security", "--paranoid"), False),
+            (("--quick",), False),
+            (("--quick", "--paranoid"), False),  # no alias: the options decide as before
+        ):
+            with self.subTest(argv=argv):
+                errors = self._template_errors(*argv)
+                self.assertEqual(any("different templates" in e for e in errors), refused, errors)
+
+    def _template_errors(self, *argv):
+        from openssl_encrypt.modules.cli_aliases import add_cli_aliases
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--algorithm", action=ExplicitAlgorithmAction, default="fernet")
+        for flag in ("--quick", "--standard", "--paranoid"):
+            parser.add_argument(flag, action="store_true")
+        parser.add_argument("--template", default=None)
+        processor = add_cli_aliases(parser)
+        return processor.validate_alias_combinations(parser.parse_args(list(argv)))
+
+    def test_a_typed_hybrid_that_is_the_alias_one_still_gets_its_data_cipher(self):
+        from openssl_encrypt.modules.cli_aliases import add_cli_aliases, process_cli_aliases
+        from openssl_encrypt.modules.crypt_utils import ExplicitValueAction
+        from openssl_encrypt.modules.pqc import PQC_CLI_DATA_CIPHERS
+
+        if "xchacha20-poly1305" not in PQC_CLI_DATA_CIPHERS:
+            self.skipTest("xchacha20-poly1305 is no data cipher of the hybrids here")
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--algorithm", action=ExplicitAlgorithmAction, default="fernet")
+        parser.add_argument("--template", default=None)
+        parser.add_argument("--encryption-data", action=ExplicitValueAction, default="aes-gcm")
+        parser.set_defaults(action="encrypt")
+        processor = add_cli_aliases(parser)
+        args, errors = process_cli_aliases(
+            parser.parse_args(["--for-archival", "--algorithm", "ml-kem-1024-hybrid"]), processor
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(args.algorithm, "ml-kem-1024-hybrid")
+        self.assertEqual(args.encryption_data, "xchacha20-poly1305")
+        args, errors = process_cli_aliases(
+            parser.parse_args(
+                ["--for-archival", "--algorithm", "ml-kem-1024-hybrid"]
+                + ["--encryption-data", "aes-gcm"]
+            ),
+            processor,
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(args.encryption_data, "aes-gcm")
+
+    def test_a_typed_fernet_with_a_template_is_replaced_and_that_is_said(self):
+        code, _stdout, err, seen = self._planned("--algorithm", "fernet", "--quick")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen.get("algorithm"), "aes-gcm-siv")
+        self.assertIn("Note: --algorithm fernet is the built-in default", err)
+        self.assertIn("the template's cipher (aes-gcm-siv)", err)
+        code, _stdout, err, seen = self._planned("--algorithm", "fernet", "--paranoid", "--quiet")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Note: --algorithm fernet", err)
+        # nothing is said when nothing was typed
+        code, _stdout, err, seen = self._planned("--quick")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Note: --algorithm fernet", err)
 
 
 class TestTheFilesThatAreWritten(_Case):
@@ -977,6 +1080,78 @@ class TestReadingAFileNeverDependsOnTheseOptions(_Case):
                         crypt_cli._profile_cascade_applies(args, {"cascade": "standard"}),
                         not given.get("cascade"),
                     )
+
+    def test_aliases_do_nothing_new_for_a_reading_action(self):
+        from openssl_encrypt.modules.cli_aliases import (
+            add_cli_aliases,
+            apply_alias_overrides,
+            process_cli_aliases,
+        )
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--algorithm", action=ExplicitAlgorithmAction, default="fernet")
+        for flag in ("--quick", "--standard", "--paranoid"):
+            parser.add_argument(flag, action="store_true")
+        parser.add_argument("--template", default=None)
+        processor = add_cli_aliases(parser)
+        conflicts = (
+            ["--crypto-family", "chacha", "--for-personal"],
+            ["--quantum-safe", "pq-high", "--algorithm", "aes-gcm"],
+            ["--quantum-safe", "pq-standard", "--for-archival"],
+            ["--max-security", "--quick"],
+        )
+        for action in self.ACTIONS + ("rekey",):
+            for argv in conflicts:
+                with self.subTest(action=action, argv=argv):
+                    args = parser.parse_args(argv)
+                    args.action = action
+                    self.assertEqual(processor.validate_alias_combinations(args, writing=False), [])
+                    typed = args.algorithm
+                    args, errors = process_cli_aliases(args, processor)
+                    self.assertEqual(errors, [])
+                    # no alias selects an algorithm there (as before gitlab#411)
+                    self.assertEqual(args.algorithm, typed)
+                    self.assertFalse(getattr(args, "algorithm_from_alias", False))
+        # ... while an encryption with the same options is refused
+        args = parser.parse_args(conflicts[0])
+        args.action = "encrypt"
+        self.assertTrue(process_cli_aliases(args, processor)[1])
+        # the old filling of missing / None attributes is what it was
+        filled = apply_alias_overrides(
+            argparse.Namespace(algorithm=None, template=None),
+            {"algorithm": "aes-gcm", "template": "standard", "pqc_algorithm": "ml-kem-768-hybrid"},
+            writing=False,
+        )
+        self.assertEqual(
+            (filled.algorithm, filled.template, filled.pqc_algorithm),
+            ("aes-gcm", "standard", "ml-kem-768-hybrid"),
+        )
+
+    def test_decrypt_with_alias_options_that_would_be_refused_for_an_encryption(self):
+        config = {"sha256": 10}
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            crypt_core.encrypt_file(
+                self.src,
+                self.enc,
+                PASSWORD.encode(),
+                hash_config=dict(config),
+                quiet=True,
+                algorithm="aes-gcm",
+            )
+        back = os.path.join(self.tmp, "back")
+        for options in (
+            ("--crypto-family", "chacha", "--for-personal"),
+            ("--max-security", "--quick", "--crypto-family", "aes", "--for-personal"),
+        ):
+            with self.subTest(options=options):
+                if os.path.exists(back):
+                    os.unlink(back)
+                code, _stdout, err = _run_cli(
+                    [*options, "decrypt", "-i", self.enc, "-o", back], {"CRYPT_PASSWORD": PASSWORD}
+                )
+                self.assertEqual(code, 0, err)
+                with open(back, "rb") as handle:
+                    self.assertEqual(handle.read(), PLAINTEXT)
 
     def test_decrypt_with_a_stray_algorithm_value_and_without_liboqs(self):
         import builtins

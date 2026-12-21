@@ -5816,42 +5816,6 @@ def _liboqs_usable() -> bool:
     return True
 
 
-def _default_profile_will_apply(args) -> bool:
-    """Whether a profile with a cascade (the default one, or --standard) decides this run.
-
-    The same condition the configuration step applies later: ``--standard``,
-    or no template and neither hash rounds nor an ``--enable-*`` flag.
-    """
-    if getattr(args, "standard", False):
-        return True
-    if (
-        getattr(args, "quick", False)
-        or getattr(args, "paranoid", False)
-        or getattr(args, "template", None)
-    ):
-        return False
-    hashes = (
-        "sha512",
-        "sha384",
-        "sha256",
-        "sha224",
-        "sha3_512",
-        "sha3_384",
-        "sha3_256",
-        "sha3_224",
-        "blake2b",
-        "blake3",
-        "shake256",
-        "shake128",
-    )
-    if any(getattr(args, f"{name}_rounds", 0) for name in hashes):
-        return False
-    return not any(
-        getattr(args, f"enable_{stage}", False)
-        for stage in ("scrypt", "argon2", "balloon", "hkdf", "randomx")
-    )
-
-
 def _settle_requested_algorithm(args) -> None:
     """Settle what the algorithm options of a run ask for - or refuse the run (gitlab#411).
 
@@ -5952,22 +5916,11 @@ def _settle_requested_algorithm(args) -> None:
             "not be what is written.",
         )
 
-    if (
-        action == "encrypt"
-        and cascade is None
-        and requested == EncryptionAlgorithm.FERNET.value
-        and getattr(args, "algorithm_from_alias", False)
-        and not getattr(args, "for_identity", None)
-        and _default_profile_will_apply(args)
-    ):
-        # an alias whose help promises Fernet must not end in the cascade
-        _refuse_request(
-            args,
-            "--crypto-family fernet cannot be combined with the default profile or "
-            "--standard, whose cascade (aes-256-gcm, then chacha20-poly1305) replaces "
-            "Fernet. Give the key derivation explicitly (for example --enable-argon2) "
-            "to write a Fernet file, or choose another family.",
-        )
+    # (Whether a Fernet that an alias chose is replaced by a profile or a
+    # template is decided where the configuration is built - by the very
+    # branch that would replace it, see _fernet_replaced_by - and not predicted
+    # here: options such as --argon2-rounds, --use-argon2 or --argon2-preset
+    # are only turned into their stages after this step.)
 
     is_hybrid = bool(requested) and is_post_quantum_hybrid(requested)
     if is_hybrid and action == "rekey":
@@ -6070,6 +6023,46 @@ def _options_the_default_profile_ignores(args) -> list:
     return found
 
 
+def _fernet_replaced_by(args, what: str) -> None:
+    """Say - or refuse - that a Fernet which was asked for is about to be replaced.
+
+    Called by the branches of the configuration step that replace the parser
+    default ``fernet``: the default profile and ``--standard`` (their
+    cascade), ``--quick`` / ``--paranoid`` / ``--template`` (the template's
+    cipher). Being called from those branches, it cannot disagree with them
+    about when that happens.
+
+    * Chosen by an alias (``--crypto-family fernet``): refused - no alias may
+      end in a cipher other than the one its help names.
+    * Typed (``--algorithm fernet``): replaced as before, and said unless
+      ``--quiet``.
+
+    Args:
+        args: The parsed command line.
+        what: What is written instead, for the message.
+    """
+    if not (
+        getattr(args, "algorithm_explicit", False)
+        and getattr(args, "action", None) == "encrypt"
+        and getattr(args, "algorithm_requested", None) == EncryptionAlgorithm.FERNET.value
+    ):
+        return
+    if getattr(args, "algorithm_from_alias", False):
+        _refuse_request(
+            args,
+            f"--crypto-family fernet cannot be combined with this configuration: {what} "
+            "would be written instead of Fernet. Give the key derivation explicitly "
+            "(for example --enable-argon2, without a template) to write a Fernet file, "
+            "or choose another family.",
+        )
+    if not getattr(args, "quiet", False):
+        eprint(
+            f"Note: --algorithm fernet is the built-in default and is replaced by {what}. "
+            "To write a Fernet file, give the key derivation explicitly (for example "
+            "--enable-argon2, without a template)."
+        )
+
+
 def _profile_cascade_applies(args, hash_config) -> bool:
     """Whether a profile's cascade is taken for this run (gitlab#411).
 
@@ -6085,27 +6078,7 @@ def _profile_cascade_applies(args, hash_config) -> bool:
         return False
     if _explicit_single_algorithm(args) is not None:
         return False
-    if (
-        getattr(args, "algorithm_explicit", False)
-        and getattr(args, "action", None) == "encrypt"
-        and getattr(args, "algorithm_requested", None) == EncryptionAlgorithm.FERNET.value
-    ):
-        if getattr(args, "algorithm_from_alias", False):
-            # an alias whose help promises Fernet must not end in the cascade
-            _refuse_request(
-                args,
-                "--crypto-family fernet cannot be combined with the default profile, "
-                "whose cascade (aes-256-gcm, then chacha20-poly1305) replaces Fernet. "
-                "Give the key derivation explicitly (for example --enable-argon2) to "
-                "write a Fernet file, or choose another family.",
-            )
-        if not getattr(args, "quiet", False):
-            eprint(
-                "Note: --algorithm fernet is the built-in default and is replaced by the "
-                "profile's cascade (aes-256-gcm, then chacha20-poly1305). To write a "
-                "Fernet file, give the key derivation explicitly (for example "
-                "--enable-argon2)."
-            )
+    _fernet_replaced_by(args, "the profile's cascade (aes-256-gcm, then chacha20-poly1305)")
     return True
 
 
@@ -8792,14 +8765,14 @@ def main_with_args(args=None):
         # Process CLI aliases and apply overrides
         args, alias_errors = process_cli_aliases(args, alias_processor)
         if alias_errors:
-            # No `sys.` here: the local `import sys` further down makes the
-            # name local to this whole function, so touching it above that
-            # line raises UnboundLocalError -- this path would have crashed
-            # with a traceback instead of reporting the alias errors.
+            # (no `sys.` here on the 1.4 line: the name is rebound further down)
             for error in alias_errors:
                 eprint(f"Error: {error}")
-            raise SystemExit(1)
+            if getattr(args, "json", False):
+                from .json_output import emit_json_error
 
+                emit_json_error("; ".join(str(error) for error in alias_errors))
+            raise SystemExit(1)
     # Add compatibility layer for subparser args - set missing attributes to defaults
     default_attrs = {
         # gitlab#322: subcommands without the policy group get the documented
@@ -11963,6 +11936,11 @@ def main_with_args(args=None):
             hash_config["hash_config"]["algorithm"] = "aes-gcm-siv"
         # Only apply template's algorithm if user didn't explicitly provide one
         if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
+            if not args.standard:
+                # gitlab#411 (--standard: said where its cascade is applied)
+                _fernet_replaced_by(
+                    args, f"the template's cipher ({hash_config['hash_config']['algorithm']})"
+                )
             setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
         # Apply cascade mode from template if present
         if _profile_cascade_applies(args, hash_config):
@@ -11979,6 +11957,9 @@ def main_with_args(args=None):
         # Only apply template's algorithm if user didn't explicitly provide one
         if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
             if hash_config["hash_config"]["algorithm"]:
+                _fernet_replaced_by(  # gitlab#411
+                    args, f"the template's cipher ({hash_config['hash_config']['algorithm']})"
+                )
                 setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
             else:
                 hash_config["hash_config"]["algorithm"] = "fernet"
