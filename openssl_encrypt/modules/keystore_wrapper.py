@@ -169,6 +169,10 @@ def encrypt_file_with_keystore(
 
     # If dual encryption is enabled for PQC keys, store the key in keystore and remove from metadata
     # Skip this when the keypair was provided (key is already in keystore, not in metadata)
+    # gitlab#410: for the KEM algorithms this branch is not reached any more -
+    # the call is refused above when the key pair of the keystore key is
+    # missing. It is kept as a second line of defence for whatever else may
+    # come here without a pair.
     if use_dual_encryption and key_id is not None and keystore_file is not None and not pqc_keypair:
         if not quiet:
             eprint("Storing PQC key in keystore and removing from metadata")

@@ -248,5 +248,67 @@ class TestRefusedBeforeAnythingRuns(unittest.TestCase):
             self.assertEqual(handle.read(), PLAINTEXT)
 
 
+class TestTheKeystoreExemptionOfTheCommandLine(unittest.TestCase):
+    """Re-review: a keystore keeps the pair for the ml-kem algorithms only."""
+
+    def _refused(self, **given):
+        import types
+
+        from openssl_encrypt.modules import crypt_cli
+
+        values = dict(pqc_store_key=False, keystore=None, json=False)
+        values.update(given)
+        args = types.SimpleNamespace(**values)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                crypt_cli._refuse_discarded_kem_private_key(args)
+            except SystemExit as exc:
+                self.assertEqual(exc.code, 1)
+                return err.getvalue()
+        return None
+
+    def test_which_requests_go_on(self):
+        self.assertIsNone(self._refused(algorithm="ml-kem-768-hybrid", keystore="/k.pqc"))
+        self.assertIsNone(self._refused(algorithm="ml-kem-1024-chacha20", keystore="/k.pqc"))
+        self.assertIsNone(self._refused(algorithm="hqc-128-hybrid", pqc_store_key=True))
+        for algorithm in ("hqc-128-hybrid", "hqc-256-hybrid", "kyber768-hybrid"):
+            text = self._refused(algorithm=algorithm, keystore="/k.pqc")
+            self.assertIsNotNone(text, algorithm)
+            self.assertIn("--pqc-store-key", text)
+        self.assertIsNotNone(self._refused(algorithm="ml-kem-768-hybrid"))
+
+    @unittest.skipUnless(crypt_core.PQC_AVAILABLE, "post-quantum support is not installed")
+    def test_hqc_with_a_keystore_is_refused_on_the_command_line(self):
+        import sys
+        from unittest import mock
+
+        from openssl_encrypt.modules import crypt_cli
+        from openssl_encrypt.modules.json_output import reset_emitted
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        src, out = os.path.join(tmp, "plain"), os.path.join(tmp, "out.enc")
+        with open(src, "wb") as handle:
+            handle.write(PLAINTEXT)
+        argv = ["crypt.py", "encrypt", "-i", src, "-o", out, "--force-password"]
+        argv += ["--algorithm", "hqc-128-hybrid", "--sha256-rounds", "10"]
+        argv += ["--keystore", os.path.join(tmp, "k.pqc"), "--keystore-password", KEYSTORE_PASSWORD]
+        argv += ["--auto-create-keystore"]
+        env = dict(os.environ)
+        env.pop("PYTEST_CURRENT_TEST", None)
+        env["CRYPT_PASSWORD"] = PASSWORD.decode()
+        reset_emitted()
+        err = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env, clear=True):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                try:
+                    crypt_cli.main()
+                    code = 0
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        self.assertNotEqual(code, 0, err.getvalue())
+        self.assertFalse(os.path.exists(out))
+
+
 if __name__ == "__main__":
     unittest.main()

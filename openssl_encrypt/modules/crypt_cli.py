@@ -5695,7 +5695,12 @@ def _refuse_discarded_kem_private_key(args) -> None:
     Args:
         args: The parsed command line of an encrypt run.
     """
-    if getattr(args, "pqc_store_key", False) or getattr(args, "keystore", None):
+    if getattr(args, "pqc_store_key", False):
+        return
+    # a keystore supplies (and keeps) the pair for the ml-kem algorithms only
+    if getattr(args, "keystore", None) and str(getattr(args, "algorithm", "")).startswith(
+        "ml-kem-"
+    ):
         return
     message = (
         f"{getattr(args, 'algorithm', 'this algorithm')} needs a place for the private "
