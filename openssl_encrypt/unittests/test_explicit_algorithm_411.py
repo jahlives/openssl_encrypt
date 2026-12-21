@@ -749,6 +749,40 @@ class TestAliases(_Case):
                 errors = self._errors(*argv)
                 self.assertTrue(any(word in error for error in errors), errors)
 
+    def test_the_documented_combination_selects_a_hybrid_with_the_family_as_data_cipher(self):
+        args = self._apply(
+            argv=["--secure", "--crypto-family", "xchacha", "--quantum-safe", "pq-high"]
+        )
+        self.assertEqual(args.algorithm, "ml-kem-1024-hybrid")
+        self.assertEqual(args.template, "standard")
+        from openssl_encrypt.modules.pqc import PQC_CLI_DATA_CIPHERS
+
+        if "xchacha20-poly1305" in PQC_CLI_DATA_CIPHERS:
+            self.assertEqual(args.encryption_data, "xchacha20-poly1305")
+
+    def test_a_namespace_of_a_caller_without_the_parser_record(self):
+        from openssl_encrypt.modules.cli_aliases import apply_alias_overrides
+
+        overrides = {"algorithm": "aes-gcm"}
+        for value, replaced in (
+            (None, True),
+            ("fernet", True),  # the parser default: nothing was asked for
+            ("chacha20-poly1305", False),  # a caller's own choice stays
+        ):
+            with self.subTest(value=value):
+                args = apply_alias_overrides(argparse.Namespace(algorithm=value), dict(overrides))
+                self.assertEqual(args.algorithm, "aes-gcm" if replaced else value)
+        # the parser's record decides where there is one
+        args = apply_alias_overrides(
+            argparse.Namespace(algorithm="fernet", algorithm_explicit=True), dict(overrides)
+        )
+        self.assertEqual(args.algorithm, "fernet")
+        args = apply_alias_overrides(
+            argparse.Namespace(algorithm="chacha20-poly1305", algorithm_explicit=False),
+            dict(overrides),
+        )
+        self.assertEqual(args.algorithm, "aes-gcm")
+
     def test_aliases_that_agree_are_accepted(self):
         for argv in (
             ("--crypto-family", "aes", "--secure"),
@@ -757,6 +791,12 @@ class TestAliases(_Case):
             ("--quantum-safe", "pq-high", "--for-archival"),
             ("--quantum-safe", "pq-high", "--algorithm", "ml-kem-1024-hybrid"),
             ("--crypto-family", "aes", "--quantum-safe", "pq-high"),
+            # the documented combination: a security level (template and a
+            # default algorithm), a family and a post-quantum choice
+            ("--secure", "--crypto-family", "xchacha", "--quantum-safe", "pq-high"),
+            ("--max-security", "--crypto-family", "aes"),
+            ("--fast", "--quantum-safe", "pq-standard"),
+            ("--secure", "--for-business"),  # same template, the use case names the cipher
             (),
         ):
             with self.subTest(argv=argv):

@@ -310,13 +310,14 @@ class CLIAliasProcessor:
         # post-quantum part at all.
         chosen: Dict[str, Dict[str, str]] = {"algorithm": {}, "pqc_algorithm": {}, "template": {}}
         if active_security_aliases:
+            # A security level brings a template and only a DEFAULT algorithm:
+            # --crypto-family (the symmetric cipher), --quantum-safe (the KEM)
+            # or a use case may replace that default without a conflict. Its
+            # template is specific.
             config = self.config.SECURITY_ALIASES[active_security_aliases[0]]
             name = f"--{active_security_aliases[0]}"
-            for key, source in (("algorithm", "algorithm"), ("template", "template")):
-                if source in config:
-                    chosen[key][name] = config[source]
-            if "pqc" in config:
-                chosen["pqc_algorithm"][name] = config["pqc"]
+            if "template" in config:
+                chosen["template"][name] = config["template"]
         if getattr(args, "crypto_family", None):
             chosen["algorithm"][f"--crypto-family {args.crypto_family}"] = (
                 self.config.ALGORITHM_ALIASES[args.crypto_family]
@@ -394,7 +395,13 @@ def apply_alias_overrides(
     # the algorithm like --algorithm does (so a profile's cascade does not
     # replace it); an --algorithm the user typed still wins.
     wanted = overrides.get("pqc_algorithm") or overrides.get("algorithm")
-    if wanted and not getattr(modified_args, "algorithm_explicit", False):
+    # "given by the user": the parser's record, or - for a namespace built by
+    # a caller, which has none - any value other than the parser default (the
+    # rule main_with_args applies as well)
+    typed = getattr(modified_args, "algorithm_explicit", None)
+    if typed is None:
+        typed = getattr(modified_args, "algorithm", None) not in (None, "", "fernet")
+    if wanted and not typed:
         if (
             overrides.get("pqc_algorithm")
             and overrides.get("algorithm")
