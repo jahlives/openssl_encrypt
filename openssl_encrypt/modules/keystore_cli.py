@@ -5,18 +5,28 @@ Command-line interface for PQC keystore
 
 import argparse
 import base64
+import contextlib
 import datetime
+import errno
 import getpass
 import hashlib
 import hmac
 import json
 import logging
 import os
+import secrets
+import stat
 import sys
+import threading
 import time
 import uuid
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # no advisory file locks on this platform (Windows)
+    fcntl = None
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +112,156 @@ def _shown(value: object) -> str:
     return sanitize_for_display(text)
 
 
+# --- serialising writers of one keystore file (gitlab#382) -----------------
+
+# How long a writer waits for another process that holds the keystore lock.
+# The lock is held across one read-modify-write, i.e. at most a few key
+# derivations; a holder that died releases it (flock is tied to the process).
+KEYSTORE_LOCK_TIMEOUT = 120.0
+
+_STATE_UNKNOWN = object()
+_PROCESS_LOCKS: Dict[str, Dict[str, Any]] = {}
+_PROCESS_LOCKS_GUARD = threading.Lock()
+
+
+class KeystoreChangedError(KeystoreError):
+    """The keystore file changed on disk after this object read it."""
+
+    REASON = (
+        "the keystore file was changed by another process after it was read; "
+        "nothing was written - run the command again"
+    )
+
+    def __init__(self) -> None:
+        super().__init__(self.REASON)
+
+
+class KeystoreBusyError(KeystoreError):
+    """Another process kept the keystore lock for longer than the timeout."""
+
+    REASON = "the keystore is in use by another process; nothing was written - try again"
+
+    def __init__(self) -> None:
+        super().__init__(self.REASON)
+
+
+def _file_state(st: os.stat_result) -> Tuple[int, int, int, int]:
+    """Identity of one version of a file: device, inode, size, mtime."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _acquire_keystore_file_lock(lock_path: str, timeout: float) -> Optional[int]:
+    """Take the advisory lock file of a keystore.
+
+    Args:
+        lock_path: The sidecar lock file (``<keystore>.lock``).
+        timeout: Seconds to wait for another holder.
+
+    Returns:
+        The locked descriptor, or ``None`` when no lock can be taken here at
+        all (no ``fcntl``, a read-only directory, a file system without
+        ``flock``, a lock path that is not a regular file). Without a lock the
+        caller proceeds as before; lost updates are then still caught by the
+        changed-on-disk check in :meth:`PQCKeystore.save_keystore`.
+
+    Raises:
+        KeystoreBusyError: another process held the lock for ``timeout``.
+    """
+    if fcntl is None:
+        return None
+    try:
+        fd = os.open(
+            lock_path,
+            os.O_RDWR
+            | os.O_CREAT
+            | os.O_NONBLOCK
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+    except OSError as error:
+        logger.debug("keystore lock file unavailable (errno %s)", error.errno)
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            logger.debug("keystore lock path is not a regular file; continuing unlocked")
+            os.close(fd)
+            return None
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except OSError as error:
+                if error.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EINTR):
+                    # e.g. ENOLCK / EOPNOTSUPP: this file system cannot lock
+                    logger.debug("keystore lock not supported here (errno %s)", error.errno)
+                    os.close(fd)
+                    return None
+                if time.monotonic() >= deadline:
+                    logger.warning("Keystore lock: %s", KeystoreBusyError.REASON)
+                    raise KeystoreBusyError() from None
+            time.sleep(0.05 + secrets.randbelow(50) / 1000.0)
+    except BaseException:
+        # the descriptor is closed on every path that does not return it
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+@contextlib.contextmanager
+def keystore_write_lock(keystore_path: str, timeout: Optional[float] = None) -> Iterator[bool]:
+    """Serialise writers of one keystore file across threads and processes.
+
+    Hold it across a whole read-modify-write (load, change, save): two
+    encryptions that each add a key would otherwise both start from the same
+    file and the later ``os.replace`` would drop the other one's key, leaving
+    its file undecryptable (gitlab#382). Re-entrant within a thread, so
+    :meth:`PQCKeystore.save_keystore` can take it again inside a caller's
+    section. Readers do not need it: the file is only ever replaced whole.
+
+    Args:
+        keystore_path: The keystore file. The lock is the sidecar file
+            ``<keystore>.lock`` (kept, never unlinked: removing it would let a
+            waiter lock a file nobody else looks at any more).
+        timeout: Seconds to wait for another process
+            (default :data:`KEYSTORE_LOCK_TIMEOUT`).
+
+    Yields:
+        ``True`` when the cross-process lock is held, ``False`` when it is not
+        available on this system and only the in-process lock applies.
+
+    Raises:
+        KeystoreBusyError: another process held the lock for ``timeout``.
+    """
+    key = os.path.realpath(os.fspath(keystore_path))
+    with _PROCESS_LOCKS_GUARD:
+        entry = _PROCESS_LOCKS.setdefault(key, {"rlock": threading.RLock(), "fd": None, "depth": 0})
+    entry["rlock"].acquire()
+    try:
+        if entry["depth"] == 0:
+            entry["fd"] = _acquire_keystore_file_lock(
+                key + ".lock", KEYSTORE_LOCK_TIMEOUT if timeout is None else timeout
+            )
+        entry["depth"] += 1
+        try:
+            yield entry["fd"] is not None
+        finally:
+            entry["depth"] -= 1
+            if entry["depth"] == 0 and entry["fd"] is not None:
+                fd, entry["fd"] = entry["fd"], None
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                finally:
+                    os.close(fd)
+    finally:
+        entry["rlock"].release()
+
+
 # Import portable media modules
 try:
     from .portable_media import (
@@ -184,6 +344,11 @@ class PQCKeystore:
         self.keystore_data = None
         self.master_key = None
         self._key_cache = {}
+        # gitlab#382: which version of the file this object's data came from
+        # (_STATE_UNKNOWN: not tracked, None: no file expected yet), and the
+        # version a running save is about to put in place.
+        self._disk_state = _STATE_UNKNOWN
+        self._replacing_state = None
 
     def __enter__(self):
         return self
@@ -253,7 +418,8 @@ class PQCKeystore:
         # Derive master key
         self.master_key = self._derive_master_key(password, salt, security_level)
 
-        # Save the keystore
+        # Save the keystore; a file that appeared meanwhile is not overwritten
+        self._disk_state = None
         self.save_keystore()
 
     def load_keystore(self, password: str, allow_legacy: bool = False) -> None:
@@ -285,6 +451,12 @@ class PQCKeystore:
             with open(self.keystore_path, "r") as f:
                 # MED-8 Security fix: Use secure JSON validation for keystore loading
                 json_content = f.read()
+                # gitlab#382: remember which version was read, so a save can
+                # tell that somebody else replaced the file in the meantime
+                try:
+                    self._disk_state = _file_state(os.fstat(f.fileno()))
+                except OSError:
+                    self._disk_state = _STATE_UNKNOWN
                 try:
                     from .json_validator import (
                         JSONSecurityError,
@@ -437,12 +609,55 @@ class PQCKeystore:
             self.save_keystore()
         return True
 
+    def _refuse_if_changed_on_disk(self) -> None:
+        """Refuse a save that would silently drop somebody else's change.
+
+        Raises:
+            KeystoreChangedError: the file is not the version this object
+                loaded (another writer replaced it), or a file exists where
+                this object is creating a new keystore.
+        """
+        expected = self._disk_state
+        if expected is _STATE_UNKNOWN:
+            return
+        try:
+            current = _file_state(os.stat(self.keystore_path))
+        except FileNotFoundError:
+            return  # nothing there to lose
+        except OSError:
+            return
+        if current != expected:
+            logger.warning("Keystore %s: %s", self.keystore_path, KeystoreChangedError.REASON)
+            raise KeystoreChangedError()
+
+    def _save_was_committed(self) -> bool:
+        """Whether the last save put its file in place, judged from the disk.
+
+        Used where an asynchronous exception may arrive between the replace
+        and the statement that records its success (gitlab#381).
+        """
+        pending = self._replacing_state
+        if pending is None:
+            return False
+        try:
+            return _file_state(os.stat(self.keystore_path)) == pending
+        except OSError:
+            return False
+
     def save_keystore(self) -> None:
         """
         Save the keystore to disk
 
+        The file is written to a new, uniquely named 0600 temporary file in
+        the same directory and moved into place in one step, under the
+        keystore lock; a failed save leaves no temporary file behind. A save
+        over a file that another writer replaced since this object loaded it
+        is refused instead of dropping that writer's keys (gitlab#382).
+
         Raises:
             KeystoreError: If the keystore hasn't been loaded or created
+            KeystoreChangedError: If the file changed on disk since the load
+            KeystoreBusyError: If another process keeps the keystore locked
         """
         if not self.keystore_data:
             raise KeystoreError("No keystore data to save")
@@ -452,6 +667,12 @@ class PQCKeystore:
         if not self.master_key:
             raise KeystoreError("Master key not available - cannot compute keystore integrity MAC")
 
+        with keystore_write_lock(self.keystore_path):
+            self._refuse_if_changed_on_disk()
+            self._write_keystore_file()
+
+    def _write_keystore_file(self) -> None:
+        """Seal the in-memory keystore and replace the file atomically."""
         # Update modification timestamp
         self.keystore_data["last_modified"] = (
             datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"
@@ -473,17 +694,41 @@ class PQCKeystore:
             "mac": base64.b64encode(self._compute_integrity_mac()).decode("utf-8"),
         }
 
-        # Create a temporary file with secure permissions first
+        # A new file with secure permissions and a name nobody else uses
+        # (O_EXCL; the fixed "<keystore>.tmp" let two writers interleave)
         from .file_permissions import PermissionLevel, create_secure_file
 
-        temp_path = self.keystore_path + ".tmp"
-        fd = create_secure_file(temp_path, PermissionLevel.OWNER_ONLY)
-        with os.fdopen(fd, "w") as f:
-            json.dump(self.keystore_data, f, indent=2)
+        directory, name = os.path.split(os.fspath(self.keystore_path))
+        temp_path = os.path.join(directory, f".{name}.{secrets.token_hex(8)}.tmp")
+        self._replacing_state = None
+        fd = create_secure_file(temp_path, PermissionLevel.OWNER_ONLY, exclusive=True)
+        replaced = False
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.keystore_data, f, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass  # not every file system can sync; the replace is still atomic
+                written = _file_state(os.fstat(f.fileno()))
 
-        # Atomically replace the original file
-        # os.replace() works on both POSIX and Windows (os.rename fails on Windows if target exists)
-        os.replace(temp_path, self.keystore_path)
+            # Atomically replace the original file
+            # os.replace() works on both POSIX and Windows (os.rename fails on Windows if target exists)
+            self._replacing_state = written
+            os.replace(temp_path, self.keystore_path)
+            replaced = True
+            self._disk_state = written
+        finally:
+            if not replaced:
+                if self._save_was_committed():
+                    # interrupted right after the replace: the file is ours
+                    self._disk_state = self._replacing_state
+                else:
+                    try:
+                        os.unlink(temp_path)
+                    except OSError:
+                        pass
 
     def list_keys(self) -> List[Dict[str, Any]]:
         """
@@ -888,11 +1133,16 @@ class PQCKeystore:
         # pre-call state so it can be restored on every failure path.
         original_keystore_data = self.keystore_data
         original_master_key = self.master_key
+        original_disk_state = self._disk_state
         reloaded_master_key = None
         new_master_key = None
         succeeded = False
+        self._replacing_state = None
 
+        # gitlab#382: one writer at a time from the re-load to the save
+        lock = contextlib.ExitStack()
         try:
+            lock.enter_context(keystore_write_lock(self.keystore_path))
             try:
                 self.load_keystore(old_password)
             except KeystorePasswordError:
@@ -948,6 +1198,14 @@ class PQCKeystore:
             self.save_keystore()
             succeeded = True
         finally:
+            lock.close()
+            if not succeeded and self._save_was_committed():
+                # gitlab#381: an asynchronous exception (Ctrl-C) arrived after
+                # the file was replaced but before that was recorded. The
+                # file IS sealed under the new password, so the in-memory
+                # state must follow it; restoring the old key would leave an
+                # object that can no longer write a valid keystore.
+                succeeded = True
             if succeeded:
                 # The new master key is installed; the original and the
                 # re-derived old key are no longer referenced by this object.
@@ -977,6 +1235,7 @@ class PQCKeystore:
                 self.clear_cache()
                 self.keystore_data = original_keystore_data
                 self.master_key = original_master_key
+                self._disk_state = original_disk_state
 
     def change_key_password(
         self,
@@ -1762,6 +2021,43 @@ def add_key_to_keystore(
     Returns:
         The key ID
     """
+    # gitlab#382: one writer at a time from the load to the save
+    with keystore_write_lock(keystore_path):
+        return _add_key_to_keystore_locked(
+            keystore_path=keystore_path,
+            algorithm=algorithm,
+            public_key=public_key,
+            private_key=private_key,
+            keystore_password=keystore_password,
+            description=description,
+            tags=tags,
+            use_master_password=use_master_password,
+            key_password=key_password,
+            create_if_missing=create_if_missing,
+            security_level=security_level,
+            quiet=quiet,
+            dual_encryption=dual_encryption,
+            file_password=file_password,
+        )
+
+
+def _add_key_to_keystore_locked(
+    keystore_path: str,
+    algorithm: str,
+    public_key: bytes,
+    private_key: bytes,
+    keystore_password: str,
+    description: str = "",
+    tags: List[str] = None,
+    use_master_password: bool = True,
+    key_password: str = None,
+    create_if_missing: bool = False,
+    security_level: str = "standard",
+    quiet: bool = False,
+    dual_encryption: bool = False,
+    file_password: str = None,
+) -> str:
+    """Body of :func:`add_key_to_keystore`; the caller holds the keystore lock."""
     # Create or load the keystore
     keystore = PQCKeystore(keystore_path)
 

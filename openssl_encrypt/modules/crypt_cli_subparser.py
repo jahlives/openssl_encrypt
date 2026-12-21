@@ -989,17 +989,44 @@ def setup_encrypt_parser(subparser):
 
     # Keystore options
     keystore_group = subparser.add_argument_group("Keystore options")
+    # gitlab#382: these used to be parsed into names nothing reads
+    # (--keystore-path) or with another meaning than on the single-parser
+    # form (--dual-encrypt-key took a value), so `encrypt --keystore-path K`
+    # silently encrypted to a throw-away key that was stored nowhere.
     keystore_group.add_argument(
+        "--keystore",
         "--keystore-path",
-        help="Path to the keystore file for PQC keys",
+        dest="keystore",
+        help="Path to the keystore file for PQC (ML-KEM) keys",
     )
     keystore_group.add_argument(
         "--keystore-password",
         help="Password for the keystore (will prompt if not provided)",
     )
     keystore_group.add_argument(
+        "--keystore-password-file", help="File containing the keystore password"
+    )
+    keystore_group.add_argument("--key-id", help="ID of the key to use from keystore")
+    keystore_group.add_argument(
         "--dual-encrypt-key",
-        help="PQC key identifier for dual encryption",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="IGNORED",
+        help="Use dual encryption for the keystore key (the file then needs both the "
+        "keystore password and the file password). A value after the option is "
+        "accepted for compatibility and ignored.",
+    )
+    keystore_group.add_argument(
+        "--auto-generate-key",
+        action="store_true",
+        help="Explicitly request to generate and store a PQC key in the keystore "
+        "(happens automatically for ML-KEM algorithms)",
+    )
+    keystore_group.add_argument(
+        "--auto-create-keystore",
+        action="store_true",
+        help="Automatically create the keystore if it does not exist",
     )
     keystore_group.add_argument(
         "--encryption-data",
@@ -1203,6 +1230,31 @@ def setup_decrypt_parser(subparser):
     )
 
     # PQC options for decryption
+    # Keystore options (gitlab#382: a file encrypted to a keystore key could
+    # be decrypted through the single-parser form only)
+    keystore_group = subparser.add_argument_group("Keystore options")
+    keystore_group.add_argument(
+        "--keystore",
+        "--keystore-path",
+        dest="keystore",
+        help="Path to the keystore file holding the PQC key",
+    )
+    keystore_group.add_argument(
+        "--keystore-password",
+        help="Password for the keystore (will prompt if not provided)",
+    )
+    keystore_group.add_argument(
+        "--keystore-password-file", help="File containing the keystore password"
+    )
+    keystore_group.add_argument(
+        "--key-id", help="ID of the keystore key (default: the ID recorded in the file)"
+    )
+    keystore_group.add_argument(
+        "--dual-encrypt-key",
+        action="store_true",
+        help="The key is dual-encrypted (normally detected from the file)",
+    )
+
     pqc_group = subparser.add_argument_group("Post-Quantum Cryptography options")
     pqc_group.add_argument("--pqc-keyfile", help="Path to load the PQC key file for decryption")
     pqc_group.add_argument(

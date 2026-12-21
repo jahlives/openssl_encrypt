@@ -4,6 +4,7 @@ Utility functions for PQC keystore operations
 """
 
 import base64
+import contextlib
 import getpass
 import json
 import logging
@@ -15,6 +16,30 @@ from .crypt_utils import eprint, sanitize_for_display
 
 # Set up module-level logger
 logger = logging.getLogger(__name__)
+
+# gitlab#382: how many dual-encrypted keystore entries an encrypt run tries
+# with the file password before it stops looking. Each attempt is one
+# keystore-level key derivation, and every new file password adds an entry.
+MAX_DUAL_KEY_CANDIDATES = 8
+
+MISSING_KEYFILE_KDF_MESSAGE = (
+    "Cannot unwrap the private key in the PQC keyfile: the Python package it "
+    "needs (argon2-cffi) is not installed"
+)
+
+
+class KeystoreRefusal(KeystoreError):
+    """A keystore operation was refused for a reason the user should read.
+
+    ``reason`` is always static text written in this code base, never text
+    taken from another exception, a file or the command line, so it can be
+    printed as it is (gitlab#382). Any other ``KeystoreError`` is reported
+    with a generic message.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _coerce_format_version(container: Optional[Dict[str, Any]], default: int) -> int:
@@ -882,7 +907,7 @@ def check_keystore_encrypt_options(args) -> None:
         # Only ML-KEM keys are ever taken from (or added to) the keystore. For
         # these the file would record a keystore key id while being encrypted
         # to a throw-away pair.
-        raise KeystoreError(
+        raise KeystoreRefusal(
             "--keystore supports the ml-kem algorithms only; use --pqc-keyfile "
             "or --pqc-store-key for this algorithm"
         )
@@ -891,26 +916,26 @@ def check_keystore_encrypt_options(args) -> None:
         return
     if not algorithm.endswith("-hybrid"):
         # e.g. ml-kem-768-chacha20: no keystore key can be derived for it
-        raise KeystoreError("--keystore supports the ml-kem-*-hybrid algorithms only")
+        raise KeystoreRefusal("--keystore supports the ml-kem-*-hybrid algorithms only")
     if getattr(args, "key_id", None) and not os.path.exists(str(getattr(args, "keystore", ""))):
         # nothing to look the id up in; do not create an empty keystore first
-        raise KeystoreError("--key-id was given but the keystore file does not exist")
+        raise KeystoreRefusal("--key-id was given but the keystore file does not exist")
     if getattr(args, "pqc_store_key", False):
         # A keystore key is long-lived and shared by every file encrypted to
         # it. Embedding it (wrapped under ONE file's password) would let that
         # single password open every other file of the same key, and would
         # make the keystore password optional.
-        raise KeystoreError(
+        raise KeystoreRefusal(
             "--pqc-store-key cannot be combined with --keystore: the keystore "
             "key would be embedded in the file under the file password alone"
         )
     if getattr(args, "pqc_keyfile", None):
-        raise KeystoreError(
+        raise KeystoreRefusal(
             "--pqc-keyfile cannot be combined with --keystore: the file can be "
             "encrypted to one key only"
         )
     if getattr(args, "key_id", None) and getattr(args, "auto_generate_key", False):
-        raise KeystoreError("--key-id cannot be combined with --auto-generate-key")
+        raise KeystoreRefusal("--key-id cannot be combined with --auto-generate-key")
 
 
 def load_keystore_keypair_for_encryption(args, key_id, file_password=None):
@@ -946,28 +971,28 @@ def load_keystore_keypair_for_encryption(args, key_id, file_password=None):
             keystore.load_keystore(get_keystore_password(args))
             entries = {k["key_id"]: k for k in keystore.list_keys()}
         except Exception:
-            raise KeystoreError(
+            raise KeystoreRefusal(
                 "the keystore could not be opened (wrong keystore password?)"
             ) from None
         entry = entries.get(key_id) if isinstance(key_id, str) else None
         if entry is None:
-            raise KeystoreError("the requested --key-id is not in the keystore")
+            raise KeystoreRefusal("the requested --key-id is not in the keystore")
 
         if _keystore_algorithm_key(entry["algorithm"]) != _keystore_algorithm_key(args.algorithm):
-            raise KeystoreError("the requested --key-id holds a key for another algorithm")
+            raise KeystoreRefusal("the requested --key-id holds a key for another algorithm")
         if bool(entry.get("dual_encryption")) != wanted_dual:
-            raise KeystoreError(
+            raise KeystoreRefusal(
                 "the requested --key-id is a dual-encrypted key: add --dual-encrypt-key"
                 if not wanted_dual
                 else "--dual-encrypt-key was given but the requested --key-id is not a "
                 "dual-encrypted key"
             )
         if wanted_dual and file_password is None:
-            raise KeystoreError("dual encryption was requested but no file password is available")
+            raise KeystoreRefusal("dual encryption was requested but no file password is available")
         try:
             return keystore.get_key(key_id, None, file_password if wanted_dual else None)
         except Exception as e:
-            raise KeystoreError(
+            raise KeystoreRefusal(
                 "the requested --key-id could not be unlocked"
                 + (" with this file password" if wanted_dual else "")
             ) from None
@@ -1022,7 +1047,7 @@ def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=Non
         # gitlab#325: dual encryption without a file password is refused, not
         # silently disabled.
         if file_password is None:
-            raise KeystoreError("dual encryption was requested but no file password is available")
+            raise KeystoreRefusal("dual encryption was requested but no file password is available")
         else:
             # Set the dual encryption flag in the appropriate location based on format version
             if format_version == 4:
@@ -1052,12 +1077,22 @@ def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=Non
     # Check if we have a keystore
     if hasattr(args, "keystore") and args.keystore:
         keystore = None
+        # gitlab#382: one writer at a time from the load to the save. Two
+        # first-time encryptions used to start from the same file, and the
+        # later save dropped the other run's key (its file was then lost).
+        keystore_lock = contextlib.ExitStack()
         try:
-            # Get keystore password
+            # Get keystore password (before the lock: this may prompt)
             keystore_password = get_keystore_password(args)
 
             # Import now to avoid circular imports
-            from .keystore_cli import KeystoreSecurityLevel, PQCKeystore
+            from .keystore_cli import (
+                KeystoreBusyError,
+                KeystoreChangedError,
+                KeystoreSecurityLevel,
+                PQCKeystore,
+                keystore_write_lock,
+            )
             from .pqc import PQCipher, check_pqc_support
 
             # Get algorithm mapping
@@ -1067,6 +1102,7 @@ def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=Non
             pqc_algorithm = args.algorithm.replace("-hybrid", "")
 
             # Create or load keystore
+            keystore_lock.enter_context(keystore_write_lock(args.keystore))
             keystore = PQCKeystore(args.keystore)
             if not os.path.exists(args.keystore):
                 if not getattr(args, "quiet", False):
@@ -1090,9 +1126,23 @@ def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=Non
             # is skipped (a new key is generated below) instead of blocking
             # every later encryption.
             public_key = private_key = key_id = None
+            dual_attempts = 0
             for candidate in matching_keys:
                 if not candidate.get("use_master_password", True):
                     continue
+                if dual_encryption:
+                    # gitlab#382: each attempt costs a full key derivation
+                    if dual_attempts >= MAX_DUAL_KEY_CANDIDATES:
+                        if not getattr(args, "quiet", False):
+                            eprint(
+                                f"Note: the keystore holds more than {MAX_DUAL_KEY_CANDIDATES} "
+                                "dual-encrypted keys for this algorithm; only the newest "
+                                f"{MAX_DUAL_KEY_CANDIDATES} were tried with this file password. "
+                                "A new key is added; name the key with --key-id to encrypt "
+                                "to an existing one."
+                            )
+                        break
+                    dual_attempts += 1
                 try:
                     if dual_encryption:
                         public_key, private_key = keystore.get_key(
@@ -1236,19 +1286,30 @@ def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=Non
 
             # Wipe the master key and the cached private keys
             keystore.close()
+            keystore_lock.close()
 
             return (public_key, private_key), private_key
         except Exception as e:
             # gitlab#325: fail closed. Falling back to a throw-away key here
             # produced a file encrypted to a key that was stored nowhere.
+            keystore_lock.close()
             if getattr(args, "verbose", False):
                 logger.info(f"Error with keystore: {type(e).__name__}")
             if keystore is not None:
                 keystore.close()
-            raise KeystoreError(
+            static_reason = getattr(type(e), "REASON", None)
+            if isinstance(e, KeystoreError) and isinstance(static_reason, str):
+                # another writer got in the way (KeystoreBusyError /
+                # KeystoreChangedError): say so, the text is static
+                raise KeystoreRefusal(static_reason) from None
+            raise KeystoreRefusal(
                 "the keystore could not be opened or updated; refusing to "
                 "encrypt to a key that would not be stored"
             ) from None
+        except BaseException:
+            # Ctrl-C and the like: never leave the keystore lock held
+            keystore_lock.close()
+            raise
 
     # No keystore requested: ephemeral key
     if not getattr(args, "quiet", False):

@@ -84,6 +84,8 @@ from .config_wizard import generate_cli_arguments, run_configuration_wizard
 from .credential_env import CredentialError, consume_env, resolve_credential
 from .credential_env import validated as credential_validated
 from .keystore_utils import (
+    MISSING_KEYFILE_KDF_MESSAGE,
+    KeystoreRefusal,
     auto_generate_pqc_key,
     check_keystore_encrypt_options,
     load_keystore_keypair_for_encryption,
@@ -5409,15 +5411,49 @@ def _abort_keystore_encrypt(error: Exception) -> None:
     say why nothing was written) and exits 1. ``sys.exit`` rather than a
     ``return`` from the handler: a bare return reads as success to the
     dispatch tail (exit status 0, reserved output kept). Only the static
-    ``details`` text of the error is shown, never ``str()`` of a wrapped
-    exception (gitlab#325).
+    ``reason`` of a ``KeystoreRefusal`` is shown; any other error, whatever
+    its ``details`` or ``str()`` hold, gets a generic message (gitlab#325,
+    gitlab#382).
 
     Args:
         error: The ``KeystoreError`` raised by the keystore helpers.
     """
-    reason = getattr(error, "details", None) or "the keystore key is not available"
+    reason = "the keystore key is not available"
+    if isinstance(error, KeystoreRefusal) and isinstance(error.reason, str):
+        reason = error.reason
     eprint(f"Encryption aborted: {reason}")
     sys.exit(1)
+
+
+def _remember_keystore_password(args, keystore_password) -> None:
+    """Keep a keystore password the user just typed for the rest of the run.
+
+    The encrypt handler collects the keystore password and the keystore
+    helpers then look for it on ``args`` again; without this an interactive
+    run was asked for the same password twice (gitlab#382). A password given
+    by option or file is already found there and is left alone.
+
+    Args:
+        args: Parsed command-line arguments.
+        keystore_password: The password resolved by the handler, or ``None``.
+    """
+    if keystore_password and not getattr(args, "keystore_password", None):
+        args.keystore_password = keystore_password
+
+
+def _keyfile_unwrap_failure_text(error: Exception) -> str:
+    """Message for a PQC keyfile whose private key could not be unwrapped.
+
+    Args:
+        error: The exception raised while deriving the key or decrypting.
+
+    Returns:
+        Text that names a missing KDF package as such instead of blaming the
+        password (gitlab#385); exception text is escaped for the terminal.
+    """
+    if isinstance(error, ImportError):
+        return MISSING_KEYFILE_KDF_MESSAGE
+    return f"Error decrypting private key: {sanitize_for_display(str(error))}. Wrong password?"
 
 
 def _keystore_keypair_for_encrypt(args, hash_config, password, pqc_keypair):
@@ -12494,6 +12530,8 @@ def main_with_args(args=None):
                                             eprint("Passwords do not match")
                                         raise ValueError("Keystore passwords do not match")
 
+                                _remember_keystore_password(args, keystore_password)
+
                                 # Create the keystore
                                 keystore = PQCKeystore(args.keystore)
                                 keystore.create_keystore(
@@ -12505,7 +12543,7 @@ def main_with_args(args=None):
                                 # Abort (gitlab#325: with exit status 1 -- the bare `return 1`
                                 # here was discarded and the run ended as a success)
                                 _abort_keystore_encrypt(
-                                    KeystoreError(
+                                    KeystoreRefusal(
                                         "the keystore file does not exist (use "
                                         "--auto-create-keystore to create it)"
                                     )
@@ -12524,6 +12562,8 @@ def main_with_args(args=None):
                             )
                         else:
                             keystore_password = getpass.getpass("Enter keystore password: ")
+
+                        _remember_keystore_password(args, keystore_password)
 
                         # The key pair the file is encrypted to comes from the keystore
                         # (gitlab#325); aborts with exit 1 when it is not available.
@@ -12862,7 +12902,7 @@ def main_with_args(args=None):
                     # gitlab#325: this path has no keystore handling; it would
                     # encrypt to a throw-away key and still exit 0.
                     _abort_keystore_encrypt(
-                        KeystoreError(
+                        KeystoreRefusal(
                             "--keystore is not supported when encrypting to standard "
                             "output; give an output file with -o"
                         )
@@ -13146,6 +13186,8 @@ def main_with_args(args=None):
                                         eprint("Passwords do not match")
                                     raise ValueError("Keystore passwords do not match")
 
+                            _remember_keystore_password(args, keystore_password)
+
                             # Create the keystore
                             keystore = PQCKeystore(args.keystore)
                             keystore.create_keystore(
@@ -13157,7 +13199,7 @@ def main_with_args(args=None):
                             # Abort (gitlab#325: with exit status 1 -- the bare `return 1`
                             # here was discarded and the run ended as a success)
                             _abort_keystore_encrypt(
-                                KeystoreError(
+                                KeystoreRefusal(
                                     "the keystore file does not exist (use "
                                     "--auto-create-keystore to create it)"
                                 )
@@ -13174,6 +13216,8 @@ def main_with_args(args=None):
                         )
                     else:
                         keystore_password = getpass.getpass("Enter keystore password: ")
+
+                    _remember_keystore_password(args, keystore_password)
 
                     # The key pair the file is encrypted to comes from the keystore
                     # (gitlab#325); aborts with exit 1 when it is not available.
