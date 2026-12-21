@@ -27,7 +27,11 @@ is loaded into it:
   changing permissions, ownership, attributes or timestamps of files by
   path (and truncating them where Landlock is too old to cover that) -
   unless it holds ``READ_FILES``; creating processes - unless it holds
-  ``EXECUTE_PROCESSES``; and always: signalling, tracing or changing the
+  ``EXECUTE_PROCESSES``; device-control requests (``ioctl``) other than the
+  handful the runtime makes - unless it holds ``READ_FILES`` or
+  ``EXECUTE_PROCESSES``, which keep a list of refused requests instead; and
+  always: making the worker dumpable again (it is not: no core file, closed
+  to the user's other processes), signalling, tracing or changing the
   limits and scheduling of any other process, kernel keyrings, System V IPC
   and POSIX message queues, io_uring, new namespaces, and any system call
   newer than the filter's tables.
@@ -67,6 +71,7 @@ _LANDLOCK_CREATE_RULESET_VERSION = 1
 _LANDLOCK_RULE_PATH_BENEATH = 1
 _PR_SET_NO_NEW_PRIVS = 38
 _PR_SET_PDEATHSIG = 1
+_PR_SET_DUMPABLE = 4
 
 _FS_EXECUTE = 1 << 0
 _FS_WRITE_FILE = 1 << 1
@@ -182,6 +187,7 @@ _SECCOMP_ARCH = {
         "clone3": 435,
         "fcntl": 72,
         "ioctl": 16,
+        "prctl": 157,
         # never, whatever the capabilities
         "denied": {
             "ptrace": 101,
@@ -282,6 +288,7 @@ _SECCOMP_ARCH = {
         "clone3": 435,
         "fcntl": 25,
         "ioctl": 29,
+        "prctl": 167,
         "denied": {
             "ptrace": 117,
             "process_vm_readv": 270,
@@ -394,6 +401,35 @@ _IOCTLS_REFUSED_FOR_EVERY_PLUGIN = (
     _FS_IOC_SET_ENCRYPTION_POLICY,
     _BTRFS_IOC_SUBVOL_SETFLAGS,
 )
+# gitlab#405: a worker that holds neither the file nor the execute capability
+# gets a list of the requests the runtime itself makes, and nothing else: what
+# a descriptor's driver would do with an unlisted request is then not the
+# filter's to know. Measured over the plugin test suites (CPython 3.11 and
+# 3.13, glibc) and read from the sources of both: terminal attributes and
+# window size (isatty() of every open(), answered "not a terminal" by anything
+# the worker can hold), bytes waiting, non-blocking mode, close-on-exec.
+# asm-generic values: the same on x86-64 and aarch64.
+_TCGETS = 0x5401
+_TIOCGWINSZ = 0x5413
+_FIONREAD = 0x541B
+_FIONBIO = 0x5421
+_FIONCLEX = 0x5450
+_FIOCLEX = 0x5451
+_TCGETS2 = 0x802C542A
+_IOCTLS_OF_THE_RUNTIME = (
+    _TCGETS,
+    _TCGETS2,
+    _TIOCGWINSZ,
+    _FIONREAD,
+    _FIONBIO,
+    _FIONCLEX,
+    _FIOCLEX,
+)
+# ... and, with the network capability, the two lookups between an interface's
+# name and its index that address resolution makes for scoped IPv6 addresses.
+_SIOCGIFNAME = 0x8910
+_SIOCGIFINDEX = 0x8933
+_IOCTLS_OF_THE_RESOLVER = (_SIOCGIFNAME, _SIOCGIFINDEX)
 _F_SETOWN = 8
 _F_SETOWN_EX = 15
 # gitlab#402: a lease delivers a signal when another process opens the file and
@@ -677,6 +713,26 @@ def _no_new_privs(libc) -> None:
         )
 
 
+def _not_dumpable(libc) -> None:
+    """Clear the dumpable flag of this process (gitlab#402).
+
+    No core file is written for it, and its ``/proc`` entries (memory,
+    environment, descriptors) and ``ptrace`` are closed to the other
+    processes of the user - also where Landlock is absent and the worker is
+    in no domain. The filter refuses setting the flag again. Linux only.
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    if libc.prctl(
+        ctypes.c_int(_PR_SET_DUMPABLE),
+        ctypes.c_ulong(0),
+        ctypes.c_ulong(0),
+        ctypes.c_ulong(0),
+        ctypes.c_ulong(0),
+    ):
+        raise OSSandboxError(f"prctl(PR_SET_DUMPABLE) failed: {os.strerror(ctypes.get_errno())}")
+
+
 def thread_count() -> int:
     """Number of threads of this process (0 when it cannot be told)."""
     try:
@@ -836,6 +892,9 @@ def _syscall_filter(
         program += unless_argument_is(number, 0, [pid])
     for number in sorted(arch["self_or_zero"].values()):
         program += unless_argument_is(number, 0, [0, pid])
+    # the worker is not dumpable (no core file, closed to the user's other
+    # processes): the plugin does not get to switch that back
+    program += if_argument_is(arch["prctl"], 0, [_PR_SET_DUMPABLE])
     # signal delivery set up on a descriptor (to any process of the user)
     program += if_argument_is(
         arch["fcntl"], 1, [_F_SETOWN, _F_SETOWN_EX, _F_SETLEASE, _F_SETPIPE_SZ]
@@ -845,18 +904,31 @@ def _syscall_filter(
             arch["ioctl"], 1, [_FIOSETOWN, _SIOCSPGRP, *_IOCTLS_REFUSED_FOR_EVERY_PLUGIN]
         )
     else:
-        # ... and the inode flags / attributes of a file it merely opened
-        program += if_argument_is(
-            arch["ioctl"],
-            1,
-            [
-                _FIOSETOWN,
-                _SIOCSPGRP,
-                _FS_IOC_SETFLAGS,
-                _FS_IOC_FSSETXATTR,
-                *_IOCTLS_REFUSED_FOR_EVERY_PLUGIN,
-            ],
-        )
+        if allow_execute:
+            # ... and the inode flags / attributes of a file it merely opened
+            # (the programs it starts make requests of their own: no list of
+            # the permitted ones here)
+            program += if_argument_is(
+                arch["ioctl"],
+                1,
+                [
+                    _FIOSETOWN,
+                    _SIOCSPGRP,
+                    _FS_IOC_SETFLAGS,
+                    _FS_IOC_FSSETXATTR,
+                    *_IOCTLS_REFUSED_FOR_EVERY_PLUGIN,
+                ],
+            )
+        else:
+            # gitlab#405: what the runtime needs, nothing else
+            program += unless_argument_is(
+                arch["ioctl"],
+                1,
+                [
+                    *_IOCTLS_OF_THE_RUNTIME,
+                    *(_IOCTLS_OF_THE_RESOLVER if allow_network else ()),
+                ],
+            )
         for number in sorted(arch["metadata"].values()):
             program += refuse(number)
         if truncate_unmediated:
@@ -980,6 +1052,8 @@ def confine_worker(
             raise OSSandboxError(
                 f"no kernel sandbox (Landlock) on this system and {ENV_MODE}=require is set"
             )
+        if sys.platform.startswith("linux"):
+            _not_dumpable(_libc())
         filtered = apply_syscall_filter(allow_network, allow_all_files, allow_execute, True)
         return {
             "applied": False,
@@ -1049,6 +1123,7 @@ def confine_worker(
                 )
         finally:
             os.close(ruleset_fd)
+    _not_dumpable(libc)
     filtered = apply_syscall_filter(allow_network, allow_all_files, allow_execute, abi < 3)
     return {
         "applied": landlocked,
