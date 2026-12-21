@@ -186,7 +186,9 @@ fi
 
 # Add Flathub repository if not already added
 echo "📦 Ensuring Flathub repository is available..."
-flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+# gitlab#388: per-user, like the app install further down (no system-wide change, no
+# privilege prompt). flatpak-builder finds a runtime in the user installation as well.
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 
 # Install required runtime and SDK -- the SAME version the manifest builds against
 # (gitlab#378: this used to hardcode 26.08 while the manifest said 24.08; the Python
@@ -198,7 +200,7 @@ if [[ ! "$RUNTIME_VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]]; then
     exit 1
 fi
 echo "📥 Installing required runtime and SDK (${RUNTIME_VERSION})..."
-flatpak install -y flathub "org.freedesktop.Platform//${RUNTIME_VERSION}" "org.freedesktop.Sdk//${RUNTIME_VERSION}" "org.freedesktop.Sdk.Extension.rust-stable//${RUNTIME_VERSION}"
+flatpak install --user -y flathub "org.freedesktop.Platform//${RUNTIME_VERSION}" "org.freedesktop.Sdk//${RUNTIME_VERSION}" "org.freedesktop.Sdk.Extension.rust-stable//${RUNTIME_VERSION}"
 
 # Build Flutter desktop GUI if requested
 if [[ "$BUILD_FLUTTER" == "true" ]]; then

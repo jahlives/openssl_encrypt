@@ -240,3 +240,44 @@ def streaming_shred_target():
     from openssl_encrypt.modules import crypt_utils
 
     return crypt_utils.secure_shred_file
+
+
+class TestFlatpakBuildResiduals(unittest.TestCase):
+    """gitlab#388 items 3-5: per-user runtime install, build tools cleaned up, audit job."""
+
+    def test_flathub_remote_and_runtime_are_installed_per_user(self) -> None:
+        script = _read("flatpak/build-flatpak.sh")
+        relevant = [
+            line.strip()
+            for line in script.splitlines()
+            if not line.lstrip().startswith(("#", "echo"))
+            and ("flatpak remote-add" in line or "flatpak install" in line)
+        ]
+        self.assertGreaterEqual(len(relevant), 2)
+        for line in relevant:
+            self.assertIn("--user", line, line)
+            self.assertNotIn("--system", line, line)
+
+    def test_build_only_modules_do_not_ship_in_the_app(self) -> None:
+        import json
+
+        manifest = json.loads(_read("flatpak/com.opensslencrypt.OpenSSLEncrypt.json"))
+        modules = {module["name"]: module for module in manifest["modules"]}
+        for name in ("cmake", "ninja"):
+            self.assertEqual(modules[name].get("cleanup"), ["*"], name)
+        # modules whose files the application needs at run time keep everything
+        for name in ("liboqs", "python3-dependencies", "openssl-encrypt"):
+            self.assertNotIn("*", modules[name].get("cleanup", []), name)
+
+    def test_the_flatpak_lock_is_audited_without_blocking_a_pipeline(self) -> None:
+        import yaml
+
+        pipeline = yaml.safe_load(_read(".gitlab-ci.yml"))
+        job = pipeline["flatpak-dependency-audit"]
+        self.assertIs(job["allow_failure"], True)
+        self.assertEqual(job["rules"], pipeline["flatpak-lock-freshness"]["rules"])
+        audit = [line for line in job["script"] if line.startswith("pip-audit")]
+        self.assertEqual(len(audit), 1)
+        self.assertIn("--require-hashes", audit[0])
+        self.assertIn("--disable-pip", audit[0])
+        self.assertIn("flatpak/requirements-flatpak.txt", audit[0])

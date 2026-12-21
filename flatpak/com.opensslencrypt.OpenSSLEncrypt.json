@@ -24,6 +24,9 @@
     {
       "name": "cmake",
       "buildsystem": "cmake-ninja",
+      "cleanup": [
+        "*"
+      ],
       "sources": [
         {
           "type": "archive",
@@ -35,6 +38,9 @@
     {
       "name": "ninja",
       "buildsystem": "simple",
+      "cleanup": [
+        "*"
+      ],
       "build-commands": [
         "python3 configure.py --bootstrap",
         "install -Dm755 ninja /app/bin/ninja"
