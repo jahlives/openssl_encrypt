@@ -8640,17 +8640,101 @@ def _apply_balloon_security_defaults(hash_config, quiet=False):
     return hash_config
 
 
-def _kem_keypair_for_encryption(algorithm, pqc_keypair, keeps_private_key: bool, quiet: bool):
-    """Settle the key pair of a post-quantum KEM encryption before anything is written.
+def _kem_algorithm_name(algorithm) -> Optional[str]:
+    """The name of ``algorithm`` when it is a post-quantum KEM hybrid, else None."""
+    name = getattr(algorithm, "value", algorithm)
+    if isinstance(name, str) and name.startswith(("ml-kem-", "kyber", "hqc-")):
+        return name
+    return None
 
-    gitlab#410. Without a key pair ``encrypt_file`` used to generate one deep
-    inside the cipher step and then lose it: the code that was meant to put
-    the keys into the header looked for a local name of another function, so
-    the header got neither key and the call still returned True - for a file
-    nobody could decrypt. Now the pair is generated here, where the header
-    code sees it, when the caller asked for the private key to be kept in the
-    file (``pqc_store_private_key`` / ``pqc_dual_encrypt_key``); otherwise
-    the request is refused, because the private key would be thrown away.
+
+def _kem_for_generation(name: str):
+    """What ``PQCipher`` is to be built with for the KEM hybrid ``name`` (or None).
+
+    The same pairs as the map of the cipher step, by name, so that an
+    algorithm this release line does not have is simply absent.
+    """
+    pairs = {
+        "KYBER512_HYBRID": "KYBER512",
+        "KYBER768_HYBRID": "KYBER768",
+        "KYBER1024_HYBRID": "KYBER1024",
+        "ML_KEM_512_HYBRID": "ML_KEM_512",
+        "ML_KEM_768_HYBRID": "ML_KEM_768",
+        "ML_KEM_1024_HYBRID": "ML_KEM_1024",
+        "ML_KEM_512_CHACHA20": "ML_KEM_512",
+        "ML_KEM_768_CHACHA20": "ML_KEM_768",
+        "ML_KEM_1024_CHACHA20": "ML_KEM_1024",
+    }
+    for member, kem in pairs.items():
+        candidate = getattr(EncryptionAlgorithm, member, None)
+        if candidate is not None and candidate.value == name:
+            return getattr(PQCAlgorithm, kem, None)
+    for member, kem in (
+        ("HQC_128_HYBRID", "HQC-128"),
+        ("HQC_192_HYBRID", "HQC-192"),
+        ("HQC_256_HYBRID", "HQC-256"),
+    ):
+        candidate = getattr(EncryptionAlgorithm, member, None)
+        if candidate is not None and candidate.value == name:
+            return kem
+    return None
+
+
+def _reject_kem_without_key_pair(algorithm, pqc_keypair, keeps_private_key: bool) -> None:
+    """Refuse a KEM encryption nobody could decrypt, before anything runs (gitlab#410).
+
+    Without a key pair ``encrypt_file`` used to generate one deep inside the
+    cipher step and then lose it: the code that was meant to put the keys
+    into the header looked for a local name of another function, so the
+    header got neither key and the call still returned True.
+
+    Args:
+        algorithm: The encryption algorithm (enum member or name).
+        pqc_keypair: ``(public_key, private_key)`` as passed by the caller, or None.
+        keeps_private_key: Whether the private key will be stored in the file
+            (``pqc_store_private_key`` / ``pqc_dual_encrypt_key``).
+
+    Raises:
+        UserFacingRefusal: No public key and no request to keep the private
+            key of a generated pair; or a pair that has a private key but no
+            public key.
+    """
+    name = _kem_algorithm_name(algorithm)
+    if name is None:
+        return
+    if pqc_keypair:
+        try:
+            public_key = pqc_keypair[0]
+            private_key = pqc_keypair[1] if len(pqc_keypair) > 1 else None
+        except (TypeError, IndexError, KeyError):
+            raise UserFacingRefusal(
+                f"Refusing to encrypt with {name}: pqc_keypair must be "
+                "(public_key, private_key)."
+            )
+        if public_key:
+            return
+        if private_key:
+            # not silently replaced by a new pair: the caller meant this key
+            raise UserFacingRefusal(
+                f"Refusing to encrypt with {name}: pqc_keypair has a private key but no "
+                "public key. Pass (public_key, private_key)."
+            )
+    if not keeps_private_key:
+        raise UserFacingRefusal(
+            f"Refusing to encrypt with {name}: no key pair was given (pqc_keypair), and "
+            "without pqc_store_private_key=True the private key of a generated pair "
+            "would be thrown away - nobody could decrypt the file. Pass "
+            "pqc_keypair=(public_key, private_key), or pqc_store_private_key=True to "
+            "have a pair generated and its private key stored in the file, encrypted "
+            "with the password."
+        )
+
+
+def _kem_keypair_for_encryption(algorithm, pqc_keypair, keeps_private_key: bool, quiet: bool):
+    """Settle the key pair of a post-quantum KEM encryption (gitlab#410).
+
+    When the caller gave none and asked for the private key to be kept in the
+    file, the pair is generated here - where the header code sees it.
 
     Args:
         algorithm: The resolved encryption algorithm (enum member or name).
@@ -8662,34 +8746,24 @@ def _kem_keypair_for_encryption(algorithm, pqc_keypair, keeps_private_key: bool,
         The key pair to encrypt with (the caller's, or a new one).
 
     Raises:
-        UserFacingRefusal: A KEM algorithm without a public key and without a
-            request to keep the private key in the file.
+        UserFacingRefusal: See :func:`_reject_kem_without_key_pair`.
     """
-    name = getattr(algorithm, "value", algorithm)
-    if not isinstance(name, str) or not name.startswith(("ml-kem-", "kyber", "hqc-")):
+    name = _kem_algorithm_name(algorithm)
+    if name is None:
         return pqc_keypair
+    _reject_kem_without_key_pair(algorithm, pqc_keypair, keeps_private_key)
     if pqc_keypair and pqc_keypair[0]:
         return pqc_keypair
-    if not keeps_private_key:
-        raise UserFacingRefusal(
-            f"Refusing to encrypt with {name}: no key pair was given (pqc_keypair), and "
-            "without pqc_store_private_key=True the private key of a generated pair "
-            "would be thrown away - nobody could decrypt the file. Pass "
-            "pqc_keypair=(public_key, private_key), or pqc_store_private_key=True to "
-            "have a pair generated and its private key stored in the file, encrypted "
-            "with the password."
-        )
     if not PQC_AVAILABLE:
         # reported where the cipher is set up
         return pqc_keypair
-    if name.startswith("hqc-"):
-        kem = "HQC-" + name.split("-")[1]
-    else:
-        level = "".join(ch for ch in name.split("-hybrid")[0].split("-chacha20")[0] if ch.isdigit())
-        member = ("KYBER" if name.startswith("kyber") else "ML_KEM_") + level
-        kem = getattr(PQCAlgorithm, member, None)
+    kem = _kem_for_generation(name)
     if kem is None:
-        return pqc_keypair
+        raise UserFacingRefusal(
+            f"Refusing to encrypt with {name}: no key pair was given (pqc_keypair) and "
+            "this release cannot generate one for that algorithm. Pass "
+            "pqc_keypair=(public_key, private_key)."
+        )
     public_key, private_key = PQCipher(kem, quiet=quiet).generate_keypair()
     if not quiet:
         eprint(f"Generated a {name} key pair; its private key is stored in the file, encrypted")
@@ -8834,6 +8908,10 @@ def encrypt_file(
         _reject_sequential_hkdf_fernet(hash_config, algorithm, format_version, xor_mode)
     # gitlab#309 / gitlab#313 / gitlab#314: requests whose output no reader accepts
     _reject_unreadable_writer_requests(algorithm, cascade, cascade_hash, chunk_size, cipher_names)
+    # gitlab#410: before any plugin runs and anything is written
+    _reject_kem_without_key_pair(
+        algorithm, pqc_keypair, bool(pqc_store_private_key or pqc_dual_encrypt_key)
+    )
     if _derive_password_149_stage_drop_active():
         # gitlab#401: the 1.4.9 stage drop is for derive-password's value
         # only - a file is never written with a dropped stage

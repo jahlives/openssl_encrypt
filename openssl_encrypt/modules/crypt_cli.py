@@ -5684,6 +5684,36 @@ def _report_asymmetric_decrypt_failure(args, exc: BaseException) -> None:
             emit_json_error("asymmetric decryption failed (see stderr for details)")
 
 
+def _refuse_discarded_kem_private_key(args) -> None:
+    """Stop an encryption whose generated private key would be thrown away (gitlab#410).
+
+    ``encrypt --algorithm ml-kem-...`` without a key file, a keystore or
+    ``--pqc-store-key`` generated a key pair, encrypted to it and kept the
+    private key nowhere: exit status 0 for a file nobody could decrypt, with
+    a warning that ``--quiet`` suppressed.
+
+    Args:
+        args: The parsed command line of an encrypt run.
+    """
+    if getattr(args, "pqc_store_key", False) or getattr(args, "keystore", None):
+        return
+    message = (
+        f"{getattr(args, 'algorithm', 'this algorithm')} needs a place for the private "
+        "key: without --pqc-store-key (keep it in the file, encrypted with the "
+        "password), --pqc-keyfile FILE with --pqc-gen-key (save a new key pair to a "
+        "key file) or --keystore (use a keystore) the private key of the generated "
+        "pair would be thrown away and nobody could decrypt the file"
+    )
+    eprint(f"Error: {message}.")
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            emit_json_error(message)
+    _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
+    sys.exit(1)
+
+
 def _streaming_size_option(args, attr: str, flag: str) -> Optional[int]:
     """Read ``--chunk-size`` / ``--streaming-threshold`` of an encrypt run (gitlab#404).
 
@@ -12797,6 +12827,7 @@ def main_with_args(args=None):
                         ),
                     }
 
+                    _refuse_discarded_kem_private_key(args)
                     # Generate a new ephemeral keypair
                     if not args.quiet:
                         eprint(f"Generating ephemeral post-quantum key pair for {args.algorithm}")
@@ -12936,6 +12967,7 @@ def main_with_args(args=None):
                             ),
                         }
 
+                        _refuse_discarded_kem_private_key(args)
                         if not args.quiet:
                             eprint(
                                 f"Generating ephemeral post-quantum key pair for {args.algorithm}"
