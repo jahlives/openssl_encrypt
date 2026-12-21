@@ -5687,8 +5687,10 @@ def _report_asymmetric_decrypt_failure(args, exc: BaseException) -> None:
 def _streaming_size_option(args, attr: str, flag: str) -> Optional[int]:
     """Read ``--chunk-size`` / ``--streaming-threshold`` of an encrypt run (gitlab#404).
 
-    Exits with status 1 on a value that is no positive size; the range a
-    chunk size must lie in is checked by ``encrypt_file``.
+    ``0`` means "the default", as it did in the releases whose single parser
+    defined these options. Exits with status 1 (one error document under
+    ``--json``) on a value that is no size; the range a chunk size must lie
+    in is checked by ``encrypt_file``.
 
     Args:
         args: The parsed command line.
@@ -5707,14 +5709,44 @@ def _streaming_size_option(args, attr: str, flag: str) -> Optional[int]:
         size = parse_size_string(text) if isinstance(text, str) else None
     except (ValueError, IndexError):
         size = None
-    if size is None or size <= 0:
-        eprint(
-            f"ERROR: Invalid {flag}: expected a positive size such as 512K, 1M or 4M "
-            "(a number of bytes, or a number followed by K, M or G)"
+    if size is None or size < 0:
+        message = (
+            f"Invalid {flag}: expected a size such as 512K, 1M or 4M (a number of "
+            "bytes, or a number followed by K, M or G; 0 for the default)"
         )
         _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
         sys.exit(1)
-    return size
+    return size or None
+
+
+def _streaming_options_without_effect(args) -> Optional[str]:
+    """Say when the streaming options of an encrypt run change nothing (gitlab#404).
+
+    Args:
+        args: The parsed command line of an encrypt run.
+
+    Returns:
+        The note, or None when the options apply (or none was given).
+    """
+    given = [
+        flag
+        for attr, flag in (
+            ("chunk_size", "--chunk-size"),
+            ("streaming_threshold", "--streaming-threshold"),
+            ("no_streaming", "--no-streaming"),
+        )
+        if getattr(args, attr, None)
+    ]
+    if not given:
+        return None
+    if getattr(args, "for_identity", None):
+        why = "encryption to a recipient (--for) never uses chunked streaming"
+    else:
+        source = getattr(args, "input", None)
+        if not isinstance(source, str) or os.path.isfile(source):
+            return None
+        why = "the input is no regular file (standard input, a pipe), which is never streamed"
+    return f"{' / '.join(given)} has no effect here: {why}."
 
 
 def _password_policy_from_args(args) -> PasswordPolicy:
@@ -11757,6 +11789,9 @@ def main_with_args(args=None):
             _streaming_threshold = _streaming_size_option(
                 args, "streaming_threshold", "--streaming-threshold"
             )
+            _streaming_note = _streaming_options_without_effect(args)
+            if _streaming_note:
+                eprint(f"Warning: {_streaming_note}")
 
             # Check if asymmetric mode (--for flag present)
             if hasattr(args, "for_identity") and args.for_identity:
