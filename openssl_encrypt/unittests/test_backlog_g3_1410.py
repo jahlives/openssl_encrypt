@@ -676,6 +676,75 @@ class TestReviewFollowUps:
         assert _keys_on_disk(link) == {key_id}
         assert not os.path.exists(str(target) + ".lock")
 
+    def test_a_foreign_link_further_down_the_chain_is_not_followed(self, tmp_path):
+        """Third review: the ownership rule holds for every hop, not only the first."""
+        real_dir = tmp_path / "theirs"
+        real_dir.mkdir()
+        target = real_dir / "ks.pqc"
+        _new_keystore(target).close()
+        os.unlink(str(target) + ".lock")
+        before = target.read_bytes()
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        second = shared / "hop.pqc"
+        os.symlink(target, second)
+        link = tmp_path / "ks.pqc"
+        os.symlink(second, link)
+        assert keystore_cli.keystore_write_target(str(link)) == str(target)
+        real_lstat = os.lstat
+
+        def foreign_second_hop(path, *args, **kwargs):
+            found = real_lstat(path, *args, **kwargs)
+            if os.fspath(path) == str(second) and stat.S_ISLNK(found.st_mode):
+                return os.stat_result(found[:4] + (found.st_uid + 1,) + found[5:])
+            return found
+
+        with mock.patch("os.lstat", side_effect=foreign_second_hop):
+            assert keystore_cli.keystore_write_target(str(link)) == str(link)
+            keystore = PQCKeystore(str(link))
+            keystore.load_keystore(KS_PASSWORD)
+            key_id = _add(keystore)
+            keystore.save_keystore()
+            keystore.close()
+        assert target.read_bytes() == before
+        assert os.path.islink(second)
+        assert not os.path.islink(link)
+        assert _keys_on_disk(link) == {key_id}
+        assert not os.path.exists(str(target) + ".lock")
+
+    def test_a_loop_of_links_is_replaced(self, tmp_path):
+        first, second = tmp_path / "a.pqc", tmp_path / "b.pqc"
+        os.symlink(second, first)
+        os.symlink(first, second)
+        assert keystore_cli.keystore_write_target(str(first)) == str(first)
+
+    def test_a_link_into_a_directory_that_cannot_be_written_is_replaced(self, tmp_path, capsys):
+        """As on 1.4.9: such a keystore could be updated by replacing the link."""
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("root can write everywhere")
+        real_dir = tmp_path / "readonly"
+        real_dir.mkdir()
+        target = real_dir / "ks.pqc"
+        _new_keystore(target).close()
+        os.unlink(str(target) + ".lock")
+        before = target.read_bytes()
+        link = tmp_path / "ks.pqc"
+        os.symlink(target, link)
+        os.chmod(real_dir, 0o500)
+        try:
+            assert keystore_cli.keystore_write_target(str(link)) == str(link)
+            keystore = PQCKeystore(str(link))
+            keystore.load_keystore(KS_PASSWORD)
+            key_id = _add(keystore)
+            keystore.save_keystore()
+            keystore.close()
+        finally:
+            os.chmod(real_dir, 0o700)
+        assert "replaces the link itself" in capsys.readouterr().err
+        assert target.read_bytes() == before
+        assert not os.path.islink(link)
+        assert _keys_on_disk(link) == {key_id}
+
     def test_one_resolution_for_lock_check_and_write(self, tmp_path):
         """A link re-pointed inside a locked operation does not move the write."""
         first_dir, second_dir = tmp_path / "first", tmp_path / "second"

@@ -239,6 +239,39 @@ def _acquire_keystore_file_lock(lock_path: str, timeout: float) -> Optional[int]
 _PINNED_WRITE_TARGETS: Dict[str, list] = {}
 
 
+#: Most links followed from a keystore path before it counts as a loop.
+_KEYSTORE_LINK_HOPS = 40
+# Link targets whose directory was reported as not writable (one note each).
+_UNWRITABLE_LINK_TARGETS_REPORTED: set = set()
+
+
+def _keystore_link_is_trusted(link_path: str, found: os.stat_result) -> bool:
+    """Whether a save may follow the symbolic link at ``link_path``.
+
+    The rule the kernel applies when it follows links in shared directories:
+    the link belongs to the user, or to root outside a directory everybody
+    can write to.
+
+    Args:
+        link_path: Path of the link (its directory already resolved).
+        found: ``os.lstat`` of the link.
+
+    Returns:
+        True when the link may be followed.
+    """
+    if not hasattr(os, "geteuid"):
+        return True
+    if found.st_uid == os.geteuid():
+        return True
+    if found.st_uid == 0:
+        try:
+            parent = os.stat(os.path.dirname(link_path))
+        except OSError:
+            return False
+        return not parent.st_mode & stat.S_IWOTH
+    return False
+
+
 def _resolve_keystore_write_target(given: str) -> str:
     """Decide which file a save of the keystore at ``given`` replaces.
 
@@ -247,12 +280,14 @@ def _resolve_keystore_write_target(given: str) -> str:
     replaced by the new regular file, which is what releases up to 1.4.9 did
     with any link (so nothing that could be updated there stops working):
 
-    * the link dangles: writing through it would create the keystore, its
-      temporary file and its lock wherever the link points, which may be a
-      place somebody else chose;
-    * the link belongs to another user (root excepted, outside a directory
-      everybody can write to): the same rule the kernel applies when it
-      follows links in shared directories.
+    * the link, or a link it leads to, dangles or loops: writing through it
+      would create the keystore, its temporary file and its lock wherever
+      the link points, which may be a place somebody else chose;
+    * any link on the way belongs to another user (root excepted, outside a
+      directory everybody can write to). The chain is walked one link at a
+      time so that the rule holds for every hop, not only for the first;
+    * the directory of the final target cannot be written by this user: a
+      save there would fail, where 1.4.9 replaced the link and succeeded.
 
     Args:
         given: The keystore path as the caller has it.
@@ -269,22 +304,37 @@ def _resolve_keystore_write_target(given: str) -> str:
     beside_the_link = os.path.join(
         os.path.realpath(os.path.dirname(given) or "."), os.path.basename(given)
     )
-    try:
-        target = os.path.realpath(given, strict=True)
-    except OSError:
-        return beside_the_link  # dangling (or a loop)
-    if not hasattr(os, "geteuid"):
-        return target
-    if found.st_uid == os.geteuid():
-        return target
-    if found.st_uid == 0:
+    current = beside_the_link
+    for _hop in range(_KEYSTORE_LINK_HOPS):
         try:
-            parent = os.stat(os.path.dirname(beside_the_link))
-            if not parent.st_mode & stat.S_IWOTH:
-                return target
+            found = os.lstat(current)
         except OSError:
-            pass
-    return beside_the_link
+            return beside_the_link  # dangling
+        if not stat.S_ISLNK(found.st_mode):
+            break
+        if not _keystore_link_is_trusted(current, found):
+            return beside_the_link
+        try:
+            pointed = os.readlink(current)
+            pointed = os.path.join(os.path.dirname(current), pointed)
+            directory = os.path.realpath(os.path.dirname(pointed) or ".", strict=True)
+        except OSError:
+            return beside_the_link
+        name = os.path.basename(pointed)
+        if name in ("", ".", ".."):
+            return beside_the_link  # a link to a directory is not a keystore
+        current = os.path.join(directory, name)
+    else:
+        return beside_the_link  # too many links: a loop
+    if not os.access(os.path.dirname(current), os.W_OK):
+        if current not in _UNWRITABLE_LINK_TARGETS_REPORTED:
+            _UNWRITABLE_LINK_TARGETS_REPORTED.add(current)
+            eprint(
+                f"Note: the keystore link '{sanitize_for_display(str(given))}' points into a "
+                "directory that cannot be written; a save replaces the link itself."
+            )
+        return beside_the_link
+    return current
 
 
 def keystore_write_target(keystore_path: str) -> str:
