@@ -17,7 +17,9 @@ Resolution order:
 2. Keyserver (if enabled + user confirms trust)
 """
 
+import io
 import logging
+import os
 import sys
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -199,16 +201,24 @@ class KeyResolver:
         raise KeyNotFoundError(f"Key not found for identifier: '{identifier}'")
 
 
-def _ask_on_the_terminal(prompt: str) -> Optional[str]:
+def _ask_on_the_terminal(prompt: str, shown_first: str = "") -> Optional[str]:
     """Put a question on the controlling terminal and read the answer there.
 
     The trust decision for a key from a keyserver is made by a person who has
     just been shown the fingerprint. Standard input is not that person: with
     ``yes | ...`` or a redirected file it answers without anyone reading
-    anything (gitlab#403), so it is never consulted here.
+    anything (gitlab#403), so it is never consulted here. What the person has
+    to read goes to the same terminal as the question, so redirecting stderr
+    cannot separate the two.
+
+    The terminal is opened the way ``getpass`` opens it: a terminal is not
+    seekable, so the buffered read/write object that ``open(..., "r+")``
+    builds cannot be created on one.
 
     Args:
         prompt: The question, including any trailing space.
+        shown_first: Text written to the terminal before the question
+            (already sanitised by the caller).
 
     Returns:
         The line typed at the terminal (without the newline, "" at end of
@@ -220,17 +230,26 @@ def _ask_on_the_terminal(prompt: str) -> Optional[str]:
 
             if not sys.stdin.isatty():
                 return None
-            for character in prompt:
+            for character in shown_first.replace("\n", "\r\n") + prompt:
                 msvcrt.putwch(character)
             return sys.stdin.readline().rstrip("\r\n")
         except Exception:
             return None
     try:
-        with open("/dev/tty", "r+", encoding="utf-8", errors="replace") as terminal:
-            terminal.write(prompt)
+        descriptor = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return None
+    try:
+        raw = io.FileIO(descriptor, "r+")
+    except (OSError, ValueError):
+        os.close(descriptor)
+        return None
+    try:
+        with io.TextIOWrapper(raw, encoding="utf-8", errors="replace") as terminal:
+            terminal.write(shown_first + prompt)
             terminal.flush()
             return terminal.readline().rstrip("\r\n")
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -271,25 +290,41 @@ def default_trust_callback(
     # validation, and this prompt is the TOFU decision point — the one
     # display where a smuggled escape sequence could repaint the fingerprint
     # the user is being told to verify out of band.
-    eprint("\n" + "=" * 60)
-    eprint("KEYSERVER KEY VERIFICATION")
-    eprint("=" * 60)
-    eprint(f"Identity:    {sanitize_for_display(bundle.name)}")
-    eprint(f"Email:       {sanitize_for_display(bundle.email) if bundle.email else 'N/A'}")
-    eprint(f"Fingerprint: {sanitize_for_display(bundle.fingerprint)}")
-    eprint(
-        f"Algorithms:  {sanitize_for_display(bundle.encryption_algorithm)} / "
-        f"{sanitize_for_display(bundle.signing_algorithm)}"
-    )
-    eprint(f"Created:     {sanitize_for_display(bundle.created_at)}")
-    eprint("=" * 60)
-    eprint()
-    eprint("IMPORTANT: Verify the fingerprint through a trusted channel")
-    eprint("(e.g., in-person, phone call, secure messaging)")
-    eprint()
+    lines = [
+        "",
+        "=" * 60,
+        "KEYSERVER KEY VERIFICATION",
+        "=" * 60,
+        f"Identity:    {sanitize_for_display(bundle.name)}",
+        f"Email:       {sanitize_for_display(bundle.email) if bundle.email else 'N/A'}",
+        f"Fingerprint: {sanitize_for_display(bundle.fingerprint)}",
+        (
+            f"Algorithms:  {sanitize_for_display(bundle.encryption_algorithm)} / "
+            f"{sanitize_for_display(bundle.signing_algorithm)}"
+        ),
+        f"Created:     {sanitize_for_display(bundle.created_at)}",
+        "=" * 60,
+        "",
+        "IMPORTANT: Verify the fingerprint through a trusted channel",
+        "(e.g., in-person, phone call, secure messaging)",
+        "",
+    ]
+    question = "Trust and import this key? [y/N]: "
 
     try:
-        response = (ask or _ask_on_the_terminal)("Trust and import this key? [y/N]: ")
+        if ask is not None:
+            # the caller reaches the user its own way; it reads our stderr
+            for line in lines:
+                eprint(line)
+            response = ask(question)
+        else:
+            # The details go to the terminal the answer comes from: with
+            # stderr redirected the person would otherwise confirm a
+            # fingerprint that was never shown.
+            response = _ask_on_the_terminal(question, "\n".join(lines) + "\n")
+            if response is None:
+                for line in lines:
+                    eprint(line)
     except (KeyboardInterrupt, EOFError):
         eprint("\nAborted")
         return False

@@ -552,6 +552,83 @@ class TestTrustIsConfirmedAtTheTerminal:
         assert result.stdout.strip().endswith("REFUSED")
         assert "standard input is not asked" in result.stderr
 
+    @staticmethod
+    def _ask_through_a_pty(answer: bytes, tmp_path) -> tuple:
+        """Run the default callback with a pseudo-terminal as controlling terminal.
+
+        Standard input is a pipe that says "y" and standard error is discarded,
+        so only the terminal can show the key and only the terminal can answer.
+
+        Returns:
+            ``(verdict, everything the terminal displayed)``.
+        """
+        import pty
+        import select
+
+        verdict_file = tmp_path / "verdict"
+        script = (
+            "import os, sys\n"
+            "sys.stdin = open(os.devnull)\n"
+            "sys.stderr = open(os.devnull, 'w')\n"
+            "os.dup2(sys.stderr.fileno(), 2)\n"
+            "os.dup2(sys.stdin.fileno(), 0)\n"
+            "from openssl_encrypt.unittests.test_backlog_g6_1410 import "
+            "TestTrustIsConfirmedAtTheTerminal as T\n"
+            "from openssl_encrypt.modules.key_resolver import default_trust_callback\n"
+            "verdict = 'TRUSTED' if default_trust_callback(T._bundle()) else 'REFUSED'\n"
+            f"open({str(verdict_file)!r}, 'w').write(verdict)\n"
+        )
+        pid, master = pty.fork()
+        if pid == 0:  # pragma: no cover - the child process
+            os.chdir(REPO_ROOT)
+            os.execv(sys.executable, [sys.executable, "-c", script])
+        shown = b""
+        answered = False
+        try:
+            while True:
+                ready, _, _ = select.select([master], [], [], 120)
+                if not ready:
+                    break
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                shown += data
+                if not answered and b"[y/N]: " in shown:
+                    os.write(master, answer)
+                    answered = True
+        finally:
+            os.close(master)
+            os.waitpid(pid, 0)
+        verdict = verdict_file.read_text() if verdict_file.exists() else "NO VERDICT"
+        return verdict, shown.decode("utf-8", "replace")
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal")
+    def test_yes_at_the_terminal_trusts_and_the_key_is_shown_there(self, tmp_path) -> None:
+        """A real terminal is not seekable; open(..., 'r+') could never ask on one."""
+        verdict, shown = self._ask_through_a_pty(b"y\n", tmp_path)
+        assert verdict == "TRUSTED", shown
+        # stderr is discarded in the child: the fingerprint reached the terminal
+        assert "ab" * 32 in shown
+        assert "KEYSERVER KEY VERIFICATION" in shown
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal")
+    def test_no_at_the_terminal_does_not_trust(self, tmp_path) -> None:
+        verdict, shown = self._ask_through_a_pty(b"n\n", tmp_path)
+        assert verdict == "REFUSED", shown
+        verdict, shown = self._ask_through_a_pty(b"\n", tmp_path)
+        assert verdict == "REFUSED", shown
+
+    def test_a_caller_with_its_own_way_of_asking_gets_the_details_on_stderr(self, capsys) -> None:
+        from openssl_encrypt.modules.key_resolver import default_trust_callback
+
+        asked = []
+        assert default_trust_callback(self._bundle(), ask=lambda q: asked.append(q) or "y")
+        assert asked == ["Trust and import this key? [y/N]: "]
+        assert "Fingerprint: " + "ab" * 32 in capsys.readouterr().err
+
     def test_no_callback_that_trusts_without_asking_ships(self) -> None:
         from openssl_encrypt.modules import key_resolver
 
