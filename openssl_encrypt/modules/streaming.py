@@ -376,6 +376,10 @@ class _StagedPlaintext:
         # at the same file (some FUSE mounts): the name is then trusted as in
         # releases before the identity check existed.
         self._identity_reliable = False
+        # True from just before the rename: an interrupt after that point
+        # must never overwrite through the kept descriptor, which may by
+        # then be the installed output.
+        self._installing = False
 
     def open(self):
         """Create the staged file (0600, exclusive) and return it open for writing."""
@@ -440,6 +444,20 @@ class _StagedPlaintext:
                 was written (somebody replaced it), so nothing is installed.
             OSError: The rename failed. In both cases the caller discards.
         """
+        if self._identity_reliable:
+            # Some filesystems renumber a file after its writer is closed. If
+            # our own descriptor no longer reports the identity recorded at
+            # creation, the comparison says nothing about the name: rename as
+            # releases before the check did, instead of refusing.
+            try:
+                if self._kept_fd is None:
+                    self._identity_reliable = False
+                else:
+                    now = os.fstat(self._kept_fd)
+                    if (now.st_dev, now.st_ino) != self._identity:
+                        self._identity_reliable = False
+            except OSError:
+                self._identity_reliable = False
         if self._identity_reliable and self._still_ours() is not True:
             raise DecryptionError(
                 "The staged output was replaced during decryption; nothing was written"
@@ -447,6 +465,7 @@ class _StagedPlaintext:
         if os.name != "posix" and self._kept_fd is not None:
             # an open second handle blocks the rename there
             self._close_kept()
+        self._installing = True
         if self.dir_fd is None:
             os.replace(self.path, self.output_file)
         else:
@@ -517,6 +536,26 @@ class _StagedPlaintext:
         path = self.path
         if path is None:
             return
+        if self._installing:
+            # Interrupted in or right after the rename. If the staged name is
+            # gone the data IS the output now; if its state cannot be told,
+            # an overwrite could hit the installed output. Only a name that
+            # is still there and still ours is discarded as usual.
+            try:
+                named = self._still_ours()
+            except BaseException:  # nosec B110
+                named = False
+            if named is not True:
+                self.path = None
+                self._close_kept()
+                if named is not None:
+                    from .crypt_utils import eprint
+
+                    eprint(
+                        "Warning: the staged output of the interrupted decryption could "
+                        "not be checked and was left in place."
+                    )
+                return
         try:
             overwritten = self._overwrite()
             ours = self._still_ours()

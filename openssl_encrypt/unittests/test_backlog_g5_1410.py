@@ -527,6 +527,42 @@ class TestNothingStagedIsLeftAfterALateFailure(unittest.TestCase):
         with open(planted[0] + ".moved", "rb") as handle:
             self.assertEqual(handle.read(), bytes(len(self.data)))
 
+    def test_an_interrupt_right_after_the_rename_leaves_the_output_intact(self) -> None:
+        """Third review: the kept descriptor is the installed output by then."""
+        from openssl_encrypt.modules import streaming
+
+        real_replace = os.replace
+
+        def replace_then_interrupt(*args, **kwargs):
+            real_replace(*args, **kwargs)
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(streaming.os, "replace", replace_then_interrupt):
+            caught, text, output = self._decrypt()
+        self.assertIsInstance(caught, KeyboardInterrupt)
+        with open(output, "rb") as handle:
+            self.assertEqual(handle.read(), self.data)
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.endswith(".part")], [])
+
+    def test_a_file_renumbered_after_its_writer_closed_still_decrypts(self) -> None:
+        """Third review: our own descriptor disagreeing means "cannot tell", not "replaced"."""
+        from openssl_encrypt.modules import streaming
+
+        real_commit = streaming._StagedPlaintext.commit
+
+        def commit(staged):
+            self.assertTrue(staged._identity_reliable)
+            # as if the filesystem gave the file a new number after creation:
+            # both the name and our descriptor now report the same new one
+            staged._identity = (staged._identity[0], staged._identity[1] + 12345)
+            return real_commit(staged)
+
+        with mock.patch.object(streaming._StagedPlaintext, "commit", commit):
+            caught, text, output = self._decrypt()
+        self.assertIsNone(caught, text)
+        with open(output, "rb") as handle:
+            self.assertEqual(handle.read(), self.data)
+
     def test_a_filesystem_without_stable_inode_numbers_still_decrypts(self) -> None:
         from openssl_encrypt.modules import streaming
 
