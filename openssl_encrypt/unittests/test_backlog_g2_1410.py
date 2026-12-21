@@ -13,6 +13,7 @@ import base64
 import copy
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -160,10 +161,10 @@ class TestKeystorePasswordFileFailureStops(unittest.TestCase):
     """An unreadable --keystore-password-file is an error, never a fallback."""
 
     def test_missing_file_exits_1_with_the_reason_and_no_prompt(self) -> None:
-        from openssl_encrypt.modules import crypt_cli
+        from openssl_encrypt.modules import crypt_cli, crypt_utils
 
         missing = os.path.join(tempfile.mkdtemp(), "no-such-file")
-        with mock.patch.object(crypt_cli, "eprint") as printed, mock.patch.object(
+        with mock.patch.object(crypt_utils, "eprint") as printed, mock.patch.object(
             crypt_cli.getpass, "getpass", side_effect=AssertionError("prompted")
         ):
             with self.assertRaises(SystemExit) as caught:
@@ -172,25 +173,6 @@ class TestKeystorePasswordFileFailureStops(unittest.TestCase):
         message = printed.call_args[0][0]
         self.assertIn("cannot read the keystore password file", message)
         self.assertIn("No such file or directory", message)
-
-    def test_undecodable_file_does_not_quote_its_bytes(self) -> None:
-        from openssl_encrypt.modules import crypt_cli
-
-        fd, path = tempfile.mkstemp()
-        self.addCleanup(os.unlink, path)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(b"\xff\xfe-not-utf8-secret-\xfd")
-        with mock.patch.object(crypt_cli, "eprint") as printed:
-            with mock.patch("locale.getpreferredencoding", return_value="UTF-8"):
-                try:
-                    value = crypt_cli._keystore_password_from_file(path)
-                except SystemExit as stop:
-                    self.assertEqual(stop.code, 1)
-                    message = printed.call_args[0][0]
-                    self.assertNotIn("secret", message)
-                    self.assertNotIn("0xff", message)
-                else:  # a locale that decodes every byte: still no fallback
-                    self.assertIsInstance(value, str)
 
     def test_readable_file_is_returned_stripped(self) -> None:
         from openssl_encrypt.modules import crypt_cli
@@ -242,10 +224,13 @@ class TestKeystorePasswordFileFailureStops(unittest.TestCase):
         return result, workdir
 
     def _assert_stopped(self, result, workdir: str) -> None:
-        if "cannot read the keystore password file" not in result.stderr and (
-            "Keystore not found" not in result.stderr and "keystore" not in result.stderr.lower()
+        # Skipped only when this environment states that it cannot run the
+        # algorithm at all; a run that went on without a keystore password and
+        # failed for another reason is a failure of this test, not a skip.
+        if "cannot read the keystore password file" not in result.stderr and re.search(
+            r"liboqs|not available|not supported|unsupported algorithm", result.stderr, re.I
         ):
-            self.skipTest("the keystore branch is not reachable in this environment")
+            self.skipTest("ML-KEM is not available in this environment")
         self.assertEqual(result.returncode, 1, result.stderr[-2000:])
         self.assertIn("cannot read the keystore password file", result.stderr)
         self.assertNotIn("Enter keystore password", result.stderr)
@@ -257,6 +242,190 @@ class TestKeystorePasswordFileFailureStops(unittest.TestCase):
 
     def test_encrypt_stops_with_quiet(self) -> None:
         self._assert_stopped(*self._encrypt_with_missing_keystore_password_file("--quiet"))
+
+
+class TestRecoverCommandCarriesTheOverride(unittest.TestCase):
+    """`recover` is the only command line route to a recovery-passphrase unlock."""
+
+    def _crafted_file(self) -> str:
+        def add_heavy_slots(meta: dict) -> None:
+            enc = meta["encryption"]
+            enc["dek_slots"] = enc["dek_slots"] + [_slot(HEAVY, f"h-{i}") for i in range(31)]
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        path = os.path.join(tmp, "crafted.enc")
+        with open(path, "wb") as handle:
+            handle.write(_rebuild(_encrypt_with_passphrase_slot(), add_heavy_slots))
+        return path
+
+    def _recover(self, path: str, *flags: str):
+        import argon2
+
+        from openssl_encrypt.modules.crypt_cli_subparser import build_subparser
+
+        args = build_subparser().parse_args(
+            ["recover", "-i", path, "-o", path + ".out", "--recovery-passphrase", *flags]
+        )
+        marker = RuntimeError("argon2 reached")
+        with mock.patch("sys.stdin.isatty", return_value=False), mock.patch(
+            "getpass.getpass", return_value=RECOVERY_PW.decode()
+        ), mock.patch.object(
+            argon2.low_level, "hash_secret_raw", side_effect=marker
+        ) as kdf, mock.patch.dict(
+            os.environ
+        ):
+            for name in list(os.environ):
+                if name.startswith("OPENSSL_ENCRYPT_RECOVERY"):
+                    del os.environ[name]
+            try:
+                recovery_slots.recover_cli(args)
+            except BaseException as error:  # noqa: B902 - the outcome is the result
+                return error, kdf
+        return None, kdf
+
+    def test_the_parser_accepts_the_flag_the_refusal_names(self) -> None:
+        from openssl_encrypt.modules.crypt_cli_subparser import build_subparser
+
+        parser = build_subparser()
+        base = ["recover", "-i", "a", "-o", "b", "--recovery-passphrase"]
+        self.assertFalse(parser.parse_args(base).allow_high_kdf_cost)
+        self.assertTrue(parser.parse_args(base + ["--allow-high-kdf-cost"]).allow_high_kdf_cost)
+
+    def test_without_the_flag_an_unattended_run_is_refused_before_any_kdf(self) -> None:
+        error, kdf = self._recover(self._crafted_file())
+        self.assertIsInstance(error, ValidationError)
+        self.assertIn("--allow-high-kdf-cost", str(error))
+        kdf.assert_not_called()
+
+    def test_with_the_flag_the_slots_are_tried(self) -> None:
+        error, kdf = self._recover(self._crafted_file(), "--allow-high-kdf-cost")
+        # every slot KDF was replaced by a failing stand-in, so the recovery
+        # itself cannot succeed; what matters is that the gate let it through
+        self.assertTrue(kdf.called)
+        self.assertNotIn("--allow-high-kdf-cost", str(error))
+
+
+class TestRecoverEnvelopeDekIsGated(unittest.TestCase):
+    def _meta(self) -> dict:
+        def add_heavy_slots(meta: dict) -> None:
+            enc = meta["encryption"]
+            enc["dek_slots"] = [_slot(HEAVY, f"h-{i}") for i in range(31)] + enc["dek_slots"]
+
+        crafted = _rebuild(_encrypt_with_passphrase_slot(), add_heavy_slots)
+        return json.loads(base64.b64decode(crafted.split(b":", 1)[0]))
+
+    def test_the_api_route_refuses_before_any_kdf_and_honours_the_override(self) -> None:
+        import argon2
+
+        from openssl_encrypt.modules import crypt_core
+
+        marker = RuntimeError("argon2 reached")
+        meta = self._meta()
+        with mock.patch("sys.stdin.isatty", return_value=False), mock.patch.object(
+            argon2.low_level, "hash_secret_raw", side_effect=marker
+        ) as kdf:
+            with self.assertRaises(ValidationError) as caught:
+                crypt_core._recover_envelope_dek(
+                    copy.deepcopy(meta), recovery_passphrase=RECOVERY_PW
+                )
+            self.assertIn("--allow-high-kdf-cost", str(caught.exception))
+            kdf.assert_not_called()
+            with self.assertRaises(Exception) as caught:
+                crypt_core._recover_envelope_dek(
+                    copy.deepcopy(meta), recovery_passphrase=RECOVERY_PW, allow_high_kdf_cost=True
+                )
+            self.assertTrue(kdf.called)
+            self.assertNotIn("--allow-high-kdf-cost", str(caught.exception))
+
+
+class TestEveryKeystorePasswordFileReaderStops(unittest.TestCase):
+    """gitlab#339 review: the keystore helpers had their own readers."""
+
+    def _unreadable(self) -> str:
+        fd, path = tempfile.mkstemp()
+        self.addCleanup(os.unlink, path)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(b"\xff\xfe-not-utf8-secret-\xfd")
+        return path
+
+    def test_an_undecodable_file_is_reported_without_its_bytes(self) -> None:
+        from openssl_encrypt.modules import crypt_utils
+
+        with self.assertRaises(crypt_utils.PasswordFileUnreadable) as caught:
+            crypt_utils.keystore_password_file_text(self._unreadable(), encoding="utf-8")
+        message = str(caught.exception)
+        self.assertIn("the content is not valid text", message)
+        for fragment in ("secret", "0xff", "\\xff", "position", "codec"):
+            self.assertNotIn(fragment, message)
+        self.assertIsNone(caught.exception.__cause__)
+
+    def test_the_stopping_reader_exits_1_whatever_quiet_says(self) -> None:
+        from openssl_encrypt.modules import crypt_utils
+
+        with mock.patch.object(crypt_utils, "eprint") as printed:
+            with self.assertRaises(SystemExit) as caught:
+                crypt_utils.read_keystore_password_file(self._unreadable(), encoding="utf-8")
+        self.assertEqual(caught.exception.code, 1)
+        self.assertNotIn("secret", printed.call_args[0][0])
+
+    def test_get_keystore_password_does_not_prompt_after_a_failed_read(self) -> None:
+        from types import SimpleNamespace
+
+        from openssl_encrypt.modules import crypt_utils, keystore_utils
+
+        missing = os.path.join(tempfile.mkdtemp(), "no-such-file")
+        for quiet in (False, True):
+            args = SimpleNamespace(
+                keystore_password=None, keystore_password_file=missing, quiet=quiet
+            )
+            with self.subTest(quiet=quiet), mock.patch.object(
+                crypt_utils, "eprint"
+            ) as printed, mock.patch.object(
+                keystore_utils.getpass, "getpass", side_effect=AssertionError("prompted")
+            ):
+                with self.assertRaises(SystemExit) as caught:
+                    keystore_utils.get_keystore_password(args)
+                self.assertEqual(caught.exception.code, 1)
+                self.assertIn("cannot read the keystore password file", printed.call_args[0][0])
+
+    def test_get_keystore_password_still_reads_a_good_file(self) -> None:
+        from types import SimpleNamespace
+
+        from openssl_encrypt.modules import keystore_utils
+
+        fd, path = tempfile.mkstemp()
+        self.addCleanup(os.unlink, path)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(" keystore-pass-phrase\n")
+        args = SimpleNamespace(keystore_password=None, keystore_password_file=path, quiet=True)
+        self.assertEqual(keystore_utils.get_keystore_password(args), "keystore-pass-phrase")
+
+    def test_the_keystore_command_reports_the_reason_only(self) -> None:
+        from openssl_encrypt.modules import keystore_cli
+
+        missing = os.path.join(tempfile.mkdtemp(), "no-such-file")
+        argv = ["keystore", "--keystore-password-file", missing, "list-keys"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(
+            keystore_cli, "eprint"
+        ) as printed, mock.patch("getpass.getpass", side_effect=AssertionError("prompted")):
+            self.assertEqual(keystore_cli.main(), 1)
+        message = printed.call_args[0][0]
+        self.assertIn("cannot read the keystore password file", message)
+        self.assertIn("No such file or directory", message)
+
+    def test_no_module_reads_the_file_on_its_own(self) -> None:
+        modules = os.path.join(REPO_ROOT, "openssl_encrypt", "modules")
+        for directory, _subdirs, files in os.walk(modules):
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                with open(os.path.join(directory, name), encoding="utf-8") as handle:
+                    source = handle.read()
+                with self.subTest(module=name):
+                    self.assertNotIn("open(args.keystore_password_file", source)
+                    self.assertNotIn("Failed to read keystore password from file", source)
+                    self.assertNotIn("Error reading keystore password file", source)
 
 
 if __name__ == "__main__":

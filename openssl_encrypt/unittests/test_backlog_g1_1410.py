@@ -237,5 +237,83 @@ TestStreamingChunkSizeIsCheckedAtTheReader._line_specific_bounds = _line_specifi
 TestKeyFieldsAreBounded._stray_characters = _stray_characters
 
 
+class TestAsymmetricProbeReadsAHeaderOfAnySize(unittest.TestCase):
+    """1.4 line: releases up to 1.4.9 put no size limit on an asymmetric header."""
+
+    class _Counting(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.bytes_read = 0
+
+        def read(self, size=-1):
+            data = super().read(size)
+            self.bytes_read += len(data)
+            return data
+
+    def test_a_header_larger_than_the_detection_prefix_is_returned_whole(self) -> None:
+        header = b"A" * (crypt_cli._DETECT_PREFIX_CAP + 12345)
+        handle = self._Counting(header + b":" + b"P" * (3 * crypt_cli._DETECT_PREFIX_CAP))
+        content = crypt_cli._read_header_for_asymmetric_probe(handle)
+        self.assertEqual(content, header + b":")
+        # the payload is not read: at most one piece beyond the header
+        self.assertLessEqual(handle.bytes_read, len(header) + 1 + crypt_cli._DETECT_PREFIX_CAP // 4)
+
+    def test_a_colon_at_a_piece_boundary_is_found(self) -> None:
+        piece = crypt_cli._DETECT_PREFIX_CAP // 4
+        for position in (0, 1, piece - 1, piece, piece + 1, 4 * piece - 1, 4 * piece):
+            with self.subTest(position=position):
+                data = b"B" * position + b":" + b"tail:more"
+                content = crypt_cli._read_header_for_asymmetric_probe(io.BytesIO(data))
+                self.assertEqual(content, b"B" * position + b":")
+
+    def test_a_file_without_a_colon_is_returned_as_before(self) -> None:
+        data = b'{"format_version": 3}---ENCRYPTED_DATA---payload'
+        self.assertEqual(
+            crypt_cli._read_header_for_asymmetric_probe(io.BytesIO(data.replace(b":", b"="))),
+            data.replace(b":", b"="),
+        )
+        self.assertEqual(crypt_cli._read_header_for_asymmetric_probe(io.BytesIO(b"")), b"")
+
+    def test_an_asymmetric_header_beyond_the_prefix_still_reaches_the_asymmetric_path(
+        self,
+    ) -> None:
+        meta = {
+            "format_version": 7,
+            "mode": "asymmetric",
+            "asymmetric": {
+                "recipients": [{"key_id": "x" * 64} for _ in range(60000)],
+                "sender": {"key_id": "s"},
+            },
+        }
+        header = base64.b64encode(json.dumps(meta).encode("utf-8"))
+        self.assertGreater(len(header), crypt_cli._DETECT_PREFIX_CAP)
+        content = crypt_cli._read_header_for_asymmetric_probe(io.BytesIO(header + b":payload"))
+        parsed = json.loads(base64.b64decode(content[: content.index(b":")]))
+        self.assertEqual((parsed["format_version"], parsed["mode"]), (7, "asymmetric"))
+
+    def test_the_decrypt_probe_uses_it(self) -> None:
+        path = os.path.join(os.path.dirname(crypt_cli.__file__), "crypt_cli.py")
+        with open(path, encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn("content = _read_header_for_asymmetric_probe(f)", source)
+        self.assertNotIn("content = f.read(_DETECT_PREFIX_CAP)", source)
+
+
+class TestDetectionPrefixBoundary(unittest.TestCase):
+    def test_a_colon_on_either_side_of_the_prefix_end(self) -> None:
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        path = os.path.join(tmp, "file.enc")
+        header = _asymmetric_header()
+        with open(path, "wb") as handle:
+            handle.write(header + b":" + b"A" * 64)
+        with mock.patch.object(crypt_cli, "_DETECT_PREFIX_CAP", len(header) + 1):
+            self.assertEqual(crypt_cli.detect_encryption_type(path)["type"], "asymmetric")
+        with mock.patch.object(crypt_cli, "_DETECT_PREFIX_CAP", len(header)):
+            self.assertEqual(
+                crypt_cli.detect_encryption_type(path), {"type": "symmetric", "format_version": 0}
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
