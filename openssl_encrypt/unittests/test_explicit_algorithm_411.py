@@ -1826,5 +1826,51 @@ class TestSmallThings(_Case):
         self.assertIn("before the operation itself", action.help)
 
 
+class TestTemplateNotUsedIsNotLoaded(unittest.TestCase):
+    """--quick / --standard / --paranoid win over --template in the configuration
+    step, so the settlement must not load (and fail on, or warn about) a
+    template the run never uses."""
+
+    def _settle(self, **given):
+        import argparse
+
+        from openssl_encrypt.modules import crypt_cli
+
+        values = dict(
+            action="encrypt",
+            algorithm="fernet",
+            algorithm_explicit=False,
+            cascade=None,
+            quick=False,
+            standard=False,
+            paranoid=False,
+            template=None,
+            quiet=True,
+        )
+        values.update(given)
+        args = argparse.Namespace(**values)
+        loaded = []
+
+        def load(name):
+            loaded.append(name)
+            return {"hash_config": {"algorithm": "aes-gcm"}}
+
+        with mock.patch.object(crypt_cli, "get_template_config", load):
+            crypt_cli._settle_requested_algorithm(args)
+        return args, loaded
+
+    def test_a_profile_option_next_to_a_template_loads_nothing(self):
+        for flag in ("quick", "standard", "paranoid"):
+            with self.subTest(flag=flag):
+                args, loaded = self._settle(template="no-such-template-411", **{flag: True})
+                self.assertEqual(loaded, [])
+                self.assertIsNone(args._loaded_template_config)
+
+    def test_a_template_alone_is_loaded_once(self):
+        args, loaded = self._settle(template="mine")
+        self.assertEqual(loaded, ["mine"])
+        self.assertEqual(args._loaded_template_config[0], "mine")
+
+
 if __name__ == "__main__":
     unittest.main()

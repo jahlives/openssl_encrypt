@@ -5916,7 +5916,14 @@ def _settle_requested_algorithm(args) -> None:
         # that is missing or refused ends the run now - before a password is
         # generated and delivered, a credential is read or an output is
         # claimed - and not in the configuration step, which reuses this load.
-        if args.template:
+        # Only where the configuration step will use it: --quick / --standard /
+        # --paranoid win over --template there, and a template the run never
+        # uses must neither end it nor be warned about.
+        if args.template and not (
+            getattr(args, "paranoid", False)
+            or getattr(args, "quick", False)
+            or getattr(args, "standard", False)
+        ):
             args._loaded_template_config = (args.template, get_template_config(args.template))
     if action not in ("encrypt", "rekey"):
         # recorded as "nothing asked for": no later step reads more into it
@@ -7839,6 +7846,13 @@ def main_with_args(args=None):
     from .json_output import reset_emitted
 
     reset_emitted()
+    if args is not None:
+        # A reused namespace of an earlier run in this process: its password
+        # file is not this run's (the signal handler below reads the flag).
+        try:
+            args._random_password_file_written = False
+        except AttributeError:
+            pass
     # Original main function continues below...
     # Global variable to track temporary files that need cleanup
     temp_files_to_cleanup = []
@@ -8008,7 +8022,8 @@ def main_with_args(args=None):
         metavar="LABEL",
         help="Store the password in the OS keyring under LABEL. It is stored once the "
         "options of the run are settled and before the operation itself: a run that is "
-        "refused for its options stores nothing, a run that fails later has stored it.",
+        "refused while its options are settled stores nothing, a run that is refused or "
+        "fails after that has stored it.",
     )
     keyring_group.add_argument(
         "--keyring-load",
