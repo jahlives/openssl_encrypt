@@ -852,7 +852,11 @@ class TestWrapperKeyCopy:
                 output,
                 b"file password",
                 hash_config={"sha256": 1, "pbkdf2_iterations": 1000},
-                algorithm="ml-kem-768-hybrid",
+                # gitlab#410: a KEM algorithm with a key ID and no key pair is
+                # refused before anything is written (see the test below), so
+                # the copy code is only a second line of defence. It is driven
+                # here through a name the refusal does not know.
+                algorithm="x-test-kem",
                 keystore_file=str(tmp_path / "keys.pqc"),
                 keystore_password=STRONG,
                 key_id="wanted",
@@ -860,6 +864,33 @@ class TestWrapperKeyCopy:
                 **extra,
             )
         return written[0], open(output, "rb").read(), calls, capsys.readouterr().err
+
+    def test_kem_with_key_id_and_no_pair_is_refused_before_anything_is_written(self, tmp_path):
+        from openssl_encrypt.modules.crypt_errors import UserFacingRefusal
+
+        written, calls = [], []
+        output = tmp_path / "out.enc"
+        with mock.patch.object(
+            keystore_wrapper, "original_encrypt_file", _fake_encrypt_with_embedded_key(written)
+        ), mock.patch.object(
+            keystore_utils, "store_pqc_key_in_keystore", lambda *a, **k: calls.append(k)
+        ), pytest.raises(
+            UserFacingRefusal
+        ):
+            keystore_wrapper.encrypt_file_with_keystore(
+                str(tmp_path / "in"),
+                str(output),
+                b"file password",
+                hash_config={"sha256": 1, "pbkdf2_iterations": 1000},
+                algorithm="ml-kem-768-hybrid",
+                keystore_file=str(tmp_path / "keys.pqc"),
+                keystore_password=STRONG,
+                key_id="wanted",
+                dual_encryption=True,
+            )
+        assert written == [] and calls == []
+        assert not output.exists()
+        assert not (tmp_path / "keys.pqc").exists()
 
     def test_refused_copy_leaves_the_file_alone(self, tmp_path, capsys):
         written, on_disk, calls, err = self._run(tmp_path, None, capsys)
