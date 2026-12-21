@@ -1085,7 +1085,7 @@ SECRET_VALUE_CLI_OPTIONS = frozenset(
 )
 
 
-def _write_generated_password_file(path, password):
+def _write_generated_password_file(path, password, created=None):
     """Write a `--random` generated password to a file only its owner can read.
 
     The generated password is the only thing standing between an attacker and
@@ -1098,6 +1098,10 @@ def _write_generated_password_file(path, password):
     Args:
         path: Destination, created 0600 and refused if it already exists.
         password: The generated password.
+        created: Called (without arguments) as soon as the exclusive create
+            succeeded - from then on the file is this run's, whatever happens
+            to the write and the syncs that follow (a signal in between must
+            still find it announced). Never called for a path that existed.
 
     Raises:
         ValueError: If the destination already exists.
@@ -1113,6 +1117,8 @@ def _write_generated_password_file(path, password):
     # would otherwise subtract from).
     fd = create_secure_file(path, PermissionLevel.OWNER_ONLY, exclusive=True)
     try:
+        if created is not None:
+            created()
         os.write(fd, (password + "\n").encode("utf-8"))
         os.fsync(fd)
     finally:
@@ -5902,7 +5908,16 @@ def _settle_requested_algorithm(args) -> None:
     # Whatever a caller's namespace carries here is not a template this run
     # loaded (and validated): the configuration step would use it unchecked.
     args._loaded_template_config = None
+    # ... and no password file of an EARLIER run in this process is this run's
+    args._random_password_file_written = False
     action = getattr(args, "action", None)
+    if action in ("encrypt", "rekey") and isinstance(getattr(args, "template", None), str):
+        # A named template is loaded here, once, for the whole run: a template
+        # that is missing or refused ends the run now - before a password is
+        # generated and delivered, a credential is read or an output is
+        # claimed - and not in the configuration step, which reuses this load.
+        if args.template:
+            args._loaded_template_config = (args.template, get_template_config(args.template))
     if action not in ("encrypt", "rekey"):
         # recorded as "nothing asked for": no later step reads more into it
         args.algorithm_explicit = bool(getattr(args, "algorithm_explicit", False))
@@ -5944,6 +5959,13 @@ def _settle_requested_algorithm(args) -> None:
         # The alias only stands for a default; --cascade was typed. The
         # alias's template stays, its algorithm goes.
         _cascade_over_alias = requested
+        if is_post_quantum_hybrid(requested):
+            _refuse_request(
+                args,
+                f"--cascade and {_alias_flags_given(args) or 'the alias'} contradict each "
+                f"other: the alias asks for a post-quantum hybrid ({shown}), a cascade is "
+                "a symmetric cipher chain. Give one of them.",
+            )
         requested, shown, is_chain = None, "", False
         args.algorithm_requested = None
         args.algorithm_explicit = False
@@ -5980,9 +6002,9 @@ def _settle_requested_algorithm(args) -> None:
                 "preset selects its own cipher chain. Give one of them - or, for a chain "
                 f"of your own, {chain_form} (no preset name).",
             )
-        if _cascade_over_alias and action == "rekey":
+        if _cascade_over_alias:
             text = (
-                f"rekey writes the cascade of --cascade "
+                f"{action} writes the cascade of --cascade "
                 f"{'standard' if args.cascade == 'standard' else args.cascade}; "
                 f"{sanitize_for_display(str(_cascade_over_alias))[:60]} "
                 f"(selected by {_alias_flags_given(args) or 'an alias'}) is not used."
@@ -6022,12 +6044,10 @@ def _settle_requested_algorithm(args) -> None:
         elif getattr(args, "standard", False):
             replaces = "the profile's cascade (aes-256-gcm, then chacha20-poly1305)"
         elif getattr(args, "template", None):
+            _kept = args._loaded_template_config
             try:
-                _loaded = get_template_config(args.template)
-                # kept with its name: reused only for that very template
-                args._loaded_template_config = (args.template, _loaded)
-                named = _loaded["hash_config"].get("algorithm")
-            except Exception:  # the configuration step reports a template it cannot load
+                named = _kept[1]["hash_config"].get("algorithm") if _kept else None
+            except Exception:  # an odd template: the configuration step reports it
                 named = None
             if named and named != EncryptionAlgorithm.FERNET.value:
                 replaces = f"the template's cipher ({sanitize_for_display(str(named))[:60]})"
@@ -11453,7 +11473,14 @@ def main_with_args(args=None):
                     # before the envelope is modified.
                     if _random_out:
                         try:
-                            _write_generated_password_file(_random_out, generated_password)
+                            _write_generated_password_file(
+                                _random_out,
+                                generated_password,
+                                # gitlab#411: this run's file from the create on
+                                created=lambda: setattr(
+                                    args, "_random_password_file_written", True
+                                ),
+                            )
                         except Exception as _e:
                             # Never echo the password itself in the message.
                             if isinstance(_e, FileExistsError):
@@ -11478,11 +11505,8 @@ def main_with_args(args=None):
                             # before os.write/os.fsync failed, leaving a partial
                             # orphan a retry would refuse; no ciphertext exists
                             # (gitlab#182).
-                            args._random_password_file_written = True  # (partly)
                             _warn_orphan_random_password(args, ciphertext_maybe_written=False)
                             raise SystemExit(1)
-                        # gitlab#411: from here on the file is this run's
-                        args._random_password_file_written = True
                         if not args.quiet:
                             eprint(
                                 f"\nGenerated password written to "
@@ -12240,7 +12264,6 @@ def main_with_args(args=None):
                 "pbkdf2_iterations": getattr(args, "pbkdf2_iterations", 0),
             }
 
-    _note_alias_rekey_outcome(args)  # gitlab#411: the configuration is settled here
     if getattr(args, "_keyring_store_pending", False) and getattr(args, "keyring_store", None):
         # (moved here from the password resolution, see there)
         try:
@@ -12309,6 +12332,9 @@ def main_with_args(args=None):
             # a generated password may already have been delivered (gitlab#223)
             _warn_orphan_random_password(args, ciphertext_maybe_written=False)
             sys.exit(1)
+
+    # gitlab#411: the configuration is settled and passed its gates here
+    _note_alias_rekey_outcome(args)
 
     # Debug the hash configuration if debug mode is enabled
     if args.debug:

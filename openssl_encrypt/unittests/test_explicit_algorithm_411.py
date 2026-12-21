@@ -1526,13 +1526,78 @@ class TestALateRefusalLeavesNothingBehind(unittest.TestCase):
             self.assertNotIn(phrase, err)
         self.assertFalse(os.path.exists(out))
 
-    def test_the_flag_is_set_where_the_file_is_written(self):
+    def test_the_flag_is_set_as_soon_as_this_run_created_the_file(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "pw.txt")
+        events = []
+        real_write = os.write
+
+        def write(fd, data):
+            events.append("write")
+            return real_write(fd, data)
+
+        with mock.patch.object(os, "write", side_effect=write):
+            crypt_cli._write_generated_password_file(
+                path, "generated", created=lambda: events.append("created")
+            )
+        # before the write and the syncs: a signal in between finds it announced
+        self.assertEqual(events[:2], ["created", "write"])
+        # a path that already exists is never labelled as this run's
+        events.clear()
+        with self.assertRaises(Exception):
+            crypt_cli._write_generated_password_file(
+                path, "another", created=lambda: events.append("created")
+            )
+        self.assertEqual(events, [])
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "generated\n")
         import inspect
 
         source = inspect.getsource(crypt_cli.main_with_args)
-        write = source.index("_write_generated_password_file(_random_out, generated_password)")
-        self.assertEqual(source.count("args._random_password_file_written = True"), 2)
-        self.assertGreater(source.index("args._random_password_file_written = True"), write)
+        self.assertIn("created=lambda: setattr(", source)
+        self.assertNotIn("args._random_password_file_written = True", source)
+
+    def test_the_flag_of_an_earlier_run_does_not_survive_into_the_next(self):
+        for action in ("encrypt", "rekey", "decrypt", "info"):
+            args = types.SimpleNamespace(
+                action=action,
+                algorithm="fernet" if action != "rekey" else None,
+                cascade=None,
+                json=False,
+                input=None,
+                _random_password_file_written=True,
+            )
+            with mock.patch.object(crypt_cli, "_source_algorithm_of", return_value=None):
+                crypt_cli._settle_requested_algorithm(args)
+            self.assertFalse(args._random_password_file_written, action)
+
+    def test_a_template_that_cannot_be_used_ends_the_run_before_a_password_is_delivered(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        src, out = os.path.join(tmp, "plain"), os.path.join(tmp, "out.enc")
+        with open(src, "wb") as handle:
+            handle.write(PLAINTEXT)
+        password_file = os.path.join(tmp, "pw.txt")
+        with mock.patch.object(
+            crypt_cli, "_resolve_second_password", side_effect=AssertionError("credential used")
+        ):
+            code, _stdout, err = _run_cli(
+                ["encrypt", "-i", src, "-o", out, "--template", "no-such-template-411"]
+                + ["--random", "24", "--random-password-out", password_file]
+            )
+        self.assertNotEqual(code, 0, err)
+        self.assertFalse(os.path.exists(password_file), "no password was generated and delivered")
+        self.assertFalse(os.path.exists(out))
+
+    def test_the_note_about_a_fernet_alias_comes_after_the_last_gate(self):
+        import inspect
+
+        source = inspect.getsource(crypt_cli.main_with_args)
+        note = source.index("_note_alias_rekey_outcome(args)")
+        self.assertEqual(source.count("_note_alias_rekey_outcome(args)"), 1)
+        self.assertGreater(note, source.index("_reject_zero_pass_kdf_rounds(hash_config)"))
+        self.assertGreater(note, source.rindex("_reject_unapplied_kdf_parameters("))
 
 
 class TestSmallThings(_Case):
@@ -1573,6 +1638,7 @@ class TestSmallThings(_Case):
 
     def test_a_template_that_a_caller_planted_is_never_used(self):
         planted = {"hash_config": {"algorithm": "aes-gcm", "sha256": 1}}
+        real = crypt_cli.get_template_config
         for action in ("encrypt", "rekey", "decrypt", "info"):
             for value in (planted, ("quick", planted), ("other", planted)):
                 with self.subTest(action=action, value=type(value).__name__):
@@ -1586,9 +1652,14 @@ class TestSmallThings(_Case):
                         _loaded_template_config=value,
                     )
                     crypt_cli._settle_requested_algorithm(args)
-                    self.assertIsNone(args._loaded_template_config)
+                    kept = args._loaded_template_config
+                    if action in ("encrypt", "rekey"):
+                        # the named template, really loaded by this run
+                        self.assertEqual(kept, ("quick", real("quick")))
+                        self.assertNotEqual(kept[1], planted)
+                    else:
+                        self.assertIsNone(kept)
         # what the settlement loads itself is kept with its name ...
-        real = crypt_cli.get_template_config
         args = types.SimpleNamespace(
             action="encrypt",
             algorithm="fernet",
@@ -1657,9 +1728,31 @@ class TestSmallThings(_Case):
             cascade="standard",
             json=False,
         )
-        crypt_cli._settle_requested_algorithm(args)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            crypt_cli._settle_requested_algorithm(args)
         self.assertEqual(args.algorithm, "fernet")
         self.assertIsNone(crypt_cli._explicit_single_algorithm(args))
+        self.assertIn("encrypt writes the cascade of --cascade standard", err.getvalue())
+        self.assertIn("aes-gcm", err.getvalue())
+        # ... but never at the price of the post-quantum part an alias asked for
+        for action in ("encrypt", "rekey"):
+            args = types.SimpleNamespace(
+                action=action,
+                algorithm="ml-kem-1024-hybrid",
+                algorithm_explicit=True,
+                algorithm_from_alias=True,
+                quantum_safe="pq-high",
+                cascade="standard",
+                json=False,
+                input=None,
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+                crypt_cli._settle_requested_algorithm(args)
+            self.assertEqual(caught.exception.code, 1)
+            self.assertIn("--quantum-safe pq-high", err.getvalue())
+            self.assertIn("post-quantum hybrid", err.getvalue())
 
     def test_the_note_about_a_fernet_alias_on_rekey_waits_for_the_outcome(self):
         from openssl_encrypt.modules import json_output
