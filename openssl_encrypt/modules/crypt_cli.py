@@ -168,6 +168,26 @@ def resolve_identity_store_path(args):
 _MAX_RECIPIENTS_SHOWN = 64
 
 
+# gitlab#339: auto-detection only needs the header, which sits in front of the
+# payload. Reading the whole file here loaded a multi-gigabyte input into
+# memory once per detection pass. The prefix is far larger than any header the
+# bounded parser below accepts (1 MiB of JSON).
+_DETECT_PREFIX_CAP = 4 * 1024 * 1024
+
+
+def _read_detection_prefix(input_file: str) -> bytes:
+    """Read the leading bytes of a file that format auto-detection may use.
+
+    Args:
+        input_file: Path to the (possibly encrypted) input file.
+
+    Returns:
+        At most ``_DETECT_PREFIX_CAP`` bytes from the start of the file.
+    """
+    with open(input_file, "rb") as f:
+        return f.read(_DETECT_PREFIX_CAP)
+
+
 def _detect_metadata_loads(metadata_json):
     """Bounded parse of an untrusted header for decrypt auto-detection
     (gitlab#237, scan F3). Runs the JSON security scan (1 MiB size cap, nesting
@@ -210,8 +230,7 @@ def detect_encryption_type(input_file: str) -> dict:
     import json
 
     try:
-        with open(input_file, "rb") as f:
-            content = f.read()
+        content = _read_detection_prefix(input_file)
 
         metadata = None
 
@@ -13527,7 +13546,8 @@ def main_with_args(args=None):
                 import json
 
                 with open(args.input, "rb") as f:
-                    content = f.read()
+                    # gitlab#339: only the header prefix is needed here.
+                    content = f.read(_DETECT_PREFIX_CAP)
                     # Check if it's the new format: base64(metadata):base64(data)
                     if b":" in content:
                         colon_pos = content.index(b":")
