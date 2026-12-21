@@ -561,8 +561,11 @@ class USBDriveCreator:
                             previous_path,
                             previous_salt if usable else self._LEGACY_FIXED_SALT,
                         )
-                    self._write_drive_file(salt_path, salt)
-                self._commit_workspace_vault(vault_path, vault_blob)
+                    pair_confirmed = self._write_drive_file(salt_path, salt) is True
+                else:
+                    pair_confirmed = True
+                if self._commit_workspace_vault(vault_path, vault_blob) is not True:
+                    pair_confirmed = False
             except BaseException:
                 vault_after = self._file_identity(vault_path)
                 vault_replaced = vault_after != vault_before
@@ -599,8 +602,22 @@ class USBDriveCreator:
                         )
                 raise
             # the pair is in place: the kept copy has done its job (also one
-            # left behind by an earlier run that was cut off)
-            self._remove_previous_salt(previous_path)
+            # left behind by an earlier run that was cut off) - once the drive
+            # has CONFIRMED the pair (gitlab#398). Until then the old salt is
+            # the only way back to the old vault should the new one not have
+            # reached the medium.
+            if pair_confirmed:
+                self._remove_previous_salt(previous_path)
+            elif os.path.lexists(previous_path):
+                message = (
+                    "WARNING: the drive did not confirm that the new salt and vault are on "
+                    f"the medium; {self.CONFIG_DIR}/{self.PREVIOUS_SALT_FILE} (the drive's "
+                    "previous salt, no secret) was kept. Eject / unmount the drive safely. "
+                    "The copy is removed by the next create-usb whose write the drive "
+                    "confirms."
+                )
+                logger.warning(message)
+                eprint(message)
 
             # Create encrypted workspace with transparent encryption support
             workspace_info = self._create_encrypted_workspace(
@@ -1746,20 +1763,38 @@ class USBDriveCreator:
             The files in the order ``sorted(rglob("*"))`` gave them.
         """
         found: List[Path] = []
-        pending: List[Tuple[Path, int, str]] = [(source_dir, 0, "")]
+        pending: List[Tuple[Path, int, str, Any]] = [(source_dir, 0, "", None)]
         budget = [0]
+        checked = bounded or visited is not None
         while pending:
-            current, depth, relative = pending.pop()
+            current, depth, relative, queued = pending.pop()
             # Only an entry that vanished is skipped: one that cannot be
             # examined must stop the seal (its caller removes the loose files).
             try:
+                # gitlab#398: this walk has no descriptor to hold on to, so the
+                # directory is examined before AND after it is listed (and
+                # must be the one that was queued): names read from a
+                # directory that was swapped meanwhile are not sealed.
+                before = os.lstat(current) if checked else None
                 if bounded:
                     names = cls._bounded_listing(current, budget)
                 else:
                     names = os.listdir(current)
-                if visited is not None:
+                if checked:
                     here = os.lstat(current)
-                    visited[relative] = (here.st_dev, here.st_ino)
+                    identity = (here.st_dev, here.st_ino)
+                    if (
+                        cls._is_link_like(here)
+                        or not stat.S_ISDIR(here.st_mode)
+                        or (before.st_dev, before.st_ino) != identity
+                        or (queued is not None and queued != identity)
+                    ):
+                        raise USBCreationError(
+                            f"Cannot seal: {relative.rstrip('/') or current.name} was replaced while it "
+                            "was listed. Nothing was sealed or removed."
+                        )
+                    if visited is not None:
+                        visited[relative] = identity
             except FileNotFoundError:
                 continue
             except OSError as error:
@@ -1791,7 +1826,9 @@ class USBDriveCreator:
                             f"{cls._MAX_WORKSPACE_DEPTH} directories. Nothing was sealed "
                             "or removed."
                         )
-                    pending.append((path, depth + 1, f"{relative}{name}/"))
+                    pending.append(
+                        (path, depth + 1, f"{relative}{name}/", (entry.st_dev, entry.st_ino))
+                    )
                 elif stat.S_ISREG(entry.st_mode):
                     found.append(path)
         if visited is not None:
@@ -2146,6 +2183,10 @@ class USBDriveCreator:
                 for member in old.getmembers():
                     if member.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
                         expected += room(member.name, member.size)
+        # Never more than a vault can hold (plus the archive's end): what
+        # does not fit is refused below, file by file, before it is read -
+        # a refusal that says so, not a MemoryError.
+        expected = min(expected, limit + 2 * 10240)
         buf = io.BytesIO()
         scratch: Optional[_WipedSource] = None
         carried_view = None
@@ -2177,7 +2218,13 @@ class USBDriveCreator:
                                     "Unlock and check it, remove the vault and run "
                                     "create-usb again."
                                 )
-                            if buf.tell() + 512 + member.size > limit:
+                            # what it took in the old archive (headers
+                            # included), exactly: a vault that was sealed is
+                            # never turned away by an estimate
+                            taken_before = max(512, member.offset_data - member.offset) + 512 * (
+                                (member.size + 511) // 512
+                            )
+                            if buf.tell() + taken_before > limit:
                                 raise too_large()
                             if (
                                 getattr(member, "sparse", None) is None
@@ -2214,7 +2261,7 @@ class USBDriveCreator:
                                 name,
                             )
                             continue
-                        if buf.tell() + 512 + size > limit:
+                        if buf.tell() + room(name, size) > limit:
                             raise too_large()
                         # gitlab#398: a file that grew, shrank or was written to
                         # while it was read is not what the vault would hold - the
@@ -2400,6 +2447,8 @@ class USBDriveCreator:
             cls._walks_by_descriptor()
             and os.unlink in os.supports_dir_fd
             and os.rmdir in os.supports_dir_fd
+            and os.rename in os.supports_dir_fd
+            and os.link in os.supports_dir_fd
         )
 
     @classmethod
@@ -2431,6 +2480,89 @@ class USBDriveCreator:
             return hmac.compare_digest(source.digest_of_the_rest(), digest)
         finally:
             source.wipe()
+
+    @classmethod
+    def _matches_opened(cls, entry, opened) -> bool:
+        """Whether a name (examined without following) is the opened, hashed file.
+
+        Args:
+            entry: ``lstat`` of the name.
+            opened: ``fstat`` of the descriptor that was hashed.
+        """
+        if (
+            not stat.S_ISREG(entry.st_mode)
+            or cls._is_link_like(entry)
+            or entry.st_size != opened.st_size
+        ):
+            return False
+        if entry.st_ino and opened.st_ino:
+            if entry.st_ino != opened.st_ino:
+                return False
+            if entry.st_dev and opened.st_dev and entry.st_dev != opened.st_dev:
+                return False
+        return True
+
+    def _remove_hashed_leaf(
+        self,
+        name: str,
+        leaf: str,
+        opened,
+        kept: List[str],
+        dir_fd: Optional[int] = None,
+        directory: Optional[str] = None,
+    ) -> None:
+        """Remove the file that was hashed - not whatever stands at its name now.
+
+        gitlab#398: between the hash and an ``unlink`` by name the name can
+        be given to another file. So the name is first moved to a random one
+        in the same directory, THAT entry is compared with the hashed
+        descriptor, and only then removed. An entry that is not the hashed
+        file is put back with a hard link (which never replaces a name);
+        where that is not possible it stays under the random name and is
+        reported - it is never renamed over anything.
+
+        Args:
+            name: The file's name in the vault (for the report).
+            leaf: Its name in its directory.
+            opened: ``fstat`` of the descriptor that was hashed.
+            kept: Receives what was not removed.
+            dir_fd: The opened directory (walk by descriptor), or None.
+            directory: The directory's path (walk by path).
+        """
+
+        def at(entry_name: str) -> str:
+            return entry_name if dir_fd is not None else os.path.join(directory, entry_name)
+
+        one = {"dir_fd": dir_fd} if dir_fd is not None else {}
+        two = {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd} if dir_fd is not None else {}
+        aside = f".{secrets.token_hex(8)}.sealed"
+        try:
+            os.stat(at(aside), follow_symlinks=False, **one)
+        except FileNotFoundError:
+            pass
+        else:  # (a 64-bit random name that is taken: leave everything alone)
+            kept.append(name)
+            return
+        os.rename(at(leaf), at(aside), **two)
+        try:
+            same = self._matches_opened(os.stat(at(aside), follow_symlinks=False, **one), opened)
+        except OSError:
+            same = False
+        if same:
+            os.unlink(at(aside), **one)
+            return
+        try:
+            if os.link in os.supports_follow_symlinks:
+                os.link(at(aside), at(leaf), follow_symlinks=False, **two)
+            else:
+                os.link(at(aside), at(leaf), **two)
+            os.unlink(at(aside), **one)
+            kept.append(name)
+        except (OSError, NotImplementedError):
+            kept.append(
+                f"{name} (set aside as {aside} in its directory; it could not be put back "
+                "under its name)"
+            )
 
     @staticmethod
     def _sealed_file_flags() -> int:
@@ -2487,8 +2619,12 @@ class USBDriveCreator:
                     os.open(path, self._sealed_file_flags()), "rb", buffering=0
                 ) as handle:
                     same = self._is_the_sealed_content(handle, record)
+                    opened = os.fstat(handle.fileno())
+                # (closed first: an open file cannot be renamed on Windows)
                 if same:
-                    os.unlink(path)
+                    self._remove_hashed_leaf(
+                        name, path.name, opened, kept, directory=str(path.parent)
+                    )
                 else:
                     kept.append(name)
             except FileNotFoundError:
@@ -2555,6 +2691,12 @@ class USBDriveCreator:
                         continue
                     current_fd, current_parts = fd, parents
                 try:
+                    # examined before it is opened: what is no regular file
+                    # (a FIFO, a device, a link) is not opened at all
+                    examined = os.stat(leaf, dir_fd=current_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(examined.st_mode) or self._is_link_like(examined):
+                        kept.append(name)
+                        continue
                     leaf_fd = os.open(leaf, self._sealed_file_flags(), dir_fd=current_fd)
                 except FileNotFoundError:
                     continue
@@ -2564,10 +2706,14 @@ class USBDriveCreator:
                 try:
                     with os.fdopen(leaf_fd, "rb", buffering=0) as handle:
                         same = self._is_the_sealed_content(handle, record)
-                    if same:
-                        os.unlink(leaf, dir_fd=current_fd)
-                    else:
-                        kept.append(name)
+                        if same:
+                            # the descriptor stays open: its identity is what
+                            # the entry is compared with
+                            self._remove_hashed_leaf(
+                                name, leaf, os.fstat(handle.fileno()), kept, dir_fd=current_fd
+                            )
+                        else:
+                            kept.append(name)
                 except FileNotFoundError:
                     continue
                 except OSError:
@@ -2595,10 +2741,14 @@ class USBDriveCreator:
             root_fd = os.open(source_dir, dir_flags)
         except OSError:
             return 1
-        # [descriptor, name in the parent, names still to visit, entries left]
+        # [descriptor, name in the parent, names still to visit, entries left,
+        #  whether the seal walked it]
         levels: list = []
         budget = [0]
         result = 0
+        # gitlab#398: only a directory the seal walked is removed when it is
+        # empty; one that appeared since is not this seal's to remove.
+        walked = set(directories.values())
         try:
             try:
                 if not self._same_identity(os.fstat(root_fd), directories.get("")):
@@ -2609,7 +2759,7 @@ class USBDriveCreator:
             except OSError:
                 os.close(root_fd)
                 return 1
-            levels.append([root_fd, None, iter(names), 0])
+            levels.append([root_fd, None, iter(names), 0, True])
             while levels:
                 level = levels[-1]
                 dir_fd, own_name = level[0], level[1]
@@ -2621,6 +2771,8 @@ class USBDriveCreator:
                         result = level[3]
                     elif level[3]:
                         levels[-1][3] += level[3]
+                    elif not level[4]:
+                        levels[-1][3] += 1
                     else:
                         try:
                             os.rmdir(own_name, dir_fd=levels[-1][0])
@@ -2643,7 +2795,8 @@ class USBDriveCreator:
                     level[3] += 1
                     continue
                 try:
-                    if not os.path.samestat(entry, os.fstat(sub_fd)):
+                    inside = os.fstat(sub_fd)
+                    if not os.path.samestat(entry, inside):
                         raise OSError(errno.ESTALE, "replaced")
                     below = self._bounded_listing(sub_fd, budget)
                     if below is None:
@@ -2652,7 +2805,9 @@ class USBDriveCreator:
                     os.close(sub_fd)
                     level[3] += 1
                     continue
-                levels.append([sub_fd, entry_name, iter(below), 0])
+                levels.append(
+                    [sub_fd, entry_name, iter(below), 0, (inside.st_dev, inside.st_ino) in walked]
+                )
         finally:
             for level in levels:
                 try:
@@ -2675,9 +2830,10 @@ class USBDriveCreator:
             return 1
         if top is None:
             return 1
-        # [path, names still to visit, entries left]
-        levels: list = [[str(source_dir), iter(top), 0]]
+        # [path, names still to visit, entries left, whether the seal walked it]
+        levels: list = [[str(source_dir), iter(top), 0, True]]
         result = 0
+        walked = set(directories.values())
         while levels:
             level = levels[-1]
             entry_name = next(level[1], None)
@@ -2687,6 +2843,8 @@ class USBDriveCreator:
                     result = level[2]
                 elif level[2]:
                     levels[-1][2] += level[2]
+                elif not level[3]:
+                    levels[-1][2] += 1
                 else:
                     try:
                         os.rmdir(level[0])
@@ -2711,7 +2869,7 @@ class USBDriveCreator:
             if names is None:
                 level[2] += 1
                 continue
-            levels.append([below, iter(names), 0])
+            levels.append([below, iter(names), 0, (entry.st_dev, entry.st_ino) in walked])
         return result
 
     def _seal_workspace_vault(
@@ -4242,7 +4400,9 @@ if __name__ == "__main__":
             dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         except OSError:
             # Windows has no directory handles to sync (and no O_DIRECTORY):
-            # there the synced content is all that can be confirmed.
+            # there the synced content is all that can be confirmed. (OPEN,
+            # gitlab#398: a durable rename there would be MoveFileExW with
+            # MOVEFILE_WRITE_THROUGH; not done - it cannot be tested here.)
             # Elsewhere a directory that cannot be opened leaves the rename
             # unconfirmed.
             return confirmed and not hasattr(os, "O_DIRECTORY")

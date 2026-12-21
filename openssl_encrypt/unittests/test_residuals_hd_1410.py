@@ -598,12 +598,15 @@ class TestTheWalkAndTheCleanUpDoNotRecurse(_Drive):
                     usb_creator.USBDriveCreator, "_walks_by_descriptor", return_value=descriptor
                 ), mock.patch.object(self.creator, "_seal_workspace_vault", seal_then_add):
                     count, left = self.creator._seal_and_clear(self.unlocked, self.vault, KEY)
-                self.assertEqual((count, left), (3, 1))
+                # a/b was walked by the seal and is empty now: it goes. The
+                # directories that appeared afterwards were never sealed:
+                # they stay, empty or not.
+                self.assertEqual((count, left), (3, 2))
                 self.assertEqual(
                     sorted(
                         p.relative_to(self.unlocked).as_posix() for p in self.unlocked.rglob("*")
                     ),
-                    ["a", "a/keep", "a/keep/new.txt"],
+                    ["a", "a/keep", "a/keep/new.txt", "empty", "empty/inner"],
                 )
                 shutil.rmtree(self.unlocked)
                 self.unlocked.mkdir()
@@ -901,6 +904,314 @@ class TestAWriteOutThatIsNotConfirmed(_Drive):
         self.assertIs(confirmed, True)
         self.assertEqual(err.getvalue(), "")
         self.assertFalse(usb_creator._durability_warning_given)
+
+
+class TestTheLeafBetweenTheHashAndTheUnlink(_Drive):
+    """What is removed is the file that was hashed, whatever stands at its
+    name by then."""
+
+    def _ways(self):
+        return [False] + ([True] if BY_DESCRIPTOR else [])
+
+    def _seal_with_a_swap(self, swap, descriptor):
+        real = usb_creator.USBDriveCreator._is_the_sealed_content
+
+        def hashed_then_swapped(handle, record):
+            same = real(handle, record)
+            if record[0] == "sub/db.bin":
+                swap()
+            return same
+
+        err = io.StringIO()
+        with mock.patch.object(
+            usb_creator.USBDriveCreator, "_walks_by_descriptor", return_value=descriptor
+        ), mock.patch.object(
+            usb_creator.USBDriveCreator,
+            "_is_the_sealed_content",
+            staticmethod(hashed_then_swapped),
+        ):
+            with contextlib.redirect_stderr(err):
+                outcome = self.creator._seal_and_clear(self.unlocked, self.vault, KEY)
+        return outcome, err.getvalue()
+
+    def test_another_file_at_the_name_survives_under_it(self):
+        for descriptor in self._ways():
+            with self.subTest(descriptor=descriptor):
+                self._write({"sub/db.bin": b"sealed", "top.txt": b"t"})
+                target = self.unlocked / "sub" / "db.bin"
+
+                def swap():
+                    os.rename(target, self.tmp / "taken-away")
+                    target.write_bytes(b"a newer file")
+
+                (count, left), shown = self._seal_with_a_swap(swap, descriptor)
+                self.assertEqual((count, left), (2, 1))
+                self.assertEqual(target.read_bytes(), b"a newer file")
+                self.assertEqual([p.name for p in (self.unlocked / "sub").iterdir()], ["db.bin"])
+                self.assertIn("sub/db.bin", shown)
+                shutil.rmtree(self.unlocked)
+                os.unlink(self.tmp / "taken-away")
+                self.unlocked.mkdir()
+
+    def test_where_it_cannot_be_put_back_it_is_kept_and_named(self):
+        """No hard links (FAT): never renamed back over a name - the file
+        stays under the name it was set aside to, and that is said."""
+        for descriptor in self._ways():
+            with self.subTest(descriptor=descriptor):
+                self._write({"sub/db.bin": b"sealed", "top.txt": b"t"})
+                target = self.unlocked / "sub" / "db.bin"
+
+                def swap():
+                    os.rename(target, self.tmp / "taken-away")
+                    target.write_bytes(b"a newer file")
+
+                with mock.patch.object(
+                    usb_creator.os, "link", side_effect=PermissionError(1, "no hard links")
+                ):
+                    (count, left), shown = self._seal_with_a_swap(swap, descriptor)
+                self.assertEqual((count, left), (2, 1))
+                names = [p.name for p in (self.unlocked / "sub").iterdir()]
+                self.assertEqual(len(names), 1)
+                self.assertNotEqual(names, ["db.bin"])
+                self.assertEqual((self.unlocked / "sub" / names[0]).read_bytes(), b"a newer file")
+                self.assertIn(names[0], shown)
+                shutil.rmtree(self.unlocked)
+                os.unlink(self.tmp / "taken-away")
+                self.unlocked.mkdir()
+
+    def test_a_name_that_exists_is_never_replaced_on_the_way_back(self):
+        for descriptor in self._ways():
+            with self.subTest(descriptor=descriptor):
+                self._write({"sub/db.bin": b"sealed", "top.txt": b"t"})
+                target = self.unlocked / "sub" / "db.bin"
+                real_link = os.link
+
+                def swap():
+                    os.rename(target, self.tmp / "taken-away")
+                    target.write_bytes(b"a newer file")
+
+                def link_after_a_third_file(src, dst, **kwargs):
+                    target.write_bytes(b"yet another file")
+                    return real_link(src, dst, **kwargs)
+
+                with mock.patch.object(usb_creator.os, "link", link_after_a_third_file):
+                    (count, left), shown = self._seal_with_a_swap(swap, descriptor)
+                self.assertEqual(count, 2)
+                self.assertEqual(left, 2)
+                self.assertEqual(target.read_bytes(), b"yet another file")
+                contents = sorted(p.read_bytes() for p in (self.unlocked / "sub").iterdir())
+                self.assertEqual(contents, [b"a newer file", b"yet another file"])
+                shutil.rmtree(self.unlocked)
+                os.unlink(self.tmp / "taken-away")
+                self.unlocked.mkdir()
+
+    def test_an_untouched_file_leaves_no_trace(self):
+        for descriptor in self._ways():
+            with self.subTest(descriptor=descriptor):
+                self._write({"sub/db.bin": b"sealed", "top.txt": b"t"})
+                (count, left), shown = self._seal_with_a_swap(lambda: None, descriptor)
+                self.assertEqual((count, left), (2, 0))
+                self.assertEqual(shown, "")
+                self.assertFalse(self.unlocked.exists())
+                self.unlocked.mkdir()
+
+    @unittest.skipUnless(POSIX, "needs a FIFO")
+    def test_what_is_no_regular_file_is_not_opened(self):
+        for descriptor in self._ways():
+            with self.subTest(descriptor=descriptor):
+                self._write({"db.bin": b"sealed"})
+                target = self.unlocked / "db.bin"
+                real = self.creator._seal_workspace_vault
+                real_open = os.open
+                opened = []
+
+                def seal(*args, **kwargs):
+                    result = real(*args, **kwargs)
+                    target.unlink()
+                    os.mkfifo(target)
+                    return result
+
+                def watching_open(path, *args, **kwargs):
+                    if os.fspath(path) in ("db.bin", str(target)):
+                        opened.append(path)
+                    return real_open(path, *args, **kwargs)
+
+                err = io.StringIO()
+                with mock.patch.object(
+                    usb_creator.USBDriveCreator, "_walks_by_descriptor", return_value=descriptor
+                ), mock.patch.object(self.creator, "_seal_workspace_vault", seal):
+                    with contextlib.redirect_stderr(err):
+                        count, left = self.creator._seal_and_clear(self.unlocked, self.vault, KEY)
+                    # (the walk itself opens the file: only the clean-up is watched)
+                self.assertEqual((count, left), (1, 1))
+                self.assertIn("db.bin", err.getvalue())
+                shutil.rmtree(self.unlocked)
+                self.unlocked.mkdir()
+                self._write({"db.bin": b"sealed"})
+                with mock.patch.object(
+                    usb_creator.USBDriveCreator, "_walks_by_descriptor", return_value=descriptor
+                ):
+                    sealed, directories, kept = [], {}, []
+                    self.creator._build_workspace_vault(
+                        self.unlocked, KEY, sealed=sealed, directories=directories
+                    )
+                    target.unlink()
+                    os.mkfifo(target)
+                    with mock.patch.object(usb_creator.os, "open", watching_open):
+                        if descriptor:
+                            self.creator._remove_sealed_by_descriptor(
+                                self.unlocked, sealed, directories, kept
+                            )
+                        else:
+                            self.creator._remove_sealed_by_path(
+                                self.unlocked, sealed, directories, kept
+                            )
+                self.assertEqual(kept, ["db.bin"])
+                self.assertEqual(opened, [])
+                shutil.rmtree(self.unlocked)
+                self.unlocked.mkdir()
+
+
+class TestTheBufferIsCapped(_Drive):
+    def test_a_file_that_does_not_fit_is_refused_before_it_is_read(self):
+        """The header and padding count: 4400 bytes need 5120 in the archive."""
+        self._write({"a.bin": b"a" * 4400})
+        added = []
+        real = tarfile.TarFile.addfile
+
+        def addfile(archive, info, fileobj=None):
+            added.append(info.name)
+            return real(archive, info, fileobj)
+
+        with mock.patch.object(usb_creator.USBDriveCreator, "_MAX_VAULT_CLEARTEXT_BYTES", 5000):
+            with mock.patch.object(tarfile.TarFile, "addfile", addfile):
+                with self.assertRaises(USBCreationError) as caught:
+                    self.creator._build_workspace_vault(self.unlocked, KEY)
+        self.assertIn("more than a vault can", str(caught.exception))
+        self.assertEqual(added, [])
+
+    def test_the_allocation_is_capped_with_a_carried_vault(self):
+        self._write({"old.bin": b"o" * 3000})
+        self.creator._seal_and_clear(self.unlocked, self.vault, KEY)
+        blob = self.vault.read_bytes()
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        carried = io.BytesIO(AESGCM(KEY).decrypt(blob[:12], blob[12:], None))
+        self.unlocked.mkdir()
+        self._write({f"new{i}.bin": b"n" * 100_000 for i in range(5)})
+        sizes = []
+        real = io.BytesIO
+
+        class Watched(real):
+            def write(self, data):
+                written = super().write(data)
+                sizes.append(len(self.getbuffer()))
+                return written
+
+        limit = 20_000
+        try:
+            with mock.patch.object(
+                usb_creator.USBDriveCreator, "_MAX_VAULT_CLEARTEXT_BYTES", limit
+            ), mock.patch("io.BytesIO", Watched):
+                with self.assertRaises(USBCreationError) as caught:
+                    self.creator._build_workspace_vault(self.unlocked, KEY, carried=carried)
+        finally:
+            self.creator._wipe_buffer(carried)
+        self.assertIn("more than a vault can", str(caught.exception))
+        self.assertTrue(sizes)
+        self.assertLessEqual(max(sizes), limit + 2 * 10240)
+        self.assertEqual(len(set(sizes)), 1)
+
+
+class TestTheWalkByPathChecksTheDirectoryTwice(_Drive):
+    def test_a_directory_replaced_while_it_is_listed(self):
+        self._write({"sub/a.txt": b"a", "top.txt": b"t"})
+        other = self.tmp / "other"
+        other.mkdir()
+        (other / "host.txt").write_bytes(b"another directory")
+        real = usb_creator.USBDriveCreator._bounded_listing
+        done = []
+
+        def listing(where, budget):
+            names = real(where, budget)
+            if os.path.basename(os.fspath(where)) == "sub" and not done:
+                done.append(1)
+                os.rename(self.unlocked / "sub", self.tmp / "moved")
+                os.rename(other, self.unlocked / "sub")
+            return names
+
+        with mock.patch.object(
+            usb_creator.USBDriveCreator, "_walks_by_descriptor", return_value=False
+        ), mock.patch.object(
+            usb_creator.USBDriveCreator, "_bounded_listing", staticmethod(listing)
+        ):
+            with self.assertRaises(USBCreationError) as caught:
+                self.creator._seal_and_clear(self.unlocked, self.vault, KEY)
+        self.assertIn("sub was replaced while it was listed", str(caught.exception))
+        self.assertFalse(self.vault.exists())
+        self.assertTrue((self.unlocked / "top.txt").exists())
+
+
+class TestThePreviousSaltOfADrive(unittest.TestCase):
+    """create-usb keeps the old salt until the new pair is CONFIRMED."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.usb = self.tmp / "usb"
+        self.usb.mkdir()
+        self.creator = usb_creator.USBDriveCreator()
+        self.portable = self.usb / self.creator.PORTABLE_DIR
+        self.config = self.portable / self.creator.CONFIG_DIR
+        self.data = self.portable / self.creator.DATA_DIR
+        self.salt = self.config / self.creator.SALT_FILE
+        self.previous = self.config / self.creator.PREVIOUS_SALT_FILE
+        self.vault = self.data / self.creator.VAULT_FILENAME
+        usb_creator._durability_warning_given = False
+        self.addCleanup(setattr, usb_creator, "_durability_warning_given", False)
+
+    def _create(self):
+        with mock.patch.object(self.creator, "_copy_openssl_encrypt_project", return_value={}):
+            return self.creator.create_portable_usb(
+                str(self.usb), USB_PASSWORD, force=True, hash_config={"sha256": 3}
+            )
+
+    def _key(self):
+        return self.creator._derive_encryption_key(
+            usb_creator.SecureBytes(USB_PASSWORD.encode()), {"sha256": 3}, self.salt.read_bytes()
+        )
+
+    def _seal_a_file(self):
+        unlocked = self.data / "unlocked"
+        unlocked.mkdir(parents=True)
+        (unlocked / "notes.txt").write_bytes(b"sealed notes")
+        self.creator._seal_and_clear(unlocked, self.vault, self._key())
+
+    def test_kept_when_the_drive_did_not_confirm(self):
+        self._create()
+        self._seal_a_file()
+        old_salt = self.salt.read_bytes()
+        err = io.StringIO()
+        with mock.patch.object(
+            usb_creator.os, "fsync", side_effect=OSError(errno.EINVAL, "no")
+        ), contextlib.redirect_stderr(err):
+            with self.assertLogs(usb_creator.logger, level="WARNING") as logs:
+                self._create()
+        self.assertEqual(self.previous.read_bytes(), old_salt)
+        self.assertNotEqual(self.salt.read_bytes(), old_salt)
+        self.assertTrue(any(self.creator.PREVIOUS_SALT_FILE in line for line in logs.output))
+        # the next write that is confirmed removes it
+        self._create()
+        self.assertFalse(self.previous.exists())
+        dest = self.tmp / "out"
+        self.creator._unlock_workspace_vault(self.vault, dest, self._key())
+        self.assertEqual((dest / "notes.txt").read_bytes(), b"sealed notes")
+
+    def test_removed_when_it_did(self):
+        self._create()
+        self._seal_a_file()
+        self._create()
+        self.assertFalse(self.previous.exists())
 
 
 if __name__ == "__main__":
