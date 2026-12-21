@@ -39,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Flatpak build** (gitlab#388). `build-flatpak.sh` adds the flathub
+  remote and installs the runtime and SDK per user, the cmake and ninja
+  build modules are no longer shipped in the image, and an informational
+  CI job audits the Flatpak lockfile with a hash-locked pip-audit.
+
 - **CI: the full unit-test suite runs on `ci/*` scratch branches and exports
   junit results; `scripts/ci_test_run.py` pushes, polls and compares**
   (gitlab#345, github#200). The GitLab host (runner tag `high-cpu`) already
@@ -587,6 +592,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   independent of the process environment.
 
 ### Security
+
+- **Plugin worker: further system calls refused** (gitlab#402). The
+  system-call filter also refuses the fs-verity, inode-version,
+  encryption-policy and btrfs subvolume-flag ioctls for every plugin, and
+  file leases and pipe resizing. A worker whose host has died exits before
+  loading the plugin.
+
+- **A failed streamed decryption overwrites its staged output**
+  (gitlab#384). The temporary `.part` file is overwritten through its own
+  descriptor before the name is removed, and a leftover is always
+  reported.
+
+- **PQC data cipher is never substituted** (gitlab#385). The native PQC
+  path refuses to write ChaCha20-Poly1305 under the `xchacha20-poly1305`
+  label when the XChaCha implementation cannot be loaded, and an unknown
+  data-cipher label is refused before any KEM operation. On the 1.5 line
+  decryption fails closed as well; on the 1.4 line only encryption
+  changes and every existing file decrypts as before.
+
+- **Key material handling in the liboqs wrappers** (gitlab#381, hardening).
+  KEM shared secrets are no longer copied into immutable objects on the
+  way to the password wrap and the recovery-slot key, and a secret shorter
+  than 32 bytes is refused. Registry signing uses the caller's wipeable
+  key buffer, decapsulation frees its native key object, and wrapper
+  objects free their native state exactly once. An algorithm that the
+  installed liboqs has not enabled is reported as unavailable.
+
+- **Keyserver client: bounded transfers, terminal-only trust confirmation**
+  (gitlab#381, gitlab#403). A response is limited to 1 MiB while it is
+  received (also for redirect answers, which are never followed), must be
+  uncompressed, and has a total time budget. A key fetched from a
+  keyserver is confirmed on the terminal; standard input is not read for
+  it, so piping an answer no longer confirms a key, and without a terminal
+  the key is not trusted. Every open of the key cache refuses a symbolic
+  link. `cache_ttl_seconds` and `cache_max_entries` must be integers
+  (1.4 line: other values load with a warning as before). After an
+  anonymous registration the client ID is written to an owner-only file
+  whose path is printed, and shown on screen only on a terminal.
+
+- **Password policy for additional new passwords** (gitlab#351). A new
+  second password on `encrypt`, a new keystore password (creation, master
+  password change, separate key password) and the master password of
+  `create-usb` are checked against the password policy. The 1.5 line
+  refuses a password that fails it unless `--force-password` is given;
+  the 1.4 line prints a warning and continues. Passwords that open
+  existing data are never checked. The custom common-password list is
+  read with size and entry limits; a list that cannot be used is an error
+  on the 1.5 line and a warning on the 1.4 line, and an option that
+  weakens the selected policy level is named. On the 1.5 line
+  `derive-password` refuses the policy options it never applied.
+
+- **Bounded reads while detecting and checking files** (gitlab#339).
+  Detecting whether an input is an asymmetric file no longer reads the
+  whole file into memory; only the header is read. The streaming chunk size
+  from a header is validated where it is used. Base64 key and signature
+  fields of identities and key bundles are limited to 256 KiB and identity
+  key files to 1 MiB. On the 1.5 line `verify` holds a header prefix only
+  and walks a streaming payload from disk, `identity import` parses with
+  the bounds the 1.4 line already had, the age scrypt work factor is
+  capped at what the memory limit can serve, and malformed OpenPGP secret
+  key packets end in a format error instead of a traceback.
+
+- **Recovery with a passphrase checks the total key-derivation cost first**
+  (gitlab#339). A recovery passphrase is tried against every passphrase
+  slot of a file, and each try is a full Argon2id run with parameters read
+  from the unauthenticated header, so a crafted file could ask for several
+  minutes of work within the per-slot limits. The summed estimate now goes
+  through the same time and memory ceilings as the main key derivation,
+  and `recover` accepts `--allow-high-kdf-cost` as the override. Slot
+  sets written by this program are far below the ceiling.
 
 - **HSM device binding: the serial stays out of new 1.5 files and out of the
   log; a device can be named when several are connected** (gitlab#355).
@@ -1802,6 +1877,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Windows-only whirlpool marker) no longer leak into `[dev]`.
 
 ### Fixed
+
+- **Importing the package never prompts or builds** (gitlab#338). A
+  missing liboqs is reported on stderr and the build script is named, not
+  run. The unused `convert_metadata_v4_to_v3` is removed.
+
+- **Refusals say why** (gitlab#403). A refused encryption request prints
+  its reason without `--debug` and under `--quiet`: an option no reader
+  honours, a hash or KDF stage that is never run, RandomX enabled but
+  unavailable, Argon2 missing for the remote-pepper wrap. A downgraded
+  remote-pepper blob and an unencrypted embedded PQC key are named too.
+  Wrong-password and integrity failures, and a missing KDF dependency
+  while decrypting, keep the generic text. Content that failed its
+  integrity check is released before the error is raised.
+
+- **The USB helper names an unknown sealed profile** (gitlab#381) instead
+  of reporting a wrong password or tampering.
+
+- **Keystore and keyfile messages** (gitlab#385). A missing argon2 package
+  is no longer reported as a wrong keyfile password, the keystore keyfile
+  reader warns about unencrypted keyfiles, and long values in keystore
+  listings carry a short fingerprint when they are cut.
+
+- **Keystore writes are serialised and atomic; the sub-commands accept the
+  keystore options** (gitlab#382, gitlab#381). Two runs adding a key at the
+  same time no longer lose one of the keys: writers take a lock
+  (`<keystore>.lock`), the keystore is written through a unique temporary
+  file and renamed into place, and a save over a keystore that another
+  process changed in the meantime is refused. A symlinked keystore is
+  updated at the link target. `encrypt --keystore-path` in the
+  sub-command form was ignored and the file was encrypted to a key that
+  was stored nowhere; `encrypt` and `decrypt` now accept
+  `--keystore`/`--keystore-path`, `--keystore-password-file`,
+  `--key-id` and `--dual-encrypt-key` there. Because of the added
+  options the abbreviation `--keystore-pass` is ambiguous on the
+  sub-commands; write `--keystore-password` in full. An encrypt run tries
+  at most 8 dual-encrypted keystore keys with the file password and then
+  adds a new key (name one with `--key-id`), asks for the keystore
+  password once, and prints only fixed reasons when it aborts over the
+  keystore.
+
+- **`identity change-password` on a hardware-only identity is refused**
+  (gitlab#339). It used to ask for two passphrases, ignore them and report
+  success. Loading a keystore file that other users can read prints a
+  warning (nothing is refused).
+
+- **An unreadable `--keystore-password-file` stops the command**
+  (gitlab#339). Such a file used to be answered with an interactive prompt,
+  and under `--quiet` the run continued without a keystore password and
+  failed later without saying why. Every reader of that option now prints
+  the reason (never file content) and exits with status 1.
 
 - **The version module names the same license as the package metadata**
   (gitlab#338). `openssl_encrypt.version` still said MIT; the project
