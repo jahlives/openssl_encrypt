@@ -43,15 +43,9 @@ STDOUT_WHITELIST = [
     # endpoints share, so nothing else needs whitelisting per endpoint.
     (
         "modules/json_output.py",
-        'print(json.dumps({"status": "ok", "data": data}), flush=True)',
-        1,
-        "total-json success envelope",
-    ),
-    (
-        "modules/json_output.py",
-        'print(json.dumps({"status": "error", "error": {"message": str(message)}}), flush=True)',
-        1,
-        "total-json error envelope",
+        "print(json.dumps(document), flush=True)",
+        2,
+        "total-json success and error envelope (gitlab#409: with a warnings member)",
     ),
     # crypt_cli.py — JSON data outputs
     (
