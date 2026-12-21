@@ -5783,6 +5783,11 @@ def _refuse_request(args, message: str) -> None:
         if not document_emitted():
             emit_json_error(message)
     _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
+    try:
+        # no-op unless --random-password-out left a file for this run
+        _warn_orphan_random_password(args, ciphertext_maybe_written=False)
+    except Exception:  # nosec B110 - advisory; the refusal above stands
+        pass
     raise SystemExit(1)
 
 
@@ -5871,6 +5876,12 @@ def _settle_requested_algorithm(args) -> None:
             "--for-compliance requires a keystore for the keys: give --keystore (and "
             "--keystore-password).",
         )
+    if action == "rekey" and getattr(args, "require_keystore", False):
+        _refuse_request(
+            args,
+            "--for-compliance requires a keystore for the keys, which rekey does not use. "
+            "Give --algorithm / --cascade and a template option (--paranoid) instead.",
+        )
     requested = args.algorithm_requested if isinstance(args.algorithm_requested, str) else None
     shown = sanitize_for_display(requested)[:120] if requested else ""
     is_chain = bool(requested) and "," in requested
@@ -5916,11 +5927,42 @@ def _settle_requested_algorithm(args) -> None:
             "not be what is written.",
         )
 
-    # (Whether a Fernet that an alias chose is replaced by a profile or a
-    # template is decided where the configuration is built - by the very
-    # branch that would replace it, see _fernet_replaced_by - and not predicted
-    # here: options such as --argon2-rounds, --use-argon2 or --argon2-preset
-    # are only turned into their stages after this step.)
+    # A Fernet that an alias chose and a template option: what the template
+    # writes is known here exactly (the template branches of the
+    # configuration step look at nothing else), so this is refused now -
+    # before the second password and every credential. Without a template
+    # option the decision depends on options that are only turned into their
+    # stages later (--argon2-rounds, --use-argon2, --argon2-preset ...): that
+    # case is decided by the branch that would replace Fernet, see
+    # _fernet_replaced_by, and not predicted here.
+    if (
+        requested == EncryptionAlgorithm.FERNET.value
+        and getattr(args, "algorithm_from_alias", False)
+        and cascade is None
+        and not (action == "encrypt" and getattr(args, "for_identity", None))
+    ):
+        replaces = None
+        if getattr(args, "paranoid", False):
+            replaces = "the template's cipher (xchacha20-poly1305)"
+        elif getattr(args, "quick", False):
+            replaces = "the template's cipher (aes-gcm-siv)"
+        elif getattr(args, "standard", False):
+            replaces = "the profile's cascade (aes-256-gcm, then chacha20-poly1305)"
+        elif getattr(args, "template", None):
+            try:
+                named = get_template_config(args.template)["hash_config"].get("algorithm")
+            except Exception:  # the configuration step reports a template it cannot load
+                named = None
+            if named and named != EncryptionAlgorithm.FERNET.value:
+                replaces = f"the template's cipher ({sanitize_for_display(str(named))[:60]})"
+        if replaces:
+            _refuse_request(
+                args,
+                f"--crypto-family fernet cannot be combined with this configuration: "
+                f"{replaces} would be written instead of Fernet. Give the key derivation "
+                "explicitly (for example --enable-argon2, without a template) to write a "
+                "Fernet file, or choose another family.",
+            )
 
     is_hybrid = bool(requested) and is_post_quantum_hybrid(requested)
     if is_hybrid and action == "rekey":
@@ -5955,7 +5997,8 @@ def _settle_requested_algorithm(args) -> None:
         from .crypt_cli_helper import get_default_encryption_data
 
         written = getattr(args, "encryption_data", None) or get_default_encryption_data(requested)
-        if requested not in (EncryptionAlgorithm.FERNET.value, written):
+        # (also a typed "fernet": --for never writes it)
+        if requested != written:
             text = (
                 f"--algorithm {shown} is not what encryption to a recipient (--for) "
                 f"writes: the data cipher is {written}. It is chosen with "
@@ -6023,7 +6066,7 @@ def _options_the_default_profile_ignores(args) -> list:
     return found
 
 
-def _fernet_replaced_by(args, what: str) -> None:
+def _fernet_replaced_by(args, what: str, replacement: Optional[str] = None) -> None:
     """Say - or refuse - that a Fernet which was asked for is about to be replaced.
 
     Called by the branches of the configuration step that replace the parser
@@ -6037,15 +6080,27 @@ def _fernet_replaced_by(args, what: str) -> None:
     * Typed (``--algorithm fernet``): replaced as before, and said unless
       ``--quiet``.
 
+    Nothing is said or refused when the replacement IS Fernet (a template
+    whose own cipher is Fernet, e.g. ``--template quick`` / ``--fast``), and
+    nothing on ``encrypt --for`` runs, which do not use the profile's cipher
+    (what they write is settled in :func:`_settle_requested_algorithm`).
+
     Args:
         args: The parsed command line.
         what: What is written instead, for the message.
+        replacement: The algorithm that takes Fernet's place, when it is a
+            single one (None for the cascade).
     """
+    if replacement == EncryptionAlgorithm.FERNET.value:
+        return
+    action = getattr(args, "action", None)
     if not (
         getattr(args, "algorithm_explicit", False)
-        and getattr(args, "action", None) == "encrypt"
+        and action in ("encrypt", "rekey")
         and getattr(args, "algorithm_requested", None) == EncryptionAlgorithm.FERNET.value
     ):
+        return
+    if action == "encrypt" and getattr(args, "for_identity", None):
         return
     if getattr(args, "algorithm_from_alias", False):
         _refuse_request(
@@ -6057,8 +6112,9 @@ def _fernet_replaced_by(args, what: str) -> None:
         )
     if not getattr(args, "quiet", False):
         eprint(
-            f"Note: --algorithm fernet is the built-in default and is replaced by {what}. "
-            "To write a Fernet file, give the key derivation explicitly (for example "
+            f"Note: --algorithm fernet is replaced by {what}"
+            + (" (fernet is the built-in default of encrypt)" if action == "encrypt" else "")
+            + ". To write a Fernet file, give the key derivation explicitly (for example "
             "--enable-argon2, without a template)."
         )
 
@@ -11499,20 +11555,10 @@ def main_with_args(args=None):
                 # or prompt (gitlab#156). A user who believes the password is
                 # now recoverable from the keyring may discard their only
                 # copy of it, so this must never fail silently.
+                # gitlab#411: ... but only after the configuration step below,
+                # so a run that is refused there has not overwritten an entry.
                 if getattr(args, "keyring_store", None) and password:
-                    try:
-                        import keyring as _keyring
-
-                        _keyring.set_password(
-                            "openssl_encrypt", args.keyring_store, password.decode("utf-8")
-                        )
-                        if not args.quiet:
-                            eprint(f"Password stored in keyring as '{args.keyring_store}'")
-                    except ImportError:
-                        pass  # already reported above
-                    except Exception as error:
-                        eprint(f"Error: could not store the password in the keyring: {error}")
-                        eprint("  Do not discard your only copy of it.")
+                    args._keyring_store_pending = True
 
             # Handle rekey password (new password for re-encryption)
             if args.action == "rekey":
@@ -11939,7 +11985,9 @@ def main_with_args(args=None):
             if not args.standard:
                 # gitlab#411 (--standard: said where its cascade is applied)
                 _fernet_replaced_by(
-                    args, f"the template's cipher ({hash_config['hash_config']['algorithm']})"
+                    args,
+                    f"the template's cipher ({hash_config['hash_config']['algorithm']})",
+                    hash_config["hash_config"]["algorithm"],
                 )
             setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
         # Apply cascade mode from template if present
@@ -11958,7 +12006,9 @@ def main_with_args(args=None):
         if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
             if hash_config["hash_config"]["algorithm"]:
                 _fernet_replaced_by(  # gitlab#411
-                    args, f"the template's cipher ({hash_config['hash_config']['algorithm']})"
+                    args,
+                    f"the template's cipher ({hash_config['hash_config']['algorithm']})",
+                    hash_config["hash_config"]["algorithm"],
                 )
                 setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
             else:
@@ -12014,6 +12064,12 @@ def main_with_args(args=None):
             hash_config["hash_config"]["algorithm"] = "aes-gcm-siv"
             # Only apply template's algorithm if user didn't explicitly provide one
             if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
+                if args.action == "rekey":
+                    _fernet_replaced_by(  # gitlab#411
+                        args,
+                        f"the profile's cipher ({hash_config['hash_config']['algorithm']})",
+                        hash_config["hash_config"]["algorithm"],
+                    )
                 setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
             # Apply cascade mode from template if present
             if _profile_cascade_applies(args, hash_config):
@@ -12081,6 +12137,20 @@ def main_with_args(args=None):
                 },
                 "pbkdf2_iterations": getattr(args, "pbkdf2_iterations", 0),
             }
+
+    if getattr(args, "_keyring_store_pending", False) and getattr(args, "keyring_store", None):
+        # (moved here from the password resolution, see there)
+        try:
+            import keyring as _keyring
+
+            _keyring.set_password("openssl_encrypt", args.keyring_store, password.decode("utf-8"))
+            if not args.quiet:
+                eprint(f"Password stored in keyring as '{args.keyring_store}'")
+        except ImportError:
+            pass  # already reported above
+        except Exception as error:
+            eprint(f"Error: could not store the password in the keyring: {error}")
+            eprint("  Do not discard your only copy of it.")
 
     # gitlab#337: surface the independent-path KDF-rounds refusal WITH its
     # reason. encrypt_file raises the same refusal (its pre-artifact gate), but

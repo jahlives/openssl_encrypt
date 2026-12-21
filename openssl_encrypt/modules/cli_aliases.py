@@ -490,12 +490,15 @@ def process_cli_aliases(
 
     The aliases describe how a file is WRITTEN. For ``encrypt`` they select
     their algorithm and template, and combinations that contradict each other
-    are refused (gitlab#411). For every other action (decrypt, info, ...)
+    are refused (gitlab#411); ``rekey`` likewise. For every other action (decrypt, info, ...)
     they are what they were before that: only the two original combination
     checks run, and an alias fills attributes that are missing or None - it
     never selects an algorithm and never refuses a file from being read.
     """
-    writing = getattr(args, "action", None) == "encrypt"
+    # rekey writes a file as well: there an alias used to apply its template
+    # and drop its algorithm (--for-business rekeyed to aes-gcm-siv,
+    # --quantum-safe to a file without any post-quantum part)
+    writing = getattr(args, "action", None) in ("encrypt", "rekey")
     errors = processor.validate_alias_combinations(args, writing=writing)
     if errors:
         return args, errors

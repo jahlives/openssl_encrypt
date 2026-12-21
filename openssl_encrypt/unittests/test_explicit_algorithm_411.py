@@ -153,7 +153,7 @@ class TestTheAlgorithmThatWasAskedFor(_Case):
         code, _stdout, err, seen = self._planned("--algorithm", "fernet")
         self.assertEqual(code, 0, err)
         self._assert_cascade(seen)
-        self.assertIn("Note: --algorithm fernet is the built-in default", err)
+        self.assertIn("Note: --algorithm fernet is replaced by", err)
         code, _stdout, err, seen = self._planned("--algorithm", "fernet", "--quiet")
         self.assertEqual(code, 0, err)
         self._assert_cascade(seen)
@@ -632,6 +632,8 @@ class TestEncryptForARecipient(unittest.TestCase):
         for given, written in (
             (dict(algorithm="xchacha20-poly1305", algorithm_explicit=True), "chacha20-poly1305"),
             (dict(algorithm="aes-gcm-siv", algorithm_explicit=True), "aes-gcm"),
+            # a typed fernet as well: --for never writes it (and no word about a cascade)
+            (dict(algorithm="fernet", algorithm_explicit=True), "aes-gcm"),
             (
                 dict(
                     algorithm="aes-gcm",
@@ -674,7 +676,6 @@ class TestEncryptForARecipient(unittest.TestCase):
                 algorithm_explicit=True,
                 encryption_data="chacha20-poly1305",
             ),
-            dict(algorithm="fernet", algorithm_explicit=True),
         ):
             with self.subTest(given=given):
                 code, err, warnings = self._settle(**given)
@@ -891,6 +892,7 @@ class TestAliases(_Case):
         self.assertIn("instead of Fernet", err)
 
     def test_a_fernet_alias_with_a_key_derivation_of_its_own_is_written(self):
+        ran = 0
         # the configuration step takes its custom branch for each of these; the
         # refusal is decided by that branch, not predicted before it
         for options in (
@@ -900,14 +902,30 @@ class TestAliases(_Case):
             ("--scrypt-rounds", "1", "--scrypt-n", "16384"),
             ("--argon2-preset", "low"),
             ("--enable-argon2", "--argon2-rounds", "1"),
+            ("--argon2-rounds", "3", "--enable-argon2"),
         ):
             with self.subTest(options=options):
                 code, err, seen = self._legacy("--crypto-family", "fernet", *options)
                 if code == 2:
                     continue  # a form this release line's routing does not accept
+                ran += 1
                 self.assertEqual(code, 0, err)
                 self.assertEqual(seen.get("algorithm"), "fernet")
                 self.assertFalse(seen.get("cascade"))
+        # at least one of the forms really reached the configuration step on
+        # this release line (the 1.4 line routes the ones that end in a flag)
+        self.assertGreaterEqual(ran, 1)
+        # the branch itself, on every line: no refusal when the configuration
+        # is not replaced, whatever led there
+        args = types.SimpleNamespace(
+            action="encrypt",
+            algorithm_explicit=True,
+            algorithm_requested="fernet",
+            algorithm_from_alias=True,
+            json=False,
+            quiet=True,
+        )
+        crypt_cli._fernet_replaced_by(args, "the template's cipher (fernet)", "fernet")
 
     def test_alias_errors_under_json_are_one_error_document(self):
         with mock.patch.object(crypt_cli, "encrypt_file", return_value=True):
@@ -985,7 +1003,7 @@ class TestAliases(_Case):
         code, _stdout, err, seen = self._planned("--algorithm", "fernet", "--quick")
         self.assertEqual(code, 0, err)
         self.assertEqual(seen.get("algorithm"), "aes-gcm-siv")
-        self.assertIn("Note: --algorithm fernet is the built-in default", err)
+        self.assertIn("Note: --algorithm fernet is replaced by", err)
         self.assertIn("the template's cipher (aes-gcm-siv)", err)
         code, _stdout, err, seen = self._planned("--algorithm", "fernet", "--paranoid", "--quiet")
         self.assertEqual(code, 0, err)
@@ -1100,7 +1118,7 @@ class TestReadingAFileNeverDependsOnTheseOptions(_Case):
             ["--quantum-safe", "pq-standard", "--for-archival"],
             ["--max-security", "--quick"],
         )
-        for action in self.ACTIONS + ("rekey",):
+        for action in self.ACTIONS:
             for argv in conflicts:
                 with self.subTest(action=action, argv=argv):
                     args = parser.parse_args(argv)
@@ -1217,6 +1235,173 @@ class TestReadingAFileNeverDependsOnTheseOptions(_Case):
 
         with mock.patch.object(builtins, "__import__", side_effect=broken):
             self.assertFalse(crypt_cli._liboqs_usable())
+
+
+class TestATemplateWhoseOwnCipherIsFernet(_Case):
+    """Confirmation review (B1): "replaced by itself" is never reported."""
+
+    def test_the_helper_never_reports_a_replacement_by_the_same_algorithm(self):
+        for alias in (False, True):
+            for action in ("encrypt", "rekey"):
+                args = types.SimpleNamespace(
+                    action=action,
+                    algorithm_explicit=True,
+                    algorithm_requested="fernet",
+                    algorithm_from_alias=alias,
+                    json=False,
+                    quiet=False,
+                )
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    crypt_cli._fernet_replaced_by(args, "the template's cipher (fernet)", "fernet")
+                self.assertEqual(err.getvalue(), "")
+        # ... and a real replacement is: refused for an alias, said for a typed value
+        args = types.SimpleNamespace(
+            action="encrypt",
+            algorithm_explicit=True,
+            algorithm_requested="fernet",
+            algorithm_from_alias=True,
+            json=False,
+            quiet=False,
+        )
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            crypt_cli._fernet_replaced_by(
+                args, "the template's cipher (aes-gcm-siv)", "aes-gcm-siv"
+            )
+        args.algorithm_from_alias = False
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            crypt_cli._fernet_replaced_by(
+                args, "the template's cipher (aes-gcm-siv)", "aes-gcm-siv"
+            )
+        self.assertIn("is replaced by the template's cipher (aes-gcm-siv)", err.getvalue())
+        # nothing was asked for: nothing is said
+        quiet = types.SimpleNamespace(
+            action="encrypt", algorithm_explicit=False, algorithm_requested=None, json=False
+        )
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            crypt_cli._fernet_replaced_by(quiet, "x", "aes-gcm")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_a_typed_fernet_with_the_quick_template_file_is_fernet_without_a_note(self):
+        code, _stdout, err, seen = self._planned("--algorithm", "fernet", "--template", "quick")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen.get("algorithm"), "fernet")
+        self.assertNotIn("is replaced by", err)
+        code, _stdout, err, seen = self._planned("--template", "quick")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen.get("algorithm"), "fernet")
+
+    def _legacy(self, *argv):
+        seen = {}
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return True
+
+        with mock.patch.object(crypt_cli, "encrypt_file", side_effect=spy):
+            code, _stdout, err = _run_cli(
+                [*argv, "encrypt", "-i", self.src, "-o", self.enc], {"CRYPT_PASSWORD": PASSWORD}
+            )
+        if os.path.exists(self.enc):
+            os.unlink(self.enc)
+        return code, err, seen
+
+    def test_the_fernet_family_with_the_fast_alias_writes_fernet(self):
+        # release 1.4.9 wrote Fernet with the quick template for this
+        code, err, seen = self._legacy("--crypto-family", "fernet", "--fast")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen.get("algorithm"), "fernet")
+        self.assertFalse(seen.get("cascade"))
+        self.assertNotIn("instead of Fernet", err)
+
+
+class TestAliasesOnRekey(_Case):
+    """Rekey writes a file too: an alias selects there what its help names."""
+
+    ENV = {"CRYPT_PASSWORD": PASSWORD, "OPENSSL_ENCRYPT_REKEY_PASSWORD": PASSWORD + "2"}
+
+    def _rekey(self, *pre):
+        with mock.patch.object(crypt_core, "rekey_file", return_value=True) as rekey:
+            with mock.patch.object(crypt_cli, "_source_algorithm_of", return_value="aes-gcm"):
+                with mock.patch.object(
+                    crypt_cli, "_resolve_second_password", side_effect=lambda args: None
+                ) as second:
+                    code, stdout, err = _run_cli(
+                        [*pre, "rekey", "-i", self.src, "-o", self.enc], self.ENV
+                    )
+        if os.path.exists(self.enc):
+            os.unlink(self.enc)
+        self.second_password_calls = second.call_count
+        self.stdout = stdout
+        return code, err, (rekey.call_args.kwargs if rekey.call_args else None)
+
+    def test_a_family_with_a_security_level(self):
+        code, err, kwargs = self._rekey("--crypto-family", "chacha", "--secure")
+        self.assertIsNotNone(kwargs, f"rekey_file was not reached (status {code}): {err}")
+        # release 1.4.9 applied the standard template and wrote aes-gcm-siv here
+        self.assertEqual(kwargs.get("new_algorithm"), "chacha20-poly1305", err)
+        self.assertFalse(kwargs.get("cascade"))
+
+    def test_a_post_quantum_alias_is_refused_before_any_password(self):
+        with mock.patch("getpass.getpass", side_effect=AssertionError("prompted")):
+            code, err, kwargs = self._rekey("--quantum-safe", "pq-high", "--secure")
+        self.assertEqual(code, 1, err)
+        self.assertIsNone(kwargs)
+        self.assertIn("rekey cannot write a post-quantum hybrid", err)
+        self.assertEqual(self.second_password_calls, 0)
+
+    def test_the_fernet_family_with_a_template_that_replaces_it(self):
+        code, err, kwargs = self._rekey("--crypto-family", "fernet", "--secure")
+        self.assertEqual(code, 1, err)
+        self.assertIsNone(kwargs)
+        self.assertIn("instead of Fernet", err)
+        # refused in the settlement: no credential was read for it
+        self.assertEqual(self.second_password_calls, 0)
+
+    def test_aliases_that_disagree_are_refused_and_json_gets_a_document(self):
+        code, err, kwargs = self._rekey("--json", "--crypto-family", "chacha", "--for-personal")
+        self.assertEqual(code, 1, err)
+        self.assertIsNone(kwargs)
+        lines = [line for line in self.stdout.strip().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, self.stdout)
+        self.assertEqual(json.loads(lines[0])["status"], "error")
+
+    def test_the_keystore_alias_has_no_meaning_for_rekey(self):
+        args = types.SimpleNamespace(
+            action="rekey", algorithm="aes-gcm", require_keystore=True, json=False, input=None
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                crypt_cli._settle_requested_algorithm(args)
+        self.assertIn("which rekey does not use", err.getvalue())
+
+
+class TestALateRefusalLeavesNothingBehind(unittest.TestCase):
+    def test_the_keyring_is_written_after_the_configuration_step(self):
+        import inspect
+
+        source = inspect.getsource(crypt_cli.main_with_args)
+        store = source.index("_keyring.set_password(")
+        self.assertEqual(source.count("_keyring.set_password("), 1)
+        self.assertGreater(store, source.index("get_template_config(SecurityTemplate.PARANOID)"))
+        self.assertGreater(store, source.index("all_hash_rounds_zero and all_kdfs_disabled"))
+        self.assertLess(source.index("args._keyring_store_pending = True"), store)
+
+    def test_a_refusal_looks_after_a_random_password_that_was_delivered(self):
+        args = types.SimpleNamespace(json=False)
+        with mock.patch.object(crypt_cli, "_warn_orphan_random_password") as warn:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                crypt_cli._refuse_request(args, "no")
+        warn.assert_called_once_with(args, ciphertext_maybe_written=False)
+        # ... and a failing warning never replaces the refusal
+        with mock.patch.object(
+            crypt_cli, "_warn_orphan_random_password", side_effect=RuntimeError("x")
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                crypt_cli._refuse_request(args, "no")
+        self.assertEqual(caught.exception.code, 1)
 
 
 if __name__ == "__main__":
