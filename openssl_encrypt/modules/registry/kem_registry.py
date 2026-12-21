@@ -163,6 +163,34 @@ class KEMBase(AlgorithmBase):
 # ============================================================================
 
 
+def _decapsulate_with_key(alg_name: str, ciphertext: bytes, secret_key) -> "SecureBytes":
+    """Decapsulate with a caller-held secret key and free the keyed object.
+
+    The binding copies the key into a buffer of its own; ``free()`` cleanses
+    that copy and releases the native object (gitlab#381 review: it was never
+    called here, so every call left a key copy and a native object behind).
+    The immutable ``bytes`` handed to the binding cannot be wiped; it is only
+    released.
+
+    Args:
+        alg_name: The liboqs mechanism name.
+        ciphertext: The KEM ciphertext.
+        secret_key: The secret key (bytes, bytearray or SecureBytes).
+
+    Returns:
+        The shared secret.
+    """
+    secret_key_bytes = bytes(secret_key) if isinstance(secret_key, bytearray) else secret_key
+    try:
+        kem = oqs.KeyEncapsulation(alg_name, secret_key_bytes)
+        try:
+            return SecureBytes(kem.decap_secret(ciphertext))
+        finally:
+            kem.free()
+    finally:
+        del secret_key_bytes
+
+
 class MLKEM512(KEMBase):
     """
     ML-KEM-512 (NIST FIPS 203).
@@ -211,18 +239,7 @@ class MLKEM512(KEMBase):
         return ciphertext, SecureBytes(shared_secret)
 
     def decapsulate(self, ciphertext: bytes, secret_key: Union[bytes, SecureBytes]) -> SecureBytes:
-        # Convert SecureBytes to bytes for library
-        secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
-
-        try:
-            # Load secret key and decapsulate
-            kem = oqs.KeyEncapsulation("ML-KEM-512", secret_key_bytes)
-            shared_secret = kem.decap_secret(ciphertext)
-            return SecureBytes(shared_secret)
-        finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+        return _decapsulate_with_key("ML-KEM-512", ciphertext, secret_key)
 
 
 class MLKEM768(KEMBase):
@@ -272,18 +289,7 @@ class MLKEM768(KEMBase):
         return ciphertext, SecureBytes(shared_secret)
 
     def decapsulate(self, ciphertext: bytes, secret_key: Union[bytes, SecureBytes]) -> SecureBytes:
-        # Convert SecureBytes to bytes for library
-        secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
-
-        try:
-            # Load secret key and decapsulate
-            kem = oqs.KeyEncapsulation("ML-KEM-768", secret_key_bytes)
-            shared_secret = kem.decap_secret(ciphertext)
-            return SecureBytes(shared_secret)
-        finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+        return _decapsulate_with_key("ML-KEM-768", ciphertext, secret_key)
 
 
 class MLKEM1024(KEMBase):
@@ -339,18 +345,7 @@ class MLKEM1024(KEMBase):
         return ciphertext, SecureBytes(shared_secret)
 
     def decapsulate(self, ciphertext: bytes, secret_key: Union[bytes, SecureBytes]) -> SecureBytes:
-        # Convert SecureBytes to bytes for library
-        secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
-
-        try:
-            # Load secret key and decapsulate
-            kem = oqs.KeyEncapsulation("ML-KEM-1024", secret_key_bytes)
-            shared_secret = kem.decap_secret(ciphertext)
-            return SecureBytes(shared_secret)
-        finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+        return _decapsulate_with_key("ML-KEM-1024", ciphertext, secret_key)
 
 
 # ============================================================================
@@ -405,18 +400,7 @@ class HQC128(KEMBase):
         return ciphertext, SecureBytes(shared_secret)
 
     def decapsulate(self, ciphertext: bytes, secret_key: Union[bytes, SecureBytes]) -> SecureBytes:
-        # Convert SecureBytes to bytes for library
-        secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
-
-        try:
-            # Load secret key and decapsulate
-            kem = oqs.KeyEncapsulation("HQC-128", secret_key_bytes)
-            shared_secret = kem.decap_secret(ciphertext)
-            return SecureBytes(shared_secret)
-        finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+        return _decapsulate_with_key("HQC-128", ciphertext, secret_key)
 
 
 class HQC192(KEMBase):
@@ -466,18 +450,7 @@ class HQC192(KEMBase):
         return ciphertext, SecureBytes(shared_secret)
 
     def decapsulate(self, ciphertext: bytes, secret_key: Union[bytes, SecureBytes]) -> SecureBytes:
-        # Convert SecureBytes to bytes for library
-        secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
-
-        try:
-            # Load secret key and decapsulate
-            kem = oqs.KeyEncapsulation("HQC-192", secret_key_bytes)
-            shared_secret = kem.decap_secret(ciphertext)
-            return SecureBytes(shared_secret)
-        finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+        return _decapsulate_with_key("HQC-192", ciphertext, secret_key)
 
 
 class HQC256(KEMBase):
@@ -527,18 +500,7 @@ class HQC256(KEMBase):
         return ciphertext, SecureBytes(shared_secret)
 
     def decapsulate(self, ciphertext: bytes, secret_key: Union[bytes, SecureBytes]) -> SecureBytes:
-        # Convert SecureBytes to bytes for library
-        secret_key_bytes = bytes(secret_key) if isinstance(secret_key, SecureBytes) else secret_key
-
-        try:
-            # Load secret key and decapsulate
-            kem = oqs.KeyEncapsulation("HQC-256", secret_key_bytes)
-            shared_secret = kem.decap_secret(ciphertext)
-            return SecureBytes(shared_secret)
-        finally:
-            # Zero secret key copy if original was SecureBytes
-            if isinstance(secret_key, SecureBytes) and secret_key_bytes != secret_key:
-                secure_memzero(bytearray(secret_key_bytes))
+        return _decapsulate_with_key("HQC-256", ciphertext, secret_key)
 
 
 # ============================================================================

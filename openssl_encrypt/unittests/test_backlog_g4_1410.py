@@ -1,6 +1,7 @@
 """Regression tests for the gitlab#381 residuals (final 1.4.10 backlog, group G4)."""
 
 import contextlib
+import gzip
 import http.server
 import importlib.util
 import io
@@ -10,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -117,6 +119,79 @@ class TestForeignDecrypt(unittest.TestCase):
             self.assertEqual(handle.read(), b"plaintext-bytes")
         self.assertEqual(os.stat(self.inp).st_mode & 0o077, 0)
 
+    def test_an_armored_input_named_as_output_is_not_truncated_first(self):
+        """Review: after de-armoring, args.input is a temporary copy."""
+        from openssl_encrypt.modules import crypt_core
+
+        copy = os.path.join(self.tmp, "copy.dearmored")
+        shutil.copy(self.inp, copy)
+        args = self._args(input=copy, output=self.inp)
+        args._original_input = self.inp
+        with mock.patch.object(_age, "decrypt", return_value=b"plaintext-bytes"), mock.patch.object(
+            crypt_core.os, "replace", side_effect=OSError("disk full")
+        ), contextlib.redirect_stderr(io.StringIO()):
+            rc = interop.decrypt_foreign_cli(args)
+        self.assertEqual(rc, 1)
+        with open(self.inp, "rb") as handle:
+            self.assertEqual(handle.read(), b"ciphertext" * 50)
+        with mock.patch.object(_age, "decrypt", return_value=b"plaintext-bytes"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = interop.decrypt_foreign_cli(args)
+        self.assertEqual(rc, 0)
+        with open(self.inp, "rb") as handle:
+            self.assertEqual(handle.read(), b"plaintext-bytes")
+
+    def test_plaintext_never_exists_under_the_mode_of_the_ciphertext(self):
+        from openssl_encrypt.modules import crypt_core
+
+        for linked in (False, True):
+            with self.subTest(hard_linked=linked):
+                with open(self.inp, "wb") as handle:
+                    handle.write(b"ciphertext" * 50)
+                os.chmod(self.inp, 0o644)
+                other = os.path.join(self.tmp, "other-name")
+                if linked:
+                    os.link(self.inp, other)
+                seen = []
+                real_writer = crypt_core._write_replacement_bytes
+                real_replace = os.replace
+
+                def writer(payload, input_file, output_file):
+                    seen.append(os.stat(output_file).st_mode & 0o777)
+                    return real_writer(payload, input_file, output_file)
+
+                def replace(src, dst):
+                    seen.append(os.stat(src).st_mode & 0o777)
+                    return real_replace(src, dst)
+
+                with mock.patch.object(
+                    _age, "decrypt", return_value=b"plaintext-bytes"
+                ), mock.patch.object(
+                    crypt_core, "_write_replacement_bytes", writer
+                ), mock.patch.object(
+                    crypt_core.os, "replace", replace
+                ), contextlib.redirect_stderr(
+                    io.StringIO()
+                ):
+                    rc = interop.decrypt_foreign_cli(self._args(output=self.inp))
+                self.assertEqual(rc, 0)
+                self.assertTrue(seen)
+                self.assertEqual(set(seen), {0o600})
+                self.assertEqual(os.stat(self.inp).st_mode & 0o777, 0o600)
+                if linked:
+                    os.unlink(other)
+
+    def test_a_failed_replacement_gives_the_ciphertext_its_mode_back(self):
+        from openssl_encrypt.modules import crypt_core
+
+        os.chmod(self.inp, 0o644)
+        with mock.patch.object(_age, "decrypt", return_value=b"plaintext-bytes"), mock.patch.object(
+            crypt_core.os, "replace", side_effect=OSError("disk full")
+        ), contextlib.redirect_stderr(io.StringIO()):
+            rc = interop.decrypt_foreign_cli(self._args(output=self.inp))
+        self.assertEqual(rc, 1)
+        self.assertEqual(os.stat(self.inp).st_mode & 0o777, 0o644)
+
     def test_a_symlinked_output_is_still_refused(self):
         link = os.path.join(self.tmp, "link")
         os.symlink(self.inp, link)
@@ -204,6 +279,7 @@ class TestUsbUnknownSealedProfile(unittest.TestCase):
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     sent = 0
+    accept_encoding = None
 
     def log_message(self, *args):  # silence
         return
@@ -224,6 +300,35 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "/small")
             self.send_header("Content-Length", "0")
             self.end_headers()
+        elif self.path == "/gzip":
+            type(self).accept_encoding = self.headers.get("Accept-Encoding")
+            body = gzip.compress(b'{"ok": true}')
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/drip":  # a byte at a time, for as long as the client listens
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for _ in range(2000):
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except OSError:
+                pass
+        elif self.path == "/redirect-endless":
+            self.send_response(302)
+            self.send_header("Location", "/small")
+            self.end_headers()
+            block = b"x" * 65536
+            try:
+                for _ in range(1024):  # 64 MiB
+                    self.wfile.write(block)
+                    type(self).sent += len(block)
+            except OSError:
+                pass
         else:  # /endless: no length, the body ends only when the client goes away
             self.send_response(200)
             self.end_headers()
@@ -279,6 +384,43 @@ class TestKeyserverTransferIsBounded(unittest.TestCase):
             self.session.get(self.base + "/redirect", timeout=10)
         response = self.session.get(self.base + "/redirect", timeout=10, allow_redirects=False)
         self.assertEqual(response.status_code, 307)
+
+    def test_a_redirect_with_an_endless_body_is_cut_off_at_the_cap(self):
+        """Review: requests drained a redirect body before max_redirects applied."""
+        self.session.max_redirects = 0  # what the plugin configures
+        for kwargs in ({}, {"allow_redirects": False}):
+            with self.subTest(kwargs=kwargs):
+                _Handler.sent = 0
+                with self.assertRaises(requests.exceptions.RequestException) as caught:
+                    self.session.get(self.base + "/redirect-endless", timeout=10, **kwargs)
+                self.assertIn("too large", str(caught.exception))
+                self.assertLess(_Handler.sent, 16 * 1024 * 1024)
+
+    def test_requests_never_looks_for_a_redirect_target(self):
+        response = self.session.get(self.base + "/redirect", timeout=10, allow_redirects=False)
+        self.assertIsNone(self.session.get_redirect_target(response))
+        self.assertIsNone(response.next)
+
+    def test_a_compressed_body_is_refused_unread(self):
+        with self.assertRaises(requests.exceptions.RequestException) as caught:
+            self.session.get(self.base + "/gzip", timeout=10)
+        self.assertIn("content encoding", str(caught.exception))
+        self.assertEqual(_Handler.accept_encoding, "identity")
+
+    def test_a_slow_drip_body_runs_into_the_time_budget(self):
+        started = time.monotonic()
+        with mock.patch.object(ksmod, "_body_budget_seconds", return_value=0.5):
+            with self.assertRaises(requests.exceptions.RequestException) as caught:
+                self.session.get(self.base + "/drip", timeout=10)
+        self.assertIn("too long", str(caught.exception))
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_the_time_budget_follows_the_read_timeout(self):
+        self.assertEqual(ksmod._body_budget_seconds((10, 30)), 30.0)
+        self.assertEqual(ksmod._body_budget_seconds(7), 7.0)
+        for value in (None, (10, None), 0, -1, float("inf"), True, "x"):
+            with self.subTest(value=value):
+                self.assertEqual(ksmod._body_budget_seconds(value), ksmod._DEFAULT_BODY_SECONDS)
 
     def test_the_plugin_uses_the_bounded_session(self):
         tmp = Path(tempfile.mkdtemp(prefix="g4-ks-")).resolve()
@@ -344,6 +486,24 @@ class TestKeyserverConfigAndCache(unittest.TestCase):
         self.assertEqual(config.cache_max_entries, 1)
         self.assertIn("must be an integer", err.getvalue())
 
+    def test_non_finite_cache_settings(self):
+        for value in (float("nan"), float("inf")):
+            with self.subTest(value=value):
+                if IS_15_LINE:
+                    with self.assertRaises(ConfigError):
+                        self._config(cache_ttl_seconds=value)
+                    continue
+                # 1.4.x: 1.4.9 loaded such a file, so it keeps loading
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    config = self._config(cache_ttl_seconds=value, cache_max_entries=value)
+                self.assertEqual(
+                    (config.cache_ttl_seconds, config.cache_max_entries), (86400, 1000)
+                )
+                self.assertIn("must be an integer", err.getvalue())
+        with self.assertRaises(ConfigError):
+            self._config(cache_ttl_seconds=float("-inf"))
+
     def test_every_cache_open_refuses_a_link_swapped_in_later(self):
         cache = KeyserverCache(cache_path=self.tmp / "cache.db")
         elsewhere = self.tmp / "elsewhere.db"
@@ -364,9 +524,82 @@ class TestKeyserverConfigAndCache(unittest.TestCase):
     def test_email_registration_shows_the_client_id_through_the_chokepoint(self):
         source = _source(MODULES / "crypt_cli.py")
         self.assertIn(
-            'eprint("Client ID:   " + debug_secret("", str(result["client_id"])))', source
+            'sanitize_for_display(debug_secret("", str(result.get("client_id", ""))))', source
         )
-        self.assertEqual(source.count("sanitize_for_display(result['client_id'])"), 1)
+        # the anonymous flow no longer prints the server's value directly
+        self.assertNotIn("sanitize_for_display(result['client_id'])", source)
+
+    def test_a_client_id_from_the_server_must_look_like_one(self):
+        self.assertEqual(
+            ksmod._server_client_id({"client_id": "cd94f345a0067203e01212fb4fa9ff8b"}),
+            "cd94f345a0067203e01212fb4fa9ff8b",
+        )
+        self.assertIsNone(ksmod._server_client_id({}, required=False))
+        for bad in (None, "", 5, "a b", "id\x1b[2J", "x" * 256, "a/b", ["a"]):
+            with self.subTest(bad=repr(bad)[:20]):
+                with self.assertRaises(ksmod.NetworkError):
+                    ksmod._server_client_id({"client_id": bad})
+        with self.assertRaises(ksmod.NetworkError):
+            ksmod._server_client_id({"client_id": "a b"}, required=False)
+
+    def _registration(self, client_id="cd94f345a0067203e01212fb4fa9ff8b"):
+        return {
+            "client_id": client_id,
+            "access_token": "tok",
+            "expires_at": "2027-01-01T00:00:00Z",
+            "token_type": "Bearer",
+        }
+
+    def test_registration_refuses_a_malformed_client_id_before_saving_tokens(self):
+        plugin = ksmod.KeyserverPlugin(self._config())
+        response = mock.Mock(status_code=200, headers={}, content=b"{}")
+        response.json.return_value = self._registration(client_id="evil\x1b[2J")
+        with mock.patch.object(plugin.session, "post", return_value=response):
+            with self.assertRaises(ksmod.NetworkError):
+                plugin.register()
+        self.assertFalse((self.tmp / "token").exists())
+
+    def test_the_client_id_file_is_private_and_never_overwritten(self):
+        config = self._config()
+        first = config.save_client_id("a" * 32)
+        second = config.save_client_id("b" * 32)
+        self.assertEqual(first, self.tmp / "client_id")
+        self.assertEqual(second, self.tmp / "client_id.1")
+        self.assertEqual(first.read_text(), "a" * 32 + "\n")
+        self.assertEqual(second.read_text(), "b" * 32 + "\n")
+        self.assertEqual(os.stat(first).st_mode & 0o777, 0o600)
+        # a link planted under the next free name is not written through
+        outside = self.tmp / "outside"
+        os.symlink(outside, self.tmp / "client_id.2")
+        third = config.save_client_id("c" * 32)
+        self.assertEqual(third, self.tmp / "client_id.3")
+        self.assertFalse(outside.exists())
+
+    def _register_anonymously(self, isatty):
+        config = self._config()
+        plugin = mock.Mock()
+        plugin.register.return_value = self._registration()
+        args = SimpleNamespace(keyserver_action="register", server=None, email=None)
+        err = io.StringIO()
+        err.isatty = lambda: isatty
+        with mock.patch.object(ksmod, "KeyserverPlugin", return_value=plugin), mock.patch.object(
+            KeyserverConfig, "from_file", return_value=config
+        ), mock.patch.object(sys, "stderr", err):
+            crypt_cli.handle_keyserver_command(args)
+        return err.getvalue()
+
+    def test_anonymous_registration_keeps_the_client_id_out_of_captured_output(self):
+        text = self._register_anonymously(isatty=False)
+        self.assertNotIn("cd94f345a0067203e01212fb4fa9ff8b", text)
+        self.assertIn(str(self.tmp / "client_id"), text)
+        self.assertEqual(
+            (self.tmp / "client_id").read_text().strip(), "cd94f345a0067203e01212fb4fa9ff8b"
+        )
+
+    def test_anonymous_registration_shows_the_client_id_on_a_terminal(self):
+        text = self._register_anonymously(isatty=True)
+        self.assertIn("cd94f345a0067203e01212fb4fa9ff8b", text)
+        self.assertIn(str(self.tmp / "client_id"), text)
 
 
 class TestSharedSecretHandling(unittest.TestCase):
@@ -453,19 +686,115 @@ class TestLiboqsLifetimes(unittest.TestCase):
         public_key, secret_key = algorithm.generate_keypair()
         self.assertIsInstance(secret_key, SecureBytes)
         before = bytes(secret_key)
+        original_init = signature_registry.oqs.Signature.__init__
         with mock.patch.object(
-            signature_registry.oqs, "Signature", wraps=signature_registry.oqs.Signature
+            signature_registry.oqs.Signature, "__init__", autospec=True, side_effect=original_init
         ) as created:
             signature = algorithm.sign(b"message", secret_key)
         # the key was never handed to the binding as an immutable copy
+        self.assertTrue(created.call_args_list)
         for call in created.call_args_list:
-            self.assertEqual(len(call.args), 1)
+            self.assertEqual(len(call.args), 2)  # self, mechanism name
+            self.assertFalse(call.kwargs)
         self.assertEqual(bytes(secret_key), before)
         self.assertTrue(algorithm.verify(b"message", signature, public_key))
         secret_key.clear() if hasattr(secret_key, "clear") else None  # buffer export released
         # an immutable key still signs (the binding's own copy path)
         signature = algorithm.sign(b"message", before)
         self.assertTrue(algorithm.verify(b"message", signature, public_key))
+
+    def test_the_binding_still_has_the_shape_the_shared_buffer_path_relies_on(self):
+        """Fails loudly when a liboqs-python upgrade changes how the key is held."""
+        import inspect
+
+        signature_class = signature_registry.oqs.Signature
+        self.assertTrue(signature_registry._binding_takes_a_shared_key_buffer())
+        self.assertIn("self.secret_key", inspect.getsource(signature_class.sign))
+        free_source = inspect.getsource(signature_class.free)
+        self.assertIn('hasattr(self, "secret_key")', free_source)
+        self.assertIn("OQS_MEM_cleanse", free_source)
+        self.assertNotIn("__del__", vars(signature_class))
+        bare = signature_class("ML-DSA-44")
+        try:
+            self.assertNotIn("secret_key", vars(bare))
+        finally:
+            bare.free()
+
+    def test_a_binding_of_another_shape_takes_the_constructor_path(self):
+        algorithm = signature_registry.MLDSA44()
+        public_key, secret_key = algorithm.generate_keypair()
+        original_init = signature_registry.oqs.Signature.__init__
+        for reason in ("descriptor", "finaliser"):
+            with self.subTest(reason=reason):
+                if reason == "descriptor":
+                    patcher = mock.patch.object(
+                        signature_registry.oqs.Signature, "__slots__", (), create=True
+                    )
+                else:
+                    patcher = mock.patch.object(
+                        signature_registry.oqs.Signature, "__del__", lambda self: None, create=True
+                    )
+                with patcher:
+                    self.assertFalse(signature_registry._binding_takes_a_shared_key_buffer())
+                    with mock.patch.object(
+                        signature_registry.oqs.Signature,
+                        "__init__",
+                        autospec=True,
+                        side_effect=original_init,
+                    ) as created:
+                        signature = algorithm.sign(b"message", secret_key)
+                self.assertEqual(max(len(call.args) for call in created.call_args_list), 3)
+                self.assertTrue(algorithm.verify(b"message", signature, public_key))
+
+    def test_a_failing_sign_leaves_the_key_intact_and_frees_the_signer_once(self):
+        algorithm = signature_registry.MLDSA44()
+        _public_key, secret_key = algorithm.generate_keypair()
+        before = bytes(secret_key)
+        seen = {}
+        original_free = signature_registry.oqs.Signature.free
+
+        def free(instance):
+            seen["calls"] = seen.get("calls", 0) + 1
+            seen["key_attached"] = "secret_key" in vars(instance)
+            return original_free(instance)
+
+        with mock.patch.object(
+            signature_registry.oqs.Signature, "sign", side_effect=RuntimeError("boom")
+        ), mock.patch.object(signature_registry.oqs.Signature, "free", free):
+            with self.assertRaises(RuntimeError):
+                algorithm.sign(b"message", secret_key)
+        self.assertEqual(seen, {"calls": 1, "key_attached": False})
+        self.assertEqual(bytes(secret_key), before)
+        secret_key.clear() if hasattr(secret_key, "clear") else None  # export released
+
+    def test_a_key_of_the_wrong_length_is_refused(self):
+        algorithm = signature_registry.MLDSA44()
+        _public_key, secret_key = algorithm.generate_keypair()
+        for bad in (bytes(secret_key)[:-1], bytearray(bytes(secret_key) + b"x"), b"", bytearray(8)):
+            with self.subTest(length=len(bad)):
+                with self.assertRaises(ValueError) as caught:
+                    algorithm.sign(b"message", bad)
+                self.assertIn("wrong length", str(caught.exception))
+
+    def test_kem_decapsulation_frees_the_keyed_object(self):
+        algorithm = kem_registry.MLKEM768()
+        public_key, secret_key = algorithm.generate_keypair()
+        ciphertext, shared = algorithm.encapsulate(public_key)
+        freed = []
+        original_free = kem_registry.oqs.KeyEncapsulation.free
+
+        def free(instance):
+            freed.append("secret_key" in vars(instance))
+            return original_free(instance)
+
+        with mock.patch.object(kem_registry.oqs.KeyEncapsulation, "free", free):
+            for key in (secret_key, bytes(secret_key)):
+                self.assertEqual(bytes(algorithm.decapsulate(ciphertext, key)), bytes(shared))
+        # each call freed its keyed object, and with it the binding's key copy
+        self.assertEqual(freed, [True, True])
+        source = _source(MODULES / "registry" / "kem_registry.py")
+        self.assertNotIn("secure_memzero(bytearray(secret_key_bytes))", source)
+        self.assertEqual(source.count("oqs.KeyEncapsulation(alg_name, secret_key_bytes)"), 1)
 
     def test_a_mechanism_missing_from_liboqs_is_not_available(self):
         from openssl_encrypt.modules.registry.base import AlgorithmNotAvailableError

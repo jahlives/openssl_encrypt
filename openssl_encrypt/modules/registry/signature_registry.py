@@ -76,15 +76,42 @@ def _mechanism_enabled(alg_name: str) -> bool:
     return alg_name in _ENABLED_SIG_MECHANISMS
 
 
+def _binding_takes_a_shared_key_buffer() -> bool:
+    """Whether ``oqs.Signature`` still has the shape the shared-buffer path needs.
+
+    That path puts a view of the caller's key into the instance attribute
+    ``secret_key`` and removes it again before ``free()``. It is only correct
+    while ``secret_key`` is a plain instance attribute (no descriptor that
+    could copy the key, no ``__slots__``) and the class has no finaliser that
+    frees the native object a second time. Verified against liboqs-python
+    0.12.0; a binding of another shape takes the documented constructor path.
+    """
+    try:
+        for klass in oqs.Signature.__mro__:
+            if klass is object:
+                continue
+            names = vars(klass)
+            if "secret_key" in names or "__slots__" in names or "__del__" in names:
+                return False
+    except Exception:
+        return False
+    return True
+
+
 def _sign_with_key(alg_name: str, message: bytes, secret_key) -> bytes:
     """Sign ``message`` without an extra immutable copy of the key (gitlab#381).
 
     The binding keeps its key in ``Signature.secret_key`` as a ctypes buffer
     built from an immutable ``bytes`` object. For a wipeable key (bytearray /
-    SecureBytes) of the exact length, a ctypes view of the caller's own buffer
-    is handed to the binding instead, and it is detached again BEFORE
-    ``free()`` -- which would otherwise cleanse the caller's key. Any other
-    key takes the binding's own path, whose copy ``free()`` cleanses.
+    SecureBytes), a ctypes view of the caller's own buffer is handed to the
+    binding instead, and it is detached again BEFORE ``free()`` -- which would
+    otherwise cleanse the caller's key. An immutable key, or a binding whose
+    shape is not the verified one, takes the binding's own path, whose copy
+    ``free()`` cleanses.
+
+    The caller must hold the key buffer exclusively for the duration of the
+    call: it is read in place, so a concurrent wipe or change would produce a
+    faulty signature.
 
     Args:
         alg_name: The liboqs mechanism name.
@@ -93,27 +120,39 @@ def _sign_with_key(alg_name: str, message: bytes, secret_key) -> bytes:
 
     Returns:
         The signature.
+
+    Raises:
+        ValueError: The key does not have the length the mechanism requires.
     """
     import ctypes
 
     signer = oqs.Signature(alg_name)
     try:
-        expected = int(signer.details["length_secret_key"])
-    except Exception:
-        expected = -1
-    if isinstance(secret_key, bytearray) and len(secret_key) == expected:
-        view = (ctypes.c_char * expected).from_buffer(secret_key)
         try:
-            signer.secret_key = view
+            expected = int(signer.details["length_secret_key"])
+        except Exception:
+            expected = -1
+        if expected >= 0 and len(secret_key) != expected:
+            # The binding would pad or reject it; never sign with such a key.
+            raise ValueError(f"secret key has the wrong length for {alg_name}")
+        if (
+            expected >= 0
+            and isinstance(secret_key, bytearray)
+            and _binding_takes_a_shared_key_buffer()
+        ):
+            view = (ctypes.c_char * expected).from_buffer(secret_key)
             try:
-                return signer.sign(message)
+                signer.secret_key = view
+                if vars(signer).get("secret_key") is view:
+                    return signer.sign(message)
             finally:
                 # detach first: free() cleanses whatever .secret_key names
-                del signer.secret_key
-                signer.free()
-        finally:
-            del view  # release the buffer export so the owner can wipe it
-    signer.free()
+                try:
+                    vars(signer).pop("secret_key", None)
+                finally:
+                    del view  # release the buffer export so the owner can wipe it
+    finally:
+        signer.free()
     secret_key_bytes = bytes(secret_key) if isinstance(secret_key, bytearray) else secret_key
     try:
         keyed = oqs.Signature(alg_name, secret_key_bytes)

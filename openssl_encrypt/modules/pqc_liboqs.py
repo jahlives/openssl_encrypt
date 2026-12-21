@@ -360,10 +360,11 @@ class PQEncapsulator:
         ``OQS_KEM_free`` is not idempotent, so the attribute is cleared
         before the call and a second ``close()`` does nothing.
         """
-        kem = getattr(self, "kem", None)
+        # pop is one step: two threads closing at once cannot both free it
+        kem = self.__dict__.pop("kem", None)
+        self.__dict__.setdefault("kem", None)
         if kem is None:
             return
-        self.kem = None
         try:
             kem.free()
         except Exception:  # nosec B110 - cleanup must not raise
@@ -520,10 +521,11 @@ class PQSigner:
         ``OQS_SIG_free`` is not idempotent, so the attribute is cleared
         before the call and a second ``close()`` does nothing.
         """
-        sig = getattr(self, "sig", None)
+        # pop is one step: two threads closing at once cannot both free it
+        sig = self.__dict__.pop("sig", None)
+        self.__dict__.setdefault("sig", None)
         if sig is None:
             return
-        self.sig = None
         try:
             sig.free()
         except Exception:  # nosec B110 - cleanup must not raise
