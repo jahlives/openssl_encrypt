@@ -352,10 +352,35 @@ class PQEncapsulator:
             shared_secret = self.kem.decap_secret(ciphertext)
             return shared_secret
 
-    def __del__(self):
+    def close(self) -> None:
+        """Free the native KEM object exactly once (gitlab#381).
+
+        ``generate_keypair`` leaves the secret key in the binding's buffer
+        for as long as this object lives; ``free()`` cleanses it.
+        ``OQS_KEM_free`` is not idempotent, so the attribute is cleared
+        before the call and a second ``close()`` does nothing.
+        """
+        kem = getattr(self, "kem", None)
+        if kem is None:
+            return
+        self.kem = None
+        try:
+            kem.free()
+        except Exception:  # nosec B110 - cleanup must not raise
+            pass
+
+    def __enter__(self) -> "PQEncapsulator":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
         """Clean up resources when the object is destroyed."""
-        if hasattr(self, "kem") and self.kem is not None:
-            self.kem.free()
+        try:
+            self.close()
+        except Exception:  # nosec B110 - interpreter shutdown
+            pass
 
 
 class PQSigner:
@@ -487,10 +512,35 @@ class PQSigner:
         )
         return self.sig.verify(message, signature, public_key)
 
-    def __del__(self):
+    def close(self) -> None:
+        """Free the native signature object exactly once (gitlab#381).
+
+        ``generate_keypair`` leaves the secret key in the binding's buffer
+        for as long as this object lives; ``free()`` cleanses it.
+        ``OQS_SIG_free`` is not idempotent, so the attribute is cleared
+        before the call and a second ``close()`` does nothing.
+        """
+        sig = getattr(self, "sig", None)
+        if sig is None:
+            return
+        self.sig = None
+        try:
+            sig.free()
+        except Exception:  # nosec B110 - cleanup must not raise
+            pass
+
+    def __enter__(self) -> "PQSigner":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
         """Clean up resources when the object is destroyed."""
-        if hasattr(self, "sig") and self.sig is not None:
-            self.sig.free()
+        try:
+            self.close()
+        except Exception:  # nosec B110 - interpreter shutdown
+            pass
 
 
 # Simple usage example

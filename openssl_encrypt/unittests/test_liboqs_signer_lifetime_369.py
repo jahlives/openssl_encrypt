@@ -195,8 +195,16 @@ class TestRegistrySource(unittest.TestCase):
     def test_registry_has_one_literal_per_class(self):
         src = inspect.getsource(reg)
         self.assertNotIn("secure_memzero(bytearray(secret_key_bytes))", src)
-        # every oqs.Signature(...) in the registry takes the class's recorded name
-        self.assertEqual(src.count("oqs.Signature("), src.count("oqs.Signature(self._alg_name"))
+        # every oqs.Signature(...) in the registry takes the class's recorded
+        # name (directly, or as the shared signing helper's alg_name argument,
+        # gitlab#381) -- never a second string literal that could drift
+        import re
+
+        self.assertEqual(re.findall(r"oqs\.Signature\(\s*[\"']", src), [])
+        self.assertEqual(
+            src.count("oqs.Signature("),
+            src.count("oqs.Signature(self._alg_name") + src.count("oqs.Signature(alg_name"),
+        )
         self.assertNotIn("secure_memzero", src, "dead import removed (review B5)")
 
 

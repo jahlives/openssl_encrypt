@@ -49,6 +49,30 @@ except ImportError:
     oqs = None
 
 
+_ENABLED_KEM_MECHANISMS = None
+
+
+def _mechanism_enabled(alg_name: str) -> bool:
+    """Whether liboqs is present AND has ``alg_name`` enabled (gitlab#381).
+
+    Args:
+        alg_name: The liboqs mechanism name.
+
+    Returns:
+        True when a KEM object for ``alg_name`` can be created. If the binding
+        cannot list its mechanisms, the library's presence decides.
+    """
+    global _ENABLED_KEM_MECHANISMS
+    if not LIBOQS_AVAILABLE:
+        return False
+    if _ENABLED_KEM_MECHANISMS is None:
+        try:
+            _ENABLED_KEM_MECHANISMS = frozenset(oqs.get_enabled_kem_mechanisms())
+        except Exception:
+            return True
+    return alg_name in _ENABLED_KEM_MECHANISMS
+
+
 class KEMBase(AlgorithmBase):
     """
     Base class for Key Encapsulation Mechanisms (KEMs).
@@ -167,7 +191,7 @@ class MLKEM512(KEMBase):
 
     @classmethod
     def is_available(cls) -> bool:
-        return LIBOQS_AVAILABLE
+        return _mechanism_enabled("ML-KEM-512")
 
     def __init__(self):
         if not self.is_available():
@@ -229,7 +253,7 @@ class MLKEM768(KEMBase):
 
     @classmethod
     def is_available(cls) -> bool:
-        return LIBOQS_AVAILABLE
+        return _mechanism_enabled("ML-KEM-768")
 
     def __init__(self):
         if not self.is_available():
@@ -296,7 +320,7 @@ class MLKEM1024(KEMBase):
 
     @classmethod
     def is_available(cls) -> bool:
-        return LIBOQS_AVAILABLE
+        return _mechanism_enabled("ML-KEM-1024")
 
     def __init__(self):
         if not self.is_available():
@@ -362,7 +386,7 @@ class HQC128(KEMBase):
 
     @classmethod
     def is_available(cls) -> bool:
-        return LIBOQS_AVAILABLE
+        return _mechanism_enabled("HQC-128")
 
     def __init__(self):
         if not self.is_available():
@@ -423,7 +447,7 @@ class HQC192(KEMBase):
 
     @classmethod
     def is_available(cls) -> bool:
-        return LIBOQS_AVAILABLE
+        return _mechanism_enabled("HQC-192")
 
     def __init__(self):
         if not self.is_available():
@@ -484,7 +508,7 @@ class HQC256(KEMBase):
 
     @classmethod
     def is_available(cls) -> bool:
-        return LIBOQS_AVAILABLE
+        return _mechanism_enabled("HQC-256")
 
     def __init__(self):
         if not self.is_available():
