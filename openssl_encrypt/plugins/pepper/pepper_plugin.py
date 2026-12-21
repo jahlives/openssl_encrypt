@@ -22,6 +22,7 @@ Features:
 import base64
 import logging
 from typing import Dict, List, Optional
+from urllib.parse import quote
 
 import requests
 
@@ -53,6 +54,46 @@ class TOTPRequiredError(PepperError):
     """Raised when TOTP code is required but not provided"""
 
     pass
+
+
+#: gitlab#419: the name of a pepper reaches this client from the header of the
+#: file being decrypted, before the password is checked. Until 1.4.10 it went
+#: into the URL as it was. A name with "?" or "#" was cut there by the HTTP
+#: library, so a release up to 1.4.9 fetched the pepper named by the part in
+#: front of it; the 1.4 line still falls back to that request when the exact
+#: name is not found, the 1.5 line does not.
+PRE_1410_PEPPER_URL_FALLBACK = True
+
+_PEPPER_NAME_MAX_CHARS = 255  # the server's limit for a pepper identifier
+
+
+def _pepper_endpoint(name) -> str:
+    """Build the endpoint of one pepper from its name (gitlab#419).
+
+    The name is one path segment: it is percent-encoded completely, and a
+    name that could never be one (empty, over the server's length limit,
+    with a path separator or a control character, or a dot segment) is
+    refused before any request is made.
+
+    Args:
+        name: The pepper's name.
+
+    Returns:
+        str: ``/peppers/<encoded name>``.
+
+    Raises:
+        PepperError: If the name cannot be a pepper name.
+    """
+    if (
+        not isinstance(name, str)
+        or not name
+        or len(name) > _PEPPER_NAME_MAX_CHARS
+        or name in (".", "..")
+        or "/" in name
+        or any(ord(char) < 32 or ord(char) == 127 for char in name)
+    ):
+        raise PepperError("Invalid pepper name")
+    return "/peppers/" + quote(name, safe="")
 
 
 class PepperPlugin(BasePlugin):
@@ -417,7 +458,20 @@ class PepperPlugin(BasePlugin):
         Raises:
             PepperError: If pepper not found
         """
-        response = self._make_request("GET", f"/peppers/{name}")
+        endpoint = _pepper_endpoint(name)
+        try:
+            response = self._make_request("GET", endpoint)
+        except (NetworkError, AuthenticationError):
+            raise
+        except PepperError:
+            if not (PRE_1410_PEPPER_URL_FALLBACK and any(c in name for c in "?#%")):
+                raise
+            # what releases up to 1.4.9 requested for such a name
+            logger.warning(
+                "Pepper not found under its exact name; trying the request form of "
+                "releases before 1.4.10 for a name with '?', '#' or '%%'"
+            )
+            response = self._make_request("GET", f"/peppers/{name}")
         pepper_b64 = response["pepper_encrypted"]
         return base64.b64decode(pepper_b64)
 
@@ -454,7 +508,7 @@ class PepperPlugin(BasePlugin):
         if description is not None:
             data["description"] = description
 
-        return self._make_request("PUT", f"/peppers/{name}", json_data=data)
+        return self._make_request("PUT", _pepper_endpoint(name), json_data=data)
 
     def delete_pepper(self, name: str) -> Dict:
         """
@@ -469,7 +523,7 @@ class PepperPlugin(BasePlugin):
         Raises:
             PepperError: If pepper not found
         """
-        return self._make_request("DELETE", f"/peppers/{name}")
+        return self._make_request("DELETE", _pepper_endpoint(name))
 
     # Dead Man's Switch
 
