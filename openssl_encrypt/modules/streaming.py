@@ -380,6 +380,8 @@ class _StagedPlaintext:
         # must never overwrite through the kept descriptor, which may by
         # then be the installed output.
         self._installing = False
+        # True when the rename found no file under the staged name.
+        self._moved_away = False
 
     def open(self):
         """Create the staged file (0600, exclusive) and return it open for writing."""
@@ -462,19 +464,48 @@ class _StagedPlaintext:
             raise DecryptionError(
                 "The staged output was replaced during decryption; nothing was written"
             )
+        if not self._identity_reliable:
+            # Without a usable identity the name is all there is, but it is
+            # never taken for ours unless a regular file sits under it: a
+            # link or directory put there is not renamed onto the output
+            # (gitlab#405).
+            try:
+                named = self._lstat_name()
+            except OSError:
+                named = None
+            if named is None or not stat.S_ISREG(named.st_mode):
+                if named is None:
+                    self._moved_away = True
+                raise DecryptionError(
+                    "The staged output was replaced during decryption; nothing was written"
+                )
         if os.name != "posix" and self._kept_fd is not None:
             # an open second handle blocks the rename there
             self._close_kept()
         self._installing = True
-        if self.dir_fd is None:
-            os.replace(self.path, self.output_file)
-        else:
-            os.replace(
-                self.path,
-                os.path.basename(self.output_file),
-                src_dir_fd=self.dir_fd,
-                dst_dir_fd=self.dir_fd,
-            )
+        try:
+            if self.dir_fd is None:
+                os.replace(self.path, self.output_file)
+            else:
+                os.replace(
+                    self.path,
+                    os.path.basename(self.output_file),
+                    src_dir_fd=self.dir_fd,
+                    dst_dir_fd=self.dir_fd,
+                )
+        except FileNotFoundError:
+            # Nothing was renamed: the staged file is no longer under its
+            # name. discard() reports where that leaves the data.
+            self._moved_away = True
+            raise
+        except OSError:
+            # The rename was refused, so the staged file is not the output.
+            # With a usable identity discard() verifies that itself; without
+            # one this answer is all there is, and the file is discarded as
+            # after any other failure instead of being left behind.
+            if not self._identity_reliable:
+                self._installing = False
+            raise
         self.path = None
         self._close_kept()
 
@@ -527,6 +558,43 @@ class _StagedPlaintext:
             return stat.S_ISREG(st.st_mode)
         return self._identity is not None and (st.st_dev, st.st_ino) == self._identity
 
+    def _kept_is_output(self) -> Optional[bool]:
+        """Whether the kept descriptor is the file now under the output name.
+
+        Returns:
+            True or False when both could be looked at, None when that cannot
+            be told (no descriptor, an error, or no usable file identity).
+        """
+        fd = self._kept_fd
+        if fd is None:
+            return None
+        try:
+            kept = os.fstat(fd)
+            if self.dir_fd is None:
+                out = os.lstat(self.output_file)
+            else:
+                out = os.stat(
+                    os.path.basename(self.output_file),
+                    dir_fd=self.dir_fd,
+                    follow_symlinks=False,
+                )
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            return None
+        return (kept.st_dev, kept.st_ino) == (out.st_dev, out.st_ino)
+
+    def _warn_moved_away(self) -> None:
+        """Say that the staged file left its name before it could be installed."""
+        from .crypt_utils import eprint, sanitize_for_display
+
+        shown = os.path.basename(self.path) if self.path else "file"
+        eprint(
+            f"Warning: the staged output {sanitize_for_display(shown)} was moved away during "
+            "decryption and could not be installed; a copy of the decrypted data may remain "
+            "under another name."
+        )
+
     def discard(self) -> None:
         """Overwrite and remove the staged file; never raises.
 
@@ -536,13 +604,40 @@ class _StagedPlaintext:
         path = self.path
         if path is None:
             return
+        if self._moved_away:
+            # Nothing was found under the staged name, so nothing was
+            # installed by this run, yet the data exists wherever the file
+            # was moved to. It is overwritten through the descriptor where
+            # that is certain not to be the output: before any rename was
+            # tried, or when the two can be told apart. Otherwise it is left
+            # and reported (gitlab#405).
+            try:
+                certain = not self._installing or (
+                    self._identity_reliable and self._kept_is_output() is False
+                )
+                if not (certain and self._overwrite()):
+                    self._warn_moved_away()
+            except BaseException:  # nosec B110
+                pass
+            self.path = None
+            self._close_kept()
+            return
         if self._installing:
             # Interrupted in or right after the rename. If the staged name is
             # gone the data IS the output now; if its state cannot be told,
             # an overwrite could hit the installed output. Only a name that
-            # is still there and still ours is discarded as usual.
+            # is still there and provably still ours is discarded as usual:
+            # that needs a usable file identity (a regular file somebody put
+            # under the name proves nothing), and the kept descriptor must
+            # not be the file now under the output name (gitlab#405).
             try:
                 named = self._still_ours()
+                if named is True and (
+                    not self._identity_reliable
+                    # without a descriptor nothing can be overwritten at all
+                    or (self._kept_fd is not None and self._kept_is_output() is not False)
+                ):
+                    named = False
             except BaseException:  # nosec B110
                 named = False
             if named is not True:
@@ -576,6 +671,11 @@ class _StagedPlaintext:
                 else:
                     if not overwritten:
                         problem = "was removed without being overwritten first"
+            elif not overwritten:
+                problem = (
+                    "was moved away during decryption; a copy of the decrypted data may "
+                    "remain under another name"
+                )
             if problem is not None:
                 from .crypt_utils import eprint, sanitize_for_display
 
