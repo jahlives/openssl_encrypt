@@ -241,7 +241,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10, run `info` on files that were encrypted with a RandomX option, decrypt the affected ones and encrypt them again. Treat their content as disclosed to everyone who could read the file, and as unauthenticated. Until the upgrade: always give `--enable-randomx` together with any other RandomX option.
 
-**Disclosure:** tracked as gitlab#409, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while working on gitlab#398.
+**Disclosure:** tracked as gitlab#409 / GHSA-grgp-9m9r-jcrh, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while working on gitlab#398.
 
 ### ADVISORY 2026-55: `derive-password --enable-randomx` Without Rounds Printed the Password Itself as the Derived Value — Resolved
 
@@ -256,7 +256,7 @@ relevant.
 
 **Mitigation for existing installs:** if you used `derive-password --enable-randomx` without `--randomx-rounds` and without hash rounds, change the source password and every place the derived value was used. Give `--randomx-rounds` (or hash rounds) explicitly.
 
-**Disclosure:** tracked as gitlab#407, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while working on gitlab#398.
+**Disclosure:** tracked as gitlab#407 / GHSA-cq2c-g8xq-m8px, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while working on gitlab#398.
 
 ### ADVISORY 2026-54: Plugin "Sandbox" Did Not Contain Plugin Code — Zero-Capability Plugin Could Read, Write and Delete Arbitrary Files — Resolved
 
