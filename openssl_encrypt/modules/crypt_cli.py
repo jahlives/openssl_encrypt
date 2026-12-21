@@ -7777,6 +7777,71 @@ def _rekey_recovery_slot_refusal(input_file) -> Optional[str]:
     )
 
 
+def _rekey_source_header(input_file):
+    """The header of a rekey source, also when the file is ASCII-armored.
+
+    The pre-flight checks of ``rekey`` run before the armored input is
+    de-armored for the operation itself; an armored source is de-armored
+    here into an owner-only temporary file that is removed again.
+
+    Args:
+        input_file: The file named with ``-i``.
+
+    Returns:
+        The result of ``extract_file_metadata``, or None when there is no
+        readable header (``rekey_file`` then reports what is wrong).
+    """
+    import tempfile
+
+    from .armor import dearmor_file, is_armored_file
+    from .crypt_core import extract_file_metadata
+
+    try:
+        if not isinstance(input_file, str) or not os.path.isfile(input_file):
+            return None
+        if not is_armored_file(input_file):
+            return extract_file_metadata(input_file)
+        raw = dearmor_file(input_file)
+        fd, path = tempfile.mkstemp(suffix=".dearmored-header")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+            return extract_file_metadata(path)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    except Exception:
+        return None
+
+
+def _rekey_second_factor_refusal(args) -> Optional[str]:
+    """Why a ``rekey`` run must not start, as far as a second factor goes (gitlab#414).
+
+    The same decision ``rekey_file`` takes, on the header alone and before
+    the output is reserved or a password is asked for.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The error text, or None when the rekey keeps the file's hardware
+        token / remote pepper, the file has none, or the loss was confirmed.
+    """
+    from .crypt_core import rekey_second_factor_refusal
+
+    header = _rekey_source_header(getattr(args, "input", None))
+    if header is None:
+        return None
+    return rekey_second_factor_refusal(
+        header,
+        hardware_token=bool(getattr(args, "hsm", None)),
+        pepper=bool(getattr(args, "pepper", False) or getattr(args, "pepper_name", None)),
+        allow_drop=bool(getattr(args, "allow_drop_second_factor", False)),
+    )
+
+
 def _template_unused_by_for_note(args) -> Optional[str]:
     """What to say when ``encrypt --for`` is combined with a template (gitlab#396).
 
@@ -9402,6 +9467,19 @@ def main_with_args(args=None):
                 emit_json_error(_slot_refusal)
             else:
                 eprint(f"Error: {_slot_refusal}")
+            sys.exit(1)
+
+    # gitlab#414: likewise for a hardware token / remote pepper the file is
+    # bound to and this rekey would not carry over.
+    if args.action == "rekey":
+        _factor_refusal = _rekey_second_factor_refusal(args)
+        if _factor_refusal:
+            if getattr(args, "json", False):
+                from .json_output import emit_json_error
+
+                emit_json_error(_factor_refusal)
+            else:
+                eprint(f"Error: {_factor_refusal}")
             sys.exit(1)
 
     # gitlab#359: an existing explicit output is refused and a new one reserved
@@ -16180,6 +16258,7 @@ def main_with_args(args=None):
                     # header read cannot get the other topology's rounds.
                     expect_independent=_cli_single_pass_kdf_rounds(args),
                     allow_drop_recovery=getattr(args, "allow_drop_recovery", False),
+                    allow_drop_second_factor=getattr(args, "allow_drop_second_factor", False),
                     cascade=rekey_cascade_mode,
                     cipher_names=rekey_cipher_names,
                     cascade_hash=rekey_cascade_hash,

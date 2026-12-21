@@ -14189,6 +14189,81 @@ def _rekey_source_recovery_slots(file_metadata) -> Optional[bool]:
     return bool(encryption.get("dek_slots")) or counted
 
 
+def _rekey_source_second_factors(file_metadata) -> list:
+    """Which second factors the header of a rekey source records (gitlab#414).
+
+    Read from the (unauthenticated) header, like the recovery slots above: a
+    file bound to a hardware token carries ``encryption.hsm_plugin``, a file
+    bound to a remote pepper ``encryption.pepper_plugin``. A decryption loads
+    either on its own from that record; a re-encryption only uses what its
+    caller passes, so a rekey has to look here to know what it would drop.
+
+    Args:
+        file_metadata: Result of :func:`extract_file_metadata`.
+
+    Returns:
+        A list with ``"hsm"`` and / or ``"pepper"``; empty when the header
+        records neither (or is no header this function can read).
+    """
+    metadata = file_metadata.get("metadata") if isinstance(file_metadata, dict) else None
+    encryption = metadata.get("encryption") if isinstance(metadata, dict) else None
+    if not isinstance(encryption, dict):
+        return []
+    factors = []
+    if encryption.get("hsm_plugin"):
+        factors.append("hsm")
+    if encryption.get("pepper_plugin"):
+        factors.append("pepper")
+    return factors
+
+
+def rekey_second_factor_refusal(
+    file_metadata, *, hardware_token: bool, pepper: bool, allow_drop: bool
+) -> Optional[str]:
+    """Why a rekey must not start, as far as the file's second factor goes (gitlab#414).
+
+    A rekey decrypts the file and writes it anew. The decryption finds the
+    hardware token or the remote pepper the header names on its own; the new
+    file is only bound to a factor the rekey is run with. Without this check
+    a rekey of such a file wrote one that opens with the password alone and
+    reported success. A factor of the other kind does not stand in for the
+    one the file has.
+
+    Args:
+        file_metadata: Result of :func:`extract_file_metadata` for the source.
+        hardware_token: The rekey runs with a hardware-token plugin.
+        pepper: The rekey runs with a pepper plugin or a named pepper.
+        allow_drop: The loss of the factor was confirmed
+            (``--allow-drop-second-factor``).
+
+    Returns:
+        The error text, or None when the rekey keeps every factor the header
+        records, the header records none, or the loss was confirmed.
+    """
+    if allow_drop:
+        return None
+    factors = _rekey_source_second_factors(file_metadata)
+    lost, again = [], []
+    if "hsm" in factors and not hardware_token:
+        plugin = file_metadata["metadata"]["encryption"].get("hsm_plugin")
+        lost.append(f"a hardware token (HSM plugin '{sanitize_for_display(str(plugin))[:80]}')")
+        again.append("--hsm PLUGIN")
+    if "pepper" in factors and not pepper:
+        lost.append("a remote pepper")
+        again.append("--pepper-name NAME")
+    if not lost:
+        return None
+    return (
+        "this file is bound to "
+        + " and ".join(lost)
+        + ", and this rekey would write a file that opens with the password alone - "
+        "the second factor would be gone. Give it again ("
+        + " / ".join(again)
+        + ") so that the new file is bound to it, or confirm the loss with "
+        "--allow-drop-second-factor (allow_drop_second_factor=True)."
+    )
+
+
 def rekey_file(
     input_file: str,
     output_file: Optional[str],
@@ -14223,6 +14298,7 @@ def rekey_file(
     xor_mode: str = None,
     expect_independent: bool = None,
     allow_drop_recovery: bool = False,
+    allow_drop_second_factor: bool = False,
 ) -> bool:
     """
     Re-encrypt a file with a new password in a single operation.
@@ -14266,6 +14342,12 @@ def rekey_file(
             none of the source's recovery slots (the slots wrap the old data
             key). Without this confirmation such a rekey is refused before
             the old password is tried.
+        allow_drop_second_factor: gitlab#414. The source is bound to a hardware
+            token or a remote pepper (its header says so) and this rekey runs
+            without that factor: the result would open with the password
+            alone. Without this confirmation such a rekey is refused before
+            the old password is tried; give ``hsm_plugin`` / ``pepper_plugin``
+            to bind the new file to the factor instead.
         pepper_plugin: Pepper plugin instance for re-encryption.
         pepper_name: Pepper name for re-encryption.
         cascade: Enable cascade encryption for re-encryption.
@@ -14354,6 +14436,29 @@ def rekey_file(
         original_algorithm = file_metadata.get("algorithm", EncryptionAlgorithm.FERNET.value)
         original_format_version = file_metadata.get("format_version", 9)
 
+        # gitlab#414: decided on the header alone, before the old password is
+        # tried or a token is asked. The decryption below would load the
+        # factor the header names by itself; the re-encryption would not.
+        _source_factors = _rekey_source_second_factors(file_metadata)
+        _hardware_token_given = hsm_plugin is not None
+        _pepper_given = pepper_plugin is not None or pepper_name is not None
+        _factor_refusal = rekey_second_factor_refusal(
+            file_metadata,
+            hardware_token=_hardware_token_given,
+            pepper=_pepper_given,
+            allow_drop=bool(allow_drop_second_factor),
+        )
+        if _factor_refusal:
+            raise RekeyRefusal(f"Refusing to rekey: {_factor_refusal}")
+        _dropped_factors = [
+            text
+            for name, given, text in (
+                ("hsm", _hardware_token_given, "hardware token"),
+                ("pepper", _pepper_given, "remote pepper"),
+            )
+            if name in _source_factors and not given
+        ]
+
         # Determine encryption settings for re-encryption
         algorithm = new_algorithm if new_algorithm is not None else original_algorithm
         if isinstance(algorithm, str):
@@ -14438,6 +14543,11 @@ def rekey_file(
             # derivation as it is - an explicitly requested XOR mode needs the
             # full re-encrypt below.
             and xor_mode is None
+            # gitlab#414: the header-only path derives the old key without the
+            # token / pepper the source is bound to - the unwrap can only fail
+            # there, as "wrong password". A source with a second factor (kept
+            # or, confirmed, dropped) is decrypted and written anew.
+            and not _source_factors
         )
         if _fast_eligible and _rekey_envelope_fast(
             input_file=input_file,
@@ -14494,6 +14604,13 @@ def rekey_file(
                     "full and the result is not an envelope file"
                     + (" (its recovery slots are dropped)." if _source_slots else ".")
                 )
+
+        if _dropped_factors and not quiet:
+            eprint(
+                "Note: the new file is not bound to the source's "
+                + " and ".join(_dropped_factors)
+                + " (--allow-drop-second-factor): it opens with the new password alone."
+            )
 
         # Step 1: Decrypt to memory
         if not quiet:

@@ -1910,6 +1910,14 @@ def setup_rekey_parser(subparser):
         "shares). Without this flag such a rekey is refused; add new slots "
         "afterwards with add-recovery.",
     )
+    subparser.add_argument(
+        "--allow-drop-second-factor",
+        action="store_true",
+        help="Confirm a rekey of a file that is bound to a hardware token or a remote "
+        "pepper without giving that factor again: the result opens with the new "
+        "password alone. Without this flag such a rekey is refused; give --hsm / "
+        "--pepper-name instead to bind the new file to the factor.",
+    )
 
     # HSM plugin arguments
     hsm_group = subparser.add_argument_group("HSM Options", "Hardware Security Module integration")
