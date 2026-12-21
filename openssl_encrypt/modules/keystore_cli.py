@@ -3163,6 +3163,13 @@ def main():
         "--public-only", action="store_true", help="Export only the public key"
     )
     export_qr_parser.add_argument(
+        "--include-private",
+        action="store_true",
+        help="Export the private key as well (the default of this release line when --public-only is not given; release 1.5 requires it). The image then holds the private key "
+        "compressed but NOT encrypted: whoever sees or copies it has the key. The image "
+        "file is created readable by its owner only and never over an existing file.",
+    )
+    export_qr_parser.add_argument(
         "--multi-qr", action="store_true", help="Allow multi-QR for large keys"
     )
     export_qr_parser.add_argument("--key-password-file", help="File containing the key password")
@@ -3675,6 +3682,102 @@ def handle_add_key_command(args, keystore_password) -> int:
     return 0
 
 
+#: gitlab#417: whether ``export-qr`` needs ``--include-private`` to put the
+#: private key into the image. The 1.5 line refuses an export that names
+#: neither ``--public-only`` nor ``--include-private``; the 1.4 line keeps the
+#: command line of release 1.4.9 (private key by default) and says so.
+QR_PRIVATE_EXPORT_NEEDS_OPTION = False
+
+
+class _QrTargetRefused(Exception):
+    """An ``export-qr`` image path that must not be written (gitlab#417)."""
+
+
+def _qr_image_paths(output_path: str, count: Optional[int]) -> List[str]:
+    """The file names ``export-qr`` writes.
+
+    Args:
+        output_path: The path given on the command line.
+        count: Number of parts of a multi-part export, ``None`` for one image.
+
+    Returns:
+        List[str]: One path per image, in order.
+    """
+    if count is None:
+        return [output_path]
+    base_path = os.path.splitext(output_path)[0]
+    return [f"{base_path}_part_{number:02d}.png" for number in range(1, count + 1)]
+
+
+def _refuse_existing_qr_target(path: str) -> None:
+    """Refuse an image path that already names something (gitlab#417).
+
+    The image is created exclusively, so this is only the early, readable
+    answer: nothing is exported for a path that will be refused anyway.
+
+    Args:
+        path: The image path.
+
+    Raises:
+        _QrTargetRefused: If the name exists (as a file, a link or anything else).
+    """
+    if os.path.lexists(path):
+        raise _QrTargetRefused(
+            f"'{sanitize_for_display(str(path))}' already exists. A key image is never "
+            "written over an existing file or through a link: remove it or give another path."
+        )
+
+
+def _write_qr_image(image, path: str, private: bool) -> None:
+    """Write one QR image to a file this call creates (gitlab#417).
+
+    The image library opened the path like any file: with the mode the umask
+    leaves (world-readable as a rule), through a link at that name and over an
+    existing file. The image of a private export holds the private key
+    unencrypted. The file is now created exclusively and without following a
+    link, owner-only for a private export, and the image is written to that
+    descriptor. A failed write removes the file again.
+
+    Args:
+        image: The PIL image.
+        path: The image path.
+        private: Whether the image holds a private key (owner-only file).
+
+    Raises:
+        _QrTargetRefused: If the path exists or cannot be created safely.
+        OSError: If writing fails.
+    """
+    from .file_permissions import PermissionLevel, create_secure_file
+
+    level = PermissionLevel.OWNER_ONLY if private else PermissionLevel.OWNER_WRITE_PUBLIC_READ
+    try:
+        descriptor = create_secure_file(path, level, exclusive=True)
+    except FileExistsError:
+        raise _QrTargetRefused(
+            f"'{sanitize_for_display(str(path))}' already exists. A key image is never "
+            "written over an existing file or through a link: remove it or give another path."
+        ) from None
+    except OSError as error:
+        raise _QrTargetRefused(
+            f"'{sanitize_for_display(str(path))}' cannot be created: "
+            f"{sanitize_for_display(str(error.strerror or error))}"
+        ) from None
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            image.save(handle, format="PNG")
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass  # not every file system syncs; the content is written
+    except BaseException:
+        try:
+            os.unlink(path)  # created by this call (exclusive create)
+        except OSError:
+            pass
+        raise
+
+
 def handle_export_qr_command(args, keystore_password):
     """Handle export-qr command"""
     if not QR_AVAILABLE:
@@ -3682,7 +3785,43 @@ def handle_export_qr_command(args, keystore_password):
         eprint("Install required dependencies: pip install qrcode[pil] pyzbar")
         return 1
 
+    # gitlab#417: the private key goes into the image only by an explicit choice
+    public_only = bool(getattr(args, "public_only", False))
+    include_private = bool(getattr(args, "include_private", False))
+    if public_only and include_private:
+        eprint("Error: --public-only and --include-private contradict each other.")
+        return 1
+    if not public_only and not include_private:
+        if QR_PRIVATE_EXPORT_NEEDS_OPTION:
+            eprint(
+                "Error: say what to export: --public-only for the public key, or "
+                "--include-private for the private key as well. An image with the private "
+                "key holds it NOT encrypted."
+            )
+            return 1
+        include_private = True
+        # not gated on --quiet: the image is a copy of the private key
+        eprint(
+            "WARNING: no --public-only given: the private key is exported as well. The image "
+            "holds it compressed but NOT encrypted - whoever sees or copies the image has "
+            "the key. Release 1.5 requires --include-private for this; give it (or "
+            "--public-only) to say what you mean."
+        )
+    elif include_private:
+        # not gated on --quiet either
+        eprint(
+            "WARNING: the image will hold the private key compressed but NOT encrypted - "
+            "whoever sees or copies the image has the key."
+        )
+
+    written: List[str] = []
     try:
+        # A single image goes to the given path; refuse it before the keystore
+        # is opened and the key decrypted (the parts of a multi-part export
+        # are only known once the key is encoded, and are checked then).
+        if not getattr(args, "multi_qr", False):
+            _refuse_existing_qr_target(args.output_path)
+
         # Prompt for password if not provided
         if not keystore_password:
             keystore_password = getpass.getpass("Enter keystore password: ")
@@ -3697,8 +3836,8 @@ def handle_export_qr_command(args, keystore_password):
             key_password = password_file_text(args.key_password_file, "key password")
 
         # Export key data
-        eprint(f"Exporting key '{args.key_id}' to QR code...")
-        key_data = keystore.export_key(args.key_id, key_password, not args.public_only)
+        eprint(f"Exporting key '{sanitize_for_display(str(args.key_id))[:120]}' to QR code...")
+        key_data = keystore.export_key(args.key_id, key_password, include_private)
 
         # Serialize key data to bytes (JSON format)
         import json
@@ -3715,27 +3854,46 @@ def handle_export_qr_command(args, keystore_password):
         # Save QR image(s)
         if isinstance(qr_images, list):
             # Multi-QR: save with part numbers
-            base_path = os.path.splitext(args.output_path)[0]
-            for i, img in enumerate(qr_images, 1):
-                part_path = f"{base_path}_part_{i:02d}.png"
-                img.save(part_path)
-                eprint(f"Saved QR part {i}/{len(qr_images)}: {part_path}")
+            paths = _qr_image_paths(args.output_path, len(qr_images))
+            for part_path in paths:
+                _refuse_existing_qr_target(part_path)
+            for i, (img, part_path) in enumerate(zip(qr_images, paths), 1):
+                _write_qr_image(img, part_path, include_private)
+                written.append(part_path)
+                eprint(
+                    f"Saved QR part {i}/{len(qr_images)}: {sanitize_for_display(str(part_path))}"
+                )
             eprint(f"Key exported to {len(qr_images)} QR codes")
         else:
             # Single QR: save directly
-            qr_images.save(args.output_path)
-            eprint(f"Key exported to QR code: {args.output_path}")
+            _write_qr_image(qr_images, args.output_path, include_private)
+            written.append(args.output_path)
+            eprint(f"Key exported to QR code: {sanitize_for_display(str(args.output_path))}")
 
-        key_type = "public+private" if not args.public_only else "public only"
-        eprint(f"Successfully exported {key_type} key '{args.key_id}' to QR code(s)")
+        key_type = "public+private" if include_private else "public only"
+        eprint(
+            f"Successfully exported {key_type} key "
+            f"'{sanitize_for_display(str(args.key_id))[:120]}' to QR code(s)"
+        )
+        written = []  # complete: nothing to take back
         return 0
 
+    except _QrTargetRefused as e:
+        eprint(f"QR export refused: {e}")
+        return 1
     except QRKeyError as e:
         eprint(f"QR export error: {sanitize_for_display(str(e))}")
         return 1
     except Exception as e:
         eprint(f"Export failed: {sanitize_for_display(str(e))}")
         return 1
+    finally:
+        # parts of an export that did not complete: each was created by this run
+        for leftover in written:
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
 
 
 def handle_import_qr_command(args, keystore_password):
