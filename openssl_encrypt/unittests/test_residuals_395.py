@@ -1030,8 +1030,8 @@ class TestSealDoesNotLookThroughLinks(_Drive):
         outside.write_bytes(b"host secret")
         real_walk = self.creator._workspace_regular_files
 
-        def walk_then_swap(source_dir):
-            files = real_walk(source_dir)
+        def walk_then_swap(source_dir, **kwargs):
+            files = real_walk(source_dir, **kwargs)
             (self.source / "a.txt").unlink()
             os.symlink(outside, self.source / "a.txt")
             return files
@@ -1052,8 +1052,8 @@ class TestSealDoesNotLookThroughLinks(_Drive):
     def test_a_file_that_vanished_after_the_walk_is_no_error(self):
         real_walk = self.creator._workspace_regular_files
 
-        def walk_then_remove(source_dir):
-            files = real_walk(source_dir)
+        def walk_then_remove(source_dir, **kwargs):
+            files = real_walk(source_dir, **kwargs)
             # the tree is walked twice (sizes first, gitlab#398)
             (self.source / "a.txt").unlink(missing_ok=True)
             return files

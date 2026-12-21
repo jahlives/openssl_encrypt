@@ -512,8 +512,9 @@ class TestSealAndClear(_Drive):
         real = self.creator._commit_workspace_vault
 
         def commit_then_a_new_file_appears(vault_path, blob):
-            real(vault_path, blob)
+            confirmed = real(vault_path, blob)
             (unlocked / "keys" / "late.txt").write_bytes(b"written after the walk")
+            return confirmed
 
         with mock.patch.object(
             self.creator, "_commit_workspace_vault", side_effect=commit_then_a_new_file_appears
@@ -530,9 +531,10 @@ class TestSealAndClear(_Drive):
         real = self.creator._commit_workspace_vault
 
         def commit_then_replace(vault_path, blob):
-            real(vault_path, blob)
+            confirmed = real(vault_path, blob)
             (unlocked / "notes.txt").unlink()
             (unlocked / "notes.txt").write_bytes(b"a newer version")
+            return confirmed
 
         with mock.patch.object(
             self.creator, "_commit_workspace_vault", side_effect=commit_then_replace
@@ -550,9 +552,10 @@ class TestSealAndClear(_Drive):
         real = self.creator._commit_workspace_vault
 
         def commit_then_append(vault_path, blob):
-            real(vault_path, blob)
+            confirmed = real(vault_path, blob)
             with open(unlocked / "notes.txt", "ab") as handle:
                 handle.write(b" - and a line written after the read")
+            return confirmed
 
         with mock.patch.object(
             self.creator, "_commit_workspace_vault", side_effect=commit_then_append

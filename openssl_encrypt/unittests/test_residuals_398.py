@@ -323,8 +323,9 @@ class TestPreviousSaltIsKeptWhileThePairIsReplaced(_Drive):
 
 class TestSealLeavesWhatChangedDuringTheRead(_Drive):
     def test_a_same_size_write_during_the_read(self):
-        """The archive would hold a mix of old and new content: the seal stops
-        (it used to seal the mix and leave the file; see test_residuals_hd_1410)."""
+        """Written before the read began (the hook runs ahead of the read):
+        both reads give the new content, so that is what is sealed. A write
+        DURING the read stops the seal (test_residuals_hd_1410)."""
         self._create()
         unlocked = self.data / "unlocked"
         unlocked.mkdir(parents=True)
@@ -340,14 +341,11 @@ class TestSealLeavesWhatChangedDuringTheRead(_Drive):
                 os.utime(unlocked / "db.bin", ns=(later, later))
             return real_addfile(archive, info, fileobj)
 
-        sealed_before = self.vault.read_bytes()
         with mock.patch.object(tarfile.TarFile, "addfile", addfile_with_a_writer):
-            with self.assertRaises(USBCreationError) as caught:
-                self.creator._seal_and_clear(unlocked, self.vault, self._key())
-        self.assertIn("changed while it was read", str(caught.exception))
-        self.assertEqual(self.vault.read_bytes(), sealed_before)
-        self.assertEqual((unlocked / "db.bin").read_bytes(), b"B" * 4096)
-        self.assertTrue((unlocked / "other.txt").exists())
+            count, left = self.creator._seal_and_clear(unlocked, self.vault, self._key())
+        self.assertEqual((count, left), (2, 0))
+        self.assertEqual(self._vault_files()["db.bin"], b"B" * 4096)
+        self.assertFalse(unlocked.exists())
 
     def test_an_untouched_file_is_removed(self):
         self._create()
