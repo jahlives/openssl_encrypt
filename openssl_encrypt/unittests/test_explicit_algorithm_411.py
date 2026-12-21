@@ -1478,25 +1478,32 @@ class TestALateRefusalLeavesNothingBehind(unittest.TestCase):
         self.assertLess(source.index("args._keyring_store_pending = True"), store)
 
     def test_a_refusal_announces_only_a_password_file_this_run_wrote(self):
-        # nothing was written by this run: no word about a file at that path
-        args = types.SimpleNamespace(json=False, random_password_out="/some/pw.txt")
-        with mock.patch.object(crypt_cli, "_warn_orphan_random_password") as warn:
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "pw.txt")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("a password\n")
+
+        def refuse(args):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
                 crypt_cli._refuse_request(args, "no")
-        warn.assert_not_called()
+            self.assertEqual(caught.exception.code, 1)
+            return err.getvalue()
+
+        # nothing was written by this run: no word about the file at that path
+        args = types.SimpleNamespace(json=False, random_password_out=path)
+        self.assertNotIn("pw.txt", refuse(args))
         # this run wrote it: announced
         args._random_password_file_written = True
-        with mock.patch.object(crypt_cli, "_warn_orphan_random_password") as warn:
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                crypt_cli._refuse_request(args, "no")
-        warn.assert_called_once_with(args, ciphertext_maybe_written=False)
-        # ... and a failing warning never replaces the refusal
+        said = refuse(args)
+        self.assertIn("a password file may remain at", said)
+        self.assertNotIn("a password\n", said)
+        # ... and a failing announcement never replaces the refusal
         with mock.patch.object(
             crypt_cli, "_warn_orphan_random_password", side_effect=RuntimeError("x")
         ):
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
-                crypt_cli._refuse_request(args, "no")
-        self.assertEqual(caught.exception.code, 1)
+            refuse(args)
 
     def test_a_password_file_of_an_earlier_run_is_left_alone_and_not_called_removable(self):
         tmp = tempfile.mkdtemp()
@@ -1529,6 +1536,23 @@ class TestALateRefusalLeavesNothingBehind(unittest.TestCase):
 
 
 class TestSmallThings(_Case):
+    def _legacy(self, *argv, post=()):
+        seen = {}
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            seen["hash_config"] = kwargs.get("hash_config", args[3] if len(args) > 3 else None)
+            return True
+
+        with mock.patch.object(crypt_cli, "encrypt_file", side_effect=spy):
+            code, _stdout, err = _run_cli(
+                [*argv, "encrypt", "-i", self.src, "-o", self.enc, *post],
+                {"CRYPT_PASSWORD": PASSWORD},
+            )
+        if os.path.exists(self.enc):
+            os.unlink(self.enc)
+        return code, err, seen
+
     def test_a_named_template_is_loaded_once(self):
         real = crypt_cli.get_template_config
         loads = []
@@ -1537,6 +1561,34 @@ class TestSmallThings(_Case):
             loads.append(name)
             return real(name)
 
+        # the settlement has to look at the template here (a Fernet alias), and
+        # the configuration step then builds the configuration from it
+        with mock.patch.object(crypt_cli, "get_template_config", side_effect=counting):
+            code, err, seen = self._legacy(
+                "--crypto-family", "fernet", "--use-argon2", post=("--template", "quick")
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen.get("algorithm"), "fernet")
+        self.assertEqual(loads, ["quick"], "one load for the whole run")
+
+    def test_a_template_that_a_caller_planted_is_never_used(self):
+        planted = {"hash_config": {"algorithm": "aes-gcm", "sha256": 1}}
+        for action in ("encrypt", "rekey", "decrypt", "info"):
+            for value in (planted, ("quick", planted), ("other", planted)):
+                with self.subTest(action=action, value=type(value).__name__):
+                    args = types.SimpleNamespace(
+                        action=action,
+                        algorithm="fernet",
+                        cascade=None,
+                        json=False,
+                        template="quick",
+                        input=None,
+                        _loaded_template_config=value,
+                    )
+                    crypt_cli._settle_requested_algorithm(args)
+                    self.assertIsNone(args._loaded_template_config)
+        # what the settlement loads itself is kept with its name ...
+        real = crypt_cli.get_template_config
         args = types.SimpleNamespace(
             action="encrypt",
             algorithm="fernet",
@@ -1545,17 +1597,131 @@ class TestSmallThings(_Case):
             template="quick",
             cascade=None,
             json=False,
+            _loaded_template_config=("quick", planted),
         )
-        with mock.patch.object(crypt_cli, "get_template_config", side_effect=counting):
-            crypt_cli._settle_requested_algorithm(args)
-        self.assertEqual(loads, ["quick"])
-        self.assertIsInstance(args._loaded_template_config, dict)
+        crypt_cli._settle_requested_algorithm(args)
+        name, config = args._loaded_template_config
+        self.assertEqual(name, "quick")
+        self.assertEqual(config, real("quick"))
+        # ... and the configuration step reuses it only under that name
         import inspect
 
         source = inspect.getsource(crypt_cli.main_with_args)
-        self.assertIn(
-            'getattr(args, "_loaded_template_config", None) or get_template_config(', source
+        self.assertIn("_kept[0] == args.template", source)
+
+    def test_a_typed_cascade_wins_over_an_algorithm_an_alias_chose(self):
+        from openssl_encrypt.modules import json_output
+
+        for cascade, expected in ((True, "standard"), ("paranoia", "paranoia")):
+            with self.subTest(cascade=cascade):
+                json_output.reset_emitted()
+                args = types.SimpleNamespace(
+                    action="rekey",
+                    algorithm="aes-gcm",
+                    algorithm_explicit=True,
+                    algorithm_from_alias=True,
+                    secure=True,
+                    cascade=cascade,
+                    json=False,
+                    quiet=False,
+                    input=None,
+                )
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    crypt_cli._settle_requested_algorithm(args)  # no refusal
+                self.assertEqual(args.cascade, expected)
+                self.assertIsNone(args.algorithm)
+                self.assertIsNone(args.algorithm_requested)
+                self.assertFalse(args.algorithm_from_alias)
+                self.assertIn(f"rekey writes the cascade of --cascade {expected}", err.getvalue())
+                self.assertIn("(selected by --secure) is not used", err.getvalue())
+                self.assertTrue(json_output.pending_warnings())
+        json_output.reset_emitted()
+        # a TYPED algorithm next to a preset still contradicts it
+        args = types.SimpleNamespace(
+            action="rekey",
+            algorithm="aes-gcm",
+            algorithm_explicit=True,
+            cascade="paranoia",
+            json=False,
+            input=None,
         )
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            crypt_cli._settle_requested_algorithm(args)
+        # encrypt: a preset wins over the alias's algorithm as well
+        args = types.SimpleNamespace(
+            action="encrypt",
+            algorithm="aes-gcm",
+            algorithm_explicit=True,
+            algorithm_from_alias=True,
+            cascade="standard",
+            json=False,
+        )
+        crypt_cli._settle_requested_algorithm(args)
+        self.assertEqual(args.algorithm, "fernet")
+        self.assertIsNone(crypt_cli._explicit_single_algorithm(args))
+
+    def test_the_note_about_a_fernet_alias_on_rekey_waits_for_the_outcome(self):
+        from openssl_encrypt.modules import json_output
+
+        json_output.reset_emitted()
+        self.addCleanup(json_output.reset_emitted)
+        args = types.SimpleNamespace(
+            action="rekey",
+            algorithm="fernet",
+            algorithm_explicit=True,
+            algorithm_from_alias=True,
+            crypto_family="fernet",
+            cascade=None,
+            json=False,
+            quiet=False,
+            input=None,
+        )
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            crypt_cli._settle_requested_algorithm(args)
+        self.assertNotIn("rekey writes", err.getvalue())
+        self.assertEqual(json_output.pending_warnings(), [])
+        # once the configuration step has left Fernet in place it is said
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            crypt_cli._note_alias_rekey_outcome(args)
+        self.assertIn("rekey writes fernet (selected by --crypto-family fernet)", err.getvalue())
+        # ... and not when the step replaced it (it refuses in that case)
+        json_output.reset_emitted()
+        args.algorithm = "aes-gcm-siv"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            crypt_cli._note_alias_rekey_outcome(args)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_a_keyless_hidden_header_does_not_hide_a_post_quantum_source(self):
+        if not crypt_core.PQC_AVAILABLE:
+            self.skipTest("post-quantum support is not installed")
+        hidden = os.path.join(self.tmp, "hidden-hybrid.enc")
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            crypt_core.encrypt_file(
+                self.src,
+                hidden,
+                PASSWORD.encode(),
+                hash_config={"sha256": 10},
+                quiet=True,
+                algorithm="ml-kem-768-hybrid",
+                pqc_store_private_key=True,
+                hidden_header=True,
+            )
+        with open(hidden, "rb") as handle:
+            # no plain base64 JSON header at the start of the file
+            self.assertFalse(handle.read(3) == b"eyJ", "the header is whitened")
+        self.assertEqual(crypt_cli._source_algorithm_of(hidden), "ml-kem-768-hybrid")
+        with mock.patch.object(crypt_core, "rekey_file", return_value=True) as rekey:
+            code, _stdout, err = _run_cli(
+                ["rekey", "-i", hidden, "-o", self.enc],
+                {"CRYPT_PASSWORD": PASSWORD, "OPENSSL_ENCRYPT_REKEY_PASSWORD": PASSWORD + "2"},
+            )
+        self.assertEqual(code, 1, err)
+        rekey.assert_not_called()
+        self.assertIn("would not be a post-quantum hybrid any more", err)
 
     def test_the_keyring_help_says_when_the_password_is_stored(self):
         from openssl_encrypt.modules.crypt_cli_subparser import setup_encrypt_parser

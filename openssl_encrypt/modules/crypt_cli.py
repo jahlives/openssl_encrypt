@@ -1171,6 +1171,13 @@ def _warn_orphan_random_password(args, ciphertext_maybe_written=True):
             can simply be removed, and claiming otherwise would tell the user to
             test a file that cannot exist.
     """
+    # gitlab#411 review: only for a file THIS run wrote (or began to write).
+    # Every caller - the dispatch finally, the signal handler, the refusals -
+    # can run before the password file is written; a file that is already at
+    # that path then belongs to an earlier encryption, and "you can remove it"
+    # would be dangerously wrong (gitlab#223 review f3).
+    if not getattr(args, "_random_password_file_written", False):
+        return
     orphan = getattr(args, "random_password_out", None)
     if not (orphan and os.path.exists(orphan)):
         return
@@ -5784,15 +5791,11 @@ def _refuse_request(args, message: str) -> None:
         if not document_emitted():
             emit_json_error(message)
     _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
-    if getattr(args, "_random_password_file_written", False):
-        # Only when THIS run wrote (or began to write) the --random-password-out
-        # file. Most refusals come long before that; a file that is already at
-        # that path then belongs to an earlier encryption, and calling it a
-        # removable left-over would be dangerously wrong (gitlab#223 review f3).
-        try:
-            _warn_orphan_random_password(args, ciphertext_maybe_written=False)
-        except Exception:  # nosec B110 - advisory; the refusal above stands
-            pass
+    try:
+        # says something only when THIS run wrote the --random-password-out file
+        _warn_orphan_random_password(args, ciphertext_maybe_written=False)
+    except Exception:  # nosec B110 - advisory; the refusal above stands
+        pass
     raise SystemExit(1)
 
 
@@ -5842,6 +5845,30 @@ def _alias_flags_given(args) -> str:
     return ", ".join(found)
 
 
+def _note_alias_rekey_outcome(args) -> None:
+    """Say what a Fernet alias ended in on a rekey, once the configuration is built.
+
+    The other aliases are announced by the settlement; a Fernet alias can
+    still be refused by the configuration step, so its note waits for it.
+
+    Args:
+        args: The parsed command line, after the configuration step.
+    """
+    if not (
+        getattr(args, "action", None) == "rekey"
+        and getattr(args, "algorithm_from_alias", False)
+        and getattr(args, "algorithm_requested", None) == EncryptionAlgorithm.FERNET.value
+        and getattr(args, "algorithm", None) == EncryptionAlgorithm.FERNET.value
+    ):
+        return
+    text = f"rekey writes fernet (selected by {_alias_flags_given(args) or 'an alias'})."
+    if not getattr(args, "quiet", False):
+        eprint(f"Note: {text}")
+    from .json_output import add_warning
+
+    add_warning(text)
+
+
 def _settle_requested_algorithm(args) -> None:
     """Settle what the algorithm options of a run ask for - or refuse the run (gitlab#411).
 
@@ -5872,6 +5899,9 @@ def _settle_requested_algorithm(args) -> None:
     Args:
         args: The parsed command line.
     """
+    # Whatever a caller's namespace carries here is not a template this run
+    # loaded (and validated): the configuration step would use it unchecked.
+    args._loaded_template_config = None
     action = getattr(args, "action", None)
     if action not in ("encrypt", "rekey"):
         # recorded as "nothing asked for": no later step reads more into it
@@ -5909,6 +5939,16 @@ def _settle_requested_algorithm(args) -> None:
     cascade = getattr(args, "cascade", None)
     if cascade is False or cascade == "":
         cascade = None  # not given (a namespace built by a caller)
+    _cascade_over_alias = None
+    if cascade is not None and getattr(args, "algorithm_from_alias", False):
+        # The alias only stands for a default; --cascade was typed. The
+        # alias's template stays, its algorithm goes.
+        _cascade_over_alias = requested
+        requested, shown, is_chain = None, "", False
+        args.algorithm_requested = None
+        args.algorithm_explicit = False
+        args.algorithm_from_alias = False
+        args.algorithm = None if action == "rekey" else EncryptionAlgorithm.FERNET.value
 
     if cascade is not None:
         from .crypt_cli_subparser import CASCADE_PRESETS
@@ -5940,6 +5980,18 @@ def _settle_requested_algorithm(args) -> None:
                 "preset selects its own cipher chain. Give one of them - or, for a chain "
                 f"of your own, {chain_form} (no preset name).",
             )
+        if _cascade_over_alias and action == "rekey":
+            text = (
+                f"rekey writes the cascade of --cascade "
+                f"{'standard' if args.cascade == 'standard' else args.cascade}; "
+                f"{sanitize_for_display(str(_cascade_over_alias))[:60]} "
+                f"(selected by {_alias_flags_given(args) or 'an alias'}) is not used."
+            )
+            if not getattr(args, "quiet", False):
+                eprint(f"Note: {text}")
+            from .json_output import add_warning
+
+            add_warning(text)
     elif is_chain:
         _refuse_request(
             args,
@@ -5971,8 +6023,10 @@ def _settle_requested_algorithm(args) -> None:
             replaces = "the profile's cascade (aes-256-gcm, then chacha20-poly1305)"
         elif getattr(args, "template", None):
             try:
-                args._loaded_template_config = get_template_config(args.template)
-                named = args._loaded_template_config["hash_config"].get("algorithm")
+                _loaded = get_template_config(args.template)
+                # kept with its name: reused only for that very template
+                args._loaded_template_config = (args.template, _loaded)
+                named = _loaded["hash_config"].get("algorithm")
             except Exception:  # the configuration step reports a template it cannot load
                 named = None
             if named and named != EncryptionAlgorithm.FERNET.value:
@@ -6019,7 +6073,14 @@ def _settle_requested_algorithm(args) -> None:
             )
     # ---- N2: what an alias selected for a rekey is said (it differs from what
     # earlier releases wrote for the same command line)
-    if action == "rekey" and _by_alias and requested:
+    if (
+        action == "rekey"
+        and _by_alias
+        and requested
+        # a Fernet alias is only settled by the configuration step (it may be
+        # refused there): said there, see _note_alias_rekey_outcome
+        and requested != EncryptionAlgorithm.FERNET.value
+    ):
         _alias = _alias_flags_given(args)
         text = f"rekey writes {shown} (selected by {_alias or 'an alias'})."
         if not getattr(args, "quiet", False):
@@ -12043,9 +12104,12 @@ def main_with_args(args=None):
         _record_single_pass_template_rounds(hash_config, args)
     elif args.template:
         # (already loaded once when the settlement had to look at it)
-        hash_config = getattr(args, "_loaded_template_config", None) or get_template_config(
-            args.template
-        )
+        _kept = getattr(args, "_loaded_template_config", None)
+        if isinstance(_kept, tuple) and len(_kept) == 2 and _kept[0] == args.template:
+            hash_config = _kept[1]
+        else:
+            hash_config = get_template_config(args.template)
+        args._loaded_template_config = None
         # Only apply template's algorithm if user didn't explicitly provide one
         if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
             if hash_config["hash_config"]["algorithm"]:
@@ -12176,6 +12240,7 @@ def main_with_args(args=None):
                 "pbkdf2_iterations": getattr(args, "pbkdf2_iterations", 0),
             }
 
+    _note_alias_rekey_outcome(args)  # gitlab#411: the configuration is settled here
     if getattr(args, "_keyring_store_pending", False) and getattr(args, "keyring_store", None):
         # (moved here from the password resolution, see there)
         try:
@@ -12221,6 +12286,8 @@ def main_with_args(args=None):
                 if not document_emitted():
                     emit_json_error(str(exc))
             _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
+            # a generated password may already have been delivered (gitlab#223)
+            _warn_orphan_random_password(args, ciphertext_maybe_written=False)
             sys.exit(1)
     elif args.action in ("encrypt", "rekey") and isinstance(hash_config, dict):
         # gitlab#391: the sequential chain (--use-xor-composition, `--for`, a
@@ -12239,6 +12306,8 @@ def main_with_args(args=None):
                 if not document_emitted():
                     emit_json_error(str(exc))
             _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
+            # a generated password may already have been delivered (gitlab#223)
+            _warn_orphan_random_password(args, ciphertext_maybe_written=False)
             sys.exit(1)
 
     # Debug the hash configuration if debug mode is enabled
