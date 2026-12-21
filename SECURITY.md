@@ -226,6 +226,23 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-57: `--algorithm` Without a Hash or KDF Option Was Silently Replaced by the Default Cascade — an ML-KEM Request Produced a File Without Post-Quantum Protection — Resolved
+
+**Severity:** Medium · **CWE-757** (Selection of Less-Secure Algorithm During Negotiation), **CWE-684** (Incorrect Provision of Specified Functionality)
+**Affected versions:** **1.4.2** up to and including **1.4.9** (measured by running the tags: 1.4.1 writes the requested algorithm, 1.4.2 and 1.4.9 write the cascade) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `encrypt --algorithm X` without any hash-rounds or `--enable-*` option, and `encrypt --standard --algorithm X`, applied the standard profile. That profile selects a cascade preset, and the encryption then used the cascade — AES-256-GCM followed by ChaCha20-Poly1305 — instead of the requested algorithm. `rekey --algorithm X` behaved the same. With `--algorithm ml-kem-768-hybrid --pqc-store-key` (the form several guides showed) a key pair was generated and then not used: the file is a symmetric cascade file with no post-quantum key encapsulation. The only trace were the status lines "Using cascade preset" and "Encrypting content with cascade", which `--quiet` suppresses; the command exited 0. With `--quick`, `--paranoid`, a template (`-t`) or any explicit hash or KDF option the requested algorithm was used.
+
+**Impact:** the symmetric protection of such files is not weaker than requested — the cascade contains AES-256-GCM, and the profile's Argon2 + RandomX key derivation was applied. But a file its owner believes to be protected by ML-KEM against an attacker with a quantum computer has no post-quantum component, and a file meant for a specific single cipher (for example for another implementation) was written as a cascade.
+
+**How to recognise an affected file:** `info` shows "Cipher Chain: aes-256-gcm -> chacha20-poly1305" and no post-quantum section for a file that was encrypted with `--algorithm ml-kem-...`.
+
+**Fixed in 1.4.10 / 1.5.0:** an algorithm given on the command line (other than the parser default `fernet`) wins over the cascade of the default profile and of `--standard`; the profile's key derivation stays. An explicit `--algorithm fernet` is still replaced by the profile and a note says so. `encrypt` without `--algorithm` still writes the cascade. Existing files decrypt as before.
+
+**Mitigation for existing installs:** upgrade to 1.4.10, check files that were meant to be post-quantum protected with `info`, and encrypt the affected ones again (decrypt, then `encrypt --algorithm ml-kem-768-hybrid --pqc-store-key`, or with a key file or keystore). Until the upgrade: give a hash or KDF option, `--quick` or `--paranoid` together with `--algorithm`.
+
+**Disclosure:** tracked as gitlab#411 / GHSA-8p93-7mwq-c3gf, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while verifying the README examples.
+
 ### ADVISORY 2026-56: Files Encrypted With a RandomX Option but Without `--enable-randomx` Have a Key That Does Not Depend on the Password — Resolved
 
 **Severity:** High · **CWE-321** (Use of Hard-coded Cryptographic Key), **CWE-916** (Use of Password Hash With Insufficient Computational Effort)

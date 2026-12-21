@@ -62,7 +62,7 @@ For deep-dives into the cryptographic design and security policies of this proje
 
 **Current Release:** v1.4.10 | **Type:** Security & maintenance release | **Status:** Stable | **Tests:** 6100+ passing
 
-- **Security fixes (1.4.10)**: this release resolves the advisories 2026-44 to 2026-56 in [SECURITY.md](SECURITY.md) — among them: files encrypted by 1.4.2 to 1.4.9 with a RandomX option but without `--enable-randomx` can have a key that does not depend on the password (ADVISORY 2026-56 — check such files with `info` and re-encrypt them); a cascade file's key re-wrap reused per-layer keys and nonces; GPG signature verification matched a fingerprint by suffix; asymmetric decrypt echoed the plaintext to stdout; the default `encrypt` route applied no password policy; a crafted header could hide KDF cost from the decrypt ceilings; the key of a portable drive was a single SHA-256 when its configuration asked for stages the drive does not run; `--argon2-preset` given alone never ran Argon2; and the plugin "sandbox" did not contain plugin code. Upgrading is recommended; SECURITY.md says for each advisory whether existing files, drives or credentials need action.
+- **Security fixes (1.4.10)**: this release resolves the advisories 2026-44 to 2026-57 in [SECURITY.md](SECURITY.md) — among them: `encrypt --algorithm X` without a hash or KDF option wrote the default cascade instead of X since 1.4.2, so a request for `ml-kem-*-hybrid` produced a file without post-quantum protection (ADVISORY 2026-57 — check such files with `info` and re-encrypt them); files encrypted by 1.4.2 to 1.4.9 with a RandomX option but without `--enable-randomx` can have a key that does not depend on the password (ADVISORY 2026-56 — check such files with `info` and re-encrypt them); a cascade file's key re-wrap reused per-layer keys and nonces; GPG signature verification matched a fingerprint by suffix; asymmetric decrypt echoed the plaintext to stdout; the default `encrypt` route applied no password policy; a crafted header could hide KDF cost from the decrypt ceilings; the key of a portable drive was a single SHA-256 when its configuration asked for stages the drive does not run; `--argon2-preset` given alone never ran Argon2; and the plugin "sandbox" did not contain plugin code. Upgrading is recommended; SECURITY.md says for each advisory whether existing files, drives or credentials need action.
 - **Everything 1.4.9 can decrypt, 1.4.10 can decrypt**: the fixes refuse to *write* weak or unreadable data and warn about existing data; they do not strand it. Where an earlier release silently skipped a key-derivation stage or substituted a hash, decryption reproduces that with a warning that names the problem (some cases need the documented recovery setting, which the error message names). `derive-password` keeps deriving the values 1.4.9 derived and warns about options that never had an effect. `info` reports, without your password, which files should be re-encrypted before moving to 1.5.
 - **Key derivation fails closed (1.4.10)**: a configured Argon2, Balloon, Scrypt, HKDF or RandomX stage that cannot run stops the encryption instead of silently deriving a weaker key; hash options that were recorded but never applied are refused; the writer refuses combinations whose output no reader accepts (the historical `hqc-*`, `mayo-*` and `cross-*` hybrids are read-only now — use `ml-kem-*-hybrid`).
 - **Plugins are trusted code, and processor plugins are confined (1.4.10)**: see [Plugin trust model](#plugin-trust-model). On Linux the worker process for pre- and post-processor plugins is confined by the kernel to the capabilities the plugin declared.
@@ -948,7 +948,8 @@ files decrypt at any verbosity.
 ### Command-Line Interface
 
 ```bash
-# Basic encryption (Fernet, default settings)
+# Basic encryption (default profile: AES-256-GCM + ChaCha20-Poly1305 cascade,
+# Argon2 + RandomX key derivation)
 python -m openssl_encrypt.crypt encrypt -i file.txt -o file.txt.enc
 
 # AES-GCM with Argon2
@@ -959,6 +960,8 @@ python -m openssl_encrypt.crypt encrypt -i file.txt -o file.txt.enc \
 # Post-quantum hybrid encryption (--pqc-store-key keeps the private key in
 # the file, encrypted with the password; without it, a key file or a
 # keystore the command is refused, because nobody could decrypt the result)
+# Releases 1.4.2 to 1.4.9 wrote the default cascade for this command line
+# instead (ADVISORY 2026-57): check such files with `info`.
 python -m openssl_encrypt.crypt encrypt -i file.txt -o file.txt.enc \
     --algorithm ml-kem-768-hybrid --pqc-store-key
 
