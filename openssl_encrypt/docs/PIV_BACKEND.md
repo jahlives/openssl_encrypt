@@ -210,11 +210,36 @@ Requirements and caveats:
   **PIV slot** (`--hsm-piv-slot`, default `9a`) should match what you encrypted
   with. On `decrypt`/rekey, `--hsm-slot` overrides any stored value.
 
+## Use a key dedicated to this tool
+
+The pepper this backend adds to the key derivation is computed from a
+**signature**: the token signs a challenge that is derived from the file's
+salt, and the pepper is derived from that signature. The salt is stored in the
+clear in the file header, so the challenge of a file is public. Whoever holds
+the encrypted file and can get the same key to sign that one challenge — a
+single time — can compute the pepper; the file then rests on the password
+alone.
+
+A PIV key that is also used for other signing is such a way in. Slot 9a
+(PIV Authentication) is the slot that SSH (through an agent or PKCS#11
+provider), TLS client authentication and smart-card login use, and those
+protocols sign data the other side chooses; a host an SSH agent is forwarded
+to can ask for signatures as well.
+
+- **Use a PIV key that is used for nothing but openssl_encrypt.** Do not use
+  the key in the chosen slot for SSH, TLS client certificates, code or mail
+  signing, or any other PKCS#11 application.
+- If slot 9a already serves SSH or logins, put the openssl_encrypt key into
+  **9d** (or generate a separate key) and pass `--hsm-piv-slot 9d`. `9a` is the
+  default of the option, not a recommendation.
+- Files that were encrypted with a key that was shared with other uses are
+  best encrypted again with a dedicated key.
+
 ## PIV slots
 
 | Slot | Hex | Purpose | PIN behavior | Works with this backend? |
 |---|---|---|---|---|
-| 9a | `0x9A` | PIV Authentication | PIN once per session (honors `--pin-policy`) | ✅ **recommended (default)** |
+| 9a | `0x9A` | PIV Authentication | PIN once per session (honors `--pin-policy`) | ✅ works (default) — only with a key used for nothing else, see below |
 | 9c | `0x9C` | Digital Signature | **PIN required before *every* signature** (always-authenticate) | ❌ **not supported** — see warning |
 | 9d | `0x9D` | Key Management | PIN once per session (honors `--pin-policy`) | ✅ works like 9a |
 | 9e | `0x9E` | Card Authentication | **no PIN** (PIN-policy NEVER) | ⚠️ works, but no PIN factor |
@@ -226,7 +251,7 @@ Requirements and caveats:
 > single session login and then signs (twice, for the determinism self-check)
 > **without** a per-signature context-specific re-login, so signing on a 9c key
 > fails (`CKR_USER_NOT_LOGGED_IN`, after prompting for a second "context specific
-> PIN"). Use **9a** (default) — or 9d — which honor `--pin-policy ONCE` so one
+> PIN"). Use **9d** or 9a (the default) — which honor `--pin-policy ONCE` so one
 > session login covers the operation. Slot 9e works too but requires no PIN at
 > all, dropping the PIN factor.
 

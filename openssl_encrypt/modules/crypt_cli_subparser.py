@@ -124,7 +124,10 @@ def _add_piv_hsm_arguments(group):
         default=0x9A,
         help="PIV key slot to sign with: 9a (Authentication, default), 9d (Key "
         "Management), or 9e (Card Authentication). Slot 9c is not supported "
-        "(it requires per-signature re-authentication this backend does not do).",
+        "(it requires per-signature re-authentication this backend does not do). "
+        "Use a key that serves nothing else: the pepper is derived from a signature "
+        "over a value computed from the file's public salt, so a key that also "
+        "signs for SSH, TLS or other applications can be made to reveal it.",
     )
     group.add_argument(
         "--hsm-biometric",
