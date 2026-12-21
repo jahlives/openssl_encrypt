@@ -6816,14 +6816,14 @@ def _derive_password_floor_message(args) -> Optional[str]:
     )
 
 
-def _derived_value_shows_password(derived, password, salt=None) -> bool:
+def _derived_value_shows_password(derived, password, salt=None, pepper=None) -> bool:
     """Whether a derived value starts with the password itself (gitlab#407).
 
     Measured on v1.4.9: a RandomX stage that is enabled without rounds, in a
     run without hash rounds, leaves the key material as it came in - the
-    "derived" value is the password followed by the salt (and, with a
-    hardware token, by bytes of the token's response), cut to the output
-    length. Checked on the result, so it holds whatever the cause.
+    "derived" value is the password followed by the salt (with a hardware
+    token: by the token's response, then the salt), cut to the output length.
+    Checked on the result, so it holds whatever the cause.
 
     At least four bytes must agree: fewer can be chance (one in 256 per
     byte). A password shorter than that counts only together with the bytes
@@ -6856,14 +6856,22 @@ def _derived_value_shows_password(derived, password, salt=None) -> bool:
         return True
     if salt is None or len(secret) != length:
         return False
-    try:
-        rest, salt_view = shown[length:], memoryview(salt)
-    except TypeError:
-        return False
-    more = min(len(rest), len(salt_view))
-    if length + more < 4:
-        return False
-    return hmac.compare_digest(rest[:more], salt_view[:more])
+    position, matched = length, length
+    for part in (pepper, salt):
+        if part is None:
+            continue
+        try:
+            view = memoryview(part)
+        except TypeError:
+            return False
+        take = min(len(shown) - position, len(view))
+        if take < 0 or not hmac.compare_digest(shown[position : position + take], view[:take]):
+            return False
+        position += take
+        matched += take
+        if take < len(view):
+            break  # the value ends inside this part
+    return matched >= 4
 
 
 _DERIVED_VALUE_IS_INPUT_TEXT = (
@@ -10016,6 +10024,10 @@ def main_with_args(args=None):
             val = getattr(args, attr, None)
             if val is not None:
                 eprint(f"Error: {flag_name} is not allowed with derive-password")
+                if getattr(args, "json", False):
+                    from .json_output import emit_json_error
+
+                    emit_json_error(f"{flag_name} is not allowed with derive-password")
                 sys.exit(1)
 
         # gitlab#395: Argon2 flags this action never applied - and, on the
@@ -10395,7 +10407,7 @@ def main_with_args(args=None):
             # gitlab#407: never hand out the password as its own "derived" value
             # without a word (1.4 line: said - also in the --json document -
             # and the value stays what 1.4.9 printed)
-            if _derived_value_shows_password(derived, derive_password, salt):
+            if _derived_value_shows_password(derived, derive_password, salt, hsm_pepper):
                 if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
                     eprint(f"Error: {_DERIVED_VALUE_IS_INPUT_TEXT}")
                     if getattr(args, "json", False):

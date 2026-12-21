@@ -1585,15 +1585,16 @@ RANDOMX_TRUNCATED_OUTPUT_REFUSED = False
 RANDOMX_MIN_HASH_LEN = 32
 
 
-def _reject_truncated_randomx_output(hash_config) -> None:
+def _reject_truncated_randomx_output(hash_config, warn: bool = True) -> None:
     """Refuse (1.5 line) or warn about (1.4 line) a RandomX output below 32 bytes.
 
     Args:
         hash_config: The caller-supplied hash/KDF configuration.
 
     Raises:
-        UserFacingRefusal: On the line that refuses, for an enabled RandomX
-            stage whose ``hash_len`` is an integer below 32.
+        UserFacingRefusal: For an enabled RandomX stage whose ``hash_len`` is
+            no integer (both lines), or an integer below 32 on the line that
+            refuses.
     """
     if not isinstance(hash_config, dict):
         return
@@ -1658,7 +1659,8 @@ def _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode) -> N
     """
     _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode)
     _reject_unapplied_hkdf_algorithm(hash_config, format_version, xor_mode)
-    _reject_truncated_randomx_output(hash_config)
+    # refuse-only here; encrypt_file warns (once per encryption)
+    _reject_truncated_randomx_output(hash_config, warn=False)
     if not _routes_independent_xor(format_version, xor_mode):
         _reject_zero_pass_kdf_rounds(hash_config)
 
@@ -3612,9 +3614,13 @@ def _zero_round_randomx_is_whole_key(hash_config) -> bool:
     for name in _ZERO_ROUND_OTHER_KDFS:
         record = hash_config.get(name)
         if isinstance(record, dict) and record.get("enabled", False):
-            # hkdf has a default of one round
-            if rounds_of(record.get("rounds", 1 if name == "hkdf" else 0)) >= 1:
-                return False
+            return False
+    record = hash_config.get("argon2")
+    if isinstance(record, dict) and record.get("enabled", False):
+        # a missing ``rounds`` means one pass; rounds 0 never derived a key
+        rounds = record.get("rounds", 1)
+        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 1:
+            return False
     return True
 
 

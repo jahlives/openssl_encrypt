@@ -464,16 +464,18 @@ class TestRandomxOutputLength(unittest.TestCase):
         seen = []
         real = crypt_core._reject_truncated_randomx_output
 
-        def spy(config):
-            seen.append(config)
-            return real(config)
+        def spy(config, **kwargs):
+            seen.append((config, kwargs))
+            return real(config, **kwargs)
 
         config = {"sha256": 2, "argon2": dict(TINY_ARGON2)}
         with mock.patch.object(crypt_core, "_reject_truncated_randomx_output", side_effect=spy):
             encrypt_file(
                 src, out, PASSWORD.encode(), quiet=True, algorithm="aes-gcm", hash_config=config
             )
-        self.assertTrue(seen)
+        # the pre-flight asks without the warning, the encryption itself with it
+        self.assertIn({"warn": False}, [kwargs for _config, kwargs in seen])
+        self.assertIn({}, [kwargs for _config, kwargs in seen])
 
 
 class TestDerivePasswordFallbackClaim(unittest.TestCase):
@@ -552,6 +554,13 @@ class TestDerivedValueThatIsThePassword(unittest.TestCase):
         self.assertFalse(shows(b"abc", "abc", salt), "three bytes are too few to tell")
         self.assertFalse(shows(b"abc" + salt, "", salt))
         self.assertTrue(shows(b"secret-p", b"secret-password", salt))
+        # with a hardware token its response sits between password and salt
+        pepper = bytes(range(200, 232))
+        self.assertTrue(shows(b"abc" + pepper + salt, "abc", salt, pepper))
+        self.assertTrue(shows(b"ab" + pepper[:30], "ab", salt, pepper))
+        self.assertFalse(shows(b"abc" + salt + pepper, "abc", salt, pepper))
+        self.assertFalse(shows(b"abc" + pepper[:20] + b"\x00" * 12 + salt, "abc", salt, pepper))
+        self.assertFalse(shows(b"abc" + pepper[:0], "abc", salt, pepper))
         self.assertIn("--hsm", crypt_cli._DERIVED_VALUE_IS_INPUT_TEXT)
         self.assertFalse(shows(b"", ""))
         self.assertFalse(shows(None, "secret-password"))
@@ -957,13 +966,32 @@ class TestReviewFollowUps(unittest.TestCase):
 
         json_output.reset_emitted()
         self.addCleanup(json_output.reset_emitted)
-        config = {"randomx": {"enabled": True, "rounds": 1, "hash_len": 16}}
+        weak = {"enabled": True, "rounds": 1, "hash_len": 16}
+        config = {
+            "randomx": dict(weak),
+            "derivation_config": {"kdf_config": {"randomx": dict(weak)}},
+        }
+        check = crypt_core._reject_truncated_randomx_output
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            crypt_core._reject_truncated_randomx_output(config)
-            crypt_core._reject_truncated_randomx_output(config)
-        self.assertEqual(err.getvalue().count("WARNING:"), 1, err.getvalue())
+            check(config, warn=False)  # what a pre-flight does
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(json_output.pending_warnings(), [])
+        # one warning per encryption, however many records and however many
+        # encryptions this process has done before
+        for _encryption in range(2):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                check(config)
+            self.assertEqual(err.getvalue().count("WARNING:"), 1, err.getvalue())
         self.assertEqual(len(json_output.pending_warnings()), 1)
+        # a weak first record does not hide a second one that is no integer
+        config["derivation_config"]["kdf_config"]["randomx"]["hash_len"] = True
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(ValueError):
+                check(config)
+            with self.assertRaises(ValueError):
+                check(config, warn=False)
 
     def test_a_custom_list_adds_to_the_shipped_lists(self):
         tmp = tempfile.mkdtemp()
