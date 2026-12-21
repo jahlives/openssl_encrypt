@@ -75,6 +75,18 @@ class TestFilterProgram(unittest.TestCase):
             self.assertEqual(got(arch["prctl"], 15), allow, label)  # PR_SET_NAME
             self.assertEqual(got(arch["prctl"], 38, 1), allow, label)  # PR_SET_NO_NEW_PRIVS
 
+    def test_parent_death_signal_and_subreaper_are_the_hosts_to_set(self):
+        """The worker dies with the host (SIGKILL, armed before the filter):
+        a plugin can neither disarm nor weaken that, nor collect orphans."""
+        for label, arch, got, allow, deny in self._variants():
+            self.assertEqual(got(arch["prctl"], 1, 0), deny, label)  # disarm
+            self.assertEqual(got(arch["prctl"], 1, 15), deny, label)  # SIGTERM instead
+            self.assertEqual(got(arch["prctl"], 1, 9), allow, label)  # what it is already
+            self.assertEqual(got(arch["prctl"], 2), allow, label)  # PR_GET_PDEATHSIG
+            self.assertEqual(got(arch["prctl"], 36, 1), deny, label)  # PR_SET_CHILD_SUBREAPER
+            self.assertEqual(got(arch["prctl"], 36, 0), deny, label)
+            self.assertEqual(got(arch["prctl"], 37), allow, label)  # PR_GET_CHILD_SUBREAPER
+
     def test_prctl_numbers(self):
         self.assertEqual(os_sandbox._SECCOMP_ARCH["x86_64"]["prctl"], 157)
         self.assertEqual(os_sandbox._SECCOMP_ARCH["aarch64"]["prctl"], 167)
@@ -138,8 +150,14 @@ print(json.dumps({
     "own_descriptors": attempt(lambda: os.listdir("/proc/self/fd")),
     "own_environment": attempt(lambda: open("/proc/self/environ", "rb").close()),
     "late_import": attempt(lambda: __import__("colorsys")),
+    "disarm": [libc.prctl(1, ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)), ctypes.get_errno()],
+    "subreaper": [libc.prctl(36, ctypes.c_ulong(1), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)), ctypes.get_errno()],
+    "rearm": libc.prctl(1, ctypes.c_ulong(9), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)),
 }))
 """)
+        self.assertEqual(report["disarm"], [-1, errno.EPERM])
+        self.assertEqual(report["subreaper"], [-1, errno.EPERM])
+        self.assertEqual(report["rearm"], 0)
         self.assertEqual(report["before"], 1)
         self.assertEqual(report["after"], 0)
         self.assertEqual(report["switch_back"], [-1, errno.EPERM])
@@ -147,6 +165,34 @@ print(json.dumps({
         self.assertEqual(report["own_descriptors"], "done")
         self.assertEqual(report["own_environment"], "denied")
         self.assertEqual(report["late_import"], "done")
+
+    def test_set_dumpable_switches_the_flag_of_this_process(self):
+        report = _probe(_PRELUDE + """
+import ctypes
+libc = ctypes.CDLL(None, use_errno=True)
+states = [libc.prctl(3, 0, 0, 0, 0)]
+os_sandbox.set_dumpable(False)
+states.append(libc.prctl(3, 0, 0, 0, 0))
+os_sandbox.set_dumpable(True)
+states.append(libc.prctl(3, 0, 0, 0, 0))
+print(json.dumps(states))
+""")
+        self.assertEqual(report, [1, 0, 1])
+
+    def test_worker_entry_point_clears_the_flag_before_it_reads_the_document(self):
+        """Order in the worker: not dumpable first, then detach, then the
+        document (which holds the plugin's context) is parsed."""
+        import inspect
+
+        from openssl_encrypt.modules.plugin_system import plugin_sandbox
+
+        source = inspect.getsource(plugin_sandbox._confined_worker_main)
+        first = source.index("os_sandbox.set_dumpable(False)")
+        self.assertLess(source.index("parent_process() is None"), first)
+        self.assertLess(first, source.index("detach_from_session("))
+        self.assertLess(first, source.index("json.loads("))
+        # with the confinement switched off the worker can be inspected again
+        self.assertLess(source.index("json.loads("), source.index("os_sandbox.set_dumpable(True)"))
 
     def test_mode_off_leaves_the_process_dumpable(self):
         report = _probe(

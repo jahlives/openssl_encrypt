@@ -31,7 +31,9 @@ is loaded into it:
   handful the runtime makes - unless it holds ``READ_FILES`` or
   ``EXECUTE_PROCESSES``, which keep a list of refused requests instead; and
   always: making the worker dumpable again (it is not: no core file, closed
-  to the user's other processes), signalling, tracing or changing the
+  to the user's other processes - the worker process only, a program it
+  starts is dumpable again after its ``execve``), disarming the signal that
+  ends the worker with the host, signalling, tracing or changing the
   limits and scheduling of any other process, kernel keyrings, System V IPC
   and POSIX message queues, io_uring, new namespaces, and any system call
   newer than the filter's tables.
@@ -72,6 +74,8 @@ _LANDLOCK_RULE_PATH_BENEATH = 1
 _PR_SET_NO_NEW_PRIVS = 38
 _PR_SET_PDEATHSIG = 1
 _PR_SET_DUMPABLE = 4
+_PR_SET_CHILD_SUBREAPER = 36
+_SIGKILL = 9
 
 _FS_EXECUTE = 1 << 0
 _FS_WRITE_FILE = 1 << 1
@@ -713,19 +717,31 @@ def _no_new_privs(libc) -> None:
         )
 
 
-def _not_dumpable(libc) -> None:
-    """Clear the dumpable flag of this process (gitlab#402).
+def set_dumpable(dumpable: bool) -> None:
+    """Set or clear the dumpable flag of THIS process (gitlab#402). Linux only.
 
-    No core file is written for it, and its ``/proc`` entries (memory,
-    environment, descriptors) and ``ptrace`` are closed to the other
-    processes of the user - also where Landlock is absent and the worker is
-    in no domain. The filter refuses setting the flag again. Linux only.
+    A process that is not dumpable writes no core file, and its ``/proc``
+    entries (memory, environment, descriptors) and ``ptrace`` are closed to
+    the other processes of the user - also where Landlock is absent and the
+    worker is in no domain. The worker clears the flag first thing and
+    ``confine_worker`` clears it again; the filter then refuses setting it.
+
+    The flag belongs to the process image: a program the worker starts
+    (a plugin with ``EXECUTE_PROCESSES``) is dumpable again after its
+    ``execve``. The guarantee covers the worker process, not such programs.
+
+    Args:
+        dumpable: False in the worker; True only to hand a worker back to
+            the debugger when the confinement is switched off.
+
+    Raises:
+        OSSandboxError: The kernel refused.
     """
     if not sys.platform.startswith("linux"):
         return
-    if libc.prctl(
+    if _libc().prctl(
         ctypes.c_int(_PR_SET_DUMPABLE),
-        ctypes.c_ulong(0),
+        ctypes.c_ulong(1 if dumpable else 0),
         ctypes.c_ulong(0),
         ctypes.c_ulong(0),
         ctypes.c_ulong(0),
@@ -892,9 +908,23 @@ def _syscall_filter(
         program += unless_argument_is(number, 0, [pid])
     for number in sorted(arch["self_or_zero"].values()):
         program += unless_argument_is(number, 0, [0, pid])
-    # the worker is not dumpable (no core file, closed to the user's other
-    # processes): the plugin does not get to switch that back
-    program += if_argument_is(arch["prctl"], 0, [_PR_SET_DUMPABLE])
+    # The worker is not dumpable (no core file, closed to the user's other
+    # processes) and dies with the host: the plugin does not get to switch
+    # either back, and it does not become the reaper of orphaned processes.
+    # Arming the parent-death signal with SIGKILL - what the worker has
+    # already - stays possible for the programs an execute-capable plugin
+    # starts.
+    prctl_block = [
+        (_BPF_LD_W_ABS, 0, 0, 16),  # the option
+        (_BPF_JEQ_K, 5, 0, _PR_SET_DUMPABLE),
+        (_BPF_JEQ_K, 4, 0, _PR_SET_CHILD_SUBREAPER),
+        (_BPF_JEQ_K, 0, 2, _PR_SET_PDEATHSIG),
+        (_BPF_LD_W_ABS, 0, 0, 24),  # the signal
+        (_BPF_JEQ_K, 0, 1, _SIGKILL),
+        (_BPF_RET_K, 0, 0, allow),
+        (_BPF_RET_K, 0, 0, deny),
+    ]
+    program += [(_BPF_JEQ_K, 0, len(prctl_block), arch["prctl"])] + prctl_block
     # signal delivery set up on a descriptor (to any process of the user)
     program += if_argument_is(
         arch["fcntl"], 1, [_F_SETOWN, _F_SETOWN_EX, _F_SETLEASE, _F_SETPIPE_SZ]
@@ -1052,8 +1082,7 @@ def confine_worker(
             raise OSSandboxError(
                 f"no kernel sandbox (Landlock) on this system and {ENV_MODE}=require is set"
             )
-        if sys.platform.startswith("linux"):
-            _not_dumpable(_libc())
+        set_dumpable(False)
         filtered = apply_syscall_filter(allow_network, allow_all_files, allow_execute, True)
         return {
             "applied": False,
@@ -1123,7 +1152,7 @@ def confine_worker(
                 )
         finally:
             os.close(ruleset_fd)
-    _not_dumpable(libc)
+    set_dumpable(False)
     filtered = apply_syscall_filter(allow_network, allow_all_files, allow_execute, abi < 3)
     return {
         "applied": landlocked,

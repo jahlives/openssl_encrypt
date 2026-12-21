@@ -824,6 +824,9 @@ def _confined_worker_main(blob, result_sink, log_sink=None):
     try:
         if multiprocessing.parent_process() is None:
             raise RuntimeError("the confined worker entry point runs in the spawned worker only")
+        # gitlab#402: before the document (the plugin's context) is in this
+        # process, its memory is closed to the user's other processes
+        os_sandbox.set_dumpable(False)
         if os.name == "posix":
             keep = [result_sink.fileno()]
             log_fd = log_sink.fileno() if log_sink is not None else None
@@ -835,6 +838,9 @@ def _confined_worker_main(blob, result_sink, log_sink=None):
                 # was armed; nobody is left to bound or reap this worker
                 os._exit(1)
         document = json.loads(bytes(blob).decode("utf-8"))
+        if document["mode"] == "off":
+            # the confinement is switched off: the worker stays open to a debugger
+            os_sandbox.set_dumpable(True)
         scratch = document["scratch"]
         # temporary files of the plugin (and of this module) live in the
         # scratch directory, the one place the worker may write
