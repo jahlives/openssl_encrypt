@@ -2528,7 +2528,16 @@ fi
         value = integrity_data.get("security_profile") if isinstance(integrity_data, dict) else None
         if value is None:
             return None
-        return USBSecurityProfile(value)
+        try:
+            return USBSecurityProfile(value)
+        except (ValueError, TypeError):
+            # gitlab#381: the key opened .integrity, so the password is right
+            # and nothing was tampered with; the drive merely names a profile
+            # this version does not have. The value is not echoed.
+            raise USBCreationError(
+                "the drive was sealed with a security profile this version does not "
+                "know; open it with the version of the tool that created it"
+            ) from None
 
     def _verify_integrity_file(
         self, portable_root: Path, key: bytes, usb_root: Optional[Path] = None
