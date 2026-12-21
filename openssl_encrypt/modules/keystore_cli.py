@@ -232,8 +232,113 @@ def _acquire_keystore_file_lock(lock_path: str, timeout: float) -> Optional[int]
         raise
 
 
+# Keystore path as given -> [file that is written, holders]. Set by the
+# outermost keystore_write_lock so that everything inside one locked
+# operation (lock file, changed-on-disk check, sweep, write) uses ONE
+# resolution of a symbolic link, however often the link is re-pointed.
+_PINNED_WRITE_TARGETS: Dict[str, list] = {}
+
+
+def _resolve_keystore_write_target(given: str) -> str:
+    """Decide which file a save of the keystore at ``given`` replaces.
+
+    A keystore path that is a symbolic link the user set up is written at the
+    link's target and the link stays. In every other case the link itself is
+    replaced by the new regular file, which is what releases up to 1.4.9 did
+    with any link (so nothing that could be updated there stops working):
+
+    * the link dangles: writing through it would create the keystore, its
+      temporary file and its lock wherever the link points, which may be a
+      place somebody else chose;
+    * the link belongs to another user (root excepted, outside a directory
+      everybody can write to): the same rule the kernel applies when it
+      follows links in shared directories.
+
+    Args:
+        given: The keystore path as the caller has it.
+
+    Returns:
+        The path to lock, check and replace.
+    """
+    try:
+        found = os.lstat(given)
+    except OSError:
+        return os.path.realpath(given)
+    if not stat.S_ISLNK(found.st_mode):
+        return os.path.realpath(given)
+    beside_the_link = os.path.join(
+        os.path.realpath(os.path.dirname(given) or "."), os.path.basename(given)
+    )
+    try:
+        target = os.path.realpath(given, strict=True)
+    except OSError:
+        return beside_the_link  # dangling (or a loop)
+    if not hasattr(os, "geteuid"):
+        return target
+    if found.st_uid == os.geteuid():
+        return target
+    if found.st_uid == 0:
+        try:
+            parent = os.stat(os.path.dirname(beside_the_link))
+            if not parent.st_mode & stat.S_IWOTH:
+                return target
+        except OSError:
+            pass
+    return beside_the_link
+
+
+def keystore_write_target(keystore_path: str) -> str:
+    """The file a save of this keystore replaces (see :func:`_resolve_keystore_write_target`).
+
+    Inside :func:`keystore_write_lock` this is the resolution the lock was
+    taken on; outside it is resolved now.
+
+    Args:
+        keystore_path: The keystore path as the caller has it.
+
+    Returns:
+        The path that is locked, checked and replaced.
+    """
+    given = os.fspath(keystore_path)
+    with _PROCESS_LOCKS_GUARD:
+        pinned = _PINNED_WRITE_TARGETS.get(given)
+        if pinned is not None:
+            return pinned[0]
+    return _resolve_keystore_write_target(given)
+
+
+@contextlib.contextmanager
+def _pinned_write_target(keystore_path: str) -> Iterator[str]:
+    """Resolve the write target once and keep it for everything nested inside."""
+    given = os.fspath(keystore_path)
+    with _PROCESS_LOCKS_GUARD:
+        pinned = _PINNED_WRITE_TARGETS.get(given)
+        if pinned is None:
+            pinned = _PINNED_WRITE_TARGETS[given] = [_resolve_keystore_write_target(given), 0]
+        pinned[1] += 1
+    try:
+        yield pinned[0]
+    finally:
+        with _PROCESS_LOCKS_GUARD:
+            pinned[1] -= 1
+            if pinned[1] == 0 and _PINNED_WRITE_TARGETS.get(given) is pinned:
+                del _PINNED_WRITE_TARGETS[given]
+
+
 @contextlib.contextmanager
 def keystore_write_lock(keystore_path: str, timeout: Optional[float] = None) -> Iterator[bool]:
+    """Serialise writers of one keystore file (see :func:`_keystore_write_lock_on`).
+
+    The path is resolved once here; saves inside the section write to that
+    same resolution.
+    """
+    with _pinned_write_target(keystore_path) as target:
+        with _keystore_write_lock_on(target, timeout) as locked:
+            yield locked
+
+
+@contextlib.contextmanager
+def _keystore_write_lock_on(key: str, timeout: Optional[float] = None) -> Iterator[bool]:
     """Serialise writers of one keystore file across threads and processes.
 
     Hold it across a whole read-modify-write (load, change, save): two
@@ -244,9 +349,9 @@ def keystore_write_lock(keystore_path: str, timeout: Optional[float] = None) -> 
     section. Readers do not need it: the file is only ever replaced whole.
 
     Args:
-        keystore_path: The keystore file. The lock is the sidecar file
-            ``<keystore>.lock`` (kept, never unlinked: removing it would let a
-            waiter lock a file nobody else looks at any more).
+        key: The file that is written (already resolved). The lock is the
+            sidecar file ``<key>.lock`` (kept, never unlinked: removing it
+            would let a waiter lock a file nobody else looks at any more).
         timeout: Seconds to wait for another process
             (default :data:`KEYSTORE_LOCK_TIMEOUT`).
 
@@ -257,7 +362,6 @@ def keystore_write_lock(keystore_path: str, timeout: Optional[float] = None) -> 
     Raises:
         KeystoreBusyError: another process held the lock for ``timeout``.
     """
-    key = os.path.realpath(os.fspath(keystore_path))
     with _PROCESS_LOCKS_GUARD:
         entry = _PROCESS_LOCKS.setdefault(key, {"rlock": threading.RLock(), "fd": None, "depth": 0})
     entry["rlock"].acquire()
@@ -642,7 +746,7 @@ class PQCKeystore:
         if expected is _STATE_UNKNOWN:
             return
         try:
-            current = _file_state(os.stat(self.keystore_path))
+            current = _file_state(os.stat(keystore_write_target(self.keystore_path)))
         except FileNotFoundError:
             return  # nothing there to lose
         except OSError:
@@ -661,7 +765,7 @@ class PQCKeystore:
         if pending is None:
             return False
         try:
-            return _file_state(os.stat(self.keystore_path)) == pending
+            return _file_state(os.stat(keystore_write_target(self.keystore_path))) == pending
         except OSError:
             return False
 
@@ -707,7 +811,7 @@ class PQCKeystore:
         """
         if not hasattr(os, "geteuid"):
             return
-        target = os.path.realpath(os.fspath(self.keystore_path))
+        target = keystore_write_target(self.keystore_path)
         directory, name = os.path.split(target)
         prefix, suffix = f".{name}.", ".tmp"
         candidates = [target + ".tmp"]
@@ -740,9 +844,11 @@ class PQCKeystore:
     def _write_keystore_file(self) -> None:
         """Seal the in-memory keystore and replace the file atomically.
 
-        A keystore path that is a symbolic link is resolved once: the file the
-        link points to is replaced, the link stays, and the lock (taken on the
-        resolved path as well) covers the file that is written.
+        A keystore path that is a symbolic link is resolved once per locked
+        operation (:func:`keystore_write_target`): the user's own link stays
+        and the file it points to is replaced; a dangling link or somebody
+        else's link is itself replaced by the new file, as up to 1.4.9. The
+        lock is taken on the same resolution.
         """
         # Update modification timestamp
         self.keystore_data["last_modified"] = (
@@ -769,7 +875,7 @@ class PQCKeystore:
         # (O_EXCL; the fixed "<keystore>.tmp" let two writers interleave)
         from .file_permissions import PermissionLevel, create_secure_file
 
-        target = os.path.realpath(os.fspath(self.keystore_path))
+        target = keystore_write_target(self.keystore_path)
         directory, name = os.path.split(target)
         temp_path = os.path.join(directory, f".{name}.{secrets.token_hex(8)}.tmp")
         self._replacing_state = None

@@ -628,6 +628,88 @@ class TestReviewFollowUps:
         assert _keys_on_disk(link) == {key_id}
         assert not [name for name in os.listdir(tmp_path) if name.endswith(".tmp")]
 
+    def test_a_dangling_link_is_replaced_and_nothing_is_created_at_its_target(self, tmp_path):
+        """Second review: a save must not create keystore, temp file or lock elsewhere."""
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        link = tmp_path / "ks.pqc"
+        os.symlink(elsewhere / "planted.pqc", link)
+        keystore = PQCKeystore(str(link))
+        keystore.create_keystore(KS_PASSWORD)
+        key_id = _add(keystore)
+        keystore.save_keystore()
+        keystore.close()
+        assert os.listdir(elsewhere) == []
+        assert not os.path.islink(link) and os.path.isfile(link)
+        assert _keys_on_disk(link) == {key_id}
+        with keystore_cli.keystore_write_lock(str(link)):
+            pass
+        assert os.listdir(elsewhere) == []
+        assert os.path.exists(str(link) + ".lock")
+
+    def test_somebody_elses_link_is_replaced_not_followed(self, tmp_path):
+        real_dir = tmp_path / "theirs"
+        real_dir.mkdir()
+        target = real_dir / "ks.pqc"
+        _new_keystore(target).close()
+        os.unlink(str(target) + ".lock")  # left by the creation above
+        before = target.read_bytes()
+        link = tmp_path / "ks.pqc"
+        os.symlink(target, link)
+        real_lstat = os.lstat
+
+        def foreign_link(path, *args, **kwargs):
+            found = real_lstat(path, *args, **kwargs)
+            if os.fspath(path) == str(link) and stat.S_ISLNK(found.st_mode):
+                return os.stat_result(found[:4] + (found.st_uid + 1,) + found[5:])
+            return found
+
+        with mock.patch("os.lstat", side_effect=foreign_link):
+            assert keystore_cli.keystore_write_target(str(link)) == str(link)
+            keystore = PQCKeystore(str(link))
+            keystore.load_keystore(KS_PASSWORD)  # opening follows the link as before
+            key_id = _add(keystore)
+            keystore.save_keystore()
+            keystore.close()
+        assert target.read_bytes() == before
+        assert not os.path.islink(link)
+        assert _keys_on_disk(link) == {key_id}
+        assert not os.path.exists(str(target) + ".lock")
+
+    def test_one_resolution_for_lock_check_and_write(self, tmp_path):
+        """A link re-pointed inside a locked operation does not move the write."""
+        first_dir, second_dir = tmp_path / "first", tmp_path / "second"
+        first_dir.mkdir()
+        second_dir.mkdir()
+        first, second = first_dir / "ks.pqc", second_dir / "ks.pqc"
+        _new_keystore(first).close()
+        _new_keystore(second).close()
+        os.unlink(str(second) + ".lock")  # left by the creation above
+        second_before = second.read_bytes()
+        link = tmp_path / "ks.pqc"
+        os.symlink(first, link)
+        with keystore_cli.keystore_write_lock(str(link)):
+            keystore = PQCKeystore(str(link))
+            keystore.load_keystore(KS_PASSWORD)
+            key_id = _add(keystore)
+            os.unlink(link)
+            os.symlink(second, link)
+            assert keystore_cli.keystore_write_target(str(link)) == str(first)
+            keystore.save_keystore()
+            keystore.close()
+        assert _keys_on_disk(first) == {key_id}
+        assert second.read_bytes() == second_before
+        assert os.path.exists(str(first) + ".lock")
+        assert not os.path.exists(str(second) + ".lock")
+        # outside the locked operation the link is resolved afresh
+        assert keystore_cli.keystore_write_target(str(link)) == str(second)
+
+    def test_a_plain_path_is_its_own_target(self, tmp_path):
+        path = tmp_path / "ks.pqc"
+        assert keystore_cli.keystore_write_target(str(path)) == os.path.realpath(path)
+        _new_keystore(path).close()
+        assert keystore_cli.keystore_write_target(str(path)) == os.path.realpath(path)
+
     def test_old_temporary_files_of_a_dead_save_are_removed(self, tmp_path):
         path = tmp_path / "ks.pqc"
         keystore = _new_keystore(path)
