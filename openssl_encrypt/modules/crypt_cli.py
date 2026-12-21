@@ -6827,18 +6827,20 @@ def _derived_value_shows_password(derived, password, salt=None, pepper=None) -> 
 
     At least four bytes must agree: fewer can be chance (one in 256 per
     byte). A password shorter than that counts only together with the bytes
-    that follow it in that layout - the salt.
+    that follow it in that layout.
 
     Args:
         derived: The value about to be printed.
         password: The password of the run (``str`` or bytes-like).
         salt: The salt of the run, to recognise a password of fewer than four
             bytes; without it such a password is never reported.
+        pepper: The hardware token's response of the run, if any (it precedes
+            the salt in the layout).
 
     Returns:
         bool: True when the value starts with the password (the whole value,
-        or the whole password - then followed by the salt as far as needed to
-        make four bytes).
+        or the whole password - then followed by pepper and salt as far as
+        needed to make four bytes).
     """
     import hmac
 

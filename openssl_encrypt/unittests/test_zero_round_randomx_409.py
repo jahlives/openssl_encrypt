@@ -50,6 +50,9 @@ HATCH = {"OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF": "randomx-zero-round"}
 # a fifth fixture: v1.4.9 `encrypt --randomx-mode fast --sha256-rounds 5` - the
 # stage contributed nothing, the key still depends on the password
 PARTIAL = "v149_sha256_rounds_fernet.enc"
+# a sixth: v1.4.9 `encrypt --randomx-mode fast --sha384-rounds 100000` - sha384 is
+# recorded but never run by the independent derivation: any password opens it
+UNAPPLIED_HASH = "v149_sha384_rounds_fernet.enc"
 
 
 def _run_cli(argv, env=None):
@@ -652,6 +655,18 @@ class TestAStageThatOnlyContributedNothing(_Case):
         self.assertFalse(whole({"randomx": zero, "blake2b": {"rounds": 3}}))
         self.assertFalse(whole({"randomx": zero, "argon2": {"enabled": True, "rounds": 1}}))
         self.assertFalse(whole({"randomx": zero, "balloon": {"enabled": True, "rounds": 2}}))
+        # scrypt / Balloon / HKDF run once whenever they are enabled, whatever rounds says
+        for name in ("scrypt", "balloon", "hkdf"):
+            self.assertFalse(whole({"randomx": zero, name: {"enabled": True, "rounds": 0}}), name)
+            self.assertTrue(whole({"randomx": zero, name: {"enabled": False, "rounds": 9}}), name)
+        # Argon2 without a rounds entry runs once
+        self.assertFalse(whole({"randomx": zero, "argon2": {"enabled": True}}))
+        # a hash that is only recorded changes nothing
+        for name in sorted(crypt_core.UNAPPLIED_HASH_STAGES):
+            self.assertTrue(whole({"randomx": zero, name: 100000}), name)
+            self.assertTrue(whole({"randomx": zero, name: {"rounds": 100000}}), name)
+        for name in sorted(crypt_core.APPLIED_HASH_STAGES):
+            self.assertFalse(whole({"randomx": zero, name: 1}), name)
 
     def test_the_file_needs_its_password_and_the_text_says_what_is_true(self):
         env = None if DECRYPTS else HATCH
@@ -679,6 +694,101 @@ class TestAStageThatOnlyContributedNothing(_Case):
         code, _stdout, err = self._decrypt(PARTIAL, RIGHT, "--no-estimate")
         self.assertNotEqual(code, 0)
         self.assertIn("contributed nothing to the key", err)
+
+
+class TestAHashThatIsOnlyRecorded(_Case):
+    """Re-review (R4): only the hashes the derivation runs count."""
+
+    def test_the_list_is_the_one_of_the_derivation(self):
+        self.assertIs(crypt_core._ZERO_ROUND_HASHES, crypt_core.APPLIED_HASH_STAGES)
+        self.assertFalse(crypt_core.APPLIED_HASH_STAGES & crypt_core.UNAPPLIED_HASH_STAGES)
+
+    def test_each_name_changes_the_key_exactly_when_it_is_listed(self):
+        salt = bytes(range(16))
+
+        def key(config):
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(
+                io.StringIO()
+            ):
+                derived = crypt_core.generate_key_independent_xor(
+                    b"Pinned-To-The-Derivation-409",
+                    salt,
+                    dict(config, _is_from_decryption_metadata=True),
+                    quiet=True,
+                    algorithm="aes-gcm",
+                    format_version=14,
+                )[0]
+            return bytes(derived)
+
+        plain = key({})
+        checked = 0
+        for name in sorted(crypt_core.APPLIED_HASH_STAGES | crypt_core.UNAPPLIED_HASH_STAGES):
+            try:
+                changed = key({name: 3}) != plain
+            except Exception:
+                continue  # a hash whose module is not installed here
+            checked += 1
+            self.assertEqual(changed, name in crypt_core.APPLIED_HASH_STAGES, name)
+        self.assertGreaterEqual(checked, 8)
+
+    def test_the_file_of_release_149_is_password_independent(self):
+        metadata = crypt_core.extract_file_metadata(os.path.join(FIXTURES, UNAPPLIED_HASH))[
+            "metadata"
+        ]
+        self.assertEqual(metadata["derivation_config"]["hash_config"]["sha384"]["rounds"], 100000)
+        self.assertIs(crypt_core.zero_round_randomx_file(metadata), True)
+        assessment = crypt_core.assess_decrypt_compatibility(metadata)
+        texts = assessment["notes"] + [issue["detail"] for issue in assessment["issues"]]
+        self.assertTrue(any("does not depend on its password" in text for text in texts))
+        self.assertFalse(any("contributed nothing" in text for text in texts))
+        env = None if DECRYPTS else HATCH
+        code, _stdout, err = self._decrypt(UNAPPLIED_HASH, WRONG, "--no-estimate", env=env)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self._content(), PLAINTEXT)
+        self.assertIn("does NOT depend on its password", err)
+        self.assertIn("anyone could have created or changed it", err)
+        self.assertNotIn("contributed nothing", err)
+
+
+class TestRefusingWins(_Case):
+    """Re-review: OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1 stops the recovery on both lines."""
+
+    REFUSE = {"OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF": "1"}
+
+    def test_decrypt_is_refused(self):
+        for extra in ({}, HATCH):
+            with self.subTest(extra=extra):
+                env = dict(self.REFUSE)
+                env.update(extra)
+                code, _stdout, err = self._decrypt(FILES[1], RIGHT, "--no-estimate", env=env)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(os.path.exists(self.out))
+                self.assertIn("ran zero times", err)
+                self.assertIn("OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1", err)
+
+    def test_the_switch_is_not_read_then(self):
+        env = dict(HATCH)
+        env.update(self.REFUSE)
+        with mock.patch.dict(os.environ, env):
+            self.assertFalse(crypt_core._zero_round_randomx_token_given())
+            self.assertTrue(crypt_core._zero_round_randomx_refused_by_user())
+        with mock.patch.dict(os.environ, {"OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF": "0"}):
+            self.assertFalse(crypt_core._zero_round_randomx_refused_by_user())
+
+
+class TestTheFileNameIsPutBack(_Case):
+    def test_after_a_decryption_no_file_is_remembered(self):
+        env = dict(os.environ)
+        env.update(HATCH)
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(
+                decrypt_file(os.path.join(FIXTURES, FILES[1]), self.out, WRONG.encode(), quiet=True)
+            )
+        self.assertIsNone(crypt_core._ZERO_ROUND_CURRENT_FILE.get())
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(Exception):
+                decrypt_file(os.path.join(self.tmp, "missing.enc"), self.out, b"x", quiet=True)
+        self.assertIsNone(crypt_core._ZERO_ROUND_CURRENT_FILE.get())
 
 
 if __name__ == "__main__":

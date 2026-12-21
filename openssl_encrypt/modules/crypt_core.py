@@ -1590,6 +1590,9 @@ def _reject_truncated_randomx_output(hash_config, warn: bool = True) -> None:
 
     Args:
         hash_config: The caller-supplied hash/KDF configuration.
+        warn: Whether the line that only warns says so. The pre-flight checks
+            pass False: ``encrypt_file`` comes here once more and warns, so
+            every encryption gets the warning exactly once.
 
     Raises:
         UserFacingRefusal: For an enabled RandomX stage whose ``hash_len`` is
@@ -1602,6 +1605,7 @@ def _reject_truncated_randomx_output(hash_config, warn: bool = True) -> None:
     derivation = hash_config.get("derivation_config")
     if isinstance(derivation, dict) and isinstance(derivation.get("kdf_config"), dict):
         records.append(derivation["kdf_config"].get("randomx"))
+    warned = False
     for record in records:
         if not isinstance(record, dict) or not record.get("enabled", False):
             continue
@@ -1625,19 +1629,19 @@ def _reject_truncated_randomx_output(hash_config, warn: bool = True) -> None:
                 f"Refusing to encrypt: {text} Leave --randomx-hash-len at "
                 f"{RANDOMX_MIN_HASH_LEN}."
             )
-        # not gated on quiet: this is about what the key is worth. Said once
-        # per run (the pre-flight and the encryption both come here) and
-        # carried in the --json document.
+        if not warn or warned:
+            continue  # the remaining records are still checked for their type
+        warned = True
+        # not gated on quiet: this is about what the key is worth. Carried in
+        # the --json document as well (once, however often it is said).
         warning = (
             f"{text} Release 1.5.0 refuses this; leave --randomx-hash-len at "
             f"{RANDOMX_MIN_HASH_LEN}."
         )
-        from .json_output import add_warning, pending_warnings
+        eprint(f"WARNING: {warning}")
+        from .json_output import add_warning
 
-        if warning not in pending_warnings():
-            add_warning(warning)
-            eprint(f"WARNING: {warning}")
-        return
+        add_warning(warning)
 
 
 def _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode) -> None:
@@ -3534,7 +3538,7 @@ def compute_hash_independent(
 #   derivation is reproduced - for decryption only, with a warning nothing
 #   suppresses.
 #   1.5 line: refused unless the decrypt-only recovery switch
-#   OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=randomx is set.
+#   OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=randomx-zero-round is set (see below).
 ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT = True
 
 # What the stage did to the key (measured on the tags, formats 11, 13 and 14):
@@ -3569,22 +3573,11 @@ ZERO_ROUND_RANDOMX_SWITCH = "randomx-zero-round"
 # The file a decryption is working on, for messages (set by decrypt_file).
 _ZERO_ROUND_CURRENT_FILE = contextvars.ContextVar("zero_round_current_file", default=None)
 
-_ZERO_ROUND_HASHES = (
-    "sha512",
-    "sha384",
-    "sha256",
-    "sha224",
-    "sha3_512",
-    "sha3_384",
-    "sha3_256",
-    "sha3_224",
-    "blake2b",
-    "blake3",
-    "shake256",
-    "shake128",
-    "whirlpool",
-)
-_ZERO_ROUND_OTHER_KDFS = ("argon2", "scrypt", "balloon", "hkdf")
+# Exactly the hash stages the independent derivation of this release line
+# runs. A hash that is only recorded (sha384, sha224, sha3_384, sha3_224,
+# shake128, ...) leaves the key as it was: measured on v1.4.9,
+# `--randomx-mode fast --sha384-rounds 100000` decrypts with any password.
+_ZERO_ROUND_HASHES = APPLIED_HASH_STAGES
 
 
 def _zero_round_randomx_is_whole_key(hash_config) -> bool:
@@ -3595,9 +3588,10 @@ def _zero_round_randomx_is_whole_key(hash_config) -> bool:
             names with their rounds, one record per KDF).
 
     Returns:
-        bool: True when no hash has rounds and no other KDF stage ran - the
-        key then does not depend on the password. False when something else
-        contributes; also for a configuration that cannot be read.
+        bool: True when no APPLIED hash has rounds and no other KDF stage
+        ran - the key then does not depend on the password. False when
+        something else contributes. A configuration that cannot be read
+        counts as "nothing else": the stronger statement is the safe one.
     """
     if not isinstance(hash_config, dict):
         return True
@@ -3611,7 +3605,9 @@ def _zero_round_randomx_is_whole_key(hash_config) -> bool:
 
     if any(rounds_of(hash_config.get(name)) > 0 for name in _ZERO_ROUND_HASHES):
         return False
-    for name in _ZERO_ROUND_OTHER_KDFS:
+    for name in ("scrypt", "balloon", "hkdf"):
+        # the independent path runs these once whenever they are enabled,
+        # whatever ``rounds`` says
         record = hash_config.get(name)
         if isinstance(record, dict) and record.get("enabled", False):
             return False
@@ -3755,10 +3751,41 @@ def _writer_hash_config(hash_config):
     return settled
 
 
+def _names_file_for_zero_round_messages(func):
+    """Decorator: make the input file of a decryption known to the messages above.
+
+    The name is set for the duration of the call and put back afterwards, so
+    a later call never reports the file of an earlier one.
+    """
+
+    @functools.wraps(func)
+    def wrapper(input_file, *args, **kwargs):
+        token = _ZERO_ROUND_CURRENT_FILE.set(input_file if isinstance(input_file, str) else None)
+        try:
+            return func(input_file, *args, **kwargs)
+        finally:
+            _ZERO_ROUND_CURRENT_FILE.reset(token)
+
+    return wrapper
+
+
+def _zero_round_randomx_refused_by_user() -> bool:
+    """OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1: no decrypt-only recovery at all.
+
+    An explicit request to fail closed, so it also stops the read path the
+    1.4 line takes by default (gitlab#310 semantics: refusing wins).
+    """
+    import os
+
+    return os.environ.get("OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF") == "1"
+
+
 def _zero_round_randomx_token_given() -> bool:
     """Whether the decrypt-only switch for the zero-round stage is set (1.5 line)."""
     import os
 
+    if _zero_round_randomx_refused_by_user():
+        return False
     return ZERO_ROUND_RANDOMX_SWITCH in {
         item.strip().lower()
         for item in os.environ.get("OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF", "").split(",")
@@ -3798,7 +3825,10 @@ def _zero_round_randomx_recovery(hash_config, randomx_config) -> bool:
     whole_key = _zero_round_randomx_is_whole_key(hash_config)
     current = _ZERO_ROUND_CURRENT_FILE.get()
     label = f"{sanitize_for_display(str(current))[:200]}: " if current else ""
-    if not (ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT or _zero_round_randomx_token_given()):
+    _refused_by_user = _zero_round_randomx_refused_by_user()
+    if _refused_by_user or not (
+        ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT or _zero_round_randomx_token_given()
+    ):
         state = (
             "Its key does not depend on the password: anyone who has the file can "
             "decrypt it, and anyone could have created or changed it."
@@ -3815,6 +3845,8 @@ def _zero_round_randomx_recovery(hash_config, randomx_config) -> bool:
             f"OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF={ZERO_ROUND_RANDOMX_SWITCH} set, and "
             "encrypt it again."
         )
+        if _refused_by_user:
+            reason += " (OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1 is set: nothing is recovered.)"
         # Quiet-proof, and in the error document of a --json run: the reason
         # is in the public header, the same for every password.
         eprint(f"Error: {reason}")
@@ -4581,7 +4613,11 @@ def generate_key_independent_xor(
         if kdf_config_section.get("randomx", {}).get("enabled", False):
             randomx_config = kdf_config_section["randomx"]
 
-            def _randomx_component(_cfg=randomx_config):
+            # gitlab#409: decided here, in the calling thread (the thunk may
+            # run in a worker of --parallel-kdf, which has no file context)
+            _zero_round_legacy = _zero_round_randomx_recovery(hash_config, randomx_config)
+
+            def _randomx_component(_cfg=randomx_config, _legacy=_zero_round_legacy):
                 try:
                     return compute_kdf_independent(
                         password=algorithm_input,
@@ -4592,7 +4628,7 @@ def generate_key_independent_xor(
                         quiet=quiet,
                         progress=_cprog,
                         debug=debug,
-                        zero_round_randomx_legacy=_zero_round_randomx_recovery(hash_config, _cfg),
+                        zero_round_randomx_legacy=_legacy,
                     )
                 except (ImportError, OSError) as e:
                     # SECURITY (#71): RandomX is explicitly enabled, so a failure
@@ -14629,6 +14665,7 @@ def _maybe_peel_hidden(input_file, secure_mode, second_password, hidden_header):
 
 @secure_decrypt_error_handler
 @_hint_dropped_hkdf_stage_on_failure
+@_names_file_for_zero_round_messages
 def decrypt_file(
     input_file,
     output_file,
@@ -14684,8 +14721,6 @@ def decrypt_file(
         KeyDerivationError: If key derivation fails
         AuthenticationError: If integrity verification fails
     """
-    # gitlab#409: for messages about what this file is (batch runs)
-    _ZERO_ROUND_CURRENT_FILE.set(input_file if isinstance(input_file, str) else None)
     # Input validation with standardized errors
     if not input_file or not isinstance(input_file, str):
         raise ValidationError("Input file path must be a non-empty string")
