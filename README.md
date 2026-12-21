@@ -62,7 +62,7 @@ For deep-dives into the cryptographic design and security policies of this proje
 
 **Current Release:** v1.4.10 | **Type:** Security & maintenance release | **Status:** Stable | **Tests:** 6100+ passing
 
-- **Security fixes (1.4.10)**: this release resolves the advisories 2026-44 to 2026-54 in [SECURITY.md](SECURITY.md) — among them: a cascade file's key re-wrap reused per-layer keys and nonces; GPG signature verification matched a fingerprint by suffix; asymmetric decrypt echoed the plaintext to stdout; the default `encrypt` route applied no password policy; a crafted header could hide KDF cost from the decrypt ceilings; the key of a portable drive was a single SHA-256 when its configuration asked for stages the drive does not run; `--argon2-preset` given alone never ran Argon2; and the plugin "sandbox" did not contain plugin code. Upgrading is recommended; SECURITY.md says for each advisory whether existing files, drives or credentials need action.
+- **Security fixes (1.4.10)**: this release resolves the advisories 2026-44 to 2026-56 in [SECURITY.md](SECURITY.md) — among them: files encrypted by 1.4.2 to 1.4.9 with a RandomX option but without `--enable-randomx` can have a key that does not depend on the password (ADVISORY 2026-56 — check such files with `info` and re-encrypt them); a cascade file's key re-wrap reused per-layer keys and nonces; GPG signature verification matched a fingerprint by suffix; asymmetric decrypt echoed the plaintext to stdout; the default `encrypt` route applied no password policy; a crafted header could hide KDF cost from the decrypt ceilings; the key of a portable drive was a single SHA-256 when its configuration asked for stages the drive does not run; `--argon2-preset` given alone never ran Argon2; and the plugin "sandbox" did not contain plugin code. Upgrading is recommended; SECURITY.md says for each advisory whether existing files, drives or credentials need action.
 - **Everything 1.4.9 can decrypt, 1.4.10 can decrypt**: the fixes refuse to *write* weak or unreadable data and warn about existing data; they do not strand it. Where an earlier release silently skipped a key-derivation stage or substituted a hash, decryption reproduces that with a warning that names the problem (some cases need the documented recovery setting, which the error message names). `derive-password` keeps deriving the values 1.4.9 derived and warns about options that never had an effect. `info` reports, without your password, which files should be re-encrypted before moving to 1.5.
 - **Key derivation fails closed (1.4.10)**: a configured Argon2, Balloon, Scrypt, HKDF or RandomX stage that cannot run stops the encryption instead of silently deriving a weaker key; hash options that were recorded but never applied are refused; the writer refuses combinations whose output no reader accepts (the historical `hqc-*`, `mayo-*` and `cross-*` hybrids are read-only now — use `ml-kem-*-hybrid`).
 - **Plugins are trusted code, and processor plugins are confined (1.4.10)**: see [Plugin trust model](#plugin-trust-model). On Linux the worker process for pre- and post-processor plugins is confined by the kernel to the capabilities the plugin declared.
@@ -359,6 +359,12 @@ guessing the password - the command prints a warning, and release 1.5.0 refuses 
 Each `--enable-*` stage needs its rounds option here (`--argon2-rounds`, `--scrypt-rounds`,
 `--balloon-rounds`, `--randomx-rounds`, at least 1): without it the stage does not run.
 `--enable-scrypt` additionally needs `--scrypt-n` (a power of two, for example 16384).
+At least one stage has to do real work: scrypt with `--scrypt-n 16384` and `--scrypt-r 8` or more, Balloon
+with a space cost of 65536 and a time cost of 3 or more, RandomX with at least one round and an
+output of 32 bytes, or Argon2. A command line below that still derives the value of
+release 1.4.9 and prints a warning (also in the `--json` document); release 1.5.0 refuses
+it. `--enable-randomx` without `--randomx-rounds` and without hash rounds returns the
+password itself as the value (ADVISORY 2026-55): the warning says so - do not use it.
 Such a command line still derives the value of earlier releases (stretched by a PBKDF2
 fallback instead of the stage) and prints a warning; release 1.5.0 refuses it and cannot
 derive that value, so move whatever it protects to a value derived with real rounds.
@@ -899,6 +905,19 @@ existing key). It accepts a comma-separated list of stages and prints a
 loud warning whenever it is used. `OPENSSL_ENCRYPT_ALLOW_DROPPED_RANDOMX=1`
 remains a working alias for the RandomX stage.
 
+#### Files whose RandomX stage ran zero times (ADVISORY 2026-56)
+
+Releases 1.4.2 to 1.4.9 recorded a RandomX stage with zero rounds when
+`encrypt` was given a RandomX option (`--randomx-mode fast`, `--randomx-height`,
+`--randomx-hash-len`) without `--enable-randomx`. If nothing else stretched the
+key, such a file decrypts with any password. `info` shows
+"key derivation stage ran zero times: randomx". Release 1.4.10 still decrypts
+these files and prints a warning that `--quiet` does not suppress; decrypt them
+and encrypt the data again, and treat the content as disclosed and
+unauthenticated. `add-recovery` and `remove-recovery` refuse such a file, and
+`rekey` re-encrypts it with a new file key. `OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1`
+makes decryption refuse such files.
+
 ### Files written under `--quiet` with legacy PBKDF2 configs
 
 On the 1.4.x line, older versions derived a DIFFERENT key under `--quiet`
@@ -935,9 +954,11 @@ python -m openssl_encrypt.crypt encrypt -i file.txt -o file.txt.enc \
     --algorithm aes-gcm \
     --enable-argon2 --argon2-rounds 3
 
-# Post-quantum hybrid encryption
+# Post-quantum hybrid encryption (--pqc-store-key keeps the private key in
+# the file, encrypted with the password; without it, a key file or a
+# keystore the command is refused, because nobody could decrypt the result)
 python -m openssl_encrypt.crypt encrypt -i file.txt -o file.txt.enc \
-    --algorithm ml-kem-768-hybrid
+    --algorithm ml-kem-768-hybrid --pqc-store-key
 
 # Using security templates
 python -m openssl_encrypt.crypt encrypt -i file.txt --quick      # Fast, good security

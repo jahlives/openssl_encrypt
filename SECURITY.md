@@ -226,6 +226,38 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-56: Files Encrypted With a RandomX Option but Without `--enable-randomx` Have a Key That Does Not Depend on the Password — Resolved
+
+**Severity:** High · **CWE-321** (Use of Hard-coded Cryptographic Key), **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected versions:** **1.4.2** up to and including **1.4.9** (measured by running the tags; 1.4.0 and 1.4.1 are not affected) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `encrypt` with a RandomX option at a non-default value — `--randomx-mode fast`, `--randomx-height N` (N other than 1) or `--randomx-hash-len N` (N other than 32) — but without `--enable-randomx` recorded a RandomX stage as enabled with zero rounds; the option also replaced the default Argon2 + RandomX profile, so nothing else was configured. On the independent-XOR key derivation the component of the zero-round stage cancels the component that carries the password. When nothing else on the command line reached the key — no other key-derivation stage and no rounds of a hash this derivation applies (a PBKDF2 iteration count, a hardware-token pepper and rounds of SHA-384, SHA-224, SHA3-384, SHA3-224 or SHAKE-128, which this derivation records but does not run, do not count) — the file key is the same for every password (measured on 1.4.9, for example with `--randomx-mode fast --sha384-rounds 100000`). That derivation is the default of 1.4.8 and 1.4.9; in 1.4.2 to 1.4.7 it is used with `--independent-xor` (with the default derivation of those releases the same command line fails and writes nothing).
+
+**Impact:** anyone who has such a file can decrypt it with any password, and can create or change such a file so that it decrypts "successfully" with the owner's password. A successful decryption therefore proves nothing about who wrote the file. Not affected: command lines that also gave `--enable-randomx`, `--enable-argon2`, `--standard` or `--use-xor-composition`, and files written without a RandomX option. Where rounds of an applied hash (for example SHA-256, SHA-512, SHA3-256, SHA3-512, BLAKE2b, BLAKE3 or SHAKE-256) or another KDF stage ran beside the zero-round stage, the key still depends on the password; the stage merely contributed nothing.
+
+**How to recognise an affected file:** `info` and the compatibility assessment print "key derivation stage ran zero times: randomx"; the header records `randomx` as enabled with `rounds: 0`.
+
+**Fixed in 1.4.10 / 1.5.0:** no writer produces a zero-round RandomX stage any more, on the command line or through the Python API. The 1.4 line still decrypts existing files of this kind — so that their content can be recovered — and prints a warning that `--quiet` does not suppress and that names the file in the `warnings` member of the `--json` document. The 1.5 line refuses them and names the reason; `OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=randomx-zero-round` allows the decryption once. `OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1` makes both lines refuse such files. On both lines `add-recovery` and `remove-recovery` refuse such a file and `rekey` re-encrypts it with a new file key instead of re-wrapping the old one.
+
+**Mitigation for existing installs:** upgrade to 1.4.10, run `info` on files that were encrypted with a RandomX option, decrypt the affected ones and encrypt them again. Treat their content as disclosed to everyone who could read the file, and as unauthenticated. Until the upgrade: always give `--enable-randomx` together with any other RandomX option.
+
+**Disclosure:** tracked as gitlab#409, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while working on gitlab#398.
+
+### ADVISORY 2026-55: `derive-password --enable-randomx` Without Rounds Printed the Password Itself as the Derived Value — Resolved
+
+**Severity:** Medium · **CWE-200** (Exposure of Sensitive Information), **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected versions:** releases up to and including **1.4.9** whose `derive-password` command accepts `--enable-randomx` (measured on 1.4.9) / pre-**1.5.0** (1.5.x). **Fixed in 1.5.0 (1.5.x line); warned about in 1.4.10 (1.4.x line)** — see "Fixed in".
+
+**Summary:** `derive-password --enable-randomx` without `--randomx-rounds` and without any hash rounds enabled a RandomX stage that runs zero times. The enabled stage also stopped the PBKDF2 fallback, so no hashing and no stretching happened at all: the printed "derived" value was the hex encoding of the password followed by the salt, cut to `--output-length`.
+
+**Impact:** a user who stored or pasted that value somewhere — as a site password, as a key for another tool — handed out the password it was derived from.
+
+**Fixed in 1.4.10 / 1.5.0:** the 1.5 line refuses the configuration and, as a backstop, any result that starts with the password. The 1.4 line keeps the rule that a value derived by 1.4.9 stays reproducible: the value is unchanged, and a warning that `--quiet` does not suppress, and that is carried in the `warnings` member of the `--json` document, says that the value is the password. Both lines additionally check that at least one stage does real work (gitlab#398).
+
+**Mitigation for existing installs:** if you used `derive-password --enable-randomx` without `--randomx-rounds` and without hash rounds, change the source password and every place the derived value was used. Give `--randomx-rounds` (or hash rounds) explicitly.
+
+**Disclosure:** tracked as gitlab#407, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while working on gitlab#398.
+
 ### ADVISORY 2026-54: Plugin "Sandbox" Did Not Contain Plugin Code — Zero-Capability Plugin Could Read, Write and Delete Arbitrary Files — Resolved
 
 **Severity:** High · **CWE-693** (Protection Mechanism Failure), **CWE-501** (Trust Boundary Violation)
