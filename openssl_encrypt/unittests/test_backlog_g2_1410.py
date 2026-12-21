@@ -150,5 +150,114 @@ class TestPassphraseSlotCostGate(unittest.TestCase):
         self.assertEqual(slots, before)
 
 
+def _crypt_cli_source() -> str:
+    path = os.path.join(REPO_ROOT, "openssl_encrypt", "modules", "crypt_cli.py")
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+class TestKeystorePasswordFileFailureStops(unittest.TestCase):
+    """An unreadable --keystore-password-file is an error, never a fallback."""
+
+    def test_missing_file_exits_1_with_the_reason_and_no_prompt(self) -> None:
+        from openssl_encrypt.modules import crypt_cli
+
+        missing = os.path.join(tempfile.mkdtemp(), "no-such-file")
+        with mock.patch.object(crypt_cli, "eprint") as printed, mock.patch.object(
+            crypt_cli.getpass, "getpass", side_effect=AssertionError("prompted")
+        ):
+            with self.assertRaises(SystemExit) as caught:
+                crypt_cli._keystore_password_from_file(missing)
+        self.assertEqual(caught.exception.code, 1)
+        message = printed.call_args[0][0]
+        self.assertIn("cannot read the keystore password file", message)
+        self.assertIn("No such file or directory", message)
+
+    def test_undecodable_file_does_not_quote_its_bytes(self) -> None:
+        from openssl_encrypt.modules import crypt_cli
+
+        fd, path = tempfile.mkstemp()
+        self.addCleanup(os.unlink, path)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(b"\xff\xfe-not-utf8-secret-\xfd")
+        with mock.patch.object(crypt_cli, "eprint") as printed:
+            with mock.patch("locale.getpreferredencoding", return_value="UTF-8"):
+                try:
+                    value = crypt_cli._keystore_password_from_file(path)
+                except SystemExit as stop:
+                    self.assertEqual(stop.code, 1)
+                    message = printed.call_args[0][0]
+                    self.assertNotIn("secret", message)
+                    self.assertNotIn("0xff", message)
+                else:  # a locale that decodes every byte: still no fallback
+                    self.assertIsInstance(value, str)
+
+    def test_readable_file_is_returned_stripped(self) -> None:
+        from openssl_encrypt.modules import crypt_cli
+
+        fd, path = tempfile.mkstemp()
+        self.addCleanup(os.unlink, path)
+        with os.fdopen(fd, "w") as handle:
+            handle.write("  keystore-pass-phrase \n")
+        self.assertEqual(crypt_cli._keystore_password_from_file(path), "keystore-pass-phrase")
+
+    def test_no_call_site_falls_back_to_a_prompt_or_to_no_password(self) -> None:
+        source = _crypt_cli_source()
+        self.assertNotIn("Failed to read keystore password from file", source)
+        self.assertNotIn("open(args.keystore_password_file", source)
+        self.assertEqual(source.count("_keystore_password_from_file("), 8)  # def + 7 sites
+
+    def _encrypt_with_missing_keystore_password_file(self, *global_flags: str):
+        workdir = tempfile.mkdtemp()
+        source = os.path.join(workdir, "in.txt")
+        with open(source, "w", encoding="utf-8") as handle:
+            handle.write("payload\n")
+        env = dict(os.environ, OPENSSL_ENCRYPT_PASSWORD="Correct-Horse-Battery-9!x")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "openssl_encrypt.cli",
+                *global_flags,
+                "--keystore",
+                os.path.join(workdir, "ks.pqc"),
+                "--auto-create-keystore",
+                "--keystore-password-file",
+                os.path.join(workdir, "missing.txt"),
+                "--algorithm",
+                "ml-kem-768-hybrid",
+                "-i",
+                source,
+                "-o",
+                os.path.join(workdir, "out.enc"),
+                "encrypt",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=REPO_ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+        )
+        return result, workdir
+
+    def _assert_stopped(self, result, workdir: str) -> None:
+        if "cannot read the keystore password file" not in result.stderr and (
+            "Keystore not found" not in result.stderr and "keystore" not in result.stderr.lower()
+        ):
+            self.skipTest("the keystore branch is not reachable in this environment")
+        self.assertEqual(result.returncode, 1, result.stderr[-2000:])
+        self.assertIn("cannot read the keystore password file", result.stderr)
+        self.assertNotIn("Enter keystore password", result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(workdir, "ks.pqc")))
+        self.assertFalse(os.path.exists(os.path.join(workdir, "out.enc")))
+
+    def test_encrypt_stops_without_quiet(self) -> None:
+        self._assert_stopped(*self._encrypt_with_missing_keystore_password_file())
+
+    def test_encrypt_stops_with_quiet(self) -> None:
+        self._assert_stopped(*self._encrypt_with_missing_keystore_password_file("--quiet"))
+
+
 if __name__ == "__main__":
     unittest.main()

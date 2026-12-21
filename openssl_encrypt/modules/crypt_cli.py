@@ -5354,6 +5354,35 @@ def _claim_explicit_output(args, second_password=None) -> Optional[str]:
     return out_s
 
 
+def _keystore_password_from_file(path: str) -> str:
+    """Read the keystore password from ``--keystore-password-file`` or stop.
+
+    gitlab#339: a file that could not be read used to be answered with an
+    interactive prompt, and with ``--quiet`` with nothing at all -- the run
+    went on with no keystore password. A password source the user named
+    explicitly is never replaced by another one: the reason is printed
+    regardless of ``--quiet`` and the command exits with status 1.
+
+    Args:
+        path: The value of ``--keystore-password-file``.
+
+    Returns:
+        str: The file's content without surrounding whitespace.
+    """
+    try:
+        with open(path, "r") as handle:
+            return handle.read().strip()
+    except (OSError, ValueError) as error:
+        # Only the path and the operating system's reason are shown; a
+        # decoding error would quote bytes of the file.
+        reason = getattr(error, "strerror", None) or "the content is not valid text"
+        eprint(
+            f"Error: cannot read the keystore password file "
+            f"'{sanitize_for_display(str(path))}': {sanitize_for_display(str(reason))}"
+        )
+        sys.exit(1)
+
+
 def _abort_keystore_encrypt(error: Exception) -> None:
     """Abort an ``encrypt --keystore`` run that cannot use its keystore key.
 
@@ -9400,7 +9429,7 @@ def main_with_args(args=None):
                         with open(password_file, "r") as f:
                             args.password = f.readline().rstrip("\n")
                 except OSError as e:
-                    eprint(f"Error reading password file: {e}")
+                    eprint(f"Error reading password file: {sanitize_for_display(str(e))}")
                     sys.exit(1)
             elif password_fd is not None:
                 try:
@@ -9972,7 +10001,10 @@ def main_with_args(args=None):
                             with open(password_file, "r") as f:
                                 args.password = f.readline().rstrip("\n")
                     except OSError as e:
-                        eprint(f"Error reading password file: {e}", file=sys.stderr)
+                        eprint(
+                            f"Error reading password file: {sanitize_for_display(str(e))}",
+                            file=sys.stderr,
+                        )
                         sys.exit(1)
                 elif password_fd is not None:
                     try:
@@ -10513,7 +10545,7 @@ def main_with_args(args=None):
                                     rekey_pw_arg = f.readline().rstrip("\n")
                         except OSError as e:
                             eprint(
-                                f"Error reading rekey password file: {e}",
+                                f"Error reading rekey password file: {sanitize_for_display(str(e))}",
                                 file=sys.stderr,
                             )
                             sys.exit(1)
@@ -12429,17 +12461,10 @@ def main_with_args(args=None):
                                     hasattr(args, "keystore_password_file")
                                     and args.keystore_password_file
                                 ):
-                                    try:
-                                        with open(args.keystore_password_file, "r") as f:
-                                            keystore_password = f.read().strip()
-                                    except Exception as e:
-                                        if not args.quiet:
-                                            eprint(
-                                                f"Warning: Failed to read keystore password from file: {e}"
-                                            )
-                                            keystore_password = getpass.getpass(
-                                                "Enter keystore password: "
-                                            )
+                                    # gitlab#339: an unreadable file stops the run (see the helper).
+                                    keystore_password = _keystore_password_from_file(
+                                        args.keystore_password_file
+                                    )
                                 else:
                                     keystore_password = getpass.getpass(
                                         "Enter new keystore password: "
@@ -12474,15 +12499,10 @@ def main_with_args(args=None):
                         elif (
                             hasattr(args, "keystore_password_file") and args.keystore_password_file
                         ):
-                            try:
-                                with open(args.keystore_password_file, "r") as f:
-                                    keystore_password = f.read().strip()
-                            except Exception as e:
-                                if not args.quiet:
-                                    eprint(
-                                        f"Warning: Failed to read keystore password from file: {e}"
-                                    )
-                                    keystore_password = getpass.getpass("Enter keystore password: ")
+                            # gitlab#339: an unreadable file stops the run (see the helper).
+                            keystore_password = _keystore_password_from_file(
+                                args.keystore_password_file
+                            )
                         else:
                             keystore_password = getpass.getpass("Enter keystore password: ")
 
@@ -13095,17 +13115,10 @@ def main_with_args(args=None):
                                 hasattr(args, "keystore_password_file")
                                 and args.keystore_password_file
                             ):
-                                try:
-                                    with open(args.keystore_password_file, "r") as f:
-                                        keystore_password = f.read().strip()
-                                except Exception as e:
-                                    if not args.quiet:
-                                        eprint(
-                                            f"Warning: Failed to read keystore password from file: {e}"
-                                        )
-                                        keystore_password = getpass.getpass(
-                                            "Enter keystore password: "
-                                        )
+                                # gitlab#339: an unreadable file stops the run (see the helper).
+                                keystore_password = _keystore_password_from_file(
+                                    args.keystore_password_file
+                                )
                             else:
                                 keystore_password = getpass.getpass("Enter new keystore password: ")
                                 confirm = getpass.getpass("Confirm new keystore password: ")
@@ -13136,13 +13149,10 @@ def main_with_args(args=None):
                     if hasattr(args, "keystore_password") and args.keystore_password:
                         keystore_password = args.keystore_password
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
-                        try:
-                            with open(args.keystore_password_file, "r") as f:
-                                keystore_password = f.read().strip()
-                        except Exception as e:
-                            if not args.quiet:
-                                eprint(f"Warning: Failed to read keystore password from file: {e}")
-                                keystore_password = getpass.getpass("Enter keystore password: ")
+                        # gitlab#339: an unreadable file stops the run (see the helper).
+                        keystore_password = _keystore_password_from_file(
+                            args.keystore_password_file
+                        )
                     else:
                         keystore_password = getpass.getpass("Enter keystore password: ")
 
@@ -14249,15 +14259,10 @@ def main_with_args(args=None):
                         elif (
                             hasattr(args, "keystore_password_file") and args.keystore_password_file
                         ):
-                            try:
-                                with open(args.keystore_password_file, "r") as f:
-                                    keystore_password = f.read().strip()
-                            except Exception as e:
-                                if not args.quiet:
-                                    eprint(
-                                        f"Warning: Failed to read keystore password from file: {e}"
-                                    )
-                                    keystore_password = getpass.getpass("Enter keystore password: ")
+                            # gitlab#339: an unreadable file stops the run (see the helper).
+                            keystore_password = _keystore_password_from_file(
+                                args.keystore_password_file
+                            )
                         else:
                             keystore_password = getpass.getpass("Enter keystore password: ")
 
@@ -14499,13 +14504,10 @@ def main_with_args(args=None):
                     if hasattr(args, "keystore_password") and args.keystore_password:
                         keystore_password = args.keystore_password
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
-                        try:
-                            with open(args.keystore_password_file, "r") as f:
-                                keystore_password = f.read().strip()
-                        except Exception as e:
-                            if not args.quiet:
-                                eprint(f"Warning: Failed to read keystore password from file: {e}")
-                                keystore_password = getpass.getpass("Enter keystore password: ")
+                        # gitlab#339: an unreadable file stops the run (see the helper).
+                        keystore_password = _keystore_password_from_file(
+                            args.keystore_password_file
+                        )
                     else:
                         keystore_password = getpass.getpass("Enter keystore password: ")
 
@@ -14693,13 +14695,10 @@ def main_with_args(args=None):
                     if hasattr(args, "keystore_password") and args.keystore_password:
                         keystore_password = args.keystore_password
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
-                        try:
-                            with open(args.keystore_password_file, "r") as f:
-                                keystore_password = f.read().strip()
-                        except Exception as e:
-                            if not args.quiet:
-                                eprint(f"Warning: Failed to read keystore password from file: {e}")
-                                keystore_password = getpass.getpass("Enter keystore password: ")
+                        # gitlab#339: an unreadable file stops the run (see the helper).
+                        keystore_password = _keystore_password_from_file(
+                            args.keystore_password_file
+                        )
                     else:
                         keystore_password = getpass.getpass("Enter keystore password: ")
 
