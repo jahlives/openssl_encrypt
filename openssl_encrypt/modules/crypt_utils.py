@@ -6,6 +6,7 @@ This module provides utility functions for the encryption tool, including
 secure file deletion, password generation, and other helper functions.
 """
 
+import argparse
 import errno
 import glob
 import json
@@ -1156,3 +1157,19 @@ def parse_metadata(encrypted_data):
     except Exception as e:
         eprint(f"Error parsing metadata: {e}")
         return {}
+
+
+class ExplicitAlgorithmAction(argparse.Action):
+    """argparse action for ``--algorithm``: store the value and that it was given.
+
+    gitlab#411. The parser default of ``encrypt --algorithm`` is ``fernet``,
+    and the default profile used to read "the value is fernet" as "no
+    algorithm was asked for" - and anything else it then replaced by its
+    cascade. Whether the option was given is recorded here, from the parse
+    itself: it holds for ``--algorithm x``, ``--algorithm=x`` and every
+    abbreviation argparse accepts, on every parser that uses the action.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "algorithm_explicit", True)

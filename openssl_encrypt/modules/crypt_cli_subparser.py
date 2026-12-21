@@ -10,6 +10,7 @@ import argparse
 
 from .crypt_cli_helper import add_extended_algorithm_help
 from .crypt_core import EncryptionAlgorithm
+from .crypt_utils import ExplicitAlgorithmAction
 from .pqc import PQC_SUBPARSER_DATA_CIPHERS
 
 # Cascade presets for multi-layer encryption
@@ -748,9 +749,16 @@ def setup_encrypt_parser(subparser):
             description = "encryption algorithm"
         algorithm_help_text += f"  {algo}: {description}\n"
 
+    algorithm_help_text += (
+        "\nWithout a key-derivation option the default profile applies: its key "
+        "derivation, and its two-layer cascade (aes-256-gcm, then chacha20-poly1305) "
+        "when no algorithm is given. An algorithm given here is used as it is; only "
+        "'fernet' (the parser default) is still replaced by that cascade.\n"
+    )
     subparser.add_argument(
         "--algorithm",
         type=str,
+        action=ExplicitAlgorithmAction,  # gitlab#411: "given" is recorded by the parser
         # Note: choices validation removed to allow comma-separated algorithms for cascade mode
         # Validation is performed in CLI logic for both cascade and non-cascade modes
         default=EncryptionAlgorithm.FERNET.value,
@@ -768,7 +776,9 @@ def setup_encrypt_parser(subparser):
     template_group.add_argument(
         "--standard",
         action="store_true",
-        help="Use standard security configuration (default)",
+        help="Use standard security configuration (default). Its two-layer cascade "
+        "(aes-256-gcm, then chacha20-poly1305) is used unless --algorithm names an "
+        "algorithm.",
     )
     template_group.add_argument(
         "--paranoid", action="store_true", help="Use maximum security configuration"
@@ -1480,7 +1490,9 @@ def setup_rekey_parser(subparser):
     template_group.add_argument(
         "--standard",
         action="store_true",
-        help="Use standard security configuration (default)",
+        help="Use standard security configuration (default). Its two-layer cascade "
+        "(aes-256-gcm, then chacha20-poly1305) is used unless --algorithm names an "
+        "algorithm.",
     )
     template_group.add_argument(
         "--paranoid", action="store_true", help="Use maximum security configuration"
@@ -1497,9 +1509,11 @@ def setup_rekey_parser(subparser):
     subparser.add_argument(
         "--algorithm",
         type=str,
+        action=ExplicitAlgorithmAction,  # gitlab#411
         default=None,
-        help="New encryption algorithm (default: inherit from file). "
-        "Choices: " + ", ".join(sorted(all_algorithms)),
+        help="New encryption algorithm (default: inherit from file). An algorithm "
+        "given here is used as it is, also with --standard or without any "
+        "key-derivation option. Choices: " + ", ".join(sorted(all_algorithms)),
     )
 
     # Add extended algorithm help

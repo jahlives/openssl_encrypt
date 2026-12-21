@@ -49,6 +49,7 @@ from .crypt_core import (
 )
 from .crypt_errors import KeystoreError, set_debug_mode
 from .crypt_utils import (
+    ExplicitAlgorithmAction,
     display_password_with_timeout,
     eprint,
     expand_glob_patterns,
@@ -5719,6 +5720,166 @@ def _refuse_discarded_kem_private_key(args) -> None:
     sys.exit(1)
 
 
+def _explicit_single_algorithm(args) -> Optional[str]:
+    """The algorithm the user asked for, when a profile's cascade must not replace it.
+
+    gitlab#411. ``encrypt --algorithm aes-gcm`` without a key-derivation
+    option (and ``--standard --algorithm aes-gcm``, and ``rekey --algorithm
+    aes-gcm``) wrote the profile's cascade instead: the profile applied its
+    cascade whenever ``--cascade`` was absent and never looked at the
+    algorithm. A post-quantum hybrid that was asked for became a symmetric
+    cascade the same way.
+
+    "Given" comes from the parser (:class:`ExplicitAlgorithmAction`). A
+    namespace built by a caller has no such record; there every value other
+    than the parser default counts as given.
+
+    ``fernet``, the default of ``encrypt``, is still replaced by the profile
+    even when it was typed: honouring it would write Fernet where the cascade
+    is written today (the caller says so, see
+    :func:`_note_fernet_replaced_by_profile`).
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The algorithm name, or None when the profile's cascade applies.
+    """
+    # settled at the start of main_with_args, before a profile wrote its own
+    # algorithm into the namespace; without that record nothing was asked for
+    if not getattr(args, "algorithm_explicit", False):
+        return None
+    algorithm = getattr(args, "algorithm_requested", None)
+    if not isinstance(algorithm, str) or not algorithm:
+        return None
+    if "," in algorithm:
+        return None  # a cipher chain for --cascade, not a single algorithm
+    is_rekey = getattr(args, "action", None) == "rekey"
+    if algorithm == EncryptionAlgorithm.FERNET.value and not is_rekey:
+        return None
+    return algorithm
+
+
+def _settle_cascade_and_algorithm(args) -> None:
+    """Sort out ``--cascade`` next to ``--algorithm`` before anything runs (gitlab#411).
+
+    * ``--cascade`` without a preset needs a cipher chain in ``--algorithm``
+      (``a,b``). With a single algorithm - or none - the run used to print
+      an error, leave an empty output file behind and still exit with
+      status 0. It is refused here, with status 1.
+    * ``--cascade PRESET`` together with a single ``--algorithm``: the preset
+      decides (unchanged); the algorithm that is not used is named.
+
+    Args:
+        args: The parsed command line of an encrypt run.
+    """
+    if getattr(args, "action", None) != "encrypt":
+        return
+    cascade = getattr(args, "cascade", None)
+    if cascade is None or cascade is False:
+        return
+    requested = getattr(args, "algorithm_requested", None)
+    if cascade is True:
+        if isinstance(requested, str) and "," in requested:
+            return
+        message = (
+            "--cascade requires comma-separated algorithms (e.g., --cascade --algorithm "
+            "aes-256-gcm,chacha20-poly1305) or a preset (e.g., --cascade=standard)"
+        )
+        eprint(f"Error: {message}")
+        if getattr(args, "json", False):
+            from .json_output import document_emitted, emit_json_error
+
+            if not document_emitted():
+                emit_json_error(message)
+        _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
+        sys.exit(1)
+    if (
+        isinstance(requested, str)
+        and "," not in requested
+        and requested != EncryptionAlgorithm.FERNET.value
+        and not getattr(args, "quiet", False)
+    ):
+        eprint(
+            f"Note: --algorithm {requested} is not used: --cascade {cascade} selects the "
+            "cipher chain of that preset."
+        )
+
+
+# gitlab#411: options the default profile does not look at. It is chosen when
+# no hash rounds and no --enable-* flag are given, and then replaces the whole
+# key-derivation configuration: a cost option of a stage that is not enabled
+# changes nothing. (attribute, flag, parser default)
+_PROFILE_IGNORED_OPTIONS = (
+    ("scrypt_n", "--scrypt-n", 0),
+    ("scrypt_r", "--scrypt-r", 8),
+    ("scrypt_p", "--scrypt-p", 1),
+    ("argon2_time", "--argon2-time", 3),
+    ("argon2_memory", "--argon2-memory", 65536),
+    ("argon2_parallelism", "--argon2-parallelism", 4),
+    ("balloon_time_cost", "--balloon-time-cost", 3),
+    ("balloon_space_cost", "--balloon-space-cost", 65536),
+    ("balloon_parallelism", "--balloon-parallelism", 4),
+    ("hkdf_rounds", "--hkdf-rounds", 1),
+    ("hkdf_algorithm", "--hkdf-algorithm", "sha256"),
+    ("hkdf_info", "--hkdf-info", "openssl_encrypt_hkdf"),
+    ("kdf_rounds", "--kdf-rounds", 0),
+)
+
+
+def _options_the_default_profile_ignores(args) -> list:
+    """Key-derivation options of an encrypt run that the default profile drops.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        list: The flags whose value differs from the parser default.
+    """
+    if getattr(args, "argon2_preset", None):
+        skip = ("argon2_time", "argon2_memory", "argon2_parallelism")
+    else:
+        skip = ()
+    found = []
+    for attr, flag, default in _PROFILE_IGNORED_OPTIONS:
+        if attr in skip:
+            continue
+        value = getattr(args, attr, default)
+        if value is None or value == default or (not default and not value):
+            continue
+        found.append(flag)
+    return found
+
+
+def _profile_cascade_applies(args, hash_config) -> bool:
+    """Whether a profile's cascade is taken for this run (gitlab#411).
+
+    Args:
+        args: The parsed command line.
+        hash_config: The profile (template) configuration.
+
+    Returns:
+        bool: True when the profile carries a cascade, ``--cascade`` was not
+        given and no single algorithm was asked for.
+    """
+    if "cascade" not in hash_config or getattr(args, "cascade", None):
+        return False
+    if _explicit_single_algorithm(args) is not None:
+        return False
+    if (
+        getattr(args, "algorithm_explicit", False)
+        and getattr(args, "action", None) == "encrypt"
+        and getattr(args, "algorithm_requested", None) == EncryptionAlgorithm.FERNET.value
+        and not getattr(args, "quiet", False)
+    ):
+        eprint(
+            "Note: --algorithm fernet is the built-in default and is replaced by the "
+            "profile's cascade (aes-256-gcm, then chacha20-poly1305). To write a Fernet "
+            "file, give the key derivation explicitly (for example --enable-argon2)."
+        )
+    return True
+
+
 def _streaming_size_option(args, attr: str, flag: str) -> Optional[int]:
     """Read ``--chunk-size`` / ``--streaming-threshold`` of an encrypt run (gitlab#404).
 
@@ -7580,6 +7741,7 @@ def main_with_args(args=None):
     parser.add_argument(
         "--algorithm",
         type=str,
+        action=ExplicitAlgorithmAction,  # gitlab#411: "given" is recorded by the parser
         choices=all_algorithms,
         default=EncryptionAlgorithm.FERNET.value,
         help=algorithm_help_text,
@@ -8594,6 +8756,20 @@ def main_with_args(args=None):
     # Store the original user-provided algorithm name from command line
     import sys
 
+    # gitlab#411: whether an algorithm was asked for is settled HERE, before a
+    # template or the default profile puts its own algorithm into the
+    # namespace. The parsers record it (ExplicitAlgorithmAction); a namespace
+    # built by a caller has no record, and there every value other than the
+    # parser default counts as given.
+    if getattr(args, "algorithm_explicit", None) is None:
+        _algorithm_now = getattr(args, "algorithm", None)
+        args.algorithm_explicit = bool(_algorithm_now) and (
+            getattr(args, "action", None) == "rekey"
+            or _algorithm_now != EncryptionAlgorithm.FERNET.value
+        )
+    # ... and the value that was asked for (a profile overwrites args.algorithm)
+    args.algorithm_requested = getattr(args, "algorithm", None) if args.algorithm_explicit else None
+    _settle_cascade_and_algorithm(args)
     original_algorithm = None
     for i, arg in enumerate(sys.argv):
         if arg == "--algorithm" and i + 1 < len(sys.argv):
@@ -11567,7 +11743,7 @@ def main_with_args(args=None):
         if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
             setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
         # Apply cascade mode from template if present
-        if "cascade" in hash_config and not getattr(args, "cascade", None):
+        if _profile_cascade_applies(args, hash_config):
             setattr(args, "cascade", hash_config["cascade"])
         hash_config = hash_config["hash_config"]
         # Enable independent XOR (v11) for standard and paranoid templates
@@ -11615,13 +11791,25 @@ def main_with_args(args=None):
 
         # If no arguments are provided, use the standard template as default
         if all_hash_rounds_zero and all_kdfs_disabled:
+            # gitlab#411: said, not changed - a cost option of a stage that is
+            # not enabled does not turn the default profile off. Not gated on
+            # --quiet: the file is not derived the way the command line reads.
+            if args.action == "encrypt":
+                _ignored = _options_the_default_profile_ignores(args)
+                if _ignored:
+                    eprint(
+                        f"Note: {', '.join(_ignored)} is not applied: no hash rounds and no "
+                        "--enable-* option are given, so the default profile sets the key "
+                        "derivation. Enable the stage (e.g. --enable-scrypt, "
+                        "--enable-argon2) for the option to take effect."
+                    )
             hash_config = get_template_config(SecurityTemplate.STANDARD)
             hash_config["hash_config"]["algorithm"] = "aes-gcm-siv"
             # Only apply template's algorithm if user didn't explicitly provide one
             if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
                 setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
             # Apply cascade mode from template if present
-            if "cascade" in hash_config and not getattr(args, "cascade", None):
+            if _profile_cascade_applies(args, hash_config):
                 setattr(args, "cascade", hash_config["cascade"])
             hash_config = hash_config["hash_config"]
             # Enable independent XOR (v11) by default with standard template
