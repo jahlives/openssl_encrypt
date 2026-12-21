@@ -69,6 +69,7 @@ from .crypt_errors import (  # Error handling imports are at the top of file
     KeyDerivationError,
     KeyDerivationRefusal,
     RekeyError,
+    RekeyRefusal,
     UserFacingRefusal,
     ValidationError,
     constant_time_compare,
@@ -4202,11 +4203,18 @@ def generate_key_independent_xor(
                     # errors propagate). In the parallel executor this exception
                     # re-raises out of future.result(), preserving fail-closed.
                     logger.warning(f"RandomX KDF enabled but unavailable: {e}")
-                    raise KeyDerivationRefusal(
+                    reason = (
                         "RandomX KDF is enabled but unavailable; refusing to derive a "
                         "weaker key. Install RandomX support or disable RandomX in the "
                         f"KDF configuration. ({e})"
-                    ) from e
+                    )
+                    if hash_config and hash_config.get("_is_from_decryption_metadata", False):
+                        # gitlab#341: while DECRYPTING, a missing KDF dependency
+                        # ends like every other failure of the chain - the
+                        # generic error (the reason is in the log and under
+                        # --debug). Only an encryption request is told why.
+                        raise KeyDerivationError(reason) from e
+                    raise KeyDerivationRefusal(reason) from e
 
             component_tasks.append(
                 (
@@ -8155,13 +8163,27 @@ def _pepper_wrap_aad(pepper_name: str) -> bytes:
     return _PEPPER_WRAP_V2_AAD_PREFIX + name_bytes
 
 
-def _derive_pepper_wrap_key_v2(password: bytes, salt: bytes) -> bytearray:
-    """Argon2id wrap key for the v2 remote-pepper blob (memory-hard, salted)."""
+def _derive_pepper_wrap_key_v2(password: bytes, salt: bytes, opening: bool = False) -> bytearray:
+    """Argon2id wrap key for the v2 remote-pepper blob (memory-hard, salted).
+
+    Args:
+        password: Raw password bytes.
+        salt: The blob's salt.
+        opening: The blob is being opened (decryption). A missing Argon2 is
+            then the generic key-derivation error, like every other missing
+            KDF dependency on decrypt (gitlab#341); sealing names the reason.
+
+    Returns:
+        The 32-byte wrap key.
+    """
     if not ARGON2_AVAILABLE:
-        raise KeyDerivationRefusal(
+        reason = (
             "Argon2 is required to seal or open a remote pepper (v2 wrap); "
             "install the argon2-cffi dependency."
         )
+        if opening:
+            raise KeyDerivationError(reason)
+        raise KeyDerivationRefusal(reason)
     return bytearray(
         hash_secret_raw(
             secret=bytes(password),
@@ -8226,7 +8248,7 @@ def _unwrap_remote_pepper(
         ciphertext_with_tag = blob[off:]
         if len(salt) != _PEPPER_WRAP_V2_SALT_LEN or len(nonce) != _PEPPER_WRAP_V2_NONCE_LEN:
             raise KeyDerivationError("Invalid v2 wrapped-pepper blob (truncated header)")
-        wrap_key = _derive_pepper_wrap_key_v2(password, salt)
+        wrap_key = _derive_pepper_wrap_key_v2(password, salt, opening=True)
         try:
             return bytearray(
                 AESGCM(bytes(wrap_key)).decrypt(
@@ -13528,7 +13550,7 @@ def rekey_file(
                 _reject_unapplied_hash_rounds(hash_config)
                 _reject_unapplied_kdf_parameters(hash_config, format_version, target_xor_mode)
             except ValueError as refusal:
-                raise RekeyError(f"Refusing to rekey: {refusal}", original_exception=refusal)
+                raise RekeyRefusal(f"Refusing to rekey: {refusal}", original_exception=refusal)
         # gitlab#309 / gitlab#313 / gitlab#314: likewise for a target no
         # reader accepts (rekey re-encrypts through encrypt_file, which
         # refused it only after the whole file was decrypted). The source
@@ -13536,7 +13558,7 @@ def rekey_file(
         try:
             _reject_unreadable_writer_requests(algorithm, False, None, None)
         except ValueError as refusal:
-            raise RekeyError(
+            raise RekeyRefusal(
                 f"Refusing to rekey: {refusal} Choose the new algorithm with --algorithm.",
                 original_exception=refusal,
             )
@@ -14418,8 +14440,10 @@ def decrypt_file(
         raise DecryptionRefusal(
             "Refusing to decrypt: the file embeds an unencrypted post-quantum "
             "private key (pqc_key_encrypted is not set), which would let it "
-            "decrypt under any password. Re-encrypt the file, or pass "
-            "allow_unencrypted_pqc_key=True to override for a trusted legacy file."
+            "decrypt under any password. The command line has no override; "
+            "a trusted legacy file can only be opened through the Python API "
+            "(decrypt_file with allow_unencrypted_pqc_key=True) and should then "
+            "be encrypted again."
         )
 
     print_hash_config(

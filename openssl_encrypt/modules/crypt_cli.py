@@ -15121,7 +15121,9 @@ def main_with_args(args=None):
         _dispatch_failed = True
         raise
     except Exception as e:
-        if not args.quiet:
+        # gitlab#403: a refusal is the reason the user has to act on, not
+        # progress output - --quiet does not silence it.
+        if not args.quiet or crypt_errors.is_refusal(e):
             eprint(f"\nError: {e}")
         # A --random-password-out orphan is announced by the finally below
         # (gitlab#223), which also covers the SystemExit/return-1 sites this

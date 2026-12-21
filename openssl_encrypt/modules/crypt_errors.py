@@ -365,6 +365,31 @@ class RekeyError(SecureError):
         super().__init__(ErrorCategory.ENCRYPTION, details, original_exception)
 
 
+class RekeyRefusal(RekeyError):
+    """A rekey refused on the request alone, before the old password is tried.
+
+    gitlab#403: the reason (a target no reader accepts, a stage that is never
+    run) is a fact about the request, so it is the message - without
+    --debug and under --quiet.
+    """
+
+    ALWAYS_DETAILED = True
+    PLAIN_DETAILS = True
+
+
+def is_refusal(error: BaseException) -> bool:
+    """Whether error is a refusal whose text is the reason the user must act on.
+
+    Args:
+        error: Any exception.
+
+    Returns:
+        True for the refusal classes (their message carries no secret-dependent
+        information and is shown even under --quiet).
+    """
+    return bool(getattr(type(error), "PLAIN_DETAILS", False))
+
+
 class AuthenticationError(SecureError):
     """Exception for authentication/integrity failures."""
 

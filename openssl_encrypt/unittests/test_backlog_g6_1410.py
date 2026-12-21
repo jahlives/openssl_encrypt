@@ -115,17 +115,126 @@ class TestRefusalReasonsReachTheUser:
         assert "secret detail" not in str(KeyDerivationError("secret detail"))
         assert "secret detail" not in str(DecryptionError("secret detail"))
 
-    def test_the_named_refusals_use_the_visible_classes(self) -> None:
+    def test_the_header_only_refusals_use_the_visible_classes(self) -> None:
         core = _source("modules/crypt_core.py")
         for opening in (
-            'raise KeyDerivationRefusal(\n                        "RandomX KDF is enabled but unavailable;',
-            'raise KeyDerivationRefusal(\n            "Argon2 is required to seal or open a remote pepper',
             'raise KeyDerivationRefusal(\n                            "This file records its remote pepper',
             'raise DecryptionRefusal(\n            "Refusing to decrypt: the file embeds an unencrypted',
         ):
             assert opening in core, opening
         assert 'raise ValueError(\n            f"Refusing to encrypt' not in core
         assert 'raise ValueError(\n                f"Refusing to encrypt' not in core
+        # no API parameter is advertised as if it were a command-line switch
+        assert "or pass allow_unencrypted_pqc_key=True" not in core.replace("\n", " ")
+
+    @staticmethod
+    def _randomx_config(decrypting: bool) -> dict:
+        config = {
+            "sha256": 0,
+            "pbkdf2_iterations": 0,
+            "randomx": {"enabled": True, "rounds": 1, "mode": "light", "height": 1, "hash_len": 32},
+        }
+        if decrypting:
+            config["_is_from_decryption_metadata"] = True
+        return config
+
+    def test_missing_randomx_is_named_when_encrypting(self, generic_errors, monkeypatch) -> None:
+        from openssl_encrypt.modules import crypt_core
+
+        def unavailable(*args, **kwargs):
+            raise ImportError("no RandomX library")
+
+        monkeypatch.setattr(crypt_core, "compute_kdf_independent", unavailable)
+        with pytest.raises(KeyDerivationRefusal) as caught:
+            crypt_core.generate_key_independent_xor(
+                b"password", bytes(16), self._randomx_config(False), quiet=True
+            )
+        assert "RandomX KDF is enabled but unavailable" in str(caught.value)
+
+    def test_missing_randomx_stays_generic_when_decrypting(
+        self, generic_errors, monkeypatch
+    ) -> None:
+        """gitlab#341: on decrypt a missing KDF dependency ends like any other failure."""
+        from openssl_encrypt.modules import crypt_core
+
+        def unavailable(*args, **kwargs):
+            raise ImportError("no RandomX library")
+
+        monkeypatch.setattr(crypt_core, "compute_kdf_independent", unavailable)
+        with pytest.raises(KeyDerivationError) as caught:
+            crypt_core.generate_key_independent_xor(
+                b"password", bytes(16), self._randomx_config(True), quiet=True
+            )
+        assert not isinstance(caught.value, KeyDerivationRefusal)
+        assert not crypt_errors.is_refusal(caught.value)
+        assert "RandomX" not in str(caught.value)
+
+    def test_missing_argon2_for_the_pepper_wrap_by_direction(
+        self, generic_errors, monkeypatch
+    ) -> None:
+        from openssl_encrypt.modules import crypt_core
+
+        blob = bytes(crypt_core._wrap_remote_pepper(b"password", b"p" * 32, "name"))
+        monkeypatch.setattr(crypt_core, "ARGON2_AVAILABLE", False)
+        with pytest.raises(KeyDerivationRefusal) as sealing:
+            crypt_core._wrap_remote_pepper(b"password", b"p" * 32, "name")
+        assert "Argon2 is required" in str(sealing.value)
+        with pytest.raises(KeyDerivationError) as opening:
+            crypt_core._unwrap_remote_pepper(b"password", blob, "name")
+        assert not isinstance(opening.value, KeyDerivationRefusal)
+        assert "Argon2" not in str(opening.value)
+
+    def test_a_refused_rekey_keeps_its_reason(self, generic_errors, tmp_path) -> None:
+        from openssl_encrypt.modules import crypt_core
+
+        assert str(crypt_errors.RekeyRefusal("Refusing to rekey: reason")) == (
+            "Refusing to rekey: reason"
+        )
+        assert "reason" not in str(crypt_errors.RekeyError("Refusing to rekey: reason"))
+        source = tmp_path / "plain.txt"
+        source.write_text("content")
+        encrypted = tmp_path / "file.enc"
+        crypt_core.encrypt_file(
+            input_file=str(source),
+            output_file=str(encrypted),
+            password=STRONG.encode(),
+            hash_config={"sha256": 10, "pbkdf2_iterations": 1000},
+            quiet=True,
+        )
+        target = tmp_path / "rekeyed.enc"
+        with pytest.raises(crypt_errors.RekeyRefusal) as caught:
+            crypt_core.rekey_file(
+                str(encrypted),
+                str(target),
+                STRONG.encode(),
+                (STRONG + "2").encode(),
+                quiet=True,
+                hash_config={"sha384": 10, "sha256": 10, "pbkdf2_iterations": 1000},
+            )
+        assert "Refusing to rekey" in str(caught.value)
+        assert "sha384" in str(caught.value)
+        assert crypt_errors.is_refusal(caught.value)
+        assert not target.exists()
+
+    def test_quiet_does_not_silence_a_refusal(self, tmp_path) -> None:
+        source = tmp_path / "plain.txt"
+        source.write_text("content")
+        result = _cli(
+            "encrypt",
+            "-i",
+            str(source),
+            "-o",
+            str(tmp_path / "out.enc"),
+            "--force-password",
+            "--sha384-rounds",
+            "10",
+            "--quiet",
+            CRYPT_PASSWORD=STRONG,
+        )
+        assert result.returncode != 0
+        assert "Refusing to encrypt with sha384 rounds" in result.stderr
+        assert "Debug info" not in result.stderr
+        assert not (tmp_path / "out.enc").exists()
 
     def test_encrypt_names_the_stage_that_is_never_run(self, tmp_path) -> None:
         source = tmp_path / "plain.txt"
@@ -144,11 +253,41 @@ class TestRefusalReasonsReachTheUser:
         assert "Refusing to encrypt with sha384 rounds" in result.stderr
         assert not (tmp_path / "out.enc").exists()
 
-    def test_content_that_failed_its_hash_check_is_released(self) -> None:
-        core = _source("modules/crypt_core.py")
-        position = core.index("decrypted_data = None\n")
-        following = core[position : position + 900]
-        assert 'raise AuthenticationError("Content integrity verification failed")' in following
+    def test_content_that_failed_its_hash_check_is_released(self, tmp_path, monkeypatch) -> None:
+        """A legacy file (it records a content hash) whose hash does not match:
+        integrity error, no output, and no mutable buffer keeps the content."""
+        from openssl_encrypt.modules import crypt_core
+
+        vector = os.path.join(
+            PACKAGE, "unittests", "testfiles", "v5", "test1_fp100_aesgcm_default.txt"
+        )
+        good = tmp_path / "good.out"
+        crypt_core.decrypt_file(
+            input_file=vector, output_file=str(good), password=b"1234", quiet=True
+        )
+        content = good.read_bytes()
+        assert content
+
+        wiped = []
+        real_wipe = crypt_core.secure_memzero
+
+        def recording_wipe(buffer, *args, **kwargs):
+            held_content = isinstance(buffer, (bytearray, memoryview)) and bytes(buffer) == content
+            result = real_wipe(buffer, *args, **kwargs)
+            if held_content:
+                wiped.append(bytes(buffer))
+            return result
+
+        monkeypatch.setattr(crypt_core, "secure_memzero", recording_wipe)
+        monkeypatch.setattr(crypt_core, "calculate_hash", lambda data: "0" * 64)
+        bad = tmp_path / "bad.out"
+        with pytest.raises(crypt_errors.AuthenticationError):
+            crypt_core.decrypt_file(
+                input_file=vector, output_file=str(bad), password=b"1234", quiet=True
+            )
+        assert not bad.exists()
+        for after in wiped:
+            assert after.strip(b"\x00") == b""
 
 
 class TestCustomPasswordList:
