@@ -1,5 +1,12 @@
 """
 Module to handle the compatibility of Whirlpool hash library across Python versions.
+
+gitlab#419: importing the package never installs, downloads or links anything.
+:func:`setup_whirlpool` only imports (and aliases) what is installed. A link
+to a build made for another interpreter is created by the explicit
+``whirlpool-setup`` command (:func:`main`) alone, and nothing here starts an
+installer or contacts a server: :func:`install_whirlpool` names the pinned
+requirement to install.
 """
 
 import glob
@@ -8,7 +15,6 @@ import logging
 import os
 import platform
 import site
-import subprocess
 import sys
 import sysconfig
 from pathlib import Path
@@ -95,13 +101,8 @@ def create_whirlpool_symlink():
     logger.debug(f"Found Whirlpool modules: {whirlpool_modules}")
 
     if not whirlpool_modules:
-        logger.warning("No Whirlpool modules found. Attempting to install...")
+        # gitlab#419: nothing is installed from here; say what to install
         install_whirlpool()
-        # Refresh the list after installation
-        whirlpool_modules = find_whirlpool_modules()
-
-    if not whirlpool_modules:
-        logger.warning("Failed to find or install any Whirlpool modules")
         return False
 
     # Get Python version
@@ -217,60 +218,44 @@ def is_flatpak_environment():
     )
 
 
+#: What to install when no Whirlpool build is present (gitlab#419).
+WHIRLPOOL_INSTALL_HINT = (
+    "No Whirlpool module is installed. Files that use the Whirlpool hash cannot be "
+    "read or written until it is. Install the pinned requirement of this release: "
+    "pip install --require-hashes -r requirements-prod.txt (from the source tree; it "
+    "lists whirlpool-py311 with its hash). Nothing is installed automatically."
+)
+
+
 def install_whirlpool():
-    """Attempt to install the appropriate Whirlpool package."""
-    # Don't attempt installation in Flatpak environment
-    if is_flatpak_environment():
-        logger.debug("Running in Flatpak environment, skipping auto-installation")
-        return False
+    """Say what to install; never install anything (gitlab#419).
 
-    python_version = sys.version_info
+    This function used to run ``pip install whirlpool-py313`` /
+    ``whirlpool-py311`` / ``Whirlpool`` - without a version, a hash or a
+    question, and for Python 3.13 after asking the package index without a timeout -
+    and it was reached by merely importing the package. Whoever controls the
+    newest release of one of these names would have run code as the user.
 
-    try:
-        # For Python 3.13+, install the compatible fork specifically for 3.13
-        if python_version.major > 3 or (python_version.major == 3 and python_version.minor >= 13):
-            # Check if whirlpool-py313 is available in PyPI
-            try:
-                logger.debug("Checking for whirlpool-py313 package in PyPI")
-                import pip._vendor.requests as requests
-
-                response = requests.get("https://pypi.org/pypi/whirlpool-py313/json")
-                if response.status_code == 200:
-                    logger.info("Installing whirlpool-py313 for Python 3.13+")
-                    subprocess.check_call(
-                        [sys.executable, "-m", "pip", "install", "whirlpool-py313"]
-                    )
-                else:
-                    # If whirlpool-py313 doesn't exist, try py311 version which may be compatible
-                    logger.info("whirlpool-py313 not found, installing whirlpool-py311 as fallback")
-                    subprocess.check_call(
-                        [sys.executable, "-m", "pip", "install", "whirlpool-py311"]
-                    )
-            except Exception:
-                # If package checking fails, try the py311 version
-                logger.info(
-                    "Failed to check whirlpool-py313, installing whirlpool-py311 for Python 3.13+"
-                )
-                subprocess.check_call([sys.executable, "-m", "pip", "install", "whirlpool-py311"])
-
-        # For Python 3.11-3.12, install the 3.11 compatible fork
-        elif python_version.major == 3 and python_version.minor >= 11:
-            logger.info("Installing whirlpool-py311 for Python 3.11-3.12")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "whirlpool-py311"])
-
-        else:
-            # For older Python versions, install the original package
-            logger.info("Installing Whirlpool for Python 3.10 and below")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "Whirlpool"])
-
-        return True
-    except subprocess.SubprocessError as e:
-        logger.error(f"Failed to install Whirlpool package: {e}")
-        return False
+    Returns:
+        bool: Always False: nothing was installed.
+    """
+    logger.warning(WHIRLPOOL_INSTALL_HINT)
+    return False
 
 
-def setup_whirlpool():
-    """Main function to set up Whirlpool compatibility."""
+def setup_whirlpool(make_link: bool = False):
+    """Make an installed Whirlpool module importable as ``whirlpool``.
+
+    Args:
+        make_link: Whether a build made for another interpreter may be linked
+            (or copied) under the name this interpreter imports. That changes
+            site-packages, so only the explicit ``whirlpool-setup`` command
+            and the post-install step ask for it; importing the package does
+            not (gitlab#419).
+
+    Returns:
+        bool: True when ``whirlpool`` can be imported now.
+    """
     try:
         # First try to import normally
         import whirlpool
@@ -289,9 +274,24 @@ def setup_whirlpool():
         logger.debug("whirlpool_py311 module found and aliased as whirlpool")
         return True
     except ImportError:
+        if not make_link:
+            return False
         # Need to create the symlink
         return create_whirlpool_symlink()
 
 
+def main() -> int:
+    """The ``whirlpool-setup`` command: link an installed build if that is needed.
+
+    Returns:
+        int: 0 when ``whirlpool`` can be imported afterwards, 1 otherwise.
+    """
+    if setup_whirlpool(make_link=True):
+        print("Whirlpool module is available.")
+        return 0
+    print(WHIRLPOOL_INSTALL_HINT)
+    return 1
+
+
 if __name__ == "__main__":
-    setup_whirlpool()
+    sys.exit(main())

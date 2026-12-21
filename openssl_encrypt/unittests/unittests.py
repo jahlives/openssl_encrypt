@@ -2559,43 +2559,26 @@ class TestCryptErrorsFixes(unittest.TestCase):
         self.assertIsNotNone(main_thread_count)
 
     def test_whirlpool_python_3_13_compatibility(self):
-        """Test that setup_whirlpool properly handles Python 3.13+ compatibility."""
+        """install_whirlpool installs nothing on any Python version (gitlab#419).
+
+        It used to run ``pip install whirlpool-py313`` / ``whirlpool-py311``
+        without a pin or a hash, and this test asserted that it did.
+        """
         import sys
         import unittest.mock
 
-        # Only run the test if WHIRLPOOL_AVAILABLE is True
-        if not WHIRLPOOL_AVAILABLE:
-            self.skipTest("Whirlpool not available")
-
-        # Test the setup_whirlpool function with mocked Python version
         from openssl_encrypt.modules.setup_whirlpool import install_whirlpool
-
-        # Mock Python version info to simulate Python 3.13
-        original_version_info = sys.version_info
 
         class MockVersionInfo:
             def __init__(self, major, minor):
                 self.major = major
                 self.minor = minor
 
-        with unittest.mock.patch("sys.version_info", MockVersionInfo(3, 13)):
-            # Mock subprocess.check_call to prevent actual package installation
-            with unittest.mock.patch("subprocess.check_call") as mock_check_call:
-                # Call install_whirlpool and verify it tries to install the right package
-                result = install_whirlpool()
-
-                # Verify it attempted to check for whirlpool-py313 availability
-                mock_check_call.assert_called()
-
-                # Check that the function tried to install a compatible package
-                for call_args in mock_check_call.call_args_list:
-                    args = call_args[0][0]
-                    if "pip" in args and "install" in args:
-                        # The package should be one of these two, depending on availability
-                        self.assertTrue(
-                            "whirlpool-py313" in args or "whirlpool-py311" in args,
-                            f"Expected py313 or py311 package, but got: {args}",
-                        )
+        for minor in (10, 11, 13):
+            with unittest.mock.patch("sys.version_info", MockVersionInfo(3, minor)):
+                with unittest.mock.patch("subprocess.check_call") as mock_check_call:
+                    self.assertFalse(install_whirlpool())
+                    mock_check_call.assert_not_called()
 
 
 class TestErrorMessageConsistency(unittest.TestCase):

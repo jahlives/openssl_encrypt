@@ -646,6 +646,10 @@ try:
     python_version = sys.version_info
 
     # First try to setup Whirlpool if needed (with special handling for Python 3.13+)
+    # gitlab#419: import and alias only. Nothing is installed, downloaded or
+    # linked by importing this module; a missing Whirlpool module leaves
+    # WHIRLPOOL_AVAILABLE False and the explicit ``whirlpool-setup`` command
+    # says what to install.
     try:
         from openssl_encrypt.modules.setup_whirlpool import setup_whirlpool
 

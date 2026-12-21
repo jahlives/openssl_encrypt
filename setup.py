@@ -328,7 +328,7 @@ setup(
     entry_points={
         "console_scripts": [
             "openssl-encrypt=openssl_encrypt.cli:main",
-            "whirlpool-setup=openssl_encrypt.modules.setup_whirlpool:setup_whirlpool",
+            "whirlpool-setup=openssl_encrypt.modules.setup_whirlpool:main",
             "openssl-encrypt-check-deps=openssl_encrypt.versions:main",
         ],
     },

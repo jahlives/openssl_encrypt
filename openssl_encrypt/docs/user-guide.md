@@ -765,7 +765,9 @@ pip install whirlpool-py311
 # For older Python versions
 pip install Whirlpool
 
-# Manual setup if needed
+# Manual setup if needed: makes an installed build importable (it links a
+# build made for another Python version). It installs nothing and contacts no
+# server; neither does importing the package.
 python -m openssl_encrypt.modules.setup_whirlpool
 ```
 
