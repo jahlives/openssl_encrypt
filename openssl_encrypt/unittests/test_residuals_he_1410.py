@@ -47,6 +47,14 @@ SIOCSIFFLAGS = 0x8914
 PR_SET_DUMPABLE = 4
 
 
+# /proc/self/environ of a process that is not dumpable belongs to root: an
+# unprivileged process is refused, root (CI containers) reads it all the same.
+# The flag itself is asserted through prctl(PR_GET_DUMPABLE) in both cases.
+_NOT_DUMPABLE_READ = (
+    ("denied", "done") if hasattr(os, "geteuid") and os.geteuid() == 0 else ("denied",)
+)
+
+
 class TestFilterProgram(unittest.TestCase):
     """Pure Python: the program is run in the interpreter of the 303 tests."""
 
@@ -163,7 +171,7 @@ print(json.dumps({
         self.assertEqual(report["switch_back"], [-1, errno.EPERM])
         self.assertEqual(report["threads"], 1)
         self.assertEqual(report["own_descriptors"], "done")
-        self.assertEqual(report["own_environment"], "denied")
+        self.assertIn(report["own_environment"], _NOT_DUMPABLE_READ)
         self.assertEqual(report["late_import"], "done")
 
     def test_set_dumpable_switches_the_flag_of_this_process(self):
@@ -312,7 +320,7 @@ class TestInARealWorker(unittest.TestCase):
         """A file owned by the process that only a dumpable one may open:
         the plugin holds the file capability, so only the flag refuses it."""
         report = self._run(read_target="/proc/self/environ")
-        self.assertEqual(report["read"], "denied")
+        self.assertIn(report["read"], _NOT_DUMPABLE_READ)
         self.assertEqual(report["scratch"], "done")
         self.assertEqual(report["late_import"], "done")
 
