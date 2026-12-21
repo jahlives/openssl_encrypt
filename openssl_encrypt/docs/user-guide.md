@@ -455,10 +455,13 @@ python -m openssl_encrypt.crypt shred -i "*.tmp" --recursive
 #### Post-Quantum Encryption
 ```bash
 # Encrypt with ML-KEM-768 (recommended for most use cases)
-python -m openssl_encrypt.crypt encrypt -i important.txt --algorithm ml-kem-768-hybrid
+# --pqc-store-key keeps the private key in the file, encrypted with the password;
+# without it, a key file or a keystore the command is refused (nobody could
+# decrypt the result)
+python -m openssl_encrypt.crypt encrypt -i important.txt --algorithm ml-kem-768-hybrid --pqc-store-key
 
 # Maximum security with ML-KEM-1024
-python -m openssl_encrypt.crypt encrypt -i top_secret.pdf --algorithm ml-kem-1024-hybrid
+python -m openssl_encrypt.crypt encrypt -i top_secret.pdf --algorithm ml-kem-1024-hybrid --pqc-store-key
 
 ```
 
@@ -689,7 +692,7 @@ done
 ```bash
 # Secure encryption workflow
 python -m openssl_encrypt.crypt encrypt -i sensitive.txt \
-    --algorithm ml-kem-768-hybrid \
+    --algorithm ml-kem-768-hybrid --pqc-store-key \
     --paranoid \
     --shred \
     --progress

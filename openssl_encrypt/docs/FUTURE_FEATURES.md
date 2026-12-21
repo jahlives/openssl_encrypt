@@ -80,9 +80,9 @@ These features are fully implemented and available in current releases.
   - `stego_wav.py`, `stego_flac.py`, `stego_mp3.py`, `stego_webp.py`
 - **Features**:
   - ✅ PNG steganography
-  - ⚠️ JPEG steganography - extraction only; hiding is refused since 1.4.10 (the data could not be extracted again, gitlab#408)
+  - ⚠️ JPEG steganography - extraction only; since 1.4.10 hiding is refused by the read-back check (the data could not be extracted again, gitlab#408)
   - ✅ TIFF steganography (8-bit and 16-bit samples; bilevel, 32-bit and floating-point TIFFs are refused as covers since 1.4.10)
-  - ⚠️ WAV audio steganography - extraction only; hiding is refused since 1.4.10 (the data could not be extracted again, gitlab#408)
+  - ⚠️ WAV audio steganography - extraction only; since 1.4.10 hiding is refused by the read-back check (the data could not be extracted again, gitlab#408)
   - ✅ FLAC audio steganography
   - ✅ MP3 steganography (FIXED in v1.3.0)
   - ✅ WEBP steganography (FIXED in v1.3.0)
@@ -91,7 +91,7 @@ These features are fully implemented and available in current releases.
   - 📋 Archive steganography (ZIP, TAR, 7z files) - future
   - 📋 Filesystem steganography (hidden partitions, slack space) - future
   - 📋 Print media steganography (QR codes, dot patterns) - future
-- **Note**: As of v1.3.0, ALL steganography formats for images and audio are working. WEBP and MP3, which were previously disabled due to algorithmic issues, have been fixed and are now fully functional. **1.4.10:** a hide is read back before the output is written; JPEG and WAV covers never gave the data back and are refused until gitlab#408 is resolved. Extraction is unchanged.
+- **Note**: As of v1.3.0, ALL steganography formats for images and audio are working. WEBP and MP3, which were previously disabled due to algorithmic issues, have been fixed and are now fully functional. **1.4.10:** a hide is read back before the output is written; JPEG and WAV covers never gave the data back, so the read-back check refuses hiding in them (there is no format-specific gate) until gitlab#408 is resolved. Extraction is unchanged.
 
 ### 6. **Portable Media & Offline Distribution** (v1.3.0+)
 - **Status**: ✅ FULLY IMPLEMENTED

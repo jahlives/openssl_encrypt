@@ -178,7 +178,10 @@ openssl_encrypt decrypt --hsm fido2 *.enc
 openssl_encrypt encrypt --hsm fido2 -a aes-256-gcm sensitive.txt
 
 # Use post-quantum ML-KEM with FIDO2 pepper
-openssl_encrypt encrypt --hsm fido2 -a ml-kem-768-hybrid classified.txt
+# --pqc-store-key keeps the private key in the file, encrypted with the password;
+# without it, a key file or a keystore the command is refused (nobody could
+# decrypt the result)
+openssl_encrypt encrypt --hsm fido2 -a ml-kem-768-hybrid --pqc-store-key classified.txt
 ```
 
 ### Backup Credential Registration

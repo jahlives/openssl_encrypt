@@ -100,7 +100,7 @@ success, error, op_id = client.encrypt_file(
     input_path="/path/to/input.txt",
     output_path="/path/to/output.enc",
     password="secure_password_123",
-    algorithm="ml-kem-768-hybrid",
+    algorithm="aes-gcm",
     options={
         "balloon_rounds": 5,
         "sha512_rounds": 50000,
@@ -347,7 +347,7 @@ async function main() {
         '/path/to/input.txt',
         '/path/to/output.enc',
         'password',
-        'ml-kem-768-hybrid',
+        'aes-gcm',
         {}
     );
 
@@ -402,6 +402,11 @@ EncryptFile(s input_path, s output_path, s password, s algorithm, a{sv} options)
 ```
 
 Encrypts a file with the specified algorithm and password.
+
+The post-quantum `ml-kem-*` algorithms cannot be used through this method: the
+interface has no way to pass a key pair or to ask for the private key to be
+stored in the file, so such a call is refused and nothing is written. Use a
+symmetric algorithm such as `aes-gcm` here, or the command line for ML-KEM.
 
 **Options:**
 - `sha256_rounds` (i): Number of SHA-256 rounds

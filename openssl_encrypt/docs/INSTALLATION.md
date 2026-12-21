@@ -652,7 +652,7 @@ openssl-encrypt list-available-algorithms | jq '.kems'
 
 # Create a test encryption with ML-KEM
 echo "test" > test.txt
-openssl-encrypt encrypt -i test.txt --kem ml-kem-768 --sig ml-dsa-65
+openssl-encrypt encrypt -i test.txt -o test.txt.enc --algorithm ml-kem-768-hybrid --pqc-store-key
 openssl-encrypt decrypt -i test.txt.enc -o decrypted.txt
 diff test.txt decrypted.txt && echo "✓ Post-quantum encryption works!"
 ```

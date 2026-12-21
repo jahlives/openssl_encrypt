@@ -3057,7 +3057,9 @@ python3 ../crypt.py unlock
 ```bash
 python3 ../crypt.py seal
 # → re-encrypts the files under data/unlocked/ into {self.VAULT_FILENAME}
-#   and removes the loose plaintext copies
+#   and removes the loose plaintext copies. If a file changes while it is
+#   sealed, nothing is sealed or removed; if the drive does not confirm the
+#   vault write, the loose files are kept. Both cases are reported.
 ```
 
 The password is read from the CRYPT_PASSWORD environment variable, or you are

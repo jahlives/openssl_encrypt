@@ -391,7 +391,7 @@ def _add_hash_kdf_arguments(subparser):
         "--randomx-hash-len",
         type=int,
         default=32,
-        help="RandomX output hash length in bytes (default: 32)",
+        help="RandomX output hash length in bytes (default: 32; minimum 32: a shorter output is warned about and refused by release 1.5.0)",
     )
 
     # PBKDF2 options
@@ -1041,7 +1041,7 @@ def setup_encrypt_parser(subparser):
     stego_group.add_argument(
         "--stego-hide",
         metavar="COVER_MEDIA",
-        help="Hide encrypted data in cover media instead of writing to file (PNG, BMP, TIFF with 8-bit or 16-bit samples, lossless WEBP, FLAC, MP3). The result is read back before it is written. JPEG and WAV covers are currently refused: data hidden in them could not be extracted (gitlab#408); extraction is unchanged",
+        help="Hide encrypted data in cover media instead of writing to file (PNG, BMP, TIFF with 8-bit or 16-bit samples, lossless WEBP, FLAC, MP3). The result is read back before it is written, and nothing is written when the data does not come back. JPEG and WAV covers do not pass this check (data hidden in them could not be read back, gitlab#408), so hiding in them ends with that refusal; extraction is unchanged",
     )
     stego_group.add_argument(
         "--stego-method",
@@ -1056,7 +1056,7 @@ def setup_encrypt_parser(subparser):
             "multi_level",
         ],
         default="lsb",
-        help="Steganographic method to use (default: lsb). For images (TIFF/PNG/BMP): lsb or adaptive. For audio (FLAC/MP3): lsb. f5, outguess and basic are the JPEG methods (JPEG covers are currently refused, see --stego-hide)",
+        help="Steganographic method to use (default: lsb). For images (TIFF/PNG/BMP): lsb or adaptive. For audio (FLAC/MP3): lsb. f5, outguess and basic are the JPEG methods (hiding in JPEG covers does not pass the read-back check, see --stego-hide)",
     )
     stego_group.add_argument(
         "--stego-bits-per-channel",
@@ -1764,7 +1764,7 @@ def setup_rekey_parser(subparser):
         "--randomx-hash-len",
         type=int,
         default=32,
-        help="RandomX output hash length in bytes (default: 32)",
+        help="RandomX output hash length in bytes (default: 32; minimum 32: a shorter output is warned about and refused by release 1.5.0)",
     )
 
     # PBKDF2 options
@@ -2370,13 +2370,13 @@ def setup_add_recovery_parser(subparser):
         "--min-password-length",
         type=_non_echoing_int,
         metavar="N",
-        help="Minimum recovery passphrase length (overrides policy level)",
+        help="Minimum recovery passphrase length (may only tighten the policy level)",
     )
     subparser.add_argument(
         "--min-password-entropy",
         type=_non_echoing_float,
         metavar="BITS",
-        help="Minimum recovery passphrase entropy in bits (overrides policy level)",
+        help="Minimum recovery passphrase entropy in bits (may only tighten the policy level)",
     )
     subparser.add_argument(
         "--strict-strength",
@@ -2386,7 +2386,7 @@ def setup_add_recovery_parser(subparser):
     subparser.add_argument(
         "--disable-common-password-check",
         action="store_true",
-        help="Disable checking the recovery passphrase against common password lists",
+        help="Refused for recovery passphrases (it would weaken the check); --force-password is the one override",
     )
     subparser.add_argument(
         "--custom-password-list",

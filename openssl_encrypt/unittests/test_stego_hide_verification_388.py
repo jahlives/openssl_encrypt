@@ -291,7 +291,7 @@ class TestHelpText(unittest.TestCase):
         )
         text = " ".join(result.stdout.split())
         self.assertIn("--stego-hide", text)
-        self.assertIn("JPEG and WAV covers are currently refused", text)
+        self.assertIn("JPEG and WAV covers do not pass this check", text)
 
 
 if __name__ == "__main__":

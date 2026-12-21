@@ -150,7 +150,8 @@ python -m openssl_encrypt.modules.keystore_cli --keystore PATH list-keys
 - `--keystore PATH` (before the command): Path to the keystore file
 - `--keystore-password PASSWORD` (before the command): Keystore password (will prompt if not provided)
 - `--json` (after the command): Print the list as a JSON document on stdout
-  (IDs, algorithm, creation time, description, tags; no key material)
+  (IDs, algorithm, creation time, description, tags, `use_master_password`,
+  `dual_encryption`; no key material)
 
 **Examples:**
 ```bash
@@ -503,8 +504,10 @@ done
 #### Backup and Recovery
 ```bash
 # Create encrypted backup of keystore
+# (--pqc-store-key keeps the backup's private key in the backup file,
+# encrypted with the password; without it the command is refused)
 python -m openssl_encrypt.crypt encrypt -i production.pqc \
-    --algorithm ml-kem-1024-hybrid \
+    --algorithm ml-kem-1024-hybrid --pqc-store-key \
     --paranoid \
     -o production-backup.pqc.enc
 

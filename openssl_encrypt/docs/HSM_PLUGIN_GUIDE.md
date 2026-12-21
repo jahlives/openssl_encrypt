@@ -85,8 +85,11 @@ openssl-encrypt encrypt --hsm yubikey \
 
 **With Post-Quantum Encryption**:
 ```bash
+# --pqc-store-key keeps the private key in the file, encrypted with the password;
+# without it, a key file or a keystore the command is refused (nobody could
+# decrypt the result)
 openssl-encrypt encrypt --hsm yubikey \
-  --algorithm ml-kem-768-hybrid \
+  --algorithm ml-kem-768-hybrid --pqc-store-key \
   input.txt output.enc
 ```
 

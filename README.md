@@ -359,15 +359,17 @@ guessing the password - the command prints a warning, and release 1.5.0 refuses 
 Each `--enable-*` stage needs its rounds option here (`--argon2-rounds`, `--scrypt-rounds`,
 `--balloon-rounds`, `--randomx-rounds`, at least 1): without it the stage does not run.
 `--enable-scrypt` additionally needs `--scrypt-n` (a power of two, for example 16384).
-At least one stage has to do real work: scrypt with `--scrypt-n 16384` and `--scrypt-r 8` or more, Balloon
-with a space cost of 65536 and a time cost of 3 or more, RandomX with at least one round and an
-output of 32 bytes, or Argon2. A command line below that still derives the value of
+An Argon2, scrypt or Balloon stage without its rounds still derives the value of earlier
+releases (stretched by a PBKDF2 fallback instead of the stage) and prints a warning; release
+1.5.0 refuses it and cannot derive that value, so move whatever it protects to a value
+derived with real rounds.
+At least one stage has to do real work: scrypt with N of at least 1024 and N×r of at least
+131072 (for example `--scrypt-n 16384 --scrypt-r 8`), Balloon with a space cost of 65536 and a
+time cost of 3 or more, RandomX with at least one round and an output of 32 bytes, or Argon2. A command line below that still derives the value of
 release 1.4.9 and prints a warning (also in the `--json` document); release 1.5.0 refuses
-it. `--enable-randomx` without `--randomx-rounds` and without hash rounds returns the
-password itself as the value (ADVISORY 2026-55): the warning says so - do not use it.
-Such a command line still derives the value of earlier releases (stretched by a PBKDF2
-fallback instead of the stage) and prints a warning; release 1.5.0 refuses it and cannot
-derive that value, so move whatever it protects to a value derived with real rounds.
+it. `--enable-randomx` without `--randomx-rounds` is a different case: the enabled stage
+stops the PBKDF2 fallback, and without hash rounds the command returns the password itself
+as the value (ADVISORY 2026-55): the warning says so - do not use it.
 Options the action does not apply are reported with a warning (release 1.5.0 refuses them): `--argon2-time`,
 `--argon2-memory`, `--argon2-hash-len`, `--argon2-type`, `--argon2-preset` (the Argon2 stage
 runs as Argon2id with time cost 3 and 64 MiB; use `--argon2-rounds` and
