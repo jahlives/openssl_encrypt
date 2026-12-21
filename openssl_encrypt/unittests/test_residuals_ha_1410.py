@@ -554,13 +554,17 @@ class TestDerivedValueThatIsThePassword(unittest.TestCase):
         self.assertFalse(shows(b"abc", "abc", salt), "three bytes are too few to tell")
         self.assertFalse(shows(b"abc" + salt, "", salt))
         self.assertTrue(shows(b"secret-p", b"secret-password", salt))
-        # with a hardware token its response sits between password and salt
+        # with a hardware token its response follows the salt (generate_key
+        # builds the seed as password, salt, pepper)
         pepper = bytes(range(200, 232))
-        self.assertTrue(shows(b"abc" + pepper + salt, "abc", salt, pepper))
-        self.assertTrue(shows(b"ab" + pepper[:30], "ab", salt, pepper))
-        self.assertFalse(shows(b"abc" + salt + pepper, "abc", salt, pepper))
-        self.assertFalse(shows(b"abc" + pepper[:20] + b"\x00" * 12 + salt, "abc", salt, pepper))
-        self.assertFalse(shows(b"abc" + pepper[:0], "abc", salt, pepper))
+        self.assertTrue(shows(b"abc" + salt + pepper, "abc", salt, pepper))
+        self.assertTrue(shows(b"ab" + salt[:9], "ab", salt, pepper))
+        self.assertTrue(shows(b"abc" + salt + pepper[:5], "abc", salt, pepper))
+        self.assertFalse(shows(b"abc" + pepper + salt, "abc", salt, pepper))
+        self.assertFalse(shows(b"abc" + salt + b"\x00" * 13, "abc", salt, pepper))
+        self.assertIn(
+            "followed by the salt and, with --hsm", crypt_cli._DERIVED_VALUE_IS_INPUT_TEXT
+        )
         self.assertIn("--hsm", crypt_cli._DERIVED_VALUE_IS_INPUT_TEXT)
         self.assertFalse(shows(b"", ""))
         self.assertFalse(shows(None, "secret-password"))
@@ -1009,6 +1013,68 @@ class TestReviewFollowUps(unittest.TestCase):
         self.assertTrue(custom.is_common_password("123456789"), "a shipped entry stays refused")
         self.assertTrue(custom.is_common_password("only-this-one-entry-405"))
         self.assertTrue(custom.password_hashes >= plain.password_hashes)
+
+
+class TestAShortPasswordWithAHardwareToken(unittest.TestCase):
+    """gitlab#407, end to end: password, salt, then the token's response."""
+
+    SHORT = "ab"
+    PEPPER = bytes(range(160, 180))
+
+    def _plugin(self):
+        from openssl_encrypt.modules.plugin_system.plugin_base import PluginResult
+
+        pepper = self.PEPPER
+
+        class FakeChallengeResponse:
+            """Stands in for the YubiKey plugin: salt and context in, response out."""
+
+            plugin_id = "yubikey_hsm"
+            name = "Fake challenge-response token"
+
+            def initialize(self, config):
+                return PluginResult.success_result("initialized")
+
+            def get_required_capabilities(self):
+                return set()
+
+            def get_hsm_pepper(self, salt, context):
+                return PluginResult.success_result("ok", data={"hsm_pepper": pepper, "slot": 2})
+
+        return mock.patch(
+            "openssl_encrypt.plugins.hsm.yubikey_challenge_response.YubikeyHSMPlugin",
+            FakeChallengeResponse,
+        )
+
+    def _derive(self, *options):
+        argv = ["derive-password", "--password", self.SHORT, "--salt", SALT_HEX]
+        argv += ["--hsm", "yubikey", "--output-length", "32", *options]
+        with self._plugin():
+            return _run_cli(argv)
+
+    def test_the_layout_and_what_is_said(self):
+        if REFUSES:
+            # the cause (a stage without rounds) is refused first on this line;
+            # the backstop is reached with a key that has that layout
+            layout = self.SHORT.encode() + bytes.fromhex(SALT_HEX) + self.PEPPER
+            with mock.patch.object(crypt_core, "generate_key", return_value=(layout, None, None)):
+                code, stdout, err = self._derive("--enable-argon2", "--argon2-rounds", "1")
+            self.assertEqual(code, 1, err)
+            self.assertEqual(stdout.strip(), "")
+            self.assertIn("it is the password itself", err)
+            return
+        code, stdout, err = self._derive("--enable-randomx")
+        self.assertEqual(code, 0, err)
+        expected = (self.SHORT.encode() + bytes.fromhex(SALT_HEX) + self.PEPPER)[:32]
+        self.assertEqual(stdout.strip(), expected.hex(), "password, salt, token response")
+        self.assertIn("it is the password itself", err)
+        code, stdout, err = self._derive("--enable-randomx", "--json")
+        self.assertEqual(code, 0, err)
+        document = json.loads(stdout.strip().splitlines()[-1])
+        self.assertTrue(
+            any("it is the password itself" in text for text in document["warnings"]),
+            document.get("warnings"),
+        )
 
 
 if __name__ == "__main__":

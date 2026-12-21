@@ -6821,8 +6821,9 @@ def _derived_value_shows_password(derived, password, salt=None, pepper=None) -> 
 
     Measured on v1.4.9: a RandomX stage that is enabled without rounds, in a
     run without hash rounds, leaves the key material as it came in - the
-    "derived" value is the password followed by the salt (with a hardware
-    token: by the token's response, then the salt), cut to the output length.
+    "derived" value is the password followed by the salt and, with a
+    hardware token, by bytes of the token's response, cut to the output
+    length (``generate_key`` builds that seed as password, salt, pepper).
     Checked on the result, so it holds whatever the cause.
 
     At least four bytes must agree: fewer can be chance (one in 256 per
@@ -6834,12 +6835,12 @@ def _derived_value_shows_password(derived, password, salt=None, pepper=None) -> 
         password: The password of the run (``str`` or bytes-like).
         salt: The salt of the run, to recognise a password of fewer than four
             bytes; without it such a password is never reported.
-        pepper: The hardware token's response of the run, if any (it precedes
+        pepper: The hardware token's response of the run, if any (it follows
             the salt in the layout).
 
     Returns:
         bool: True when the value starts with the password (the whole value,
-        or the whole password - then followed by pepper and salt as far as
+        or the whole password - then followed by salt and pepper as far as
         needed to make four bytes).
     """
     import hmac
@@ -6859,7 +6860,7 @@ def _derived_value_shows_password(derived, password, salt=None, pepper=None) -> 
     if salt is None or len(secret) != length:
         return False
     position, matched = length, length
-    for part in (pepper, salt):
+    for part in (salt, pepper):
         if part is None:
             continue
         try:
