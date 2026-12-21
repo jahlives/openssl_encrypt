@@ -333,6 +333,41 @@ class TestFIDO2MockPepperDerivation(unittest.TestCase):
         self.assertEqual(len(pepper), 32, "Pepper should be 32 bytes")
         self.assertIsInstance(pepper, bytes)
 
+    @patch("openssl_encrypt.plugins.hsm.fido2_pepper.CtapHidDevice")
+    @patch("openssl_encrypt.plugins.hsm.fido2_pepper.Fido2Client")
+    @patch("openssl_encrypt.plugins.hsm.fido2_pepper.Ctap2")
+    def test_raw_extension_output_is_no_pepper(
+        self, mock_ctap2, mock_client_class, mock_device_class
+    ):
+        """gitlab#419: the raw authenticator extension output is encrypted under a
+        per-call secret and differs on every call. Used as a pepper it gives a
+        file that can never be decrypted, so it must be an error, not a pepper."""
+        mock_device_class.list_devices.return_value = [Mock()]
+        mock_info = Mock()
+        mock_info.extensions = ["hmac-secret"]
+        mock_ctap2.return_value.get_info.return_value = mock_info
+        mock_client = Mock()
+        mock_client_class.return_value = mock_client
+
+        auth_response = Mock(spec=["client_extension_results"])
+        auth_response.client_extension_results = {}
+        auth_data = Mock(spec=["extensions"])
+        auth_data.extensions = {"hmac-secret": secrets.token_bytes(48)}
+        selection = Mock(spec=["get_response", "_assertions"])
+        selection.get_response.return_value = auth_response
+        selection._assertions = [Mock(spec=["auth_data"], auth_data=auth_data)]
+        mock_client.get_assertion.return_value = selection
+
+        context = PluginSecurityContext(
+            plugin_id=self.plugin.plugin_id,
+            capabilities=self.plugin.get_required_capabilities(),
+        )
+        with patch("openssl_encrypt.plugins.hsm.fido2_pepper.CLIUserInteraction", Mock()):
+            result = self.plugin.get_hsm_pepper(secrets.token_bytes(16), context)
+        self.assertFalse(result.success)
+        self.assertNotIn("hsm_pepper", result.data or {})
+        self.assertIn("not reproducible", result.message)
+
 
 class TestFIDO2Unregister(unittest.TestCase):
     """Test credential removal functionality."""

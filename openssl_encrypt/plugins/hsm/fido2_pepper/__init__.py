@@ -465,11 +465,17 @@ class FIDO2HSMPlugin(HSMPlugin):
                 else:
                     extension_results = {}
 
-            # Warn if using encrypted data
+            # gitlab#419: the raw authenticator output is encrypted under a
+            # per-call shared secret, so it is different on every call. It was
+            # used as the pepper with only a warning: an encryption then wrote
+            # a file whose pepper can never be derived again.
             if using_raw:
-                logger.warning("Using encrypted hmac-secret data - decryption will fail!")
-                logger.warning(
-                    "This indicates the HmacSecretExtension is not processing results correctly"
+                return PluginResult.error_result(
+                    "The authenticator returned only the raw (encrypted) hmac-secret "
+                    "output, which is not reproducible and cannot serve as a pepper: "
+                    "the client library did not process the prf/hmac-secret extension "
+                    "result. Nothing was derived. Check the installed fido2 library "
+                    "version and try again."
                 )
 
             prf_data = None
