@@ -186,14 +186,5 @@ class TestGuiLaunchIsNotAShell(unittest.TestCase):
         )
 
 
-class TestLegacyGuiStaysReachable(unittest.TestCase):
-    def test_the_legacy_flag_exists_and_names_tkinter(self):
-        import inspect
-
-        source = inspect.getsource(cli)
-        self.assertIn("--gui-legacy", source)
-        self.assertIn("crypt_gui", source, "the legacy GUI is no longer reachable at all")
-
-
 if __name__ == "__main__":
     unittest.main()

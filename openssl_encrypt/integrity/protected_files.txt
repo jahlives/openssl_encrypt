@@ -23,7 +23,6 @@ openssl_encrypt/modules/recovery_slots.py
 openssl_encrypt/modules/crypt_utils.py
 openssl_encrypt/modules/crypt_errors.py
 openssl_encrypt/modules/debug_redaction.py
-openssl_encrypt/modules/crypt_settings.py
 openssl_encrypt/modules/secure_memory.py
 openssl_encrypt/modules/secure_allocator.py
 openssl_encrypt/modules/secure_ops.py
@@ -38,7 +37,6 @@ openssl_encrypt/modules/pqc_adapter.py
 openssl_encrypt/modules/pqc_keyfile.py
 openssl_encrypt/modules/pqc_liboqs.py
 openssl_encrypt/modules/pqc_signing.py
-openssl_encrypt/modules/pqc_keystore.py
 openssl_encrypt/modules/ml_kem_patch.py
 openssl_encrypt/modules/cascade.py
 openssl_encrypt/modules/cascade_validator.py
@@ -65,7 +63,6 @@ openssl_encrypt/__init__.py
 openssl_encrypt/__main__.py
 openssl_encrypt/cli.py
 openssl_encrypt/crypt.py
-openssl_encrypt/crypt_gui.py
 openssl_encrypt/versions.py
 openssl_encrypt/post_install.py
 openssl_encrypt/plugins/hsm/piv_card/__init__.py

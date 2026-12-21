@@ -225,20 +225,6 @@ The installation automatically includes these critical dependencies:
 
 ### Optional Dependencies
 
-#### GUI Support
-The graphical interface requires tkinter:
-
-```bash
-# On Debian/Ubuntu
-sudo apt-get install python3-tk
-
-# On Fedora/CentOS
-sudo dnf install python3-tkinter
-
-# On macOS (with Homebrew)
-brew install python-tk
-```
-
 #### Post-Quantum Cryptography
 For extended post-quantum algorithm support:
 
@@ -433,10 +419,8 @@ python -m openssl_encrypt.crypt ACTION [OPTIONS]
 ### Launching the GUI
 
 ```bash
-# Method 1: Direct GUI module
-python -m openssl_encrypt.crypt_gui
-
-# Method 2: Via main CLI with --gui flag
+# The desktop GUI is the separate openssl_encrypt_gui application and must
+# be installed; the legacy tkinter interface no longer exists (1.4.10).
 python -m openssl_encrypt.cli --gui
 ```
 
@@ -858,15 +842,10 @@ python -m openssl_encrypt.crypt encrypt -i file.txt \
 ```
 
 **Problem**: GUI doesn't start
-**Solution**:
-```bash
-# Install tkinter
-sudo apt-get install python3-tk  # Ubuntu/Debian
-sudo dnf install python3-tkinter  # Fedora
-
-# Test tkinter
-python -c "import tkinter; print('Tkinter OK')"
-```
+**Solution**: `--gui` starts the separately installed `openssl_encrypt_gui`
+application. Install it (see "Install the Desktop GUI" above) or set
+`OPENSSL_ENCRYPT_GUI` to its executable; the error message lists the places
+that were searched.
 
 **Problem**: Decryption fails with "Authentication failed"
 **Solution**:

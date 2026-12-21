@@ -10,8 +10,8 @@ keeping them on one path is the point of this module (gitlab#197).
 
 ``--gui`` launches the desktop application, which is now a separate project
 (``openssl_encrypt_gui``) installed alongside this CLI rather than built from
-this repository; ``_resolve_gui_command`` locates that install. The tkinter GUI
-in ``crypt_gui.py`` is legacy and stays reachable under ``--gui-legacy``.
+this repository; ``_resolve_gui_command`` locates that install. The legacy
+tkinter GUI was removed in 1.4.10 (gitlab#338); ``--gui-legacy`` only says so.
 """
 
 import os
@@ -115,8 +115,7 @@ def _resolve_gui_command():
         "lives in its own project (openssl_encrypt_gui) and is no longer built "
         f"from this repository. Install the Flatpak ({FLATPAK_APP_ID}), install "
         f"the {GUI_EXECUTABLE} package so its launcher is on PATH, or set "
-        f"{GUI_OVERRIDE_ENV} to the GUI executable.\n"
-        "  The legacy tkinter interface is still available as --gui-legacy."
+        f"{GUI_OVERRIDE_ENV} to the GUI executable."
     )
 
 
@@ -138,7 +137,7 @@ def _launch_gui():
 
 
 def _print_help():
-    eprint("usage: openssl-encrypt [--gui] | [--gui-legacy] | [command] [options...]")
+    eprint("usage: openssl-encrypt [--gui] | [command] [options...]")
     eprint("")
     eprint("Encrypt or decrypt files with password protection")
     eprint("")
@@ -159,7 +158,6 @@ def _print_help():
     eprint("")
     eprint("Global options:")
     eprint("  --gui               Launch the desktop application")
-    eprint("  --gui-legacy        Launch the legacy tkinter interface")
     eprint("  -h, --help          Show this help message")
     eprint("")
     eprint("For detailed help on a command: openssl-encrypt <command> --help")
@@ -175,13 +173,13 @@ def main():
             sys.exit(1)
 
     if len(sys.argv) > 1 and sys.argv[1] == "--gui-legacy":
-        # The tkinter interface. Kept because it is self-contained and needs
-        # no build step, which makes it useful where the Flutter app cannot
-        # run; it is not the current GUI.
-        from .crypt_gui import main as gui_main
-
-        gui_main()
-        return
+        # gitlab#338: the tkinter interface was removed in 1.4.10. Say so
+        # rather than letting the argument parser answer with a usage error.
+        eprint(
+            "Error: the legacy tkinter interface was removed in 1.4.10. The desktop "
+            "GUI is a separate application (openssl_encrypt_gui); start it with --gui."
+        )
+        sys.exit(2)
 
     if len(sys.argv) == 2 and sys.argv[1] in ("--help", "-h"):
         _print_help()

@@ -158,7 +158,7 @@ These features are planned for future releases but not yet implemented.
 ### High Priority
 
 #### 10. **Enhanced GUI & User Experience**
-- **Status**: 📋 PLANNED (Basic GUI exists in `crypt_gui.py`)
+- **Status**: 📋 PLANNED (the desktop GUI is the separate `openssl_encrypt_gui` project)
 - **Description**: Modern, intuitive user interface (100% offline)
 - **Components**:
   - ✅ Basic encryption/decryption GUI (existing)

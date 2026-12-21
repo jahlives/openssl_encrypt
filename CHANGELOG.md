@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **The legacy tkinter GUI and two unreachable modules are removed**
+  (gitlab#338). `crypt_gui.py` with its settings module
+  `modules/crypt_settings.py` was the old tkinter interface; it had open
+  defects and is replaced by the separate `openssl_encrypt_gui`
+  application, which `--gui` starts. `--gui-legacy` now reports the
+  removal and exits with status 2. `modules/hsm_cli.py` and
+  `modules/pqc_keystore.py` were never reachable from the program (the
+  live HSM commands and the keystore are in `crypt_cli.py` and
+  `keystore_cli.py`) and go together with the tests that covered only
+  them. The integrity manifest needs a new signature for this change.
+
 - **`keyserver import --no-trust-prompt` is removed** (gitlab#403). The
   option only worked while the test variable `OPENSSL_ENCRYPT_TESTING=1`
   was set; for everyone else it made the import fail with an internal

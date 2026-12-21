@@ -808,7 +808,6 @@ blake3>=1.0.0
 ```
 liboqs-python          # Extended PQC support (ML-KEM / ML-DSA; decrypting historical HQC files)
                        # Requires liboqs (https://github.com/open-quantum-safe/liboqs)
-tkinter                # GUI (usually included with Python)
 zxcvbn                 # Pattern-aware password strength estimation
                        # (falls back to a built-in heuristic when absent)
 ```
@@ -956,15 +955,14 @@ python -m openssl_encrypt.crypt generate-password 20
 # Desktop GUI (the separate openssl_encrypt_gui project; must be installed)
 python -m openssl_encrypt.cli --gui
 
-# Legacy tkinter interface
-python -m openssl_encrypt.cli --gui-legacy
 ```
 
 The desktop GUI is developed and released in its own project
 (`openssl_encrypt_gui`); `--gui` launches an installed copy (found through
 `OPENSSL_ENCRYPT_GUI`, a known install location, the GUI Flatpak or an
-`openssl-encrypt-gui` launcher on `PATH`). The CLI is the recommended
-interface for 1.4.10.
+`openssl-encrypt-gui` launcher on `PATH`). The legacy tkinter interface
+(`--gui-legacy`, `crypt_gui.py`) is removed in 1.4.10. The CLI is the
+recommended interface for 1.4.10.
 
 ### Keystore Operations
 
@@ -996,7 +994,6 @@ Pre-configured security profiles in `templates/`:
 ```
 openssl_encrypt/
 ├── crypt.py                 # CLI entry point
-├── crypt_gui.py             # Tkinter GUI
 ├── modules/
 │   ├── crypt_core.py        # Core encryption/decryption
 │   ├── crypt_cli.py         # CLI implementation
