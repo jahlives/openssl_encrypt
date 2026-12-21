@@ -13,13 +13,13 @@
 #   swig        pyscard's second build requirement (the PyPI swig wheel ships the binary).
 # Regenerate from the repository root:
 #   uv pip compile --no-config --generate-hashes --python-version 3.12 \
-#       --python-platform linux --exclude-newer 2026-12-17T12:00:00Z \
+#       --python-platform linux --exclude-newer 2026-12-21T14:00:00Z \
 #       --output-file flatpak/requirements-flatpak-build.txt flatpak/requirements-flatpak-build.in
 # The cut-off below makes the resolution reproducible: the resolver ignores every file
 # uploaded to the index after it, so the same command yields the same lockfile later and
 # scripts/check_flatpak_locks.py (CI job flatpak-lock-check) can re-derive and compare.
 # When regenerating, set it to the current UTC time here AND in the command:
-# resolved-before: 2026-12-17T12:00:00Z
+# resolved-before: 2026-12-21T14:00:00Z
 maturin==1.16.0
 setuptools
 wheel

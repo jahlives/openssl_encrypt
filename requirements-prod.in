@@ -7,10 +7,11 @@ PyYAML>=6.0.2,<7.0.0
 blake3>=1.0.0,<2.0.0
 jsonschema>=4.0.0,<5.0.0
 requests>=2.31.0,<3.0.0
-urllib3>=2.0,<3.0  # keyserver certificate pinning uses the urllib3 2.x pool API (gitlab#323)
+urllib3>=2.8.0,<3.0  # keyserver certificate pinning uses the urllib3 2.x pool API (gitlab#323); 2.8.0 fixes CVE-2026-97687/97688/97689
+certifi>=2026.10.18  # CA bundle used by requests: drops a root with compromised intermediates (CVE-2026-144304)
 
 # Steganography dependencies (v1.3.0)
-Pillow>=12.3.0,<13.0.0  # Dependabot: 13 image-parsing CVEs fixed in 12.3.0 (relevant: steganography parses attacker-supplied covers)
+Pillow>=13.0.0,<14.0.0  # image-parsing advisories fixed in 13.0.0 (steganography parses attacker-supplied covers; gitlab#388)
 numpy>=2.1.0,<3.0.0
 
 # Video steganography removed due to reliability issues
