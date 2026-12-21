@@ -37,8 +37,8 @@ import subprocess  # nosec B404 - fixed argument lists, never a shell
 import sys
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import quote
 from typing import Dict, Iterator, List, Optional, Set, Tuple
+from urllib.parse import quote
 
 PROJECT = os.environ.get("CI_TEST_PROJECT", "world/openssl_encrypt")
 TEST_JOB = "test"
@@ -335,6 +335,32 @@ def report(result: Dict[str, list]) -> int:
     return 1 if (result["regressions"] or result["new_failures"]) else 0
 
 
+def baseline_job_status(job_id: int) -> str:
+    """Status of an explicitly named baseline job; ``"unknown"`` if it cannot be read.
+
+    gitlab#381: the lookup used to run after the finished after-run and a
+    failure aborted the whole run with rc 2. It is advisory, so a failure is
+    reported and the run continues.
+    """
+    try:
+        info = _glab_api(f"projects/{_project_path()}/jobs/{job_id}")
+    except (RuntimeError, OSError, KeyError, ValueError, TypeError) as e:
+        print(f"WARNING: status of baseline job {job_id} unavailable: {e}", file=sys.stderr)
+        return "unknown"
+    status = info.get("status") if isinstance(info, dict) else None
+    return status if isinstance(status, str) and status else "unknown"
+
+
+def baseline_status_is_usable(status: str) -> bool:
+    """Whether a job in ``status`` can have a complete junit (gitlab#381).
+
+    The same rule the automatic selection applies: only a job that finished
+    (success or failed) ran pytest to the end. ``unknown`` is let through with
+    the warning ``warn_if_failed_baseline`` prints for every non-success.
+    """
+    return status in ("success", "failed", "unknown")
+
+
 def warn_if_failed_baseline(job_id: int, status: str, where: str) -> None:
     """gitlab#348 review A1: a failed job's junit is complete but its failures are
     not known-good -- a test that failed there for an unrelated reason and fails
@@ -450,11 +476,17 @@ def main(argv=None) -> int:
             with open(args.baseline_file, "rb") as fh:
                 baseline = check_junit(fh.read(), "--baseline-file")
         elif args.baseline_job is not None:
-            baseline = try_download_junit(args.baseline_job)
-            if baseline is not None:
-                info = _glab_api(f"projects/{_project_path()}/jobs/{args.baseline_job}")
-                status = info.get("status", "unknown") if isinstance(info, dict) else "unknown"
-                warn_if_failed_baseline(args.baseline_job, str(status), "--baseline-job")
+            status = baseline_job_status(args.baseline_job)
+            if baseline_status_is_usable(status):
+                baseline = try_download_junit(args.baseline_job)
+                if baseline is not None:
+                    warn_if_failed_baseline(args.baseline_job, status, "--baseline-job")
+            else:
+                print(
+                    f"WARNING: --baseline-job {args.baseline_job} is {status.upper()}: a job that "
+                    "did not run to the end has a truncated junit and is not used as a baseline",
+                    file=sys.stderr,
+                )
         elif args.baseline_pipeline is not None:
             for job_id, status in _pipeline_test_jobs(args.baseline_pipeline):
                 baseline = try_download_junit(job_id)

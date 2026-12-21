@@ -438,15 +438,16 @@ def test_plugin_integration(self):
 
 ```
 openssl_encrypt/plugins/
-├── examples/
+├── examples/                  # shipped with the tool (built-in)
 │   ├── file_analyzer.py
 │   ├── backup_plugin.py
 │   ├── format_converter.py
 │   └── audit_logger.py
-├── your_organization/
-│   ├── __init__.py
-│   ├── custom_analyzer.py
-│   └── special_formatter.py
+├── user/                      # third-party plugins go here (never a new top-level directory)
+│   └── your_plugin/
+│       ├── __init__.py
+│       ├── custom_analyzer.py
+│       └── special_formatter.py
 └── PLUGIN_DEVELOPMENT.md
 ```
 

@@ -1,0 +1,527 @@
+"""Regression tests for the gitlab#381 residuals (final 1.4.10 backlog, group G4)."""
+
+import contextlib
+import http.server
+import importlib.util
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import requests
+
+from openssl_encrypt.modules import asymmetric_core, crypt_cli
+from openssl_encrypt.modules.portable_media import usb_creator
+from openssl_encrypt.plugins.keyserver import config as ks_config
+from openssl_encrypt.plugins.keyserver import keyserver_plugin as ksmod
+from openssl_encrypt.plugins.keyserver.cache import CacheError, KeyserverCache
+from openssl_encrypt.plugins.keyserver.config import ConfigError, KeyserverConfig
+
+try:
+    from openssl_encrypt.modules import interop
+    from openssl_encrypt.modules.interop import age as _age
+except ImportError:  # 1.4.x has no interop package
+    interop = None
+
+try:
+    import oqs  # noqa: F401
+
+    from openssl_encrypt.modules import pqc_liboqs
+    from openssl_encrypt.modules.registry import kem_registry, signature_registry
+
+    HAVE_OQS = bool(pqc_liboqs.LIBOQS_AVAILABLE)
+except Exception:  # pragma: no cover - no liboqs in this environment
+    HAVE_OQS = False
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+MODULES = REPO_ROOT / "openssl_encrypt" / "modules"
+IS_15_LINE = (MODULES / "interop").is_dir()
+
+
+def _source(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _run_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    old_argv = sys.argv
+    sys.argv = ["crypt.py", *argv]
+    try:
+        from openssl_encrypt.modules.json_output import reset_emitted
+
+        reset_emitted()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                crypt_cli.main()
+                code = 0
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        sys.argv = old_argv
+    return code, out.getvalue(), err.getvalue()
+
+
+@unittest.skipIf(interop is None, "no interop package on this line")
+class TestForeignDecrypt(unittest.TestCase):
+    """Items 1, 4 and 5."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="g4-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.inp = os.path.join(self.tmp, "msg.age")
+        with open(self.inp, "wb") as handle:
+            handle.write(b"ciphertext" * 50)
+
+    def _args(self, **overrides):
+        base = dict(
+            from_format="age",
+            input=self.inp,
+            output=None,
+            age_identity=None,
+            password="pw",
+            shred=False,
+            shred_passes=1,
+            quiet=True,
+            overwrite=False,
+        )
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    def test_output_naming_the_input_is_never_truncated_first(self):
+        """A failed write leaves the ciphertext; the old open("wb") emptied it."""
+        from openssl_encrypt.modules import crypt_core
+
+        with mock.patch.object(_age, "decrypt", return_value=b"plaintext-bytes"), mock.patch.object(
+            crypt_core.os, "replace", side_effect=OSError("disk full")
+        ), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = interop.decrypt_foreign_cli(self._args(output=self.inp))
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot write the output file", err.getvalue())
+        with open(self.inp, "rb") as handle:
+            self.assertEqual(handle.read(), b"ciphertext" * 50)
+        self.assertEqual(os.listdir(self.tmp), ["msg.age"])  # no temporary left behind
+
+    def test_output_naming_the_input_still_ends_up_with_the_plaintext(self):
+        with mock.patch.object(_age, "decrypt", return_value=b"plaintext-bytes"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = interop.decrypt_foreign_cli(self._args(output=self.inp))
+        self.assertEqual(rc, 0)
+        with open(self.inp, "rb") as handle:
+            self.assertEqual(handle.read(), b"plaintext-bytes")
+        self.assertEqual(os.stat(self.inp).st_mode & 0o077, 0)
+
+    def test_a_symlinked_output_is_still_refused(self):
+        link = os.path.join(self.tmp, "link")
+        os.symlink(self.inp, link)
+        with mock.patch.object(_age, "decrypt", return_value=b"plaintext-bytes"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = interop.decrypt_foreign_cli(self._args(output=link))
+        self.assertEqual(rc, 1)
+        with open(self.inp, "rb") as handle:
+            self.assertEqual(handle.read(), b"ciphertext" * 50)
+
+    def test_shred_helpers_do_not_pull_in_the_command_line_module(self):
+        from openssl_encrypt.modules import crypt_utils
+
+        self.assertTrue(callable(crypt_utils._shred_input_after_success))
+        self.assertTrue(callable(crypt_utils._shred_targets_the_result))
+        self.assertIs(crypt_cli._shred_input_after_success, crypt_utils._shred_input_after_success)
+        self.assertNotIn("crypt_cli", _source(MODULES / "interop" / "__init__.py"))
+
+    def test_json_caller_gets_one_document_on_success(self):
+        out = os.path.join(self.tmp, "plain.txt")
+        with mock.patch.object(_age, "decrypt", return_value=b"plaintext-bytes"):
+            code, stdout, _ = _run_cli(
+                [
+                    "decrypt",
+                    "--from",
+                    "age",
+                    "-i",
+                    self.inp,
+                    "-o",
+                    out,
+                    "--password",
+                    "pw",
+                    "--json",
+                ]
+            )
+        self.assertEqual(code, 0)
+        document = json.loads(stdout)
+        self.assertEqual(document["status"], "ok")
+        self.assertEqual(document["data"]["output"], out)
+        self.assertEqual(document["data"]["format"], "age")
+
+    def test_json_caller_gets_one_document_on_failure(self):
+        out = os.path.join(self.tmp, "plain.txt")
+        with mock.patch.object(_age, "decrypt", side_effect=_age.AgeError("bad file")):
+            code, stdout, _ = _run_cli(
+                [
+                    "decrypt",
+                    "--from",
+                    "age",
+                    "-i",
+                    self.inp,
+                    "-o",
+                    out,
+                    "--password",
+                    "pw",
+                    "--json",
+                ]
+            )
+        self.assertEqual(code, 1)
+        document = json.loads(stdout)
+        self.assertEqual(document["status"], "error")
+        self.assertFalse(os.path.exists(out))
+
+
+class TestUsbUnknownSealedProfile(unittest.TestCase):
+    """Item 6: an authenticated but unknown profile is not a wrong password."""
+
+    def test_unknown_profile_is_named_as_such(self):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        tmp = Path(tempfile.mkdtemp(prefix="g4-usb-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        creator = usb_creator.USBDriveCreator(usb_creator.USBSecurityProfile.STANDARD)
+        key = bytearray(os.urandom(32))
+        nonce = os.urandom(creator.NONCE_LENGTH)
+        sealed = AESGCM(bytes(key)).encrypt(
+            nonce, json.dumps({"security_profile": "profile-from-the-future"}).encode(), None
+        )
+        (tmp / creator.INTEGRITY_FILE).write_bytes(nonce + sealed)
+        with self.assertRaises(usb_creator.USBCreationError) as caught:
+            creator._authenticated_security_profile(tmp, key)
+        self.assertIn("does not know", str(caught.exception))
+        self.assertNotIn("profile-from-the-future", str(caught.exception))
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    sent = 0
+
+    def log_message(self, *args):  # silence
+        return
+
+    def do_GET(self):  # noqa: N802 - http.server API
+        if self.path == "/small":
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/declared":
+            self.send_response(200)
+            self.send_header("Content-Length", str(64 * 1024 * 1024))
+            self.end_headers()
+        elif self.path == "/redirect":
+            self.send_response(307)
+            self.send_header("Location", "/small")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:  # /endless: no length, the body ends only when the client goes away
+            self.send_response(200)
+            self.end_headers()
+            block = b"x" * 65536
+            try:
+                for _ in range(1024):  # 64 MiB
+                    self.wfile.write(block)
+                    type(self).sent += len(block)
+            except OSError:
+                pass
+
+
+class TestKeyserverTransferIsBounded(unittest.TestCase):
+    """Item 7: the cap limits what is received, not only what is parsed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.session = ksmod._BoundedSession()
+        self.session.trust_env = False
+        self.addCleanup(self.session.close)
+
+    def test_a_small_body_reads_as_before(self):
+        response = self.session.get(self.base + "/small", timeout=10)
+        self.assertEqual(response.content, b'{"ok": true}')
+        self.assertEqual(ksmod._bounded_json(response), {"ok": True})
+
+    def test_an_endless_body_is_cut_off_at_the_cap(self):
+        _Handler.sent = 0
+        with self.assertRaises(requests.exceptions.RequestException) as caught:
+            self.session.get(self.base + "/endless", timeout=10)
+        self.assertIn("too large", str(caught.exception))
+        # far less than the 64 MiB the server would have sent
+        self.assertLess(_Handler.sent, 16 * 1024 * 1024)
+
+    def test_a_declared_oversize_body_is_refused_unread(self):
+        with self.assertRaises(requests.exceptions.RequestException) as caught:
+            self.session.get(self.base + "/declared", timeout=10)
+        self.assertIn("too large", str(caught.exception))
+
+    def test_a_redirect_is_not_followed(self):
+        with self.assertRaises(requests.exceptions.TooManyRedirects):
+            self.session.get(self.base + "/redirect", timeout=10)
+        response = self.session.get(self.base + "/redirect", timeout=10, allow_redirects=False)
+        self.assertEqual(response.status_code, 307)
+
+    def test_the_plugin_uses_the_bounded_session(self):
+        tmp = Path(tempfile.mkdtemp(prefix="g4-ks-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        patcher = mock.patch.object(ks_config, "keyserver_data_dir", return_value=tmp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        config = KeyserverConfig(
+            enabled=True,
+            servers=["https://ks.example"],
+            cache_path=tmp / "cache.db",
+            api_token_file=tmp / "token",
+            refresh_token_file=tmp / "refresh",
+            password_file=tmp / "password",
+        )
+        plugin = ksmod.KeyserverPlugin(config)
+        self.assertIsInstance(plugin.session, ksmod._BoundedSession)
+
+
+class TestKeyserverConfigAndCache(unittest.TestCase):
+    """Items 8, 9 and 10."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="g4-cfg-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        patcher = mock.patch.object(ks_config, "keyserver_data_dir", return_value=self.tmp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _config(self, **overrides):
+        values = dict(
+            enabled=True,
+            servers=["https://ks.example"],
+            cache_path=self.tmp / "cache.db",
+            api_token_file=self.tmp / "token",
+            refresh_token_file=self.tmp / "refresh",
+            password_file=self.tmp / "password",
+        )
+        values.update(overrides)
+        return KeyserverConfig(**values)
+
+    def test_integer_cache_settings_are_accepted(self):
+        config = self._config(cache_ttl_seconds=3600, cache_max_entries=10)
+        self.assertEqual((config.cache_ttl_seconds, config.cache_max_entries), (3600, 10))
+
+    def test_float_timeouts_stay_valid(self):
+        config = self._config(connect_timeout_seconds=2.5, read_timeout_seconds=7.5)
+        self.assertEqual(config.connect_timeout_seconds, 2.5)
+
+    def test_float_cache_settings(self):
+        if IS_15_LINE:
+            with self.assertRaises(ConfigError):
+                self._config(cache_ttl_seconds=3600.5)
+            with self.assertRaises(ConfigError):
+                self._config(cache_max_entries=10.0)
+            return
+        # 1.4.x: a configuration 1.4.9 accepted keeps loading, as integers
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            config = self._config(cache_ttl_seconds=3600.5, cache_max_entries=0.5)
+        self.assertEqual(config.cache_ttl_seconds, 3600)
+        self.assertIsInstance(config.cache_ttl_seconds, int)
+        self.assertEqual(config.cache_max_entries, 1)
+        self.assertIn("must be an integer", err.getvalue())
+
+    def test_every_cache_open_refuses_a_link_swapped_in_later(self):
+        cache = KeyserverCache(cache_path=self.tmp / "cache.db")
+        elsewhere = self.tmp / "elsewhere.db"
+        os.rename(self.tmp / "cache.db", elsewhere)
+        os.symlink(elsewhere, self.tmp / "cache.db")
+        for call in (
+            lambda: cache.get("nobody@example.invalid"),
+            cache.get_stats,
+            cache.clear_all,
+            cache.export_all,
+        ):
+            with self.assertRaises(CacheError):
+                call()
+        self.assertNotIn(
+            "sqlite3.connect(self.cache_path) as", _source(Path(ksmod.__file__).parent / "cache.py")
+        )
+
+    def test_email_registration_shows_the_client_id_through_the_chokepoint(self):
+        source = _source(MODULES / "crypt_cli.py")
+        self.assertIn(
+            'eprint("Client ID:   " + debug_secret("", str(result["client_id"])))', source
+        )
+        self.assertEqual(source.count("sanitize_for_display(result['client_id'])"), 1)
+
+
+class TestSharedSecretHandling(unittest.TestCase):
+    """Items 12 and 14."""
+
+    def test_no_immutable_copy_of_the_shared_secret_is_made(self):
+        for name in ("asymmetric_core.py", "crypt_core.py", "recovery_slots.py"):
+            source = _source(MODULES / name)
+            self.assertNotIn("bytes(shared_secret)", source, name)
+            self.assertNotIn("bytes(shared)", source, name)
+            self.assertNotIn("bytes(shared_secret2)", source, name)
+
+    def _wrapper(self):
+        wrapper = asymmetric_core.PasswordWrapper.__new__(asymmetric_core.PasswordWrapper)
+        wrapper.kem_algorithm = "ML-KEM-768"
+        wrapper.quiet = True
+        return wrapper
+
+    def test_wrap_refuses_a_short_shared_secret(self):
+        for secret in (b"", b"x" * 31, bytearray(16)):
+            with self.assertRaises(asymmetric_core.PasswordWrapperError):
+                self._wrapper().wrap_password(b"p" * 32, secret)
+
+    def test_wrap_and_unwrap_accept_a_wipeable_secret(self):
+        from openssl_encrypt.modules.secure_memory import SecureBytes
+
+        wrapper = self._wrapper()
+        with SecureBytes(bytearray(os.urandom(32))) as secret:
+            blob = wrapper.wrap_password(b"p" * 32, secret)
+            self.assertEqual(wrapper.unwrap_password(blob, secret), b"p" * 32)
+
+    @unittest.skipUnless(IS_15_LINE, "1.4.x keeps the reader as it was in 1.4.9")
+    def test_unwrap_refuses_a_short_shared_secret(self):
+        blob = self._wrapper().wrap_password(b"p" * 32, b"k" * 32)
+        with self.assertRaises(asymmetric_core.PasswordWrapperError):
+            self._wrapper().unwrap_password(blob, b"k" * 16)
+
+    def test_recovery_slot_kek_takes_the_wipeable_secret(self):
+        from openssl_encrypt.modules import recovery_slots
+
+        secret = bytearray(os.urandom(32))
+        salt = os.urandom(16)
+        self.assertEqual(
+            recovery_slots._pqc_kek(secret, salt), recovery_slots._pqc_kek(bytes(secret), salt)
+        )
+
+
+@unittest.skipUnless(HAVE_OQS, "liboqs is not installed")
+class TestLiboqsLifetimes(unittest.TestCase):
+    """Items 15, 16 and 17."""
+
+    def test_close_is_idempotent_and_runs_before_del(self):
+        signer = pqc_liboqs.PQSigner("ML-DSA-44", quiet=True)
+        signer.generate_keypair()
+        native = signer.sig
+        with mock.patch.object(native, "free", wraps=native.free) as freed:
+            signer.close()
+            signer.close()
+            signer.__del__()
+        self.assertEqual(freed.call_count, 1)
+        self.assertIsNone(signer.sig)
+
+        kem = pqc_liboqs.PQEncapsulator("ML-KEM-768", quiet=True)
+        kem.generate_keypair()
+        native = kem.kem
+        with mock.patch.object(native, "free", wraps=native.free) as freed:
+            with kem:
+                pass
+            kem.close()
+            kem.__del__()
+        self.assertEqual(freed.call_count, 1)
+
+    def test_a_failing_free_does_not_escape_the_finalizer(self):
+        signer = pqc_liboqs.PQSigner("ML-DSA-44", quiet=True)
+        native = signer.sig
+        with mock.patch.object(native, "free", side_effect=RuntimeError("boom")):
+            signer.__del__()
+        native.free()
+
+    def test_registry_signs_with_the_callers_buffer_and_leaves_it_intact(self):
+        from openssl_encrypt.modules.secure_memory import SecureBytes
+
+        algorithm = signature_registry.MLDSA44()
+        public_key, secret_key = algorithm.generate_keypair()
+        self.assertIsInstance(secret_key, SecureBytes)
+        before = bytes(secret_key)
+        with mock.patch.object(
+            signature_registry.oqs, "Signature", wraps=signature_registry.oqs.Signature
+        ) as created:
+            signature = algorithm.sign(b"message", secret_key)
+        # the key was never handed to the binding as an immutable copy
+        for call in created.call_args_list:
+            self.assertEqual(len(call.args), 1)
+        self.assertEqual(bytes(secret_key), before)
+        self.assertTrue(algorithm.verify(b"message", signature, public_key))
+        secret_key.clear() if hasattr(secret_key, "clear") else None  # buffer export released
+        # an immutable key still signs (the binding's own copy path)
+        signature = algorithm.sign(b"message", before)
+        self.assertTrue(algorithm.verify(b"message", signature, public_key))
+
+    def test_a_mechanism_missing_from_liboqs_is_not_available(self):
+        from openssl_encrypt.modules.registry.base import AlgorithmNotAvailableError
+
+        with mock.patch.object(
+            signature_registry, "_ENABLED_SIG_MECHANISMS", frozenset({"ML-DSA-44"})
+        ):
+            self.assertTrue(signature_registry.MLDSA44.is_available())
+            self.assertFalse(signature_registry.MAYO1.is_available())
+            with self.assertRaises(AlgorithmNotAvailableError):
+                signature_registry.MAYO1()
+        with mock.patch.object(kem_registry, "_ENABLED_KEM_MECHANISMS", frozenset({"ML-KEM-768"})):
+            self.assertTrue(kem_registry.MLKEM768.is_available())
+            self.assertFalse(kem_registry.HQC128.is_available())
+            with self.assertRaises(AlgorithmNotAvailableError):
+                kem_registry.HQC128()
+
+
+class TestDocsAndCiHelper(unittest.TestCase):
+    """Items 19 and 20."""
+
+    def test_plugin_guide_shows_no_invented_top_level_directory(self):
+        guide = _source(REPO_ROOT / "openssl_encrypt" / "plugins" / "PLUGIN_DEVELOPMENT.md")
+        self.assertNotIn("your_organization", guide)
+        self.assertIn("├── user/", guide)
+
+    def _script(self):
+        spec = importlib.util.spec_from_file_location(
+            "ci_test_run_g4", REPO_ROOT / "scripts" / "ci_test_run.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_only_a_finished_job_is_a_baseline(self):
+        script = self._script()
+        self.assertTrue(script.baseline_status_is_usable("success"))
+        self.assertTrue(script.baseline_status_is_usable("failed"))
+        for status in ("canceled", "skipped", "manual", "running", "pending"):
+            self.assertFalse(script.baseline_status_is_usable(status), status)
+
+    def test_a_failed_status_lookup_is_a_warning(self):
+        script = self._script()
+        err = io.StringIO()
+        with mock.patch.object(
+            script, "_glab_api", side_effect=RuntimeError("boom")
+        ), mock.patch.object(script, "_project_path", return_value="p"), contextlib.redirect_stderr(
+            err
+        ):
+            self.assertEqual(script.baseline_job_status(7), "unknown")
+        self.assertIn("unavailable", err.getvalue())
+        with mock.patch.object(
+            script, "_glab_api", return_value={"status": "canceled"}
+        ), mock.patch.object(script, "_project_path", return_value="p"):
+            self.assertEqual(script.baseline_job_status(7), "canceled")
+
+
+if __name__ == "__main__":
+    unittest.main()
