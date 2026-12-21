@@ -4566,19 +4566,14 @@ def handle_keyserver_command(args):
             eprint("✗ Keyserver plugin is disabled. Enable with: openssl-encrypt keyserver enable")
             return
 
-        from .key_resolver import (
-            KeyNotFoundError,
-            KeyResolver,
-            TrustDeclinedError,
-            silent_trust_callback,
-        )
+        from .key_resolver import KeyNotFoundError, KeyResolver, TrustDeclinedError
 
         plugin = _plugin_or_exit(config)
         store = IdentityStore(resolve_identity_store_path(args))
 
-        # Use silent trust if --no-trust-prompt is set
-        trust_callback = silent_trust_callback if args.no_trust_prompt else None
-        resolver = KeyResolver(store, plugin, trust_callback)
+        # gitlab#403: a key fetched from a keyserver is always confirmed by the
+        # user; the command line offers no way to skip that confirmation.
+        resolver = KeyResolver(store, plugin, None)
 
         try:
             identity = resolver.resolve(args.identifier, load_private_keys=False)

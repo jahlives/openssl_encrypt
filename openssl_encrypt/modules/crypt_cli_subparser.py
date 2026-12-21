@@ -3394,11 +3394,6 @@ def setup_keyserver_parser(subparser):
         "import", help="Import public key from keyserver to local store"
     )
     import_parser.add_argument("identifier", help="Fingerprint, name, or email to import")
-    import_parser.add_argument(
-        "--no-trust-prompt",
-        action="store_true",
-        help="Skip trust confirmation (dangerous)",
-    )
 
     # Upload subcommand (requires API token)
     upload_parser = keyserver_subparsers.add_parser(

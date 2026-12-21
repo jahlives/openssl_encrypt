@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **`keyserver import --no-trust-prompt` is removed** (gitlab#403). The
+  option only worked while the test variable `OPENSSL_ENCRYPT_TESTING=1`
+  was set; for everyone else it made the import fail with an internal
+  message. A key fetched from a keyserver is now always confirmed by the
+  user, and the command line offers no way to skip that step.
+
 - **The in-tree desktop GUI (`desktop_gui/`) is removed from this repository**
   (gitlab#265, `docs/gui-split-unified-plan.md` P14): the Flutter desktop GUI is
   now maintained and released as its own project, `openssl_encrypt_gui`. The

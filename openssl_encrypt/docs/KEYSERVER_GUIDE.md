@@ -382,17 +382,13 @@ The result must name the identifier you asked for: a full fingerprint by value, 
 Fetch a key from the keyserver and import it to your local identity store.
 
 ```bash
-# Interactive (prompts for trust confirmation)
+# Prompts for trust confirmation (always; there is no option to skip it)
 openssl-encrypt keyserver import alice@example.com
-
-# Skip trust prompt (use with caution)
-openssl-encrypt keyserver import alice@example.com --no-trust-prompt
 ```
 
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `identifier` | Yes | Fingerprint, name, or email |
-| `--no-trust-prompt` | No | Skip interactive trust confirmation |
 
 #### `keyserver upload`
 
