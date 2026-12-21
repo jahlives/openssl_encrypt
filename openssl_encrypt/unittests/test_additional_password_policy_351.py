@@ -294,13 +294,75 @@ class TestPasswordsThatAreNotText(_Cli):
         name = getattr(crypt_cli, "SECOND_PASSWORD_ENV", None)
         if name is None:
             self.skipTest("this line has no second-password environment variable")
-        result, out = self._encrypt_with_fd(b"", env_extra={os.fsencode(name): NOT_TEXT})
+        # --hidden-header: without it the variable is ignored and the path
+        # under test is never reached
+        result, out = self._encrypt_with_fd(
+            b"", "--hidden-header", env_extra={os.fsencode(name): NOT_TEXT}
+        )
         text = self._assert_clean(result)
+        self.assertNotIn("was set but ignored", text)
         if ENFORCES:
             self.assertEqual(result.returncode, 1, text)
         else:
             self.assertEqual(result.returncode, 0, text)
+            self.assertIn("Warning: Second password", text)
             self.assertTrue(os.path.exists(out))
+
+    def test_bytes_on_the_command_line(self):
+        plain = os.path.join(self.tmp, "p.txt")
+        with open(plain, "w") as handle:
+            handle.write("not text 351\n")
+        out = os.path.join(self.tmp, "p.enc")
+        env = dict(os.environ)
+        env.pop("PYTEST_CURRENT_TEST", None)
+        argv = [
+            os.fsencode(part)
+            for part in (
+                sys.executable,
+                "-m",
+                "openssl_encrypt.cli",
+                "encrypt",
+                "-i",
+                plain,
+                "-o",
+                out,
+                "--password",
+                MAIN,
+                "--quick",
+                "--second-password",
+            )
+        ] + [NOT_TEXT]
+        result = subprocess.run(
+            argv, capture_output=True, timeout=300, cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL
+        )
+        text = self._assert_clean(result)
+        if ENFORCES:
+            self.assertEqual(result.returncode, 1, text)
+            self.assertFalse(os.path.exists(out))
+        else:
+            self.assertEqual(result.returncode, 0, text)
+            self.assertTrue(os.path.exists(out))
+
+    def test_text_second_passwords_encode_as_before(self):
+        from openssl_encrypt.modules.crypt_cli import _second_password_bytes
+
+        for value in ("second-cli-pw", "pässwörd-ünïcode", "密码-пароль", "tab\tand space", ""):
+            with self.subTest(value=value):
+                self.assertEqual(_second_password_bytes(value), value.encode("utf-8"))
+        # what argv / the environment decoded with surrogateescape stays the same bytes
+        self.assertEqual(
+            _second_password_bytes(NOT_TEXT.decode("utf-8", "surrogateescape")), NOT_TEXT
+        )
+
+    def test_text_that_cannot_be_encoded_ends_cleanly(self):
+        from openssl_encrypt.modules.crypt_cli import _second_password_bytes
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            _second_password_bytes("abc\ud800def")
+        self.assertEqual(caught.exception.code, 2)
+        self.assertNotIn("d800", err.getvalue())
+        self.assertNotIn("abc", err.getvalue())
 
     def test_the_check_itself_never_raises_or_quotes(self):
         class Exploding:

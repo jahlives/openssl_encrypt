@@ -6087,6 +6087,28 @@ def _apply_hsm_device_choice(args) -> None:
     set_explicit_device_serial(serial)
 
 
+def _second_password_bytes(text: str) -> bytes:
+    """Encode a second password given as text (option, environment, prompt).
+
+    The same encoding as the main password (``password_to_bytes``): valid
+    text gives the bytes a strict UTF-8 encode gives, and a byte the terminal
+    or environment could not decode stays that byte. Text that cannot be
+    encoded at all ends the run with a fixed message; a strict ``encode``
+    raised an error that quotes the character (gitlab#351).
+
+    Args:
+        text: The second password as entered.
+
+    Returns:
+        The password bytes.
+    """
+    try:
+        return password_to_bytes(text)
+    except ValueError:
+        eprint("ERROR: the second password contains a character that cannot be encoded")
+        raise SystemExit(2) from None
+
+
 def _resolve_second_password(args):
     """Resolve the optional second password (keyed hidden mode) to bytes or None.
 
@@ -6158,7 +6180,7 @@ def _resolve_second_password(args):
         # decryptable. Only the new environment channel enforces it.
         if encrypting:
             credential_validated(val, "--second-password", reject_newline=False)
-        return val.encode("utf-8")
+        return _second_password_bytes(val)
 
     requested = bool(
         getattr(args, "hidden_header", False) or getattr(args, "second_password_prompt", False)
@@ -6181,13 +6203,15 @@ def _resolve_second_password(args):
         # new-channel strictness stays -- a GUI's trailing newline would derive an
         # unreproducible key. (A blank value is still refused on every path, since
         # a blank env variable is almost always an unset one.)
-        return credential_validated(
-            env_value, f"${SECOND_PASSWORD_ENV}", reject_newline=encrypting
-        ).encode("utf-8")
+        return _second_password_bytes(
+            credential_validated(env_value, f"${SECOND_PASSWORD_ENV}", reject_newline=encrypting)
+        )
     if getattr(args, "second_password_prompt", False):
         import getpass
 
-        return getpass.getpass("Enter second password (hidden keyed mode): ").encode("utf-8")
+        return _second_password_bytes(
+            getpass.getpass("Enter second password (hidden keyed mode): ")
+        )
     return None
 
 
@@ -6306,7 +6330,7 @@ def _resolve_second_password_with_fallback(args, explicit_second_password):
         return None
 
     entered = getpass.getpass("Enter second password (blank to abort): ")
-    return entered.encode("utf-8") if entered else None
+    return _second_password_bytes(entered) if entered else None
 
 
 # gitlab#395: what the Argon2 stage of ``derive-password`` really runs with.
