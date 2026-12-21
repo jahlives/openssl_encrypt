@@ -145,8 +145,9 @@ def _streamed_file(directory: str, data: bytes):
     return encrypted, key, metadata_b64, encryptor.nonce_prefix, chunk_count
 
 
-class TestStreamingPartIsOverwrittenBeforeRemoval(unittest.TestCase):
-    """gitlab#384 item 2: a discarded ``.part`` is shredded, not just unlinked."""
+class TestStagedPlaintextIsDiscardedThroughItsDescriptor(unittest.TestCase):
+    """gitlab#384 item 2 and its review: a discarded ``.part`` is overwritten
+    through the descriptor that wrote it, and only that file is ever removed."""
 
     def setUp(self) -> None:
         import tempfile
@@ -155,12 +156,20 @@ class TestStreamingPartIsOverwrittenBeforeRemoval(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = self._tmp.name
 
-    def _decrypt_recording_discards(self, corrupt_offset_from_end: int):
+    def _failing_decrypt(self, corrupt_offset_from_end: int = 1, before_discard=None):
+        """Run a streamed decryption that fails; returns (exception, stderr text, part path).
+
+        ``before_discard(part_path)`` runs right before the staged file is
+        discarded -- the moment another user of the directory would act.
+        """
+        import contextlib
+        import io
+
         from openssl_encrypt.modules import streaming
         from openssl_encrypt.modules.streaming import StreamingDecryptor
 
         encrypted, key, metadata_b64, nonce_prefix, chunk_count = _streamed_file(
-            self.tmp, os.urandom(5000)
+            self.tmp, b"\xa5" * 5000
         )
         with open(encrypted, "r+b") as handle:
             handle.seek(-corrupt_offset_from_end, os.SEEK_END)
@@ -168,55 +177,194 @@ class TestStreamingPartIsOverwrittenBeforeRemoval(unittest.TestCase):
             handle.seek(-1, os.SEEK_CUR)
             handle.write(bytes([byte[0] ^ 0xFF]))
         seen = []
-        real_shred = streaming_shred_target()
+        real_discard = streaming._StagedPlaintext.discard
 
-        def recording_shred(path, passes=3, quiet=False, secure_mode=False):
-            with open(path, "rb") as staged:
-                seen.append((os.path.basename(path), len(staged.read()), passes, quiet))
-            return real_shred(path, passes=passes, quiet=quiet, secure_mode=secure_mode)
+        def discard(staged):
+            seen.append(staged.path)
+            if before_discard is not None and staged.path is not None:
+                before_discard(staged.path)
+            return real_discard(staged)
 
         output = os.path.join(self.tmp, "out.bin")
         decryptor = StreamingDecryptor(
             key=key, algorithm="aes-gcm", nonce_prefix=nonce_prefix, chunk_size=1024
         )
-        with mock.patch("openssl_encrypt.modules.crypt_utils.secure_shred_file", recording_shred):
-            with self.assertRaises(Exception):
-                decryptor.decrypt_file(encrypted, output, metadata_b64, chunk_count, quiet=True)
-        self.assertTrue(hasattr(streaming, "_discard_staged_plaintext"))
-        return seen, output
-
-    def test_part_is_shredded_after_a_trailer_failure(self) -> None:
-        seen, output = self._decrypt_recording_discards(corrupt_offset_from_end=1)
-        self.assertEqual(len(seen), 1, seen)
-        name, staged_bytes, passes, quiet = seen[0]
-        self.assertTrue(name.endswith(".part"))
-        self.assertEqual(staged_bytes, 5000)  # all plaintext was staged, unverified
-        self.assertEqual((passes, quiet), (1, True))
-        self.assertEqual(os.listdir(self.tmp), ["plain.enc"])
+        err = io.StringIO()
+        caught = None
+        with mock.patch.object(streaming._StagedPlaintext, "discard", discard):
+            with contextlib.redirect_stderr(err):
+                try:
+                    decryptor.decrypt_file(encrypted, output, metadata_b64, chunk_count, quiet=True)
+                except BaseException as error:  # noqa: B036 - the test inspects it
+                    caught = error
         self.assertFalse(os.path.exists(output))
-
-    def test_part_is_shredded_after_a_mid_stream_failure(self) -> None:
-        # a byte inside the last chunk's ciphertext: the first chunks are staged
-        seen, output = self._decrypt_recording_discards(corrupt_offset_from_end=60)
         self.assertEqual(len(seen), 1, seen)
-        self.assertTrue(seen[0][0].endswith(".part"))
-        self.assertGreater(seen[0][1], 0)
-        self.assertEqual(os.listdir(self.tmp), ["plain.enc"])
-        self.assertFalse(os.path.exists(output))
+        self.assertTrue(seen[0].endswith(".part"))
+        return caught, err.getvalue(), seen[0]
 
-    def test_part_is_removed_when_the_shredder_declines(self) -> None:
+    def _keep_a_link(self, part_path: str) -> None:
+        os.link(part_path, os.path.join(self.tmp, "kept"))
+
+    def _kept(self) -> bytes:
+        with open(os.path.join(self.tmp, "kept"), "rb") as handle:
+            return handle.read()
+
+    def test_the_data_is_overwritten_before_the_name_is_removed(self) -> None:
+        from openssl_encrypt.modules.crypt_errors import AuthenticationError
+
+        caught, text, _part = self._failing_decrypt(before_discard=self._keep_a_link)
+        self.assertIsInstance(caught, AuthenticationError)
+        self.assertEqual(self._kept(), bytes(5000))  # all staged plaintext, now zeros
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["kept", "plain.enc"])
+        self.assertEqual(text, "")
+
+    def test_a_mid_stream_failure_is_overwritten_too(self) -> None:
+        caught, _text, _part = self._failing_decrypt(
+            corrupt_offset_from_end=60, before_discard=self._keep_a_link
+        )
+        self.assertIsNotNone(caught)
+        kept = self._kept()
+        self.assertGreater(len(kept), 0)
+        self.assertEqual(kept, bytes(len(kept)))
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["kept", "plain.enc"])
+
+    def test_a_directory_put_under_the_name_is_not_emptied(self) -> None:
+        def swap(part_path: str) -> None:
+            os.rename(part_path, os.path.join(self.tmp, "kept"))
+            os.mkdir(part_path)
+            with open(os.path.join(part_path, "victim.txt"), "wb") as handle:
+                handle.write(b"somebody else's data")
+
+        caught, text, part = self._failing_decrypt(before_discard=swap)
+        self.assertIsNotNone(caught)
+        with open(os.path.join(part, "victim.txt"), "rb") as handle:
+            self.assertEqual(handle.read(), b"somebody else's data")
+        self.assertEqual(self._kept(), bytes(5000))  # the real staged file, wherever it went
+        self.assertIn("was replaced", text)
+
+    def test_a_link_to_another_file_is_neither_overwritten_nor_removed(self) -> None:
+        victim = os.path.join(self.tmp, "victim.bin")
+        with open(victim, "wb") as handle:
+            handle.write(b"victim" * 1000)
+
+        def swap(part_path: str) -> None:
+            os.rename(part_path, os.path.join(self.tmp, "kept"))
+            os.link(victim, part_path)
+
+        caught, text, part = self._failing_decrypt(before_discard=swap)
+        self.assertIsNotNone(caught)
+        with open(victim, "rb") as handle:
+            self.assertEqual(handle.read(), b"victim" * 1000)
+        self.assertTrue(os.path.samefile(victim, part))
+        self.assertEqual(self._kept(), bytes(5000))
+        self.assertIn("was replaced", text)
+
+    def test_a_symlink_under_the_name_is_not_followed(self) -> None:
+        victim = os.path.join(self.tmp, "victim.bin")
+        with open(victim, "wb") as handle:
+            handle.write(b"victim")
+
+        def swap(part_path: str) -> None:
+            os.rename(part_path, os.path.join(self.tmp, "kept"))
+            os.symlink(victim, part_path)
+
+        _caught, text, part = self._failing_decrypt(before_discard=swap)
+        with open(victim, "rb") as handle:
+            self.assertEqual(handle.read(), b"victim")
+        self.assertTrue(os.path.islink(part))
+        self.assertIn("was replaced", text)
+
+    def test_a_huge_sparse_file_under_the_name_is_not_written(self) -> None:
+        size = 1 << 40
+
+        def swap(part_path: str) -> None:
+            os.rename(part_path, os.path.join(self.tmp, "kept"))
+            with open(part_path, "wb") as handle:
+                handle.truncate(size)
+
+        _caught, text, part = self._failing_decrypt(before_discard=swap)
+        st = os.stat(part)
+        self.assertEqual(st.st_size, size)
+        self.assertLess(st.st_blocks * 512, 1 << 20)
+        self.assertIn("was replaced", text)
+
+    def test_a_file_that_cannot_be_removed_is_reported_even_when_quiet(self) -> None:
+        from openssl_encrypt.modules import streaming
+        from openssl_encrypt.modules.crypt_errors import AuthenticationError
+
+        real_unlink = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if str(path).endswith(".part"):
+                raise PermissionError(13, "denied")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(streaming.os, "unlink", unlink):
+            caught, text, part = self._failing_decrypt()
+        self.assertIsInstance(caught, AuthenticationError)  # not the PermissionError
+        self.assertIn("could not be removed", text)
+        self.assertIn(os.path.basename(part), text)
+        with open(part, "rb") as handle:
+            self.assertEqual(handle.read(), bytes(5000))  # overwritten all the same
+
+    def test_an_interrupt_during_the_overwrite_keeps_the_original_error(self) -> None:
+        from openssl_encrypt.modules import streaming
+        from openssl_encrypt.modules.crypt_errors import AuthenticationError
+
+        def pwrite(*_args, **_kwargs):
+            raise KeyboardInterrupt
+
+        with mock.patch.object(streaming.os, "pwrite", pwrite):
+            caught, _text, part = self._failing_decrypt()
+        self.assertIsInstance(caught, AuthenticationError)
+        self.assertFalse(os.path.lexists(part))
+
+    def test_no_descriptor_is_left_open(self) -> None:
+        fd_dir = "/proc/self/fd"
+        if not os.path.isdir(fd_dir):
+            self.skipTest("no /proc/self/fd here")
+        before = len(os.listdir(fd_dir))
+        self._failing_decrypt()
+        self._failing_decrypt(corrupt_offset_from_end=60)
+        self.test_successful_decryption_is_unchanged()
+        self.assertEqual(len(os.listdir(fd_dir)), before)
+
+    def test_the_recursive_shredder_is_not_used(self) -> None:
+        source = _read("openssl_encrypt/modules/streaming.py")
+        self.assertNotIn("secure_shred_file", source)
+        self.assertNotIn("_discard_staged_plaintext", source)
+
+    def test_staging_relative_to_a_directory_descriptor(self) -> None:
         from openssl_encrypt.modules import streaming
 
-        staged = os.path.join(self.tmp, "x.part")
-        with open(staged, "wb") as handle:
-            handle.write(b"plaintext")
-        with mock.patch(
-            "openssl_encrypt.modules.crypt_utils.secure_shred_file", return_value=False
-        ):
-            streaming._discard_staged_plaintext(staged)
-        self.assertFalse(os.path.exists(staged))
-        streaming._discard_staged_plaintext(staged)  # already gone: no error
-        streaming._discard_staged_plaintext(None)
+        if not streaming._STAGED_DIR_FD_SUPPORTED:
+            self.skipTest("no descriptor-relative file access here")
+        private = os.path.join(self.tmp, "private")
+        os.mkdir(private, 0o700)
+        dir_fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, dir_fd)
+        moved = os.path.join(self.tmp, "moved-away")
+        decoy = private
+        target = os.path.join(private, "archive.tar")
+
+        staged = streaming._StagedPlaintext(target, dir_fd)
+        with staged.open() as handle:
+            handle.write(b"verified")
+        # the directory's name now leads somewhere else
+        os.rename(private, moved)
+        os.mkdir(decoy)
+        staged.commit()
+        self.assertEqual(os.listdir(decoy), [])
+        self.assertEqual(os.listdir(moved), ["archive.tar"])
+        with open(os.path.join(moved, "archive.tar"), "rb") as handle:
+            self.assertEqual(handle.read(), b"verified")
+
+        staged = streaming._StagedPlaintext(target, dir_fd)
+        with staged.open() as handle:
+            handle.write(b"unverified")
+        staged.discard()
+        self.assertEqual(os.listdir(decoy), [])
+        self.assertEqual(os.listdir(moved), ["archive.tar"])
 
     def test_successful_decryption_is_unchanged(self) -> None:
         from openssl_encrypt.modules.streaming import StreamingDecryptor
@@ -233,13 +381,50 @@ class TestStreamingPartIsOverwrittenBeforeRemoval(unittest.TestCase):
         with open(output, "rb") as handle:
             self.assertEqual(handle.read(), data)
         self.assertEqual(sorted(os.listdir(self.tmp)), ["out.bin", "plain.enc"])
+        self.assertEqual(os.stat(output).st_mode & 0o777, 0o600)
+        os.unlink(output)
 
 
-def streaming_shred_target():
-    """The real shredder (looked up late so the patch above can wrap it)."""
-    from openssl_encrypt.modules import crypt_utils
+class TestXChaChaLabelWithATwelveByteNonce(unittest.TestCase):
+    """gitlab#385 review: what releases up to 1.4.9 wrote through the ChaCha20
+    fallback is the same bytes the XChaCha class produces for a 12-byte nonce,
+    so those files keep decrypting on both lines."""
 
-    return crypt_utils.secure_shred_file
+    def test_the_primitive_is_plain_chacha20_poly1305_for_a_12_byte_nonce(self) -> None:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+        key, nonce, aad = os.urandom(32), os.urandom(12), b"header"
+        expected = ChaCha20Poly1305(key).encrypt(nonce, b"payload", aad)
+        self.assertEqual(
+            crypt_core.XChaCha20Poly1305(key).encrypt(nonce, b"payload", aad), expected
+        )
+        self.assertEqual(
+            crypt_core.XChaCha20Poly1305(key).decrypt(nonce, expected, aad), b"payload"
+        )
+
+    @needs_liboqs
+    def test_a_file_written_through_the_old_fallback_decrypts(self) -> None:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+        nonces = []
+
+        class OldFallback:
+            """What the fallback of releases up to 1.4.9 put in place of XChaCha."""
+
+            def __init__(self, key):
+                self._cipher = ChaCha20Poly1305(bytes(key))
+
+            def encrypt(self, nonce, data, associated_data=None):
+                nonces.append(len(nonce))
+                return self._cipher.encrypt(nonce, data, associated_data)
+
+        writer = pqc_module.PQCipher("ML-KEM-768", quiet=True, encryption_data="xchacha20-poly1305")
+        public_key, private_key = writer.generate_keypair()
+        with mock.patch.object(crypt_core, "XChaCha20Poly1305", OldFallback):
+            blob = writer.encrypt(b"written by the fallback", public_key)
+        self.assertEqual(nonces, [12])
+        reader = pqc_module.PQCipher("ML-KEM-768", quiet=True, encryption_data="xchacha20-poly1305")
+        self.assertEqual(reader.decrypt(blob, private_key), b"written by the fallback")
 
 
 class TestFlatpakBuildResiduals(unittest.TestCase):
@@ -275,7 +460,24 @@ class TestFlatpakBuildResiduals(unittest.TestCase):
         pipeline = yaml.safe_load(_read(".gitlab-ci.yml"))
         job = pipeline["flatpak-dependency-audit"]
         self.assertIs(job["allow_failure"], True)
-        self.assertEqual(job["rules"], pipeline["flatpak-lock-freshness"]["rules"])
+        # development branches only: never on tags or release branches
+        self.assertEqual(len(job["rules"]), 1)
+        self.assertIn("feature", job["rules"][0]["if"])
+        for rule in job["rules"]:
+            self.assertNotIn("CI_COMMIT_TAG", rule["if"])
+            self.assertNotIn("releases", rule["if"])
+        # the auditor is installed from its hash lock, like the resolver
+        installs = [line for line in job["script"] if line.startswith("pip install")]
+        self.assertEqual(
+            installs, ["pip install --require-hashes --no-deps -r flatpak/requirements-audit.txt"]
+        )
+        lock = _read("flatpak/requirements-audit.txt")
+        self.assertIn("pip-audit==", lock)
+        pins = [line for line in lock.splitlines() if line and line[0].isalnum()]
+        self.assertTrue(pins)
+        for pin in pins:
+            self.assertRegex(pin, r"^[A-Za-z0-9_.-]+==[^ ]+ \\$")
+        self.assertGreaterEqual(lock.count("--hash=sha256:"), len(pins))
         audit = [line for line in job["script"] if line.startswith("pip-audit")]
         self.assertEqual(len(audit), 1)
         self.assertIn("--require-hashes", audit[0])

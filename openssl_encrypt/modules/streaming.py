@@ -24,6 +24,7 @@ import hmac as hmac_module
 import logging
 import os
 import secrets
+import stat
 import struct
 import tempfile
 from typing import Callable, List, Optional, Tuple, Union
@@ -337,29 +338,164 @@ def decrypt_chunk(
         raise DecryptionError("Chunk decryption failed", original_exception=e)
 
 
-def _discard_staged_plaintext(path: Optional[str]) -> None:
-    """Overwrite and remove a staged plaintext ``.part`` (gitlab#384).
+_STAGED_OVERWRITE_CHUNK = 1024 * 1024
+_STAGED_DIR_FD_SUPPORTED = (
+    os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+    and os.rename in os.supports_dir_fd
+)
 
-    The staged file holds decrypted data that was not (or not yet) verified;
-    unlinking alone left it recoverable from the disk. The shredder never
-    follows a link; if it declines, the entry is at least removed.
+
+class _StagedPlaintext:
+    """The ``.part`` a streamed decryption writes before its data is verified.
+
+    Discarding it (gitlab#384) overwrites the data through a descriptor of the
+    very file that was written, never through its name: the name sits in the
+    output directory, where another user with write access could put a
+    directory, a link to somebody's file or a huge sparse file in its place.
+    The name is then removed only while it still leads to that file; anything
+    else found under it is left alone and reported.
+
+    With ``dir_fd`` the file is created, renamed and removed relative to that
+    directory descriptor, and ``output_file`` is taken as a name inside it.
 
     Args:
-        path: The staged file, or None when nothing was staged.
+        output_file: The destination the verified data is renamed to.
+        dir_fd: Descriptor of the directory holding the destination, or None
+            to address everything by path.
     """
-    if path is None or not os.path.lexists(path):
-        return
-    try:
-        from .crypt_utils import secure_shred_file
 
-        if secure_shred_file(path, passes=1, quiet=True):
+    def __init__(self, output_file: str, dir_fd: Optional[int] = None) -> None:
+        self.output_file = output_file
+        self.dir_fd = dir_fd if _STAGED_DIR_FD_SUPPORTED else None
+        self.path: Optional[str] = None
+        self._kept_fd: Optional[int] = None
+        self._identity: Optional[Tuple[int, int]] = None
+
+    def open(self):
+        """Create the staged file (0600, exclusive) and return it open for writing."""
+        if self.dir_fd is None:
+            out_dir = os.path.dirname(os.path.abspath(self.output_file))
+            fd, self.path = tempfile.mkstemp(
+                prefix=os.path.basename(self.output_file) + ".",
+                suffix=".part",
+                dir=out_dir,
+            )
+        else:
+            name = f"{os.path.basename(self.output_file)}.{secrets.token_hex(8)}.part"
+            flags = (
+                os.O_RDWR
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            fd = os.open(name, flags, 0o600, dir_fd=self.dir_fd)
+            self.path = name
+        try:
+            st = os.fstat(fd)
+            self._identity = (st.st_dev, st.st_ino)
+            if os.name == "posix":
+                # A second descriptor of the same file: the writer below is
+                # closed before the data is verified, the discard needs one.
+                self._kept_fd = os.dup(fd)
+        except OSError:
+            self._kept_fd = None
+        return os.fdopen(fd, "wb")
+
+    def _close_kept(self) -> None:
+        fd, self._kept_fd = self._kept_fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def commit(self) -> None:
+        """Rename the verified data onto the destination."""
+        try:
+            if self.dir_fd is None:
+                os.replace(self.path, self.output_file)
+            else:
+                os.replace(
+                    self.path,
+                    os.path.basename(self.output_file),
+                    src_dir_fd=self.dir_fd,
+                    dst_dir_fd=self.dir_fd,
+                )
+        finally:
+            self._close_kept()
+
+    def _overwrite(self) -> None:
+        """Overwrite what was written, through the kept descriptor."""
+        fd = self._kept_fd
+        if fd is None:
             return
-    except Exception:  # nosec B110 - fall through to the plain removal
-        pass
-    try:
-        os.remove(path)
-    except OSError:
-        pass
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                zeros = bytes(_STAGED_OVERWRITE_CHUNK)
+                offset = 0
+                while offset < st.st_size:
+                    count = min(_STAGED_OVERWRITE_CHUNK, st.st_size - offset)
+                    written = os.pwrite(fd, zeros[:count], offset)
+                    if written <= 0:
+                        break
+                    offset += written
+                os.fsync(fd)
+        except BaseException:  # nosec B110
+            # An interrupt or I/O error during the overwrite must neither
+            # replace the error being reported nor keep the name on disk.
+            pass
+
+    def _still_ours(self) -> Optional[bool]:
+        """Whether the name still leads to the staged file (None: the name is gone)."""
+        try:
+            if self.dir_fd is None:
+                st = os.lstat(self.path)
+            else:
+                st = os.stat(self.path, dir_fd=self.dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return False
+        return self._identity is not None and (st.st_dev, st.st_ino) == self._identity
+
+    def discard(self) -> None:
+        """Overwrite and remove the staged file; never raises.
+
+        A warning is printed whenever something is left under the name,
+        whatever the ``quiet`` setting of the run.
+        """
+        path = self.path
+        if path is None:
+            return
+        try:
+            self._overwrite()
+            ours = self._still_ours()
+            problem = None
+            if ours is False:
+                problem = "was replaced by something else during decryption and was left in place"
+            elif ours:
+                try:
+                    if self.dir_fd is None:
+                        os.unlink(path)
+                    else:
+                        os.unlink(path, dir_fd=self.dir_fd)
+                except OSError:
+                    problem = "could not be removed; it may hold unverified decrypted data"
+            if problem is not None:
+                from .crypt_utils import eprint, sanitize_for_display
+
+                shown = path if self.dir_fd is None else os.path.basename(path)
+                eprint(f"Warning: the staged output {sanitize_for_display(shown)} {problem}")
+        except Exception:  # nosec B110 - the caller is already reporting an error
+            pass
+        finally:
+            self.path = None
+            self._close_kept()
 
 
 def should_use_streaming(
@@ -836,7 +972,7 @@ class StreamingDecryptor:
             # For in-memory return when output_file is None
             decrypted_chunks: Optional[List[bytes]] = [] if output_file is None else None
             fout = None
-            tmp_path = None
+            staged: Optional[_StagedPlaintext] = None
             try:
                 if output_file is not None:
                     # Stage plaintext to a temp file in the destination
@@ -846,13 +982,8 @@ class StreamingDecryptor:
                     # plaintext, left partial output behind on mid-stream
                     # failures, and destroyed any pre-existing file at the
                     # destination even when verification failed.
-                    out_dir = os.path.dirname(os.path.abspath(output_file))
-                    tmp_fd, tmp_path = tempfile.mkstemp(
-                        prefix=os.path.basename(output_file) + ".",
-                        suffix=".part",
-                        dir=out_dir,
-                    )
-                    fout = os.fdopen(tmp_fd, "wb")
+                    staged = _StagedPlaintext(output_file)
+                    fout = staged.open()
 
                 while fin.tell() < chunks_end:
                     # Read chunk header (8 bytes)
@@ -931,16 +1062,23 @@ class StreamingDecryptor:
                 # Mid-stream failure: discard the staged output so no
                 # partial plaintext is left behind (#96)
                 if fout is not None:
-                    fout.close()
+                    try:
+                        fout.close()
+                    except Exception:  # nosec B110 - the staged data is discarded anyway
+                        pass
                     fout = None
-                _discard_staged_plaintext(tmp_path)
+                if staged is not None:
+                    # gitlab#384: overwritten through its own descriptor,
+                    # then removed if the name is still that file
+                    staged.discard()
                 raise
             finally:
                 if fout is not None:
                     fout.close()
 
         def _discard_staged_output() -> None:
-            _discard_staged_plaintext(tmp_path)
+            if staged is not None:
+                staged.discard()
 
         if chunk_index != expected_chunk_count:
             _discard_staged_output()
@@ -980,7 +1118,7 @@ class StreamingDecryptor:
 
         # All verifications passed: move the staged output into place
         # atomically (same directory, so same filesystem)
-        os.replace(tmp_path, output_file)
+        staged.commit()
         return True
 
 
