@@ -13134,6 +13134,8 @@ def main_with_args(args=None):
                             pqc_dual_encryption=getattr(args, "pqc_dual_encrypt_key", False),
                             hidden_header=_hidden_for_encrypt(args, _hidden_second_password),
                             second_password=_hidden_second_password,
+                            force_password=bool(getattr(args, "force_password", False)),
+                            keystore_policy_args=args,
                         )
                     else:
                         # Handle cascade encryption parameters
@@ -13790,6 +13792,8 @@ def main_with_args(args=None):
                         pqc_store_private_key=args.pqc_store_key,
                         hidden_header=_hidden_for_encrypt(args, _hidden_second_password),
                         second_password=_hidden_second_password,
+                        force_password=bool(getattr(args, "force_password", False)),
+                        keystore_policy_args=args,
                     )
                 else:
                     # Handle cascade encryption parameters
