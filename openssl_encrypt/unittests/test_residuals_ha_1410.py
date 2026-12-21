@@ -388,6 +388,7 @@ class TestRandomxOutputLength(unittest.TestCase):
                 + ["--enable-argon2", "--argon2-rounds", "1", "--json"]
             )
         self.assertIn("fewer than the 32 of --output-length", err)
+        self.assertNotIn("--randomx-hash-len", err, "the cause is not guessed")
         document = json.loads(stdout.strip().splitlines()[-1])
         if REFUSES:
             self.assertEqual(code, 1, err)
@@ -426,6 +427,33 @@ class TestRandomxOutputLength(unittest.TestCase):
             ):
                 check(fine)
         self.assertEqual(err.getvalue(), "")
+
+    def test_an_output_length_that_is_no_integer_is_refused_on_both_lines(self):
+        check = crypt_core._reject_truncated_randomx_output
+        for value in (True, False, "16", 16.0, None):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError) as caught:
+                    check({"randomx": {"enabled": True, "rounds": 1, "hash_len": value}})
+                self.assertIn("must be an integer", str(caught.exception))
+        # not behind the test-only override of the other parameter checks
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        src, out = os.path.join(tmp, "plain"), os.path.join(tmp, "out.enc")
+        with open(src, "wb") as handle:
+            handle.write(b"gitlab#398\n")
+        config = {"sha256": 2, "randomx": {"enabled": True, "rounds": 1, "hash_len": True}}
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(Exception):
+                encrypt_file(
+                    src,
+                    out,
+                    PASSWORD.encode(),
+                    quiet=True,
+                    algorithm="aes-gcm",
+                    hash_config=config,
+                    _test_only_allow_unapplied_kdf_params=True,
+                )
+        self.assertFalse(os.path.exists(out))
 
     def test_encrypt_file_goes_through_the_check(self):
         tmp = tempfile.mkdtemp()
@@ -515,11 +543,15 @@ class TestDerivedValueThatIsThePassword(unittest.TestCase):
         self.assertFalse(shows(b"\x8f" * 32, "secret-password"))
         self.assertFalse(shows(b"sec", "secret-password"), "too short to tell")
         self.assertFalse(shows(b"abc" + b"\x00" * 29, "abc"), "too short to tell")
-        # the line that only warns compares a short password in full
-        self.assertTrue(shows(b"abc" + b"\x00" * 29, "abc", 1))
-        self.assertTrue(shows(bytearray(b"a\x01"), b"a", 1))
-        self.assertFalse(shows(b"xbc" + b"\x00" * 29, "abc", 1))
-        self.assertFalse(shows(b"abc", "", 1))
+        # a short password counts only together with the salt that follows it
+        salt = bytes(range(16))
+        self.assertTrue(shows(b"abc" + salt + b"\x09" * 13, "abc", salt))
+        self.assertTrue(shows(b"a" + salt[:7], b"a", salt))
+        self.assertFalse(shows(b"abc" + b"\x77" * 29, "abc", salt), "chance, not the layout")
+        self.assertFalse(shows(b"xbc" + salt, "abc", salt))
+        self.assertFalse(shows(b"abc", "abc", salt), "three bytes are too few to tell")
+        self.assertFalse(shows(b"abc" + salt, "", salt))
+        self.assertTrue(shows(b"secret-p", b"secret-password", salt))
         self.assertIn("--hsm", crypt_cli._DERIVED_VALUE_IS_INPUT_TEXT)
         self.assertFalse(shows(b"", ""))
         self.assertFalse(shows(None, "secret-password"))
@@ -869,6 +901,86 @@ class TestRecoveryPassphrasePolicyOptions(unittest.TestCase):
         self.assertTrue(args.strict_strength)
         self.assertTrue(args.disable_common_password_check)
         self.assertEqual(args.custom_password_list, "/x")
+
+
+class TestReviewFollowUps(unittest.TestCase):
+    """Second review: warnings in the JSON document, causes named, lists added up."""
+
+    def _derive(self, *options):
+        return _run_cli(["derive-password", "--password", PASSWORD, "--salt", SALT_HEX, *options])
+
+    def test_the_floor_warning_is_in_the_json_document(self):
+        if REFUSES:
+            self.skipTest("the 1.5 line refuses the command line")
+        code, stdout, err = self._derive(
+            "--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "1024", "--json"
+        )
+        self.assertEqual(code, 0, err)
+        document = json.loads(stdout.strip().splitlines()[-1])
+        self.assertTrue(any("below the minimum work" in text for text in document["warnings"]))
+
+    def test_an_early_refusal_under_json_is_one_error_document(self):
+        if not REFUSES:
+            self.skipTest("the 1.4 line warns and derives")
+        for options in (
+            ("--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "2"),
+            ("--enable-argon2",),
+            (),
+        ):
+            with self.subTest(options=options):
+                code, stdout, err = self._derive(*options, "--json")
+                self.assertEqual(code, 1, err)
+                lines = [line for line in stdout.strip().splitlines() if line.strip()]
+                self.assertEqual(len(lines), 1, stdout)
+                document = json.loads(lines[0])
+                self.assertEqual(document["status"], "error")
+                self.assertTrue(document["error"]["message"])
+                self.assertNotIn(PASSWORD, stdout + err)
+
+    def test_an_output_length_above_what_the_action_yields(self):
+        code, stdout, err = self._derive(
+            "--enable-argon2", "--argon2-rounds", "1", "--output-length", "200"
+        )
+        self.assertIn("derive-password yields at most 128 bytes", err)
+        self.assertNotIn("--randomx-hash-len", err)
+        if REFUSES:
+            self.assertEqual(code, 1, err)
+            self.assertEqual(stdout.strip(), "")
+        else:
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(stdout.strip()), 256)
+
+    def test_the_truncated_randomx_warning_is_said_once_and_recorded(self):
+        if crypt_core.RANDOMX_TRUNCATED_OUTPUT_REFUSED:
+            self.skipTest("the 1.5 line refuses the configuration")
+        from openssl_encrypt.modules import json_output
+
+        json_output.reset_emitted()
+        self.addCleanup(json_output.reset_emitted)
+        config = {"randomx": {"enabled": True, "rounds": 1, "hash_len": 16}}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            crypt_core._reject_truncated_randomx_output(config)
+            crypt_core._reject_truncated_randomx_output(config)
+        self.assertEqual(err.getvalue().count("WARNING:"), 1, err.getvalue())
+        self.assertEqual(len(json_output.pending_warnings()), 1)
+
+    def test_a_custom_list_adds_to_the_shipped_lists(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        listed = os.path.join(tmp, "one-line.txt")
+        with open(listed, "w", encoding="utf-8") as handle:
+            handle.write("only-this-one-entry-405\n")
+        checker = password_policy.CommonPasswordChecker
+        with contextlib.redirect_stderr(io.StringIO()):
+            plain = checker()
+            custom = checker(listed)
+        shipped = [path for path in checker.DEFAULT_PATHS if os.path.exists(path)]
+        self.assertTrue(shipped, "the package ships a list")
+        self.assertTrue(plain.is_common_password("123456789"))
+        self.assertTrue(custom.is_common_password("123456789"), "a shipped entry stays refused")
+        self.assertTrue(custom.is_common_password("only-this-one-entry-405"))
+        self.assertTrue(custom.password_hashes >= plain.password_hashes)
 
 
 if __name__ == "__main__":

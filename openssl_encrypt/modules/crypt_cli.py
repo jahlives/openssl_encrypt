@@ -6811,7 +6811,7 @@ def _derive_password_floor_message(args) -> Optional[str]:
     )
 
 
-def _derived_value_shows_password(derived, password, minimum: int = 4) -> bool:
+def _derived_value_shows_password(derived, password, salt=None) -> bool:
     """Whether a derived value starts with the password itself (gitlab#407).
 
     Measured on v1.4.9: a RandomX stage that is enabled without rounds, in a
@@ -6841,9 +6841,20 @@ def _derived_value_shows_password(derived, password, minimum: int = 4) -> bool:
     except TypeError:
         return False
     length = min(len(shown), len(secret))
-    if length < max(int(minimum), 1):
+    if length < 1 or not hmac.compare_digest(shown[:length], secret[:length]):
         return False
-    return hmac.compare_digest(shown[:length], secret[:length])
+    if length >= 4:
+        return True
+    if salt is None or len(secret) != length:
+        return False
+    try:
+        rest, salt_view = shown[length:], memoryview(salt)
+    except TypeError:
+        return False
+    more = min(len(rest), len(salt_view))
+    if length + more < 4:
+        return False
+    return hmac.compare_digest(rest[:more], salt_view[:more])
 
 
 _DERIVED_VALUE_IS_INPUT_TEXT = (
@@ -10006,6 +10017,10 @@ def main_with_args(args=None):
             _kdf_refusal = _derive_password_kdf_refusal(args)
             if _kdf_refusal:
                 eprint(f"Error: {_kdf_refusal}")
+                if getattr(args, "json", False):
+                    from .json_output import emit_json_error
+
+                    emit_json_error(_kdf_refusal)
                 sys.exit(1)
         else:
             # 1.4 line (maintainer rule 2026-12-20): a command line that
@@ -10030,6 +10045,9 @@ def main_with_args(args=None):
             _under_floor = _derive_password_floor_message(args)
             if _under_floor:
                 eprint(f"WARNING: {_under_floor}")
+                from .json_output import add_warning
+
+                add_warning(_under_floor)
 
         # Resolve password
         derive_password = None
@@ -10388,10 +10406,15 @@ def main_with_args(args=None):
 
             # gitlab#398: a value shorter than --output-length (a stage cut it)
             if len(derived) < output_length:
+                if _derive_password_randomx_truncated(args):
+                    _short_why = "--randomx-hash-len cut the output of the last stage"
+                elif output_length > 128:
+                    _short_why = "derive-password yields at most 128 bytes"
+                else:
+                    _short_why = "the key derivation returned fewer bytes than asked for"
                 _short = (
                     f"the derived value has {len(derived)} bytes, fewer than the "
-                    f"{output_length} of --output-length: a stage cut it "
-                    "(--randomx-hash-len?)."
+                    f"{output_length} of --output-length: {_short_why}."
                 )
                 if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
                     eprint(f"Error: {_short}")

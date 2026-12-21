@@ -1606,7 +1606,12 @@ def _reject_truncated_randomx_output(hash_config) -> None:
             continue
         hash_len = record.get("hash_len", RANDOMX_MIN_HASH_LEN)
         if isinstance(hash_len, bool) or not isinstance(hash_len, int):
-            continue
+            # never a legitimate value (True would be an output of one byte):
+            # refused on both release lines
+            raise UserFacingRefusal(
+                "Refusing to encrypt: the RandomX output length (hash_len, "
+                f"--randomx-hash-len) must be an integer, not {type(hash_len).__name__}."
+            )
         if hash_len >= RANDOMX_MIN_HASH_LEN:
             continue
         text = (
@@ -8900,6 +8905,8 @@ def encrypt_file(
     # (recorded with scrypt rounds 10 before this refusal existed).
     if not _test_only_allow_unapplied_kdf_params:
         _reject_unapplied_kdf_parameters(hash_config, format_version, xor_mode)
+    # gitlab#398: not behind the test-only override above
+    _reject_truncated_randomx_output(hash_config)
     # gitlab#386: Fernet cannot take the key an hkdf stage leaves on the
     # sequential chain; say so before anything is written.
     if not (cascade and cipher_names):
@@ -12440,6 +12447,38 @@ def _rekey_envelope_fast(
                     "the default key derivation."
                 )
             return False
+
+    # gitlab#409: likewise for a RandomX stage that ran zero times on the
+    # independent path - the header-only path would re-wrap the file key
+    # under the same derivation. The full path decrypts the file as it is
+    # (where this release line allows that) and writes a new file key under
+    # the current default derivation.
+    if zero_round_randomx_file(meta) is not None:
+        if not quiet:
+            eprint(
+                "Note: the source records a RandomX key-derivation stage that ran zero "
+                "times (gitlab#409); it is re-encrypted in full and the new file uses "
+                "the default key derivation."
+            )
+        return False
+    # gitlab#398: and for a RandomX output below 32 bytes, which the writers of
+    # this release line refuse - the header-only path would keep it.
+    if RANDOMX_TRUNCATED_OUTPUT_REFUSED:
+        _rx = _zero_round_metadata_config(meta).get("randomx")
+        if isinstance(_rx, dict) and _rx.get("enabled", False):
+            _rx_len = _rx.get("hash_len", RANDOMX_MIN_HASH_LEN)
+            if (
+                isinstance(_rx_len, bool)
+                or not isinstance(_rx_len, int)
+                or _rx_len < RANDOMX_MIN_HASH_LEN
+            ):
+                if not quiet:
+                    eprint(
+                        "Note: the source uses a RandomX output below 32 bytes "
+                        "(gitlab#398); it is re-encrypted in full and the new file "
+                        "uses the default key derivation."
+                    )
+                return False
 
     old_salt_len = len(base64.b64decode(derivation_config["salt"]))
 
