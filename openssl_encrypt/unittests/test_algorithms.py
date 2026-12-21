@@ -505,6 +505,7 @@ class TestAlgorithmWarnings(unittest.TestCase):
                 algorithm=EncryptionAlgorithm.ML_KEM_512_HYBRID,  # Current algorithm
                 hash_config=hash_config,
                 quiet=True,
+                pqc_store_private_key=True,  # gitlab#410: no key pair is passed
             )
 
             # Extract metadata

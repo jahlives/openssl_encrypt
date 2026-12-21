@@ -281,6 +281,7 @@ class TestPostQuantumCrypto(unittest.TestCase):
                 self.basic_hash_config,
                 algorithm="ml-kem-768-hybrid",
                 encryption_data=algo,
+                pqc_store_private_key=True,  # gitlab#410: no key pair is passed
             )
 
             # Now read the file and extract metadata
@@ -1073,6 +1074,9 @@ class TestPostQuantumCrypto(unittest.TestCase):
             key_id=key_id,
             algorithm=algorithm_name,
             dual_encryption=True,
+            # gitlab#410: the key pair of the keystore key (without it the
+            # file could not be decrypted, and the call is refused)
+            pqc_keypair=(public_key, private_key),
             quiet=True,
         )
 
@@ -2390,6 +2394,7 @@ class TestConcurrentPQCExecutionSafety(unittest.TestCase):
                     self.test_password,
                     self.hash_config,
                     algorithm=algorithm,
+                    pqc_store_private_key=True,  # gitlab#410: no key pair is passed
                 )
 
                 # Verify encrypted file exists and has content

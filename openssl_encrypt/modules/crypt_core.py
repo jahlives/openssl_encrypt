@@ -8640,6 +8640,62 @@ def _apply_balloon_security_defaults(hash_config, quiet=False):
     return hash_config
 
 
+def _kem_keypair_for_encryption(algorithm, pqc_keypair, keeps_private_key: bool, quiet: bool):
+    """Settle the key pair of a post-quantum KEM encryption before anything is written.
+
+    gitlab#410. Without a key pair ``encrypt_file`` used to generate one deep
+    inside the cipher step and then lose it: the code that was meant to put
+    the keys into the header looked for a local name of another function, so
+    the header got neither key and the call still returned True - for a file
+    nobody could decrypt. Now the pair is generated here, where the header
+    code sees it, when the caller asked for the private key to be kept in the
+    file (``pqc_store_private_key`` / ``pqc_dual_encrypt_key``); otherwise
+    the request is refused, because the private key would be thrown away.
+
+    Args:
+        algorithm: The resolved encryption algorithm (enum member or name).
+        pqc_keypair: ``(public_key, private_key)`` as passed by the caller, or None.
+        keeps_private_key: Whether the private key will be stored in the file.
+        quiet: Suppress the note about the generated pair.
+
+    Returns:
+        The key pair to encrypt with (the caller's, or a new one).
+
+    Raises:
+        UserFacingRefusal: A KEM algorithm without a public key and without a
+            request to keep the private key in the file.
+    """
+    name = getattr(algorithm, "value", algorithm)
+    if not isinstance(name, str) or not name.startswith(("ml-kem-", "kyber", "hqc-")):
+        return pqc_keypair
+    if pqc_keypair and pqc_keypair[0]:
+        return pqc_keypair
+    if not keeps_private_key:
+        raise UserFacingRefusal(
+            f"Refusing to encrypt with {name}: no key pair was given (pqc_keypair), and "
+            "without pqc_store_private_key=True the private key of a generated pair "
+            "would be thrown away - nobody could decrypt the file. Pass "
+            "pqc_keypair=(public_key, private_key), or pqc_store_private_key=True to "
+            "have a pair generated and its private key stored in the file, encrypted "
+            "with the password."
+        )
+    if not PQC_AVAILABLE:
+        # reported where the cipher is set up
+        return pqc_keypair
+    if name.startswith("hqc-"):
+        kem = "HQC-" + name.split("-")[1]
+    else:
+        level = "".join(ch for ch in name.split("-hybrid")[0].split("-chacha20")[0] if ch.isdigit())
+        member = ("KYBER" if name.startswith("kyber") else "ML_KEM_") + level
+        kem = getattr(PQCAlgorithm, member, None)
+    if kem is None:
+        return pqc_keypair
+    public_key, private_key = PQCipher(kem, quiet=quiet).generate_keypair()
+    if not quiet:
+        eprint(f"Generated a {name} key pair; its private key is stored in the file, encrypted")
+    return (public_key, private_key)
+
+
 @secure_encrypt_error_handler
 def encrypt_file(
     input_file,
@@ -8970,6 +9026,11 @@ def encrypt_file(
             if not quiet:
                 eprint(f"❌ Failed to generate {sig_algorithm} keypair: {e}")
             raise ValidationError(f"Failed to generate signature keypair: {e}")
+
+    # gitlab#410: a KEM algorithm without a key pair
+    pqc_keypair = _kem_keypair_for_encryption(
+        algorithm, pqc_keypair, bool(pqc_store_private_key or pqc_dual_encrypt_key), quiet
+    )
 
     # Handle default configuration when hash_config is None
     # Only apply defaults during encryption, not decryption

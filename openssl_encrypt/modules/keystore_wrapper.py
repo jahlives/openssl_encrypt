@@ -77,6 +77,29 @@ def encrypt_file_with_keystore(
     Returns:
         bool: Success or failure
     """
+    # gitlab#410: dual encryption with a keystore key ID means "the private
+    # key is the keystore's, protected by both passwords". Without the key
+    # pair of that key there is nothing to encrypt to: the call used to
+    # return True for a file whose header named a keystore key that did not
+    # exist and carried no usable private key - nobody could decrypt it.
+    _algorithm_name = getattr(algorithm, "value", algorithm)
+    if (
+        (dual_encryption or pqc_dual_encryption)
+        and key_id is not None
+        and not (pqc_keypair and pqc_keypair[0])
+        and isinstance(_algorithm_name, str)
+        and _algorithm_name.startswith(("ml-kem-", "kyber", "hqc-"))
+    ):
+        from .crypt_errors import UserFacingRefusal
+
+        raise UserFacingRefusal(
+            f"Refusing to encrypt with {_algorithm_name}: dual encryption with a keystore "
+            "key ID needs the key pair of that keystore key (pqc_keypair=(public_key, "
+            "private_key)); none was given, so the file could not be decrypted. Read the "
+            "key from the keystore first, or leave key_id out to have a pair generated "
+            "and its private key stored in the file."
+        )
+
     # Create a copy of hash_config or initialize it with required fields
     if hash_config is None:
         hash_config = {
