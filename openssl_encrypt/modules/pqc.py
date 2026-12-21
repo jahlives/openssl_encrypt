@@ -55,6 +55,13 @@ PQC_SUBPARSER_DATA_CIPHERS: Tuple[str, ...] = tuple(
     cipher for cipher in PQC_CLI_DATA_CIPHERS if cipher != "aes-ocb3"
 )
 
+#: gitlab#385: text of the refusal when the XChaCha20-Poly1305 implementation
+#: cannot be loaded (it used to be replaced by ChaCha20-Poly1305 silently).
+_XCHACHA_UNAVAILABLE = (
+    "The xchacha20-poly1305 data cipher is not available in this installation; "
+    "refusing to substitute ChaCha20-Poly1305 for it"
+)
+
 #: Labels a 1.4.x PQC writer could record while the bytes were AES-GCM
 #: (WRITER_SPEC_RESOLUTION.md W-24).
 W24_MISLABELLED_14X_LABELS = frozenset(
@@ -853,6 +860,20 @@ class PQCipher:
             logger.debug(f"ENCRYPT:PQC_KEM Input data length: {len(data)} bytes")
             logger.debug(f"ENCRYPT:PQC_KEM Symmetric encryption: {self.encryption_data}")
 
+        # gitlab#385: a label that encryption will refuse is refused before the
+        # KEM step instead of after it. Encryption only: decryption keeps
+        # reading every label releases up to 1.4.9 read (see
+        # _aes_gcm_for_w24_alias_or_refuse).
+        if not isinstance(self.encryption_data, str) or (
+            self.encryption_data not in PQC_DATA_CIPHERS
+            and self.encryption_data not in W24_AES_GCM_ALIAS_LABELS
+        ):
+            raise ValueError(
+                "Unsupported encryption_data cipher "
+                f"'{sanitize_for_display(str(self.encryption_data)):.40}' for PQC hybrid "
+                f"encryption; supported: {', '.join(PQC_DATA_CIPHERS)}"
+            )
+
         # SECURITY (CRIT-1): Test environment detection has been removed.
         # All encryptions now use real PQC KEM regardless of environment.
         shared_secret = None
@@ -890,12 +911,14 @@ class PQCipher:
                 elif self.encryption_data == "chacha20-poly1305":
                     cipher = self.ChaCha20Poly1305(symmetric_key)
                 elif self.encryption_data == "xchacha20-poly1305":
+                    # gitlab#385: no silent substitution. If the XChaCha
+                    # implementation cannot be loaded, writing ChaCha20-Poly1305
+                    # bytes under this label is refused.
                     try:
                         from openssl_encrypt.modules.crypt_core import XChaCha20Poly1305
-
-                        cipher = XChaCha20Poly1305(symmetric_key)
-                    except ImportError:
-                        cipher = self.ChaCha20Poly1305(symmetric_key)
+                    except ImportError as import_error:
+                        raise ValueError(_XCHACHA_UNAVAILABLE) from import_error
+                    cipher = XChaCha20Poly1305(symmetric_key)
                 elif self.encryption_data == "aes-gcm-siv":
                     cipher = self.AESGCMSIV(symmetric_key)
                 elif self.encryption_data == "aes-siv":
