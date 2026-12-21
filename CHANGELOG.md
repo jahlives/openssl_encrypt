@@ -1922,11 +1922,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   success. Loading a keystore file that other users can read prints a
   warning (nothing is refused).
 
-- **An unreadable `--keystore-password-file` stops the command**
-  (gitlab#339). Such a file used to be answered with an interactive prompt,
-  and under `--quiet` the run continued without a keystore password and
-  failed later without saying why. Every reader of that option now prints
-  the reason (never file content) and exits with status 1.
+- **An unreadable `--keystore-password-file` is reported clearly**
+  (gitlab#339). Under `--quiet` the run used to continue without a
+  keystore password and fail later without saying why; it now prints the
+  reason (never file content) and exits with status 1. Without `--quiet`
+  the 1.5 line stops the same way, while the 1.4 line keeps the prompt
+  that 1.4.9 fell back to. The other `--*-password-file` options of the
+  keystore commands report a failure without quoting file content.
 
 - **The version module names the same license as the package metadata**
   (gitlab#338). `openssl_encrypt.version` still said MIT; the project
