@@ -299,6 +299,29 @@ print(json.dumps({
 """)
         self.assertEqual(report, {"child": "done", "unshare": "denied"})
 
+    @unittest.skipUnless(os_sandbox.seccomp_supported(), "no syscall filter on this architecture")
+    def test_file_capability_does_not_allow_the_owner_only_ioctls(self):
+        """gitlab#402 review: fs-verity, the inode generation, an encryption
+        policy and the btrfs read-only flag work through a descriptor that was
+        merely opened for reading; a plugin with the file capability gets
+        EPERM for them from the filter, whatever the filesystem would say."""
+        report = _probe(_PRELUDE + f"""
+import fcntl, struct
+os_sandbox.confine_worker(
+    allow_all_files=True, allow_network=False, allow_execute=False, confirm_current_process=True
+)
+fd = os.open({self.victim!r}, os.O_RDONLY)
+buffer = bytearray(256)
+print(json.dumps({{
+    hex(request): attempt(lambda: fcntl.ioctl(fd, request, buffer))
+    for request in (0x40806685, 0x40087602, 0x40086604, 0x800C6613, 0x4008941A)
+}}))
+""")
+        self.assertEqual(set(report.values()), {"denied"}, report)
+        self.assertEqual(len(report), 5)
+        with open(self.victim) as handle:
+            self.assertEqual(handle.read(), "keep me")
+
     def test_name_resolution_works_with_the_network_capability(self):
         report = _probe(_PRELUDE + """
 import socket
@@ -498,8 +521,10 @@ class TestSyscallFilterProgram(unittest.TestCase):
                 self.assertEqual(got(arch["ioctl"], 3, 0x40086602), allow if files else deny, label)
                 self.assertEqual(got(arch["ioctl"], 3, 0x401C5820), allow if files else deny, label)
                 # gitlab#402: fs-verity and the inode generation of a file merely opened
-                self.assertEqual(got(arch["ioctl"], 3, 0x40806685), allow if files else deny, label)
-                self.assertEqual(got(arch["ioctl"], 3, 0x40087602), allow if files else deny, label)
+                # gitlab#402 review: owner-only effects through a read-only
+                # descriptor are refused for every plugin, file access or not
+                for request in (0x40806685, 0x40087602, 0x40086604, 0x800C6613, 0x4008941A):
+                    self.assertEqual(got(arch["ioctl"], 3, request), deny, (label, hex(request)))
                 for call, number in arch["exec"].items():
                     self.assertEqual(got(number), allow if execute else deny, label + (call,))
                 self.assertEqual(got(arch["clone"], 0x8011), deny, label)  # CLONE_PARENT

@@ -377,6 +377,23 @@ _FS_IOC_FSSETXATTR = 0x401C5820
 # generation. _IOW('f', 133, struct fsverity_enable_arg) / _IOW('v', 2, long).
 _FS_IOC_ENABLE_VERITY = 0x40806685
 _FS_IOC_SETVERSION = 0x40087602
+# More of the same kind, each permitted to the owner through a descriptor that
+# was only opened for reading, so the file-access capability does not make
+# them harmless and they are refused for every plugin: ext4's own name for the
+# generation ioctl, _IOW('f', 4, long) (fs/ext4/ext4.h); setting an encryption
+# policy on a directory, _IOR('f', 19, struct fscrypt_policy_v1)
+# (linux/fscrypt.h); flipping a btrfs subvolume read-only,
+# _IOW(0x94, 26, __u64) (linux/btrfs.h).
+_EXT4_IOC_SETVERSION = 0x40086604
+_FS_IOC_SET_ENCRYPTION_POLICY = 0x800C6613
+_BTRFS_IOC_SUBVOL_SETFLAGS = 0x4008941A
+_IOCTLS_REFUSED_FOR_EVERY_PLUGIN = (
+    _FS_IOC_ENABLE_VERITY,
+    _FS_IOC_SETVERSION,
+    _EXT4_IOC_SETVERSION,
+    _FS_IOC_SET_ENCRYPTION_POLICY,
+    _BTRFS_IOC_SUBVOL_SETFLAGS,
+)
 _F_SETOWN = 8
 _F_SETOWN_EX = 15
 # gitlab#402: a lease delivers a signal when another process opens the file and
@@ -824,7 +841,9 @@ def _syscall_filter(
         arch["fcntl"], 1, [_F_SETOWN, _F_SETOWN_EX, _F_SETLEASE, _F_SETPIPE_SZ]
     )
     if allow_all_files:
-        program += if_argument_is(arch["ioctl"], 1, [_FIOSETOWN, _SIOCSPGRP])
+        program += if_argument_is(
+            arch["ioctl"], 1, [_FIOSETOWN, _SIOCSPGRP, *_IOCTLS_REFUSED_FOR_EVERY_PLUGIN]
+        )
     else:
         # ... and the inode flags / attributes of a file it merely opened
         program += if_argument_is(
@@ -835,8 +854,7 @@ def _syscall_filter(
                 _SIOCSPGRP,
                 _FS_IOC_SETFLAGS,
                 _FS_IOC_FSSETXATTR,
-                _FS_IOC_ENABLE_VERITY,
-                _FS_IOC_SETVERSION,
+                *_IOCTLS_REFUSED_FOR_EVERY_PLUGIN,
             ],
         )
         for number in sorted(arch["metadata"].values()):
