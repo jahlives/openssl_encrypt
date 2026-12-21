@@ -2377,11 +2377,13 @@ def main():
     if args.keystore_password:
         keystore_password = args.keystore_password
     elif args.keystore_password_file:
+        from .crypt_utils import PasswordFileUnreadable, keystore_password_file_text
+
         try:
-            with open(args.keystore_password_file, "r") as f:
-                keystore_password = f.read().strip()
-        except Exception as e:
-            eprint(f"Error reading keystore password file: {sanitize_for_display(str(e))}")
+            keystore_password = keystore_password_file_text(args.keystore_password_file)
+        except PasswordFileUnreadable as error:
+            # path and operating-system reason only, never bytes of the file
+            eprint(f"Error: {error}")
             return 1
 
     # Execute command

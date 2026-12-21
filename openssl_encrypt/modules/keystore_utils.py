@@ -363,18 +363,19 @@ def get_keystore_password(args) -> str:
                     if not getattr(args, "quiet", False):
                         eprint(
                             f"Warning: keystore password file "
-                            f"'{args.keystore_password_file}' is accessible to group/others; "
+                            f"'{sanitize_for_display(str(args.keystore_password_file))}' "
+                            f"is accessible to group/others; "
                             f"restrict it (chmod 600)."
                         )
             except OSError:
                 pass
-            with open(args.keystore_password_file, "r") as f:
-                return f.read().strip()
-        except Exception as e:
-            if not getattr(args, "quiet", False):
-                eprint(
-                    f"Warning: Failed to read keystore password from file: {sanitize_for_display(str(e))}"
-                )
+        except Exception:  # the advisory check above must never decide the outcome
+            pass
+        # gitlab#339: a file that cannot be read stops the command; it is not
+        # answered with a prompt (or, under --quiet, silently).
+        from .crypt_utils import read_keystore_password_file
+
+        return read_keystore_password_file(args.keystore_password_file)
 
     # For decryption operations, we should always prompt for a separate keystore password
     # rather than reusing the file password, as they could be different

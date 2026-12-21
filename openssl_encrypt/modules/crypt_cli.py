@@ -190,6 +190,36 @@ def _read_detection_prefix(input_file: str) -> bytes:
         return f.read(_DETECT_PREFIX_CAP)
 
 
+def _read_header_for_asymmetric_probe(handle) -> bytes:
+    """Read a file's header (through its first colon) for the asymmetric probe.
+
+    The 1.4 line never capped the size of an asymmetric header: releases up
+    to 1.4.9 read the whole file here, and a file encrypted to a very large
+    recipient list has a header of several MiB that ``--with-key`` decrypts.
+    So the header is read at whatever size it has, in pieces, and only the
+    payload is left unread (gitlab#339 follow-up).
+
+    Args:
+        handle: The input file, opened for binary reading at offset 0.
+
+    Returns:
+        The bytes up to and including the first ``:``; when the file has no
+        ``:`` at all, everything that was read (the old ``---ENCRYPTED_DATA---``
+        layout and anything unrecognised, as before).
+    """
+    pieces = []
+    while True:
+        chunk = handle.read(_DETECT_PREFIX_CAP // 4)
+        if not chunk:
+            break
+        position = chunk.find(b":")
+        if position >= 0:
+            pieces.append(chunk[: position + 1])
+            break
+        pieces.append(chunk)
+    return b"".join(pieces)
+
+
 def _detect_metadata_loads(metadata_json):
     """Bounded parse of an untrusted header for decrypt auto-detection
     (gitlab#237, scan F3). Runs the JSON security scan (1 MiB size cap, nesting
@@ -5421,18 +5451,9 @@ def _keystore_password_from_file(path: str) -> str:
     Returns:
         str: The file's content without surrounding whitespace.
     """
-    try:
-        with open(path, "r") as handle:
-            return handle.read().strip()
-    except (OSError, ValueError) as error:
-        # Only the path and the operating system's reason are shown; a
-        # decoding error would quote bytes of the file.
-        reason = getattr(error, "strerror", None) or "the content is not valid text"
-        eprint(
-            f"Error: cannot read the keystore password file "
-            f"'{sanitize_for_display(str(path))}': {sanitize_for_display(str(reason))}"
-        )
-        sys.exit(1)
+    from .crypt_utils import read_keystore_password_file
+
+    return read_keystore_password_file(path)
 
 
 def _abort_keystore_encrypt(error: Exception) -> None:
@@ -13688,8 +13709,9 @@ def main_with_args(args=None):
                 import json
 
                 with open(args.input, "rb") as f:
-                    # gitlab#339: only the header prefix is needed here.
-                    content = f.read(_DETECT_PREFIX_CAP)
+                    # gitlab#339: only the header is needed here, never the
+                    # payload; the header itself has no size limit on this line.
+                    content = _read_header_for_asymmetric_probe(f)
                     # Check if it's the new format: base64(metadata):base64(data)
                     if b":" in content:
                         colon_pos = content.index(b":")

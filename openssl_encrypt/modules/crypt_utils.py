@@ -18,6 +18,7 @@ import stat
 import string
 import sys
 import time
+from typing import Optional
 
 
 def eprint(*args, **kwargs):
@@ -67,6 +68,63 @@ def sanitize_for_display(value) -> str:
         control replaced by its backslash escape.
     """
     return _DISPLAY_UNSAFE_RE.sub(lambda m: repr(m.group())[1:-1], str(value))
+
+
+class PasswordFileUnreadable(Exception):
+    """A password file the user named could not be read.
+
+    The message holds the path and the operating system's reason only; it
+    never quotes bytes of the file.
+    """
+
+
+def keystore_password_file_text(path, encoding: Optional[str] = None) -> str:
+    """Read the keystore password from the file the user named.
+
+    gitlab#339: a password source the user named explicitly is never replaced
+    by another one (a prompt, or no password at all) when it cannot be read.
+
+    Args:
+        path: The value of ``--keystore-password-file``.
+        encoding: Text encoding; the locale's when omitted (as before).
+
+    Returns:
+        The file's content without surrounding whitespace.
+
+    Raises:
+        PasswordFileUnreadable: The file cannot be opened, read or decoded.
+    """
+    try:
+        with open(path, "r", encoding=encoding) as handle:
+            return handle.read().strip()
+    except (OSError, ValueError) as error:
+        # Only the path and the operating system's reason are shown; a
+        # decoding error would quote bytes of the file.
+        reason = getattr(error, "strerror", None) or "the content is not valid text"
+        raise PasswordFileUnreadable(
+            f"cannot read the keystore password file "
+            f"'{sanitize_for_display(str(path))}': {sanitize_for_display(str(reason))}"
+        ) from None
+
+
+def read_keystore_password_file(path, encoding: Optional[str] = None) -> str:
+    """Read ``--keystore-password-file`` or stop the command.
+
+    The reason is printed regardless of ``--quiet`` and the process exits
+    with status 1 (gitlab#339).
+
+    Args:
+        path: The value of ``--keystore-password-file``.
+        encoding: Text encoding; the locale's when omitted.
+
+    Returns:
+        The file's content without surrounding whitespace.
+    """
+    try:
+        return keystore_password_file_text(path, encoding)
+    except PasswordFileUnreadable as error:
+        eprint(f"Error: {error}")
+        sys.exit(1)
 
 
 def tty_write(message: str) -> bool:
