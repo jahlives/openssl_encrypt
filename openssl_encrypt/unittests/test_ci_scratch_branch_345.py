@@ -73,6 +73,16 @@ class TestCiScratchBranchFlow(unittest.TestCase):
         retry = self.ci["test"].get("retry", {})
         self.assertEqual(retry.get("when"), ["runner_system_failure"])
 
+    def test_fallback_is_tied_to_the_test_job(self):
+        """gitlab#412: ``when: on_failure`` looks at earlier stages unless the
+        job names what it needs, so a failed integrity check started the slow
+        fallback on every push while the test job itself never ran."""
+        fallback = self.ci["test-fallback"]
+        self.assertEqual(fallback.get("needs"), ["test"])
+        self.assertEqual(fallback["stage"], self.ci["test"]["stage"])
+        for rule in fallback["rules"]:
+            self.assertEqual(rule.get("when"), "on_failure", rule)
+
     def test_helper_script_exists_and_never_prints_the_token(self):
         path = os.path.join(ROOT, "scripts", "ci_test_run.py")
         self.assertTrue(os.path.exists(path))

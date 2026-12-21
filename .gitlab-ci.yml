@@ -456,6 +456,10 @@ test:
 # This runs only if the main test job fails, typically due to missing image
 test-fallback:
   stage: test
+  # gitlab#412: without this, `when: on_failure` refers to every job of the
+  # earlier stages (a failed source-integrity-verify started this job on each
+  # push to a feature branch); with it, to the test job only.
+  needs: ["test"]
   image: python:3.13-slim
   tags:
     - high-cpu  # Use the runner with most cores for faster test execution
