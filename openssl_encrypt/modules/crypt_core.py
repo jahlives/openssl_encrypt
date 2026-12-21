@@ -3573,11 +3573,14 @@ ZERO_ROUND_RANDOMX_SWITCH = "randomx-zero-round"
 # The file a decryption is working on, for messages (set by decrypt_file).
 _ZERO_ROUND_CURRENT_FILE = contextvars.ContextVar("zero_round_current_file", default=None)
 
-# Exactly the hash stages the independent derivation of this release line
-# runs. A hash that is only recorded (sha384, sha224, sha3_384, sha3_224,
-# shake128, ...) leaves the key as it was: measured on v1.4.9,
-# `--randomx-mode fast --sha384-rounds 100000` decrypts with any password.
-_ZERO_ROUND_HASHES = APPLIED_HASH_STAGES
+# Exactly the hash stages the independent derivation of the WRITER ran: the
+# releases 1.4.2 to 1.4.9, i.e. the applied stages of the 1.4 line. Whirlpool
+# is one of them there (the 1.5 line does not run it any more, but this is a
+# statement about how the file was written). A hash that is only recorded
+# (sha384, sha224, sha3_384, sha3_224, shake128, ...) leaves the key as it
+# was: measured on v1.4.9, `--randomx-mode fast --sha384-rounds 100000`
+# decrypts with any password.
+_ZERO_ROUND_HASHES = frozenset(APPLIED_HASH_STAGES | {"whirlpool"})
 
 
 def _zero_round_randomx_is_whole_key(hash_config) -> bool:
@@ -3599,7 +3602,9 @@ def _zero_round_randomx_is_whole_key(hash_config) -> bool:
     def rounds_of(value) -> int:
         if isinstance(value, dict):
             value = value.get("rounds", 0)
-        if isinstance(value, bool) or not isinstance(value, int):
+        if isinstance(value, bool):
+            return int(value)  # as the derivation reads it: True is one round
+        if not isinstance(value, int):
             return 0
         return value
 
@@ -3621,14 +3626,24 @@ def _zero_round_randomx_is_whole_key(hash_config) -> bool:
 
 
 def _zero_round_metadata_config(metadata) -> dict:
-    """The flat view of a header's key-derivation record, for the helpers above."""
-    flat: dict = {}
+    """The flat view of a header's key-derivation record, as the decrypt path builds it.
+
+    The same reconstruction (``_flatten_derivation_config``): hash rounds
+    come from ``hash_config`` only, and of ``kdf_config`` only the KDF
+    records are taken - so ``info`` and a decryption say the same about a
+    header, whatever else it carries.
+    """
     derivation = metadata.get("derivation_config") if isinstance(metadata, dict) else None
-    if isinstance(derivation, dict):
-        for section in (derivation.get("hash_config"), derivation.get("kdf_config")):
-            if isinstance(section, dict):
-                flat.update(section)
-    return flat
+    if not isinstance(derivation, dict):
+        return {}
+    if not isinstance(derivation.get("hash_config", {}), dict) or not isinstance(
+        derivation.get("kdf_config", {}), dict
+    ):
+        return {}
+    try:
+        return _flatten_derivation_config(derivation)
+    except Exception:  # nosec B110 - a header that cannot be read has no record
+        return {}
 
 
 def zero_round_randomx_file(metadata) -> Optional[bool]:
@@ -3846,7 +3861,19 @@ def _zero_round_randomx_recovery(hash_config, randomx_config) -> bool:
             "encrypt it again."
         )
         if _refused_by_user:
-            reason += " (OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1 is set: nothing is recovered.)"
+            _unset = (
+                "unset it to decrypt the file"
+                if ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT
+                else "unset it and set OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF="
+                f"{ZERO_ROUND_RANDOMX_SWITCH} to decrypt the file once"
+            )
+            reason = (
+                f"{label}this file records a RandomX key-derivation stage that ran zero "
+                "times (written by a release from 1.4.2 to 1.4.9 with a RandomX option "
+                f"but without --enable-randomx). {state} It is refused because "
+                f"OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1 is set: {_unset}, then encrypt "
+                "the data again."
+            )
         # Quiet-proof, and in the error document of a --json run: the reason
         # is in the public header, the same for every password.
         eprint(f"Error: {reason}")
@@ -11811,7 +11838,21 @@ def assess_decrypt_compatibility(metadata) -> dict:
                         "file rests on its remaining hash rounds and key-derivation "
                         "stages alone. Encrypt the data again"
                     )
-                if ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT:
+                if _zero_round_randomx_refused_by_user():
+                    _blocked(
+                        "zero_round_kdf",
+                        "randomx",
+                        detail + ": refused here because "
+                        "OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1 is set - unset it to "
+                        "decrypt the file"
+                        + (
+                            ""
+                            if ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT
+                            else " (and set OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF="
+                            f"{ZERO_ROUND_RANDOMX_SWITCH} once)"
+                        ),
+                    )
+                elif ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT:
                     notes.append(detail + " (this release still decrypts the file).")
                 else:
                     _blocked(

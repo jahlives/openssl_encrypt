@@ -662,9 +662,14 @@ class TestAStageThatOnlyContributedNothing(_Case):
         # Argon2 without a rounds entry runs once
         self.assertFalse(whole({"randomx": zero, "argon2": {"enabled": True}}))
         # a hash that is only recorded changes nothing
-        for name in sorted(crypt_core.UNAPPLIED_HASH_STAGES):
+        for name in sorted(crypt_core.UNAPPLIED_HASH_STAGES - {"whirlpool"}):
             self.assertTrue(whole({"randomx": zero, name: 100000}), name)
             self.assertTrue(whole({"randomx": zero, name: {"rounds": 100000}}), name)
+        # the writers ran whirlpool: such a file is not password-independent
+        self.assertFalse(whole({"randomx": zero, "whirlpool": 5}))
+        # True is read as one round, as the derivation reads it
+        self.assertFalse(whole({"randomx": zero, "sha256": True}))
+        self.assertTrue(whole({"randomx": zero, "sha256": False}))
         for name in sorted(crypt_core.APPLIED_HASH_STAGES):
             self.assertFalse(whole({"randomx": zero, name: 1}), name)
 
@@ -700,7 +705,11 @@ class TestAHashThatIsOnlyRecorded(_Case):
     """Re-review (R4): only the hashes the derivation runs count."""
 
     def test_the_list_is_the_one_of_the_derivation(self):
-        self.assertIs(crypt_core._ZERO_ROUND_HASHES, crypt_core.APPLIED_HASH_STAGES)
+        # the list of the WRITER (1.4.2 - 1.4.9): the applied stages of the 1.4
+        # line, which include whirlpool also where this line no longer runs it
+        self.assertEqual(
+            crypt_core._ZERO_ROUND_HASHES, crypt_core.APPLIED_HASH_STAGES | {"whirlpool"}
+        )
         self.assertFalse(crypt_core.APPLIED_HASH_STAGES & crypt_core.UNAPPLIED_HASH_STAGES)
 
     def test_each_name_changes_the_key_exactly_when_it_is_listed(self):
@@ -764,7 +773,11 @@ class TestRefusingWins(_Case):
                 self.assertNotEqual(code, 0)
                 self.assertFalse(os.path.exists(self.out))
                 self.assertIn("ran zero times", err)
-                self.assertIn("OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1", err)
+                self.assertIn("because OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1 is set", err)
+                self.assertIn("unset it", err)
+                # no advice that cannot work while the variable is set
+                self.assertNotIn("1.4.10", err)
+                self.assertNotIn("or once with", err)
 
     def test_the_switch_is_not_read_then(self):
         env = dict(HATCH)
@@ -789,6 +802,80 @@ class TestTheFileNameIsPutBack(_Case):
             with self.assertRaises(Exception):
                 decrypt_file(os.path.join(self.tmp, "missing.enc"), self.out, b"x", quiet=True)
         self.assertIsNone(crypt_core._ZERO_ROUND_CURRENT_FILE.get())
+
+
+class TestInfoAndDecryptSayTheSame(_Case):
+    """Confirmation review: one reading of the header for both."""
+
+    def _metadata(self, kdf_extra=None, hash_extra=None):
+        kdf = {"randomx": {"enabled": True, "rounds": 0, "mode": "light", "height": 1}}
+        kdf.update(kdf_extra or {})
+        return {
+            "format_version": 14,
+            "xor_mode": "independent",
+            "derivation_config": {
+                "salt": "AAECAwQFBgcICQoLDA0ODw==",
+                "hash_config": dict(hash_extra or {}),
+                "kdf_config": kdf,
+            },
+        }
+
+    def test_a_hash_name_inside_the_kdf_section_does_not_count(self):
+        # the decrypt path takes only the KDF records from kdf_config
+        metadata = self._metadata(kdf_extra={"sha256": 5, "blake2b": {"rounds": 9}})
+        self.assertIs(crypt_core.zero_round_randomx_file(metadata), True)
+        flat = crypt_core._zero_round_metadata_config(metadata)
+        self.assertNotIn("sha256", flat)
+        self.assertEqual(
+            {name: flat.get(name) for name in ("sha256", "randomx")},
+            {
+                name: crypt_core._flatten_derivation_config(metadata["derivation_config"]).get(name)
+                for name in ("sha256", "randomx")
+            },
+        )
+        assessment = crypt_core.assess_decrypt_compatibility(metadata)
+        texts = assessment["notes"] + [issue["detail"] for issue in assessment["issues"]]
+        self.assertTrue(any("does not depend on its password" in text for text in texts))
+
+    def test_the_hash_section_counts(self):
+        self.assertIs(
+            crypt_core.zero_round_randomx_file(
+                self._metadata(hash_extra={"sha256": {"rounds": 5}})
+            ),
+            False,
+        )
+        self.assertIs(
+            crypt_core.zero_round_randomx_file(
+                self._metadata(hash_extra={"sha384": {"rounds": 5}})
+            ),
+            True,
+        )
+        self.assertIs(
+            crypt_core.zero_round_randomx_file(
+                self._metadata(hash_extra={"whirlpool": {"rounds": 5}})
+            ),
+            False,
+        )
+
+    def test_odd_headers(self):
+        for odd in ({"derivation_config": {"hash_config": 3}}, {"derivation_config": []}, {}, None):
+            self.assertEqual(crypt_core._zero_round_metadata_config(odd), {})
+
+    def test_the_assessment_when_the_user_asked_to_refuse(self):
+        metadata = crypt_core.extract_file_metadata(os.path.join(FIXTURES, FILES[1]))["metadata"]
+        with mock.patch.dict(os.environ, {"OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF": "1"}):
+            assessment = crypt_core.assess_decrypt_compatibility(metadata)
+        self.assertFalse(assessment["decryptable"])
+        details = [issue["detail"] for issue in assessment["issues"]]
+        self.assertTrue(
+            any("OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1 is set" in text for text in details)
+        )
+        self.assertFalse(any("still decrypts" in text for text in assessment["notes"]))
+        env = dict(os.environ)
+        env.pop("OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            assessment = crypt_core.assess_decrypt_compatibility(metadata)
+        self.assertEqual(assessment["decryptable"], DECRYPTS)
 
 
 if __name__ == "__main__":
