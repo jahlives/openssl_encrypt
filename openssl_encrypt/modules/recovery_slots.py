@@ -925,6 +925,51 @@ def _validated_passphrase(value, source):
     return value
 
 
+def recovery_policy_options_that_loosen(args) -> list:
+    """Policy options of an ``add-recovery`` run that weaken the selected level.
+
+    Looks only at the numeric options and the common-password switch, and
+    builds no policy (so no word list is read and nothing is printed).
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        list: Descriptions, empty when the options only tighten the level.
+    """
+    from .password_policy import PasswordPolicy
+
+    level = getattr(args, "password_policy", None) or "standard"
+    if not isinstance(level, str) or level == "none":
+        level = "standard"
+    try:
+        # the level's own values, without building a policy (no list is
+        # read, no note is printed)
+        base = PasswordPolicy.__new__(PasswordPolicy)
+        base._apply_policy_level(level)
+        common_by_default = base
+    except Exception:  # an unknown level is reported where the policy is built
+        return []
+    found = []
+    length = getattr(args, "min_password_length", None)
+    if isinstance(length, int) and not isinstance(length, bool) and length < base.min_length:
+        found.append(f"--min-password-length {length} is below the level's {base.min_length}")
+    entropy = getattr(args, "min_password_entropy", None)
+    if (
+        isinstance(entropy, (int, float))
+        and not isinstance(entropy, bool)
+        and entropy < base.min_entropy
+    ):
+        found.append(
+            f"--min-password-entropy {entropy:g} is below the level's {base.min_entropy:g}"
+        )
+    if getattr(args, "disable_common_password_check", False) is True and getattr(
+        common_by_default, "check_common_passwords", False
+    ):
+        found.append("--disable-common-password-check switches a check of the level off")
+    return found
+
+
 def _policy_checked_passphrase(value, source, args=None):
     """Blank check plus the password policy, for a passphrase being CREATED.
 
@@ -1019,6 +1064,19 @@ def _policy_checked_passphrase(value, source, args=None):
         )
         eprint("  Use --force-password to add it anyway (not recommended).")
         raise
+    # The options may tighten the level, never loosen it: a recovery slot
+    # opens the file like the password does, and --force-password is the one
+    # documented way to add a weaker passphrase.
+    if policy.loosened:
+        eprint(
+            f"Recovery passphrase ({source}): the password-policy options would weaken "
+            f"the {level} level ({'; '.join(policy.loosened)})."
+        )
+        eprint(
+            "  For a recovery passphrase they may only tighten it. Use --force-password "
+            "to add a passphrase the policy refuses (not recommended)."
+        )
+        raise ValidationError("Recovery passphrase policy options weaken the policy")
     valid, messages = policy.validate_password(value, quiet=True)
     if valid:
         return value
@@ -1280,6 +1338,14 @@ def add_recovery_cli(args) -> None:
     # (indefinitely, for a GUI subprocess) only to fail with a usage error
     # afterwards.
     code_out = getattr(args, "recovery_code_out", None)
+    if add_passphrase and not getattr(args, "force_password", False):
+        _weaker = recovery_policy_options_that_loosen(args)
+        if _weaker:
+            raise ValueError(
+                "the password-policy options would weaken the policy for the recovery "
+                f"passphrase ({'; '.join(_weaker)}); they may only tighten it. Use "
+                "--force-password to add a passphrase the policy refuses"
+            )
     if add_code and add_passphrase:
         raise ValueError("Specify only one of --add-code or --add-passphrase")
     if not add_code and not add_passphrase:
