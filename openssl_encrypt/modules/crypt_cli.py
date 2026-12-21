@@ -5449,22 +5449,31 @@ def _claim_explicit_output(args, second_password=None) -> Optional[str]:
     return out_s
 
 
-def _keystore_password_from_file(path: str, args=None) -> str:
+def _keystore_password_from_file(path: str, args=None, decrypting: bool = False) -> Optional[str]:
     """Read the keystore password from ``--keystore-password-file``.
 
     This line keeps what 1.4.9 did when the file cannot be read, because a
-    run that worked there must keep working: without ``--quiet`` a warning
-    and the interactive prompt. Under ``--quiet`` 1.4.9 went on without a
-    keystore password and failed later without a word; that case stops here
-    with the reason (gitlab#339). The warning holds the path and the
-    operating system's reason only, never bytes of the file.
+    run that worked there must keep working:
+
+    * without ``--quiet``: a warning and the interactive prompt;
+    * under ``--quiet`` while decrypting: 1.4.9 went on without a keystore
+      password, and the decryption could still succeed (a file that needs no
+      keystore key, or the keystore helper asking for the password later).
+      That is kept; only a warning is added, which names the path and the
+      operating system's reason;
+    * under ``--quiet`` while encrypting: nothing can be written sensibly
+      without the keystore password, so the run stops with the reason
+      (gitlab#339) where 1.4.9 failed later without a word.
+
+    The messages never hold bytes of the file.
 
     Args:
         path: The value of ``--keystore-password-file``.
         args: The parsed command line (for ``quiet``).
+        decrypting: The caller is a decrypt path.
 
     Returns:
-        str: The password.
+        The password, or ``None`` when a quiet decryption goes on without one.
     """
     from .crypt_utils import PasswordFileUnreadable, keystore_password_file_text
 
@@ -5472,6 +5481,9 @@ def _keystore_password_from_file(path: str, args=None) -> str:
         return keystore_password_file_text(path)
     except PasswordFileUnreadable as error:
         if getattr(args, "quiet", False):
+            if decrypting:
+                eprint(f"Warning: {error}")
+                return None
             eprint(f"Error: {error}")
             sys.exit(1)
         eprint(f"Warning: {error}")
@@ -14522,7 +14534,7 @@ def main_with_args(args=None):
                         ):
                             # gitlab#339: an unreadable file is handled by the helper.
                             keystore_password = _keystore_password_from_file(
-                                args.keystore_password_file, args
+                                args.keystore_password_file, args, decrypting=True
                             )
                         else:
                             keystore_password = getpass.getpass("Enter keystore password: ")
@@ -14767,7 +14779,7 @@ def main_with_args(args=None):
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
                         # gitlab#339: an unreadable file is handled by the helper.
                         keystore_password = _keystore_password_from_file(
-                            args.keystore_password_file, args
+                            args.keystore_password_file, args, decrypting=True
                         )
                     else:
                         keystore_password = getpass.getpass("Enter keystore password: ")
@@ -14958,7 +14970,7 @@ def main_with_args(args=None):
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
                         # gitlab#339: an unreadable file is handled by the helper.
                         keystore_password = _keystore_password_from_file(
-                            args.keystore_password_file, args
+                            args.keystore_password_file, args, decrypting=True
                         )
                     else:
                         keystore_password = getpass.getpass("Enter keystore password: ")

@@ -286,6 +286,86 @@ class TestKeystorePasswordFileFailureStops(unittest.TestCase):
     def test_encrypt_stops_with_quiet(self) -> None:
         self._assert_stopped(*self._encrypt_with_missing_keystore_password_file("--quiet"))
 
+    def test_a_quiet_decrypt_goes_on_without_the_password_on_the_14_line(self) -> None:
+        """1.4.9 let a quiet decryption continue with no keystore password."""
+        from types import SimpleNamespace
+
+        from openssl_encrypt.modules import crypt_cli
+
+        if not _is_14_line():
+            self.skipTest("the 1.5 line stops at every reader")
+        missing = os.path.join(tempfile.mkdtemp(), "no-such-file")
+        with mock.patch.object(crypt_cli, "eprint") as printed, mock.patch.object(
+            crypt_cli.getpass, "getpass", side_effect=AssertionError("prompted")
+        ):
+            value = crypt_cli._keystore_password_from_file(
+                missing, SimpleNamespace(quiet=True), decrypting=True
+            )
+        self.assertIsNone(value)
+        message = printed.call_args[0][0]
+        self.assertTrue(message.startswith("Warning: cannot read the keystore password file"))
+        # the three decrypt readers say so; the four encrypt readers do not
+        self.assertEqual(_crypt_cli_source().count("args, decrypting=True\n"), 3)
+
+    def test_a_quiet_decrypt_of_a_file_that_needs_no_keystore_key(self) -> None:
+        """Whole command: the 1.4 line decrypts, the 1.5 line stops with the reason."""
+        workdir = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, workdir, True)
+        plain = os.path.join(workdir, "p.txt")
+        with open(plain, "w", encoding="utf-8") as handle:
+            handle.write("quiet keystore password file\n")
+        enc, out = os.path.join(workdir, "p.enc"), os.path.join(workdir, "p.out")
+        password = "Str0ng!Pass#Phrase-1410-xyz"
+        env = dict(os.environ)
+        env.pop("PYTEST_CURRENT_TEST", None)
+
+        def run(*argv: str):
+            return subprocess.run(
+                [sys.executable, "-m", "openssl_encrypt.cli", *argv],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                cwd=REPO_ROOT,
+                env=env,
+                stdin=subprocess.DEVNULL,
+            )
+
+        made = run(
+            "encrypt",
+            "-i",
+            plain,
+            "-o",
+            enc,
+            "--password",
+            password,
+            "--algorithm",
+            "aes-gcm",
+            "--quiet",
+        )
+        self.assertEqual(made.returncode, 0, made.stderr[-2000:])
+        result = run(
+            "decrypt",
+            "-i",
+            enc,
+            "-o",
+            out,
+            "--password",
+            password,
+            "--keystore",
+            os.path.join(workdir, "none.pqc"),
+            "--keystore-password-file",
+            os.path.join(workdir, "missing.txt"),
+            "--quiet",
+        )
+        self.assertIn("cannot read the keystore password file", result.stderr)
+        if _is_14_line():
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            with open(out, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "quiet keystore password file\n")
+        else:
+            self.assertEqual(result.returncode, 1, result.stderr[-2000:])
+            self.assertFalse(os.path.exists(out))
+
 
 class TestRecoverCommandCarriesTheOverride(unittest.TestCase):
     """`recover` is the only command line route to a recovery-passphrase unlock."""
