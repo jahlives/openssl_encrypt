@@ -120,6 +120,61 @@ class IntegrityVerificationError(Exception):
     pass
 
 
+#: gitlab#419: --verify-integrity asks for a verdict before the key derivation
+#: runs on the header's parameters. When no verdict can be had (plugin not
+#: configured or not installed, server unreachable, malformed answer) the 1.5
+#: line stops unless the user confirms at a terminal; the 1.4 line goes on as
+#: release 1.4.9 did, but says so also under --quiet and in the JSON document.
+INTEGRITY_NO_VERDICT_REFUSED = False
+
+
+def _integrity_check_gave_no_verdict(reason: str, quiet: bool = False) -> None:
+    """Handle a requested integrity verification that produced no verdict (gitlab#419).
+
+    Args:
+        reason: Why there is no verdict (shown sanitized; no secrets).
+        quiet: The run's --quiet; it does not suppress this message.
+
+    Raises:
+        IntegrityVerificationError: On the line that refuses, unless the user
+            confirms at a terminal.
+    """
+    text = sanitize_for_display(str(reason))[:300]
+    message = (
+        "--verify-integrity was requested but the metadata of this file could not be "
+        f"checked ({text}). The check is what protects the key derivation from "
+        "parameters somebody changed in the header."
+    )
+    if not INTEGRITY_NO_VERDICT_REFUSED:
+        eprint(f"WARNING: {message} Proceeding without it.")
+        try:
+            from .json_output import add_warning
+
+            add_warning(f"{message} Proceeding without it.")
+        except Exception:  # nosec B110 - the stderr line above was printed
+            pass
+        return
+    eprint(f"ERROR: {message}")
+    try:
+        interactive = bool(sys.stdin and sys.stdin.isatty())
+    except (AttributeError, ValueError):
+        interactive = False
+    if not interactive:
+        raise IntegrityVerificationError(
+            "Decryption aborted: the requested integrity verification gave no verdict "
+            f"({text}); run without --verify-integrity to decrypt without the check"
+        )
+    try:
+        response = prompt_and_read("Proceed without the integrity check? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        response = ""
+    if response not in ("y", "yes"):
+        raise IntegrityVerificationError(
+            f"Decryption aborted: the requested integrity verification gave no verdict ({text})"
+        )
+    eprint("Proceeding without the integrity check...")
+
+
 # Define type variable for generic function
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -14957,15 +15012,17 @@ def decrypt_file(
         )
 
     # Verify metadata integrity with remote server if enabled (BEFORE key derivation)
+    if verify_integrity and not _INTEGRITY_PLUGIN_AVAILABLE:
+        _integrity_check_gave_no_verdict("the integrity plugin is not available", quiet)
     if verify_integrity and _INTEGRITY_PLUGIN_AVAILABLE:
+        _integrity_no_verdict = None
         try:
             config = IntegrityConfig.from_file()
             if not config.enabled:
-                if not quiet:
-                    eprint(
-                        "Warning: --verify-integrity flag used but integrity plugin not configured"
-                    )
-                    eprint("Configure at: ~/.openssl_encrypt/plugins/integrity/config.json")
+                _integrity_no_verdict = (
+                    "the integrity plugin is not configured; see "
+                    "~/.openssl_encrypt/plugins/integrity/config.json"
+                )
             else:
                 with IntegrityPlugin(config) as plugin:
                     from pathlib import Path as PathLib
@@ -15008,9 +15065,9 @@ def decrypt_file(
         except IntegrityVerificationError:
             raise  # Re-raise to abort decryption
         except Exception as e:
-            if not quiet:
-                eprint(f"Warning: Integrity verification failed: {e}")
-                eprint("Proceeding with decryption...")
+            _integrity_no_verdict = f"{type(e).__name__}: {e}"
+        if _integrity_no_verdict is not None:
+            _integrity_check_gave_no_verdict(_integrity_no_verdict, quiet)
 
     # Initialize cascade variables (will be set later for V8 format)
     is_cascade = False

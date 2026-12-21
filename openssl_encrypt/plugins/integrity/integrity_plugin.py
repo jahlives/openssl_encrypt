@@ -101,11 +101,9 @@ class IntegrityPlugin:
                 # Default to system CA bundle
                 self._session.verify = True
 
-            # Set timeouts
-            self._session.timeout = (
-                self.config.connect_timeout_seconds,
-                self.config.read_timeout_seconds,
-            )
+            # gitlab#419: a requests.Session has no timeout attribute (the
+            # assignment that stood here had no effect and every request
+            # could hang for ever); the timeout is passed with each request.
 
         return self._session
 
@@ -135,7 +133,16 @@ class IntegrityPlugin:
         session = self._get_session()
 
         try:
-            response = session.request(method=method, url=url, json=json_data, params=params)
+            response = session.request(
+                method=method,
+                url=url,
+                json=json_data,
+                params=params,
+                timeout=(
+                    self.config.connect_timeout_seconds,
+                    self.config.read_timeout_seconds,
+                ),
+            )
             response.raise_for_status()
             return response.json()
 
