@@ -7777,6 +7777,90 @@ def _rekey_recovery_slot_refusal(input_file) -> Optional[str]:
     )
 
 
+def _same_existing_file(first, second) -> bool:
+    """Whether two paths name one existing file (links followed).
+
+    Args:
+        first: A path.
+        second: Another path.
+
+    Returns:
+        True when both exist and are the same file.
+    """
+    try:
+        return os.path.samefile(first, second)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _file_sha256(path) -> Optional[bytes]:
+    """SHA-256 of a file's bytes, or None when it cannot be read.
+
+    Args:
+        path: The file.
+
+    Returns:
+        The digest, or None.
+    """
+    import hashlib
+
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        return digest.digest()
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _install_rearmored_rekey(args) -> Optional[str]:
+    """Put the rekeyed, re-armored file where the armored input was (gitlab#415).
+
+    An ASCII-armored input is de-armored into a temporary copy, and that copy
+    is what ``rekey_file`` rewrites. Without this step the temporary copy was
+    rekeyed and removed, the user's file kept the old password, and the run
+    reported success. The rekeyed bytes are armored again and written over
+    the file the user named through the writer every same-file rewrite uses
+    (atomic replacement; written through a link with a backup that is
+    restored on failure), so the original is the old file or the new one.
+
+    Args:
+        args: The parsed command line; ``args.input`` is the rekeyed
+            de-armored copy, ``args._original_input`` the user's file.
+
+    Returns:
+        None when the user's file now holds the rekeyed data, otherwise the
+        reason it was left as it is.
+    """
+    import hmac
+
+    from .armor import armor
+    from .crypt_core import _write_replacement_bytes
+
+    original = args._original_input
+    shown = sanitize_for_display(str(original))[:200]
+    expected = getattr(args, "_armored_input_sha256", None)
+    if expected is not None:
+        current = _file_sha256(original)
+        if current is None or not hmac.compare_digest(current, expected):
+            return (
+                f"{shown} changed while it was being rekeyed; it was left as it is and "
+                "still opens with the old password. Run the rekey again."
+            )
+    try:
+        with open(args.input, "rb") as handle:
+            rekeyed = handle.read()
+        _write_replacement_bytes(armor(rekeyed), original, None)
+    except Exception as error:
+        return (
+            f"the rekeyed data could not be written back to {shown} "
+            f"({type(error).__name__}); the file was left as it is and still opens "
+            "with the old password."
+        )
+    return None
+
+
 def _rekey_source_header(input_file):
     """The header of a rekey source, also when the file is ASCII-armored.
 
@@ -11294,6 +11378,9 @@ def main_with_args(args=None):
                 # --shred target must follow the file the user named, not
                 # the temp copy (which lives in $TMPDIR and is removed).
                 args._original_input = args.input
+                # gitlab#415: an in-place rekey writes back to this file; it
+                # must still be the one that was de-armored.
+                args._armored_input_sha256 = _file_sha256(args.input)
                 args.input = dearmored_path
                 if getattr(args, "debug", False):
                     eprint(f"DEBUG: De-armored input to temp file: {args.input}")
@@ -15496,12 +15583,19 @@ def main_with_args(args=None):
                     if args.verbose:
                         eprint(f"Warning: Could not check file for deprecated algorithms: {e}")
             if args.overwrite:
-                output_file = args.input
+                # gitlab#415 (as gitlab#350 did for the asymmetric branches):
+                # the file to overwrite is the one the user named. For an
+                # ASCII-armored input args.input is the de-armored temporary
+                # copy - the plaintext was written beside that copy in the
+                # temp directory and renamed over it, the user's file stayed
+                # encrypted and the run reported success.
+                overwrite_target = getattr(args, "_original_input", None) or args.input
+                output_file = overwrite_target
                 # Create a temporary file for the decryption
-                temp_dir = os.path.dirname(os.path.abspath(args.input))
+                temp_dir = os.path.dirname(os.path.abspath(overwrite_target))
                 temp_suffix = f".{uuid.uuid4().hex[:12]}.tmp"
                 temp_output = os.path.join(
-                    temp_dir, f".{os.path.basename(args.input)}{temp_suffix}"
+                    temp_dir, f".{os.path.basename(overwrite_target)}{temp_suffix}"
                 )
 
                 # Add to cleanup list
@@ -15569,7 +15663,10 @@ def main_with_args(args=None):
                             return 1
 
                     # Get original file permissions before doing anything
-                    original_permissions = get_file_permissions(actual_input_file)
+                    # (of the user's file where the input is a de-armored copy)
+                    original_permissions = get_file_permissions(
+                        overwrite_target if overwrite_target != args.input else actual_input_file
+                    )
 
                     # Handle PQC key operations for decryption
                     pqc_private_key = None
@@ -16230,9 +16327,22 @@ def main_with_args(args=None):
                 else:
                     rekey_format_version = None  # Inherit from file (and its topology)
 
+                # gitlab#415: an ASCII-armored input was de-armored into a
+                # temporary copy (args.input). Rekeyed "in place" - without
+                # -o, or with -o naming the input - that copy is rewritten and
+                # the result is armored again and installed over the user's
+                # file below; only then is the rekey reported as done.
+                _armored_original = getattr(args, "_original_input", None)
+                _rekey_output = getattr(args, "output", None)
+                _rearmor_in_place = bool(_armored_original) and (
+                    not _rekey_output or _same_existing_file(_rekey_output, _armored_original)
+                )
+                _rekey_problem = None
+
                 success = _rekey_file(
                     input_file=args.input,
-                    output_file=getattr(args, "output", None),
+                    output_file=None if _rearmor_in_place else _rekey_output,
+                    announce_completion=not _rearmor_in_place,
                     old_password=password,
                     new_password=rekey_password,
                     quiet=args.quiet,
@@ -16269,6 +16379,22 @@ def main_with_args(args=None):
                     pbkdf2_iterations=getattr(args, "pbkdf2_iterations", 0),
                 )
 
+                if success and _rearmor_in_place:
+                    _rekey_problem = _install_rearmored_rekey(args)
+                    if _rekey_problem is None:
+                        if not args.quiet:
+                            eprint("Rekey completed successfully.")
+                    else:
+                        success = False
+                        # said under --quiet as well: the file still opens
+                        # with the password the user meant to retire
+                        eprint(f"Error: {_rekey_problem}")
+                elif success and _armored_original and not args.quiet:
+                    eprint(
+                        "Note: the input is ASCII-armored; the output is written in binary "
+                        "form (the armor command armors it)."
+                    )
+
                 if success:
                     exit_code = 0
                 else:
@@ -16279,9 +16405,10 @@ def main_with_args(args=None):
                     from .json_output import emit_json, emit_json_error
 
                     if success:
-                        emit_json({"action": "rekey", "input": args.input})
+                        # the file the user named, not the de-armored copy
+                        emit_json({"action": "rekey", "input": _armored_original or args.input})
                     else:
-                        emit_json_error("Rekey operation failed")
+                        emit_json_error(_rekey_problem or "Rekey operation failed")
 
             except Exception as e:
                 exit_code = 1

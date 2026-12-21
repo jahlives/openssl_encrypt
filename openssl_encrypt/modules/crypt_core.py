@@ -14299,6 +14299,7 @@ def rekey_file(
     expect_independent: bool = None,
     allow_drop_recovery: bool = False,
     allow_drop_second_factor: bool = False,
+    announce_completion: bool = True,
 ) -> bool:
     """
     Re-encrypt a file with a new password in a single operation.
@@ -14348,6 +14349,10 @@ def rekey_file(
             alone. Without this confirmation such a rekey is refused before
             the old password is tried; give ``hsm_plugin`` / ``pepper_plugin``
             to bind the new file to the factor instead.
+        announce_completion: gitlab#415. False keeps the closing "Rekey
+            completed successfully" line back: the caller still has to install
+            the result (an ASCII-armored source is rekeyed as a de-armored
+            copy) and says it itself once the user's file has changed.
         pepper_plugin: Pepper plugin instance for re-encryption.
         pepper_name: Pepper name for re-encryption.
         cascade: Enable cascade encryption for re-encryption.
@@ -14558,7 +14563,7 @@ def rekey_file(
             quiet=quiet,
             allow_high_kdf_cost=allow_high_kdf_cost,
         ):
-            if not quiet:
+            if not quiet and announce_completion:
                 eprint("Rekey completed successfully (envelope fast-path).")
             return True
 
@@ -14723,7 +14728,7 @@ def rekey_file(
             # no output path.
             _write_replacement_bytes(success, input_file, rewrite_target)
 
-        if not quiet:
+        if not quiet and announce_completion:
             eprint("Rekey completed successfully.")
 
         return True
