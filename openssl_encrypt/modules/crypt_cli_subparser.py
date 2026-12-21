@@ -10,7 +10,7 @@ import argparse
 
 from .crypt_cli_helper import add_extended_algorithm_help
 from .crypt_core import EncryptionAlgorithm
-from .crypt_utils import ExplicitAlgorithmAction
+from .crypt_utils import ExplicitAlgorithmAction, ExplicitValueAction
 from .pqc import PQC_SUBPARSER_DATA_CIPHERS
 
 # Cascade presets for multi-layer encryption
@@ -1042,6 +1042,7 @@ def setup_encrypt_parser(subparser):
     )
     keystore_group.add_argument(
         "--encryption-data",
+        action=ExplicitValueAction,  # gitlab#411: "given" is recorded
         choices=list(PQC_SUBPARSER_DATA_CIPHERS),  # gitlab#363: single definition in pqc.py
         help="Symmetric data cipher for post-quantum hybrid modes (default: aes-gcm)",
     )
@@ -1535,7 +1536,8 @@ def setup_rekey_parser(subparser):
         help=(
             "Enable cascade encryption. Use with --algorithm for custom chain "
             "(e.g., --cascade --algorithm aes-256-gcm,chacha20-poly1305), "
-            "or specify preset: 'standard' (AES+ChaCha), 'paranoia' (AES+ChaCha+Threefish)"
+            "or specify preset: 'standard' (AES+ChaCha), 'paranoia' (AES+ChaCha+Threefish). "
+            "For rekey, --cascade without a preset and without a chain means 'standard'."
         ),
     )
     cascade_group.add_argument(

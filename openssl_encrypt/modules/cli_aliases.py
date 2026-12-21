@@ -109,7 +109,9 @@ class CLIAliasProcessor:
             security_alias_group.add_argument(
                 f"--{alias}",
                 action="store_true",
-                help=f"{config['description']} (security: {config['security_level']}, performance: {config['performance']})",
+                help=f"{config['description']} (security: {config['security_level']}, "
+                f"performance: {config['performance']}; algorithm: {config.get('algorithm')}, "
+                f"template: {config.get('template')})",
             )
 
         # Algorithm family aliases group
@@ -151,7 +153,19 @@ class CLIAliasProcessor:
 
         for alias, config in self.config.USE_CASE_ALIASES.items():
             usecase_alias_group.add_argument(
-                f"--for-{alias}", action="store_true", help=config["description"]
+                f"--for-{alias}",
+                action="store_true",
+                help=config["description"]
+                + " (algorithm: "
+                + (
+                    f"{config['pqc']} with {config.get('algorithm')} as data cipher - needs "
+                    "a place for the private key"
+                    if "pqc" in config
+                    else str(config.get("algorithm"))
+                )
+                + f", template: {config.get('template')}"
+                + (", requires --keystore" if config.get("require_keystore") else "")
+                + ")",
             )
 
     def process_aliases(self, args: argparse.Namespace) -> Dict[str, Any]:
@@ -288,6 +302,57 @@ class CLIAliasProcessor:
         if len(active_usecase_aliases) > 1:
             errors.append(f"Conflicting use case aliases: {', '.join(active_usecase_aliases)}")
 
+        # gitlab#411: two aliases (or an alias and --algorithm) that select
+        # different things. The overrides used to be applied one after the
+        # other, the last one silently winning: --crypto-family chacha
+        # --for-personal wrote aes-gcm, --max-security --for-personal the
+        # weaker template, --quantum-safe pq-high --algorithm aes-gcm no
+        # post-quantum part at all.
+        chosen: Dict[str, Dict[str, str]] = {"algorithm": {}, "pqc_algorithm": {}, "template": {}}
+        if active_security_aliases:
+            config = self.config.SECURITY_ALIASES[active_security_aliases[0]]
+            name = f"--{active_security_aliases[0]}"
+            for key, source in (("algorithm", "algorithm"), ("template", "template")):
+                if source in config:
+                    chosen[key][name] = config[source]
+            if "pqc" in config:
+                chosen["pqc_algorithm"][name] = config["pqc"]
+        if getattr(args, "crypto_family", None):
+            chosen["algorithm"][f"--crypto-family {args.crypto_family}"] = (
+                self.config.ALGORITHM_ALIASES[args.crypto_family]
+            )
+        if getattr(args, "quantum_safe", None):
+            chosen["pqc_algorithm"][f"--quantum-safe {args.quantum_safe}"] = (
+                self.config.PQC_ALIASES[args.quantum_safe]
+            )
+        if active_usecase_aliases:
+            config = self.config.USE_CASE_ALIASES[active_usecase_aliases[0]]
+            name = f"--for-{active_usecase_aliases[0]}"
+            for key, source in (("algorithm", "algorithm"), ("template", "template")):
+                if source in config:
+                    chosen[key][name] = config[source]
+            if "pqc" in config:
+                chosen["pqc_algorithm"][name] = config["pqc"]
+        labels = {
+            "algorithm": "algorithms",
+            "pqc_algorithm": "post-quantum algorithms",
+            "template": "templates",
+        }
+        for key, sources in chosen.items():
+            if len(set(sources.values())) > 1:
+                detail = ", ".join(f"{flag} ({value})" for flag, value in sources.items())
+                errors.append(
+                    f"Aliases select different {labels[key]}: {detail}. Give one of them."
+                )
+        if getattr(args, "algorithm_explicit", False) and chosen["pqc_algorithm"]:
+            typed = getattr(args, "algorithm", None)
+            for flag, value in chosen["pqc_algorithm"].items():
+                if typed != value:
+                    errors.append(
+                        f"{flag} selects {value}, but --algorithm names something else: "
+                        "the file would have no such post-quantum part. Give one of them."
+                    )
+
         # Validate post-quantum + algorithm combinations
         if (
             hasattr(args, "quantum_safe")
@@ -333,7 +398,7 @@ def apply_alias_overrides(
         if (
             overrides.get("pqc_algorithm")
             and overrides.get("algorithm")
-            and getattr(modified_args, "encryption_data", None) in (None, "aes-gcm")
+            and not getattr(modified_args, "encryption_data_explicit", False)
         ):
             # the symmetric part of the alias becomes the hybrid's data cipher
             try:

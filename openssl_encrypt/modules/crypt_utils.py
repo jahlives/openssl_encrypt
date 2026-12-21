@@ -1173,3 +1173,16 @@ class ExplicitAlgorithmAction(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
         setattr(namespace, "algorithm_explicit", True)
+
+
+class ExplicitValueAction(argparse.Action):
+    """argparse action: store the value and record that the option was given.
+
+    Sets ``<dest>_explicit`` on the namespace (gitlab#411: an alias must not
+    overwrite an ``--encryption-data`` the user typed, also when the value is
+    the parser default).
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"{self.dest}_explicit", True)

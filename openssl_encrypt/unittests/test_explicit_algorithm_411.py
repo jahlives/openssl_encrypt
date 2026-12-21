@@ -218,6 +218,19 @@ class TestCascadeNextToAnAlgorithm(_Case):
         self.assertEqual(len(lines), 1, stdout)
         self.assertEqual(json.loads(lines[0])["status"], "error")
 
+    def test_a_preset_with_an_explicit_fernet_is_refused_too(self):
+        code, _stdout, err, seen = self._planned("--cascade", "standard", "--algorithm", "fernet")
+        self.assertEqual(code, 1, err)
+        self.assertIn("contradict each other", err)
+        self.assertEqual(seen, {})
+
+    def test_an_empty_cascade_value_of_a_caller_is_not_given(self):
+        args = types.SimpleNamespace(action="encrypt", algorithm="fernet", cascade="", json=False)
+        crypt_cli._settle_requested_algorithm(args)  # no refusal
+        args = types.SimpleNamespace(action="encrypt", algorithm="aes-gcm", cascade="", json=False)
+        crypt_cli._settle_requested_algorithm(args)
+        self.assertEqual(args.algorithm_requested, "aes-gcm")
+
     def test_a_preset_alone_and_with_the_parser_default_are_what_they_were(self):
         for options in (("--cascade", "standard"), ("--cascade", "paranoia")):
             with self.subTest(options=options):
@@ -492,6 +505,38 @@ class TestRekey(_Case):
                 )
                 self.assertEqual(read(hybrid), "ml-kem-768-hybrid")
 
+    def test_cascade_without_a_preset_is_the_standard_preset_as_before(self):
+        code, err, kwargs = self._planned_rekey("--cascade", source_algorithm="aes-gcm")
+        self.assertIsNotNone(kwargs, f"rekey_file was not reached (status {code}): {err}")
+        self.assertEqual(kwargs.get("new_algorithm"), "cascade", err)
+        self.assertEqual(kwargs.get("cipher_names"), CASCADE)
+        # ... but not next to a single algorithm
+        code, err, kwargs = self._planned_rekey("--cascade", "--algorithm", "aes-gcm")
+        self.assertEqual(code, 1, err)
+        self.assertIsNone(kwargs)
+        self.assertIn("--cascade requires comma-separated algorithms", err)
+
+    def test_every_post_quantum_family_counts_as_such_a_source(self):
+        for source in ("hqc-192-hybrid", "mayo-3-hybrid", "cross-128-hybrid"):
+            with self.subTest(source=source):
+                code, err, kwargs = self._planned_rekey(source_algorithm=source)
+                self.assertEqual(code, 1, err)
+                self.assertIsNone(kwargs)
+                self.assertIn("would not be a post-quantum hybrid any more", err)
+        for name, expected in (
+            ("ml-kem-768-hybrid", True),
+            ("ML-KEM-1024-CHACHA20", True),
+            ("kyber768-hybrid", True),
+            ("hqc-128-hybrid", True),
+            ("mayo-1-hybrid", True),
+            ("cross-256-hybrid", True),
+            ("aes-gcm", False),
+            ("cascade", False),
+            (None, False),
+            (7, False),
+        ):
+            self.assertIs(crypt_core.is_post_quantum_hybrid(name), expected, name)
+
     def test_the_help_says_what_is_written(self):
         from openssl_encrypt.modules.crypt_cli_subparser import setup_rekey_parser
 
@@ -582,14 +627,32 @@ class TestEncryptForARecipient(unittest.TestCase):
         return code, err.getvalue(), json_output.pending_warnings()
 
     def test_an_algorithm_that_is_not_the_cipher_written(self):
-        for given in (
-            dict(algorithm="xchacha20-poly1305", algorithm_explicit=True),
-            dict(algorithm="aes-gcm-siv", algorithm_explicit=True),
-            dict(algorithm="aes-gcm", algorithm_explicit=True, encryption_data="chacha20-poly1305"),
+        # encryption_data None: the sub-command parser has no default, the
+        # writer takes the default that belongs to the algorithm
+        for given, written in (
+            (dict(algorithm="xchacha20-poly1305", algorithm_explicit=True), "chacha20-poly1305"),
+            (dict(algorithm="aes-gcm-siv", algorithm_explicit=True), "aes-gcm"),
+            (
+                dict(
+                    algorithm="aes-gcm",
+                    algorithm_explicit=True,
+                    encryption_data="chacha20-poly1305",
+                ),
+                "chacha20-poly1305",
+            ),
+            (
+                dict(
+                    algorithm="xchacha20-poly1305",
+                    algorithm_explicit=True,
+                    encryption_data="aes-gcm",
+                ),
+                "aes-gcm",
+            ),
         ):
             with self.subTest(given=given):
                 code, err, warnings = self._settle(**given)
-                self.assertIn("is not used with --for", err)
+                self.assertIn("is not what encryption to a recipient (--for) writes", err)
+                self.assertIn(f"the data cipher is {written}.", err)
                 self.assertIn("--encryption-data", err)
                 if self.REFUSED:
                     self.assertEqual(code, 1, err)
@@ -597,12 +660,15 @@ class TestEncryptForARecipient(unittest.TestCase):
                     # the 1.4 line writes what release 1.4.9 wrote - and says so,
                     # also under --quiet and in the --json document
                     self.assertEqual(code, 0, err)
-                    self.assertTrue(any("is not used with --for" in text for text in warnings))
+                    self.assertTrue(any(f"the data cipher is {written}." in t for t in warnings))
 
     def test_nothing_is_said_when_they_agree_or_nothing_was_asked_for(self):
         for given in (
             dict(),
             dict(algorithm="aes-gcm", algorithm_explicit=True),
+            # ChaCha20-Poly1305 is what --for writes for this algorithm: no
+            # refusal and no note that names aes-gcm
+            dict(algorithm="chacha20-poly1305", algorithm_explicit=True),
             dict(
                 algorithm="chacha20-poly1305",
                 algorithm_explicit=True,
@@ -654,10 +720,64 @@ class TestAliases(_Case):
                 self.assertTrue(args.algorithm_from_alias)
                 self.assertFalse(hasattr(args, "pqc_algorithm"))
 
-    def test_an_algorithm_the_user_typed_wins(self):
-        args = self._apply(argv=["--quantum-safe", "pq-high", "--algorithm", "aes-gcm"])
-        self.assertEqual(args.algorithm, "aes-gcm")
+    def _errors(self, *argv):
+        from openssl_encrypt.modules.cli_aliases import add_cli_aliases
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--algorithm", action=ExplicitAlgorithmAction, default="fernet")
+        processor = add_cli_aliases(parser)
+        return processor.validate_alias_combinations(parser.parse_args(list(argv)))
+
+    def test_an_algorithm_the_user_typed_wins_over_a_symmetric_alias(self):
+        args = self._apply(argv=["--crypto-family", "aes", "--algorithm", "chacha20-poly1305"])
+        self.assertEqual(args.algorithm, "chacha20-poly1305")
         self.assertFalse(getattr(args, "algorithm_from_alias", False))
+
+    def test_aliases_that_select_different_things_are_refused(self):
+        for argv, word in (
+            (("--crypto-family", "chacha", "--for-personal"), "different algorithms"),
+            (("--quantum-safe", "pq-standard", "--for-archival"), "post-quantum algorithms"),
+            (("--max-security", "--for-personal"), "different templates"),
+            (("--fast", "--for-archival"), "different templates"),
+            (("--quantum-safe", "pq-high", "--algorithm", "aes-gcm"), "--algorithm names"),
+            (
+                ("--quantum-safe", "pq-high", "--algorithm", "ml-kem-768-hybrid"),
+                "--algorithm names",
+            ),
+        ):
+            with self.subTest(argv=argv):
+                errors = self._errors(*argv)
+                self.assertTrue(any(word in error for error in errors), errors)
+
+    def test_aliases_that_agree_are_accepted(self):
+        for argv in (
+            ("--crypto-family", "aes", "--secure"),
+            ("--crypto-family", "aes", "--for-personal"),
+            ("--secure", "--for-personal"),
+            ("--quantum-safe", "pq-high", "--for-archival"),
+            ("--quantum-safe", "pq-high", "--algorithm", "ml-kem-1024-hybrid"),
+            ("--crypto-family", "aes", "--quantum-safe", "pq-high"),
+            (),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._errors(*argv), [])
+
+    def test_the_help_names_the_cipher(self):
+        from openssl_encrypt.modules.cli_aliases import add_cli_aliases
+
+        parser = argparse.ArgumentParser()
+        add_cli_aliases(parser)
+        # without white space: argparse wraps the help, also inside names
+        text = "".join(parser.format_help().split())
+        for flag, cipher in (
+            ("--secure", "aes-gcm"),
+            ("--for-personal", "aes-gcm"),
+            ("--for-business", "xchacha20-poly1305"),
+            ("--for-archival", "ml-kem-1024-hybrid"),
+        ):
+            start = text.rindex(flag)  # the option list, not the usage line
+            self.assertIn(cipher, text[start : start + 400], flag)
+        self.assertIn("requires--keystore", text)
 
     def test_archival_keeps_its_symmetric_part_as_the_data_cipher(self):
         args = self._apply(argv=["--for-archival"])
@@ -666,6 +786,23 @@ class TestAliases(_Case):
 
         if "xchacha20-poly1305" in PQC_CLI_DATA_CIPHERS:
             self.assertEqual(args.encryption_data, "xchacha20-poly1305")
+
+    def test_archival_does_not_overwrite_a_data_cipher_the_user_typed(self):
+        from openssl_encrypt.modules.cli_aliases import add_cli_aliases, process_cli_aliases
+        from openssl_encrypt.modules.crypt_utils import ExplicitValueAction
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--algorithm", action=ExplicitAlgorithmAction, default="fernet")
+        parser.add_argument("--template", default=None)
+        parser.add_argument("--encryption-data", action=ExplicitValueAction, default="aes-gcm")
+        processor = add_cli_aliases(parser)
+        for typed in ("aes-gcm", "chacha20-poly1305"):
+            args, errors = process_cli_aliases(
+                parser.parse_args(["--for-archival", "--encryption-data", typed]), processor
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(args.encryption_data, typed)
+            self.assertTrue(args.encryption_data_explicit)
 
     def test_compliance_without_a_keystore_is_refused(self):
         args = types.SimpleNamespace(
@@ -767,6 +904,104 @@ class TestTheFilesThatAreWritten(_Case):
         self.assertEqual(kdf["argon2"]["rounds"], 10)
         self.assertEqual(kdf["randomx"]["rounds"], 10)
         self._round_trip()
+
+
+class TestReadingAFileNeverDependsOnTheseOptions(_Case):
+    """Confirmation review: only encrypt and rekey are looked at."""
+
+    ACTIONS = ("decrypt", "info", "verify", "list-recovery", "check-password", "armor", "shred")
+
+    def test_the_settlement_does_nothing_for_other_actions(self):
+        for action in self.ACTIONS:
+            for given in (
+                dict(algorithm="ml-kem-768-hybrid", algorithm_explicit=True),
+                dict(algorithm="kyber768-hybrid"),
+                dict(algorithm="a,b,c", algorithm_explicit=True),
+                dict(algorithm="aes-gcm", algorithm_explicit=True, cascade="standard"),
+                dict(algorithm="fernet", cascade=True),
+                dict(algorithm="fernet", cascade="bogus"),
+                dict(algorithm="aes-gcm", require_keystore=True, keystore=None),
+                dict(algorithm="xchacha20-poly1305", algorithm_explicit=True, for_identity=["a"]),
+            ):
+                with self.subTest(action=action, given=given):
+                    args = types.SimpleNamespace(action=action, json=False, input=self.src, **given)
+                    with mock.patch.object(crypt_cli, "_liboqs_usable", return_value=False):
+                        with mock.patch.object(
+                            crypt_cli, "_source_algorithm_of", return_value="ml-kem-768-hybrid"
+                        ):
+                            crypt_cli._settle_requested_algorithm(args)  # never refuses
+                    self.assertIsNone(args.algorithm_requested)
+                    self.assertIsNone(crypt_cli._explicit_single_algorithm(args))
+                    # the profile's cascade is taken as it always was
+                    self.assertEqual(
+                        crypt_cli._profile_cascade_applies(args, {"cascade": "standard"}),
+                        not given.get("cascade"),
+                    )
+
+    def test_decrypt_with_a_stray_algorithm_value_and_without_liboqs(self):
+        import builtins
+
+        config = {"sha256": 10}
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            crypt_core.encrypt_file(
+                self.src,
+                self.enc,
+                PASSWORD.encode(),
+                hash_config=dict(config),
+                quiet=True,
+                algorithm="aes-gcm",
+            )
+        real_import = builtins.__import__
+
+        def blocked(name, *args, **kwargs):
+            if name == "oqs" or name.startswith("oqs."):
+                raise ImportError("oqs is blocked for this test")
+            return real_import(name, *args, **kwargs)
+
+        back = os.path.join(self.tmp, "back")
+        for stray in ("ml-kem-768-hybrid", "kyber768-hybrid"):
+            with self.subTest(stray=stray):
+                if os.path.exists(back):
+                    os.unlink(back)
+                with mock.patch.object(builtins, "__import__", side_effect=blocked):
+                    # the form that reaches the parser which accepts the option
+                    # on decrypt; where every command goes to the sub-command
+                    # parsers it is a usage error (as on release 1.4.9)
+                    code, _stdout, err = _run_cli(
+                        ["--algorithm", stray, "decrypt", "-i", self.enc, "-o", back],
+                        {"CRYPT_PASSWORD": PASSWORD},
+                    )
+                self.assertNotEqual(code, 1, err)
+                self.assertNotIn("needs liboqs-python", err)
+                if code == 0:
+                    with open(back, "rb") as handle:
+                        self.assertEqual(handle.read(), PLAINTEXT)
+                else:
+                    self.assertEqual(code, 2, err)
+
+    def test_the_second_line_of_the_liboqs_check_is_for_encryptions_only(self):
+        import inspect
+
+        source = inspect.getsource(crypt_cli.main_with_args)
+        self.assertIn('if not pqc_available and args.action == "encrypt":', source)
+        self.assertNotIn('args.algorithm = "aes-gcm"', source)
+
+    def test_liboqs_probe_fails_closed(self):
+        from openssl_encrypt.modules import pqc
+
+        with mock.patch.object(pqc, "LIBOQS_AVAILABLE", False):
+            self.assertFalse(crypt_cli._liboqs_usable())
+        import builtins
+
+        real_import = builtins.__import__
+
+        def broken(name, *args, **kwargs):
+            if name == "oqs":
+                raise RuntimeError("a shared library that does not load")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch.object(builtins, "__import__", side_effect=broken):
+            self.assertFalse(crypt_cli._liboqs_usable())
 
 
 if __name__ == "__main__":

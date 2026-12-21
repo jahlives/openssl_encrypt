@@ -1340,6 +1340,22 @@ def _checked_streaming_chunk_size(value):
 # gitlab#309 / gitlab#313: algorithm families whose files only the format 5 / 6
 # readers accept; a current writer produced files nothing can open.
 _READ_ONLY_HYBRID_PREFIXES = ("mayo-", "cross-", "hqc-")
+# gitlab#411: every post-quantum hybrid family, the writable ones (ml-kem, and
+# the kyber names of older files) and the read-only ones above.
+_POST_QUANTUM_HYBRID_PREFIXES = ("ml-kem-", "kyber") + _READ_ONLY_HYBRID_PREFIXES
+
+
+def is_post_quantum_hybrid(name) -> bool:
+    """Whether ``name`` is a post-quantum hybrid algorithm (any family).
+
+    Args:
+        name: An algorithm name or enum member.
+
+    Returns:
+        bool: True for the ml-kem / kyber / hqc / mayo / cross hybrids.
+    """
+    name = getattr(name, "value", name)
+    return isinstance(name, str) and name.lower().startswith(_POST_QUANTUM_HYBRID_PREFIXES)
 
 
 def _reject_unreadable_writer_requests(

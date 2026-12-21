@@ -50,6 +50,7 @@ from .crypt_core import (
 from .crypt_errors import KeystoreError, set_debug_mode
 from .crypt_utils import (
     ExplicitAlgorithmAction,
+    ExplicitValueAction,
     display_password_with_timeout,
     eprint,
     expand_glob_patterns,
@@ -5746,6 +5747,8 @@ def _explicit_single_algorithm(args) -> Optional[str]:
     """
     # settled at the start of main_with_args, before a profile wrote its own
     # algorithm into the namespace; without that record nothing was asked for
+    if getattr(args, "action", None) not in ("encrypt", "rekey"):
+        return None  # reading a file never depends on this (decrypt, info, ...)
     if not getattr(args, "algorithm_explicit", False):
         return None
     algorithm = getattr(args, "algorithm_requested", None)
@@ -5764,8 +5767,6 @@ def _explicit_single_algorithm(args) -> Optional[str]:
 # not be the cipher that is written; the 1.4 line keeps writing what release
 # 1.4.9 wrote and says so (also under --quiet and in the --json document).
 EXPLICIT_ALGORITHM_WITH_FOR_REFUSED = False
-
-_KEM_ALGORITHM_PREFIXES = ("ml-kem-", "kyber", "hqc-")
 
 
 def _refuse_request(args, message: str) -> None:
@@ -5802,6 +5803,55 @@ def _source_algorithm_of(path) -> Optional[str]:
         return None
 
 
+def _liboqs_usable() -> bool:
+    """Whether post-quantum encryption can run here (fails closed on any error)."""
+    try:
+        from . import pqc
+
+        if not getattr(pqc, "LIBOQS_AVAILABLE", False):
+            return False
+        import oqs  # noqa: F401
+    except Exception:  # an import that fails in any way is "not usable"
+        return False
+    return True
+
+
+def _default_profile_will_apply(args) -> bool:
+    """Whether a profile with a cascade (the default one, or --standard) decides this run.
+
+    The same condition the configuration step applies later: ``--standard``,
+    or no template and neither hash rounds nor an ``--enable-*`` flag.
+    """
+    if getattr(args, "standard", False):
+        return True
+    if (
+        getattr(args, "quick", False)
+        or getattr(args, "paranoid", False)
+        or getattr(args, "template", None)
+    ):
+        return False
+    hashes = (
+        "sha512",
+        "sha384",
+        "sha256",
+        "sha224",
+        "sha3_512",
+        "sha3_384",
+        "sha3_256",
+        "sha3_224",
+        "blake2b",
+        "blake3",
+        "shake256",
+        "shake128",
+    )
+    if any(getattr(args, f"{name}_rounds", 0) for name in hashes):
+        return False
+    return not any(
+        getattr(args, f"enable_{stage}", False)
+        for stage in ("scrypt", "argon2", "balloon", "hkdf", "randomx")
+    )
+
+
 def _settle_requested_algorithm(args) -> None:
     """Settle what the algorithm options of a run ask for - or refuse the run (gitlab#411).
 
@@ -5811,30 +5861,41 @@ def _settle_requested_algorithm(args) -> None:
     refusal: the user asked for X and something else would be written with
     exit status 0.
 
+    Only ``encrypt`` and ``rekey`` are looked at. For every other action
+    (decrypt, info, verify, list, ...) nothing is checked and nothing is
+    refused, whatever the options say: reading a file never depends on this
+    step.
+
     * Whether ``--algorithm`` was given is recorded (``algorithm_explicit``,
       from the parser; a namespace built by a caller has no record, and there
       every value other than the parser default counts as given) together
       with the value (``algorithm_requested``).
-    * ``--cascade`` without a preset needs a cipher chain in ``--algorithm``.
+    * ``--cascade`` without a preset needs a cipher chain in ``--algorithm``
+      (``rekey``: without a chain it means the standard preset, as before).
     * ``--cascade PRESET`` contradicts an ``--algorithm`` of its own.
     * A cipher chain in ``--algorithm`` needs ``--cascade``.
     * A post-quantum hybrid without liboqs is not replaced by aes-gcm.
     * ``rekey`` cannot write a post-quantum hybrid, and does not silently
-      turn a post-quantum source into a symmetric file.
+      turn a post-quantum source into something else.
     * ``encrypt --for`` with an ``--algorithm`` that is not the cipher written.
 
     Args:
         args: The parsed command line.
     """
     action = getattr(args, "action", None)
+    if action not in ("encrypt", "rekey"):
+        # recorded as "nothing asked for": no later step reads more into it
+        args.algorithm_explicit = bool(getattr(args, "algorithm_explicit", False))
+        args.algorithm_requested = None
+        return
     if getattr(args, "algorithm_explicit", None) is None:
         now = getattr(args, "algorithm", None)
         args.algorithm_explicit = bool(now) and (
             action == "rekey" or now != EncryptionAlgorithm.FERNET.value
         )
     args.algorithm_requested = getattr(args, "algorithm", None) if args.algorithm_explicit else None
-    if action not in ("encrypt", "rekey"):
-        return
+    from .crypt_core import is_post_quantum_hybrid
+
     if (
         action == "encrypt"
         and getattr(args, "require_keystore", False)
@@ -5850,8 +5911,8 @@ def _settle_requested_algorithm(args) -> None:
     shown = sanitize_for_display(requested)[:120] if requested else ""
     is_chain = bool(requested) and "," in requested
     cascade = getattr(args, "cascade", None)
-    if cascade is False:
-        cascade = None
+    if cascade is False or cascade == "":
+        cascade = None  # not given (a namespace built by a caller)
 
     if cascade is not None:
         from .crypt_cli_subparser import CASCADE_PRESETS
@@ -5860,18 +5921,23 @@ def _settle_requested_algorithm(args) -> None:
         if cascade is True:
             names = [name.strip() for name in requested.split(",")] if is_chain else []
             if len([name for name in names if name]) < 2:
-                _refuse_request(
-                    args,
-                    "--cascade requires comma-separated algorithms (e.g., "
-                    f"{chain_form}) or a preset (e.g., --cascade=standard)",
-                )
+                if action == "rekey" and not requested:
+                    # rekey: --cascade alone has always meant the standard preset
+                    args.cascade = cascade = "standard"
+                else:
+                    _refuse_request(
+                        args,
+                        "--cascade requires comma-separated algorithms (e.g., "
+                        f"{chain_form}) or a preset (e.g., --cascade=standard)",
+                    )
         elif not isinstance(cascade, str) or cascade not in CASCADE_PRESETS:
             _refuse_request(
                 args,
                 f"Unknown cascade preset '{sanitize_for_display(str(cascade))[:60]}'. "
                 f"Available presets: {', '.join(CASCADE_PRESETS.keys())}",
             )
-        elif requested and requested != EncryptionAlgorithm.FERNET.value:
+        elif requested:
+            # also an explicit "fernet": the preset would be written without a word
             _refuse_request(
                 args,
                 f"--cascade {cascade} and --algorithm {shown} contradict each other: the "
@@ -5886,8 +5952,25 @@ def _settle_requested_algorithm(args) -> None:
             "not be what is written.",
         )
 
-    is_kem = bool(requested) and requested.startswith(_KEM_ALGORITHM_PREFIXES)
-    if is_kem and action == "rekey":
+    if (
+        action == "encrypt"
+        and cascade is None
+        and requested == EncryptionAlgorithm.FERNET.value
+        and getattr(args, "algorithm_from_alias", False)
+        and not getattr(args, "for_identity", None)
+        and _default_profile_will_apply(args)
+    ):
+        # an alias whose help promises Fernet must not end in the cascade
+        _refuse_request(
+            args,
+            "--crypto-family fernet cannot be combined with the default profile or "
+            "--standard, whose cascade (aes-256-gcm, then chacha20-poly1305) replaces "
+            "Fernet. Give the key derivation explicitly (for example --enable-argon2) "
+            "to write a Fernet file, or choose another family.",
+        )
+
+    is_hybrid = bool(requested) and is_post_quantum_hybrid(requested)
+    if is_hybrid and action == "rekey":
         _refuse_request(
             args,
             f"rekey cannot write a post-quantum hybrid ({shown}): it re-encrypts with a "
@@ -5896,38 +5979,37 @@ def _settle_requested_algorithm(args) -> None:
             "key (--pqc-store-key, --pqc-keyfile or --keystore); rekey itself accepts "
             "the symmetric algorithms and --cascade.",
         )
-    if is_kem:
-        try:
-            import oqs  # noqa: F401
-        except ImportError:
-            _refuse_request(
-                args,
-                f"{shown} needs liboqs-python, which is not installed here (pip install "
-                "liboqs-python). Nothing is written: the file would not be the "
-                "post-quantum hybrid that was asked for.",
-            )
+    if is_hybrid and action == "encrypt" and not _liboqs_usable():
+        _refuse_request(
+            args,
+            f"{shown} needs liboqs-python, which is not installed or not usable here "
+            "(pip install liboqs-python). Nothing is written: the file would not be the "
+            "post-quantum hybrid that was asked for.",
+        )
     if action == "rekey" and not requested and cascade is None:
         source = _source_algorithm_of(getattr(args, "input", None))
-        if isinstance(source, str) and source.startswith(_KEM_ALGORITHM_PREFIXES):
+        if is_post_quantum_hybrid(source):
             _refuse_request(
                 args,
                 f"this file is a post-quantum hybrid ({sanitize_for_display(source)[:60]}) "
-                "and rekey cannot write one: without --algorithm the result would be a "
-                "symmetric file, silently. Give --algorithm (or --cascade) explicitly if "
-                "that is what you want, or decrypt the file and encrypt it again as a "
-                "hybrid.",
+                "and rekey cannot write one: the result would not be a post-quantum "
+                "hybrid any more. Give --algorithm (or --cascade) explicitly if that is "
+                "what you want, or decrypt the file and encrypt it again as a hybrid.",
             )
     if action == "encrypt" and getattr(args, "for_identity", None) and requested:
-        written = getattr(args, "encryption_data", None) or "aes-gcm"
+        # exactly what the writer will use: --encryption-data, or the default
+        # the argument step derives from the algorithm when none was given
+        from .crypt_cli_helper import get_default_encryption_data
+
+        written = getattr(args, "encryption_data", None) or get_default_encryption_data(requested)
         if requested not in (EncryptionAlgorithm.FERNET.value, written):
             text = (
-                f"--algorithm {shown} is not used with --for: encryption to a recipient "
-                f"writes the data cipher of --encryption-data ({written})."
+                f"--algorithm {shown} is not what encryption to a recipient (--for) "
+                f"writes: the data cipher is {written}. It is chosen with "
+                "--encryption-data."
             )
             if EXPLICIT_ALGORITHM_WITH_FOR_REFUSED:
-                _refuse_request(
-                    args, text + " Remove --algorithm, or choose the cipher with --encryption-data."
-                )
+                _refuse_request(args, text + " Remove --algorithm, or name that cipher there.")
             # not gated on --quiet: the file is not what the command line reads
             eprint(f"Note: {text} (Release 1.5.0 refuses this command line.)")
             from .json_output import add_warning
@@ -7928,6 +8010,7 @@ def main_with_args(args=None):
     parser.add_argument(
         "--encryption-data",
         type=str,
+        action=ExplicitValueAction,  # gitlab#411: "given" is recorded
         choices=data_algorithms,
         default="aes-gcm",
         help=data_algo_help,
@@ -11603,11 +11686,11 @@ def main_with_args(args=None):
         except ImportError:
             pqc_available = False
 
-        if not pqc_available:
+        if not pqc_available and args.action == "encrypt":
             # gitlab#411: this used to turn the request into aes-gcm, with a
-            # warning that --quiet suppressed and exit status 0. Refused (the
-            # check in _settle_requested_algorithm comes first for the command
-            # line; this is the second line for every other way in).
+            # warning that --quiet suppressed and exit status 0. Refused - for
+            # an encryption only: every other action (a decryption with a
+            # stray --algorithm value, as release 1.4.9 accepted it) goes on.
             _refuse_request(
                 args,
                 f"{sanitize_for_display(str(args.algorithm))[:60]} needs liboqs-python, "
