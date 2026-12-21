@@ -11,6 +11,7 @@ import errno
 import getpass
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -122,6 +123,27 @@ class KeystoreChangedError(KeystoreError):
         super().__init__(self.REASON)
 
 
+class KeystorePathError(KeystoreError):
+    """The keystore path cannot be used as it is (gitlab#405).
+
+    It leads through a linked directory somebody else controls, or to
+    something that is not a regular file.
+    """
+
+    # the text is what the user has to act on: shown without --debug as well
+    # (a path and fixed wording; never content of the keystore)
+    ALWAYS_DETAILED = True
+    PLAIN_DETAILS = True
+
+    REASON = (
+        "the keystore path leads through a link that belongs to another user, or to "
+        "something that is not a regular file; nothing was written"
+    )
+
+    def __init__(self, detail: Optional[str] = None) -> None:
+        super().__init__(detail or self.REASON)
+
+
 class KeystoreBusyError(KeystoreError):
     """Another process kept the keystore lock for longer than the timeout."""
 
@@ -155,9 +177,60 @@ def _warn_keystore_unlocked(lock_path: str, why: str) -> None:
     )
 
 
-def _file_state(st: os.stat_result) -> Tuple[int, int, int, int]:
-    """Identity of one version of a file: device, inode, size, mtime."""
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+#: Largest keystore file whose content is compared (a keystore takes a few
+#: kilobytes per key). A larger file never equals a version this process saw.
+_STATE_READ_LIMIT = 64 * 1024 * 1024
+
+
+def _content_state(content: bytes) -> Tuple[Any, ...]:
+    """Identity of one version of the keystore file: its size and SHA-256.
+
+    The content, not a timestamp: file systems with coarse or frozen
+    modification times (FAT, some network and overlay mounts) give two
+    different versions written in the same tick the same time (gitlab#405).
+
+    Args:
+        content: The bytes of the file.
+
+    Returns:
+        A value equal for equal content only.
+    """
+    return (len(content), hashlib.sha256(content).hexdigest())
+
+
+def _path_state(path: str) -> Tuple[Any, ...]:
+    """The :func:`_content_state` of the file that is at ``path`` now.
+
+    Args:
+        path: The file that a save replaces.
+
+    Returns:
+        The state; for something that is not a regular file, or is larger
+        than :data:`_STATE_READ_LIMIT`, a value no content state equals.
+
+    Raises:
+        OSError: The file is not there or cannot be read.
+    """
+    fd = os.open(
+        path,
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+    )
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not regular:
+        os.close(fd)
+        return ("not a regular file",)
+    with os.fdopen(fd, "rb") as handle:
+        content = handle.read(_STATE_READ_LIMIT + 1)
+    if len(content) > _STATE_READ_LIMIT:
+        return ("larger than a keystore",)
+    return _content_state(content)
 
 
 def _acquire_keystore_file_lock(lock_path: str, timeout: float) -> Optional[int]:
@@ -272,6 +345,117 @@ def _keystore_link_is_trusted(link_path: str, found: os.stat_result) -> bool:
     return False
 
 
+#: Whether a keystore path through a linked directory that fails the
+#: ownership rule is refused, for loading and for saving (the 1.5 line), or
+#: only warned about (the 1.4 line: such paths worked with 1.4.9, e.g. in a
+#: container where the system's links appear to belong to "nobody", and keep
+#: working there).
+REFUSE_UNTRUSTED_DIRECTORY_LINKS = False
+# Linked directories already warned about (one warning each).
+_UNTRUSTED_DIRECTORY_LINKS_REPORTED: set = set()
+
+
+def _walk_directory(directory: str) -> Tuple[str, Optional[str]]:
+    """Resolve a directory path one component at a time, checking every link.
+
+    ``os.path.realpath`` follows whatever link it meets. Here each symbolic
+    link on the way has to pass :func:`_keystore_link_is_trusted`, the rule
+    that already applies to a link in the last place of a keystore path.
+
+    Args:
+        directory: A directory path (need not exist).
+
+    Returns:
+        ``(resolved, None)`` when every link on the way may be followed,
+        else ``(resolved so far, link)`` with the first link that may not
+        (it belongs to somebody else, cannot be read, or is part of a loop).
+    """
+    if not hasattr(os, "geteuid"):
+        return os.path.realpath(directory), None
+    start = directory if os.path.isabs(directory) else os.path.join(os.getcwd(), directory)
+    pending = [part for part in start.split(os.sep) if part and part != "."]
+    pending.reverse()
+    resolved = os.sep
+    hops = 0
+    while pending:
+        part = pending.pop()
+        if part == "..":
+            resolved = os.path.dirname(resolved)  # nothing below is a link any more
+            continue
+        candidate = os.path.join(resolved, part)
+        try:
+            found = os.lstat(candidate)
+        except OSError:
+            # not there (or not ours to look at): no link to follow; whatever
+            # uses the path fails by itself
+            resolved = candidate
+            continue
+        if not stat.S_ISLNK(found.st_mode):
+            resolved = candidate
+            continue
+        hops += 1
+        if hops > _KEYSTORE_LINK_HOPS or not _keystore_link_is_trusted(candidate, found):
+            return resolved, candidate
+        try:
+            pointed = os.readlink(candidate)
+        except OSError:
+            return resolved, candidate
+        if os.path.isabs(pointed):
+            resolved = os.sep
+        pending.extend(
+            reversed([piece for piece in pointed.split(os.sep) if piece and piece != "."])
+        )
+    return resolved, None
+
+
+def _untrusted_link_text(link: str, consequence: str) -> str:
+    """Message for a linked directory that fails the ownership rule."""
+    return (
+        f"the keystore path leads through the link '{sanitize_for_display(str(link))}', "
+        "which belongs to another user (or is part of a loop of links); "
+        f"{consequence}. Name the keystore by its real path."
+    )
+
+
+def _warn_untrusted_directory_link(link: str) -> None:
+    """Say once per link that a keystore path crosses somebody else's link."""
+    if link in _UNTRUSTED_DIRECTORY_LINKS_REPORTED:
+        return
+    _UNTRUSTED_DIRECTORY_LINKS_REPORTED.add(link)
+    eprint(
+        "Warning: "
+        + _untrusted_link_text(
+            link, "it is used as before on this release line; the 1.5 line refuses such a path"
+        )
+    )
+
+
+def _check_keystore_read_path(keystore_path: str) -> None:
+    """Apply the link rule to the directories of a keystore that is loaded.
+
+    Args:
+        keystore_path: The keystore path as the caller has it.
+
+    Raises:
+        KeystorePathError: On the 1.5 line, when a linked directory on the
+            way belongs to somebody else. The 1.4 line warns once per link.
+    """
+    given = os.fspath(keystore_path)
+    _resolved, link = _walk_directory(os.path.dirname(given) or ".")
+    if link is None:
+        return
+    if REFUSE_UNTRUSTED_DIRECTORY_LINKS:
+        raise KeystorePathError(_untrusted_link_text(link, "the keystore was not read"))
+    _warn_untrusted_directory_link(link)
+
+
+def _not_a_regular_file(path: str) -> "KeystorePathError":
+    return KeystorePathError(
+        f"the keystore path '{sanitize_for_display(str(path))}' leads to something that is "
+        "not a regular file; nothing was written"
+    )
+
+
 def _resolve_keystore_write_target(given: str) -> str:
     """Decide which file a save of the keystore at ``given`` replaces.
 
@@ -289,21 +473,42 @@ def _resolve_keystore_write_target(given: str) -> str:
     * the directory of the final target cannot be written by this user: a
       save there would fail, where 1.4.9 replaced the link and succeeded.
 
+    Directories are resolved one component at a time (gitlab#405): a linked
+    directory somebody else controls on the way to the keystore itself is
+    refused on the 1.5 line, since there is no place left to write that this
+    user chose (the 1.4 line warns and writes where 1.4.9 wrote); on the way
+    to a link's target it makes the save replace the link.
+
     Args:
         given: The keystore path as the caller has it.
 
     Returns:
         The path to lock, check and replace.
+
+    Raises:
+        KeystorePathError: A linked directory on the way to ``given`` fails
+            the ownership rule (1.5 line), or the path leads to something
+            that is not a regular file (a directory, a device).
     """
+    directory, foreign = _walk_directory(os.path.dirname(given) or ".")
+    if foreign is not None:
+        if REFUSE_UNTRUSTED_DIRECTORY_LINKS:
+            raise KeystorePathError(_untrusted_link_text(foreign, "nothing was written"))
+        _warn_untrusted_directory_link(foreign)
+        directory = os.path.realpath(os.path.dirname(given) or ".")  # as 1.4.9 did
+    name = os.path.basename(given)
+    if name in ("", ".", ".."):
+        beside_the_link = os.path.realpath(given)  # names a directory
+    else:
+        beside_the_link = os.path.join(directory, name)
     try:
-        found = os.lstat(given)
+        found = os.lstat(beside_the_link)
     except OSError:
-        return os.path.realpath(given)
+        return beside_the_link
     if not stat.S_ISLNK(found.st_mode):
-        return os.path.realpath(given)
-    beside_the_link = os.path.join(
-        os.path.realpath(os.path.dirname(given) or "."), os.path.basename(given)
-    )
+        if not stat.S_ISREG(found.st_mode):
+            raise _not_a_regular_file(given)
+        return beside_the_link
     current = beside_the_link
     for _hop in range(_KEYSTORE_LINK_HOPS):
         try:
@@ -316,9 +521,11 @@ def _resolve_keystore_write_target(given: str) -> str:
             return beside_the_link
         try:
             pointed = os.readlink(current)
-            pointed = os.path.join(os.path.dirname(current), pointed)
-            directory = os.path.realpath(os.path.dirname(pointed) or ".", strict=True)
         except OSError:
+            return beside_the_link
+        pointed = os.path.join(os.path.dirname(current), pointed)
+        directory, foreign = _walk_directory(os.path.dirname(pointed) or ".")
+        if foreign is not None or not os.path.isdir(directory):
             return beside_the_link
         name = os.path.basename(pointed)
         if name in ("", ".", ".."):
@@ -326,6 +533,8 @@ def _resolve_keystore_write_target(given: str) -> str:
         current = os.path.join(directory, name)
     else:
         return beside_the_link  # too many links: a loop
+    if not stat.S_ISREG(found.st_mode):
+        raise _not_a_regular_file(given)  # e.g. a link to a directory
     if not os.access(os.path.dirname(current), os.W_OK):
         if current not in _UNWRITABLE_LINK_TARGETS_REPORTED:
             _UNWRITABLE_LINK_TARGETS_REPORTED.add(current)
@@ -619,18 +828,29 @@ class PQCKeystore:
         if not os.path.exists(self.keystore_path):
             raise FileNotFoundError(f"Keystore not found at {self.keystore_path}")
 
+        _check_keystore_read_path(self.keystore_path)
         _warn_if_keystore_is_exposed(self.keystore_path)
 
         # Load keystore file
         try:
             with open(self.keystore_path, "r") as f:
                 # MED-8 Security fix: Use secure JSON validation for keystore loading
-                json_content = f.read()
                 # gitlab#382: remember which version was read, so a save can
-                # tell that somebody else replaced the file in the meantime
+                # tell that somebody else replaced the file in the meantime.
+                # The bytes are read once; the text is decoded from those
+                # same bytes, exactly as the text-mode file would (gitlab#405).
+                raw = None
                 try:
-                    self._disk_state = _file_state(os.fstat(f.fileno()))
-                except OSError:
+                    raw = f.buffer.read()
+                except (AttributeError, TypeError, ValueError):
+                    raw = None  # not a real file object (a stand-in in a test)
+                if isinstance(raw, bytes):
+                    json_content = io.TextIOWrapper(
+                        io.BytesIO(raw), encoding=f.encoding, errors=f.errors
+                    ).read()
+                    self._disk_state = _content_state(raw)
+                else:
+                    json_content = f.read()
                     self._disk_state = _STATE_UNKNOWN
                 try:
                     from .json_validator import (
@@ -796,7 +1016,7 @@ class PQCKeystore:
         if expected is _STATE_UNKNOWN:
             return
         try:
-            current = _file_state(os.stat(keystore_write_target(self.keystore_path)))
+            current = _path_state(keystore_write_target(self.keystore_path))
         except FileNotFoundError:
             return  # nothing there to lose
         except OSError:
@@ -815,7 +1035,7 @@ class PQCKeystore:
         if pending is None:
             return False
         try:
-            return _file_state(os.stat(keystore_write_target(self.keystore_path))) == pending
+            return _path_state(keystore_write_target(self.keystore_path)) == pending
         except OSError:
             return False
 
@@ -921,6 +1141,10 @@ class PQCKeystore:
             "mac": base64.b64encode(self._compute_integrity_mac()).decode("utf-8"),
         }
 
+        # bytes, so that what is written is what is fingerprinted on every
+        # platform (json.dumps escapes everything outside ASCII)
+        payload = json.dumps(self.keystore_data, indent=2).encode("ascii")
+
         # A new file with secure permissions and a name nobody else uses
         # (O_EXCL; the fixed "<keystore>.tmp" let two writers interleave)
         from .file_permissions import PermissionLevel, create_secure_file
@@ -932,14 +1156,14 @@ class PQCKeystore:
         fd = create_secure_file(temp_path, PermissionLevel.OWNER_ONLY, exclusive=True)
         replaced = False
         try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(self.keystore_data, f, indent=2)
+            with os.fdopen(fd, "wb") as f:
+                f.write(payload)
                 f.flush()
                 try:
                     os.fsync(f.fileno())
                 except OSError:
                     pass  # not every file system can sync; the replace is still atomic
-                written = _file_state(os.fstat(f.fileno()))
+                written = _content_state(payload)
 
             # Atomically replace the original file
             # os.replace() works on both POSIX and Windows (os.rename fails on Windows if target exists)

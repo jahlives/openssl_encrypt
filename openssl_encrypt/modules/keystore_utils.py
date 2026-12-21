@@ -642,7 +642,33 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
     return None, None, None
 
 
-def store_pqc_key_in_keystore(metadata, keystore_path, keystore_password, key_id=None, quiet=False):
+def _new_keystore_password_accepted(keystore_password, force_password: bool, quiet: bool) -> bool:
+    """Whether a keystore may be created under this password (gitlab#351 / gitlab#405).
+
+    Args:
+        keystore_password: The password of the keystore that would be created.
+        force_password: The caller accepts a password that fails the policy.
+        quiet: Suppress the warning of the line that only warns.
+
+    Returns:
+        False when the keystore must not be created (the reason is printed).
+    """
+    from .password_policy import check_additional_new_password
+
+    if check_additional_new_password(
+        keystore_password, "Keystore password", force=bool(force_password), quiet=quiet
+    ):
+        return True
+    eprint(
+        "The key was not copied to a new keystore: its password does not meet "
+        "the password policy. The file itself is not affected."
+    )
+    return False
+
+
+def store_pqc_key_in_keystore(
+    metadata, keystore_path, keystore_password, key_id=None, quiet=False, force_password=False
+):
     """
     Extract already-encrypted private key from metadata and store it in the keystore
 
@@ -652,9 +678,12 @@ def store_pqc_key_in_keystore(metadata, keystore_path, keystore_password, key_id
         keystore_password: Password for the keystore
         key_id: Optional existing key ID to update (or create new if None)
         quiet: Whether to suppress output
+        force_password: Accept a password for a keystore that is CREATED here
+            although it does not meet the password policy (gitlab#405). The
+            password of an existing keystore is never judged.
 
     Returns:
-        str: The key ID used to store the key
+        str: The key ID used to store the key; None when nothing was stored
     """
     # Check format version to determine where to look for fields
     format_version = metadata.get("format_version", 1)
@@ -732,10 +761,21 @@ def store_pqc_key_in_keystore(metadata, keystore_path, keystore_password, key_id
     # metadata, so a refusal (keystore busy or changed) loses nothing.
     keystore_lock = contextlib.ExitStack()
     try:
+        # gitlab#405: a keystore that is created here gets the same check of
+        # its new password as one created by the keystore tool or by an
+        # encryption. Checked before the lock, so a refusal leaves no file.
+        new_password_accepted = os.path.exists(keystore_path) or _new_keystore_password_accepted(
+            keystore_password, force_password, quiet
+        )
+        if not new_password_accepted:
+            return None
         keystore_lock.enter_context(keystore_write_lock(keystore_path))
         # Create or load keystore
         keystore = PQCKeystore(keystore_path)
         if not os.path.exists(keystore_path):
+            # the file went away since the check above: judge the password now
+            if not _new_keystore_password_accepted(keystore_password, force_password, quiet):
+                return None
             if not quiet:
                 eprint(f"Creating new keystore: {keystore_path}")
             keystore.create_keystore(keystore_password)
