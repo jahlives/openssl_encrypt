@@ -313,6 +313,40 @@ class TestAStagedFileMovedAway(_StagedCase):
         self.assertFalse(os.path.lexists(part))
         self.assertEqual(self._read(os.path.join(self.tmp, "kept")), bytes(len(DATA)))
 
+    def test_an_old_output_of_the_same_size_is_not_named_when_proven_otherwise(self) -> None:
+        """Review N3."""
+        staged, part = self._staged()
+        self.assertTrue(staged._identity_reliable)
+        with open(self.output, "wb") as handle:
+            handle.write(b"o" * len(DATA))  # an earlier output, same size
+        staged._installing = True
+        os.rename(part, part + ".elsewhere")
+        text = self._discard(staged)
+        self.assertIn("moved away", text)
+        self.assertNotIn("uncertain", text)
+        staged, part = self._staged()
+        staged._installing = True
+        staged._moved_away = True
+        os.rename(part, part + ".elsewhere2")
+        with mock.patch.object(streaming._StagedPlaintext, "_overwrite", lambda s: False):
+            text = self._discard(staged)
+        self.assertIn("moved away", text)
+        self.assertNotIn("uncertain", text)
+
+    def test_a_failed_rename_next_to_a_same_size_output_is_left_and_reported(self) -> None:
+        """Review S1: the error does not prove which of the two is ours."""
+        staged, part = self._staged()
+        staged._identity_reliable = False
+        with open(self.output, "wb") as handle:
+            handle.write(b"o" * len(DATA))
+        with mock.patch.object(streaming.os, "replace", side_effect=OSError(5, "EIO")):
+            with self.assertRaises(OSError):
+                staged.commit()
+        text = self._discard(staged)
+        self.assertIn("left in place", text)
+        self.assertEqual(self._read(part), DATA)
+        self.assertEqual(self._read(self.output), b"o" * len(DATA))
+
     def test_gone_after_the_rename_and_not_the_output_is_reported(self) -> None:
         """Review I1."""
         staged, part = self._staged()
@@ -347,6 +381,24 @@ class TestCommitWithoutIdentityComparesWhatItCan(_StagedCase):
         with self.assertRaises(DecryptionError):
             staged.commit()
         self.assertFalse(os.path.lexists(self.output))
+
+    def test_a_link_count_of_zero_is_not_refused(self) -> None:
+        """Review N2: some filesystems report no link count."""
+        staged, part = self._staged()
+        staged._identity_reliable = False
+        real_lstat = streaming._StagedPlaintext._lstat_name
+
+        def lstat(this):
+            st = real_lstat(this)
+            if st is None:
+                return None
+            values = list(st)
+            values[3] = 0  # st_nlink
+            return os.stat_result(values)
+
+        with mock.patch.object(streaming._StagedPlaintext, "_lstat_name", lstat):
+            staged.commit()
+        self.assertEqual(self._read(self.output), DATA)
 
     def test_without_a_descriptor_the_comparison_is_skipped(self) -> None:
         staged, part = self._staged()
@@ -679,6 +731,54 @@ class TestTrustQuestion(unittest.TestCase):
         ), mock.patch.object(key_resolver.sys, "stdin", FakeStdin):
             with self.assertRaises(KeyboardInterrupt):
                 key_resolver._ask_on_the_terminal("Trust? ")
+
+    def _windows_answer(self, keys):
+        from openssl_encrypt.modules import key_resolver
+
+        read = []
+
+        class FakeMsvcrt:
+            @staticmethod
+            def putwch(character):
+                pass
+
+            @staticmethod
+            def kbhit():
+                return False
+
+            @staticmethod
+            def getwch():
+                read.append(1)
+                if len(read) > 100000:
+                    raise AssertionError("endless loop")
+                return next(keys)
+
+        class FakeStdin:
+            @staticmethod
+            def isatty():
+                return True
+
+        with mock.patch.dict(sys.modules, {"msvcrt": FakeMsvcrt}), mock.patch.object(
+            key_resolver.sys, "platform", "win32"
+        ), mock.patch.object(key_resolver.sys, "stdin", FakeStdin):
+            return key_resolver._ask_on_the_terminal("Trust? "), len(read)
+
+    def test_windows_without_a_console_is_nobody_to_ask(self) -> None:
+        """Review N1: getwch() answers U+FFFF at once when there is no console."""
+        import itertools
+
+        answer, count = self._windows_answer(itertools.repeat("\uffff"))
+        self.assertIsNone(answer)
+        self.assertEqual(count, 1)
+        answer, count = self._windows_answer(itertools.chain("y", itertools.repeat("\uffff")))
+        self.assertIsNone(answer)
+
+    def test_windows_keys_without_end_are_not_an_answer(self) -> None:
+        import itertools
+
+        answer, count = self._windows_answer(itertools.repeat("y"))
+        self.assertIsNone(answer)
+        self.assertEqual(count, 4096)
 
     @unittest.skipUnless(os.name == "posix", "termios")
     def test_termios_is_imported_before_the_question_is_written(self) -> None:

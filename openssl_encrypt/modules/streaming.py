@@ -489,7 +489,7 @@ class _StagedPlaintext:
                     kept_size: Optional[int] = os.fstat(self._kept_fd).st_size
                 except OSError:
                     kept_size = None
-                if kept_size is not None and (named.st_size != kept_size or named.st_nlink != 1):
+                if kept_size is not None and (named.st_size != kept_size or named.st_nlink > 1):
                     raise DecryptionError(refusal)
         if os.name != "posix" and self._kept_fd is not None:
             # an open second handle blocks the rename there
@@ -524,10 +524,12 @@ class _StagedPlaintext:
                     still = self._lstat_name()
                 except OSError:
                     still = None
-                if still is not None and stat.S_ISREG(still.st_mode):
-                    self._installing = False
-                else:
+                if still is None or not stat.S_ISREG(still.st_mode):
                     self._moved_away = True
+                elif not self._output_may_be_the_result():
+                    self._installing = False
+                # else: a file of the written size is under the output name
+                # as well; discard() leaves the staged name and reports it
             raise
         self.path = None
         self._close_kept()
@@ -607,12 +609,17 @@ class _StagedPlaintext:
             return None
         return (kept.st_dev, kept.st_ino) == (out.st_dev, out.st_ino)
 
-    def _warn_moved_away(self) -> None:
-        """Say that the staged file left its name before it could be installed."""
+    def _warn_moved_away(self, proven_not_installed: bool = False) -> None:
+        """Say that the staged file left its name before it could be installed.
+
+        Args:
+            proven_not_installed: The file under the output name is known not
+                to be the staged one, so the user is not sent to check it.
+        """
         from .crypt_utils import eprint, sanitize_for_display
 
         shown = sanitize_for_display(os.path.basename(self.path) if self.path else "file")
-        if self._installing and self._output_may_be_the_result():
+        if not proven_not_installed and self._installing and self._output_may_be_the_result():
             target = sanitize_for_display(os.path.basename(self.output_file))
             eprint(
                 f"Warning: the staged output {shown} is no longer under its name and it is "
@@ -661,11 +668,10 @@ class _StagedPlaintext:
             # tried, or when the two can be told apart. Otherwise it is left
             # and reported (gitlab#405).
             try:
-                certain = not self._installing or (
-                    self._identity_reliable and self._kept_is_output() is False
-                )
+                proven = self._identity_reliable and self._kept_is_output() is False
+                certain = not self._installing or proven
                 if not (certain and self._overwrite()):
-                    self._warn_moved_away()
+                    self._warn_moved_away(proven_not_installed=proven)
             except BaseException:  # nosec B110
                 pass
             self.path = None
@@ -696,7 +702,7 @@ class _StagedPlaintext:
                         # file is not the output either, it was moved
                         # somewhere else: say so, and leave it.
                         if self._identity_reliable and self._kept_is_output() is False:
-                            self._warn_moved_away()
+                            self._warn_moved_away(proven_not_installed=True)
                     else:
                         from .crypt_utils import eprint, sanitize_for_display
 

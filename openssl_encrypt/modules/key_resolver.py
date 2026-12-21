@@ -244,8 +244,11 @@ def _ask_on_the_terminal(prompt: str, shown_first: str = "") -> Optional[str]:
             # Read from the console itself, key by key: a redirected or
             # replaced standard input is never the answer.
             typed: list = []
-            while True:
+            for _ in range(4096):
                 key = msvcrt.getwch()
+                if key == "\uffff":
+                    # no console to read from (returned at once, every time)
+                    return None
                 if key in ("\r", "\n"):
                     msvcrt.putwch("\r")
                     msvcrt.putwch("\n")
@@ -266,6 +269,8 @@ def _ask_on_the_terminal(prompt: str, shown_first: str = "") -> Optional[str]:
                 if key.isprintable() and len(typed) < 1024:
                     typed.append(key)
                     msvcrt.putwch(key)
+            else:
+                return None  # that many keys without Enter are not an answer
             return "".join(typed)
         except Exception:
             return None
