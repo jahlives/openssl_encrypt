@@ -5756,8 +5756,9 @@ def _explicit_single_algorithm(args) -> Optional[str]:
         return None
     if "," in algorithm:
         return None  # a cipher chain for --cascade, not a single algorithm
-    is_rekey = getattr(args, "action", None) == "rekey"
-    if algorithm == EncryptionAlgorithm.FERNET.value and not is_rekey:
+    if algorithm == EncryptionAlgorithm.FERNET.value:
+        # replaced by the profile as before gitlab#411 - on rekey as on encrypt
+        # (release 1.4.9 wrote the cascade for `rekey --algorithm fernet`)
         return None
     return algorithm
 
@@ -5783,11 +5784,15 @@ def _refuse_request(args, message: str) -> None:
         if not document_emitted():
             emit_json_error(message)
     _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
-    try:
-        # no-op unless --random-password-out left a file for this run
-        _warn_orphan_random_password(args, ciphertext_maybe_written=False)
-    except Exception:  # nosec B110 - advisory; the refusal above stands
-        pass
+    if getattr(args, "_random_password_file_written", False):
+        # Only when THIS run wrote (or began to write) the --random-password-out
+        # file. Most refusals come long before that; a file that is already at
+        # that path then belongs to an earlier encryption, and calling it a
+        # removable left-over would be dangerously wrong (gitlab#223 review f3).
+        try:
+            _warn_orphan_random_password(args, ciphertext_maybe_written=False)
+        except Exception:  # nosec B110 - advisory; the refusal above stands
+            pass
     raise SystemExit(1)
 
 
@@ -5819,6 +5824,22 @@ def _liboqs_usable() -> bool:
     except Exception:  # an import that fails in any way is "not usable"
         return False
     return True
+
+
+def _alias_flags_given(args) -> str:
+    """The alias options of a run, as typed, for a message."""
+    found = []
+    for flag in ("fast", "secure", "max_security"):
+        if getattr(args, flag, False) is True:
+            found.append("--" + flag.replace("_", "-"))
+    for flag in ("personal", "business", "archival", "compliance"):
+        if getattr(args, f"for_{flag}", False) is True:
+            found.append(f"--for-{flag}")
+    for attr, flag in (("crypto_family", "--crypto-family"), ("quantum_safe", "--quantum-safe")):
+        value = getattr(args, attr, None)
+        if isinstance(value, str) and value:
+            found.append(f"{flag} {sanitize_for_display(value)[:40]}")
+    return ", ".join(found)
 
 
 def _settle_requested_algorithm(args) -> None:
@@ -5950,7 +5971,8 @@ def _settle_requested_algorithm(args) -> None:
             replaces = "the profile's cascade (aes-256-gcm, then chacha20-poly1305)"
         elif getattr(args, "template", None):
             try:
-                named = get_template_config(args.template)["hash_config"].get("algorithm")
+                args._loaded_template_config = get_template_config(args.template)
+                named = args._loaded_template_config["hash_config"].get("algorithm")
             except Exception:  # the configuration step reports a template it cannot load
                 named = None
             if named and named != EncryptionAlgorithm.FERNET.value:
@@ -5981,7 +6003,10 @@ def _settle_requested_algorithm(args) -> None:
             "(pip install liboqs-python). Nothing is written: the file would not be the "
             "post-quantum hybrid that was asked for.",
         )
-    if action == "rekey" and not requested and cascade is None:
+    _by_alias = bool(getattr(args, "algorithm_from_alias", False))
+    if action == "rekey" and cascade is None and (not requested or _by_alias):
+        # (an algorithm that an alias chose is not "I accept that the result
+        # is no post-quantum hybrid": only one that was typed is)
         source = _source_algorithm_of(getattr(args, "input", None))
         if is_post_quantum_hybrid(source):
             _refuse_request(
@@ -5989,8 +6014,19 @@ def _settle_requested_algorithm(args) -> None:
                 f"this file is a post-quantum hybrid ({sanitize_for_display(source)[:60]}) "
                 "and rekey cannot write one: the result would not be a post-quantum "
                 "hybrid any more. Give --algorithm (or --cascade) explicitly if that is "
-                "what you want, or decrypt the file and encrypt it again as a hybrid.",
+                "what you want (an alias does not count), or decrypt the file and encrypt "
+                "it again as a hybrid.",
             )
+    # ---- N2: what an alias selected for a rekey is said (it differs from what
+    # earlier releases wrote for the same command line)
+    if action == "rekey" and _by_alias and requested:
+        _alias = _alias_flags_given(args)
+        text = f"rekey writes {shown} (selected by {_alias or 'an alias'})."
+        if not getattr(args, "quiet", False):
+            eprint(f"Note: {text}")
+        from .json_output import add_warning
+
+        add_warning(text)
     if action == "encrypt" and getattr(args, "for_identity", None) and requested:
         # exactly what the writer will use: --encryption-data, or the default
         # the argument step derives from the algorithm when none was given
@@ -7889,7 +7925,9 @@ def main_with_args(args=None):
     keyring_group.add_argument(
         "--keyring-store",
         metavar="LABEL",
-        help="Store the password in the OS keyring under LABEL after successful operation",
+        help="Store the password in the OS keyring under LABEL. It is stored once the "
+        "options of the run are settled and before the operation itself: a run that is "
+        "refused for its options stores nothing, a run that fails later has stored it.",
     )
     keyring_group.add_argument(
         "--keyring-load",
@@ -11379,8 +11417,11 @@ def main_with_args(args=None):
                             # before os.write/os.fsync failed, leaving a partial
                             # orphan a retry would refuse; no ciphertext exists
                             # (gitlab#182).
+                            args._random_password_file_written = True  # (partly)
                             _warn_orphan_random_password(args, ciphertext_maybe_written=False)
                             raise SystemExit(1)
+                        # gitlab#411: from here on the file is this run's
+                        args._random_password_file_written = True
                         if not args.quiet:
                             eprint(
                                 f"\nGenerated password written to "
@@ -12001,7 +12042,10 @@ def main_with_args(args=None):
         # gitlab#337: after the topology flag above (rekey reads it)
         _record_single_pass_template_rounds(hash_config, args)
     elif args.template:
-        hash_config = get_template_config(args.template)
+        # (already loaded once when the settlement had to look at it)
+        hash_config = getattr(args, "_loaded_template_config", None) or get_template_config(
+            args.template
+        )
         # Only apply template's algorithm if user didn't explicitly provide one
         if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
             if hash_config["hash_config"]["algorithm"]:
@@ -12064,12 +12108,6 @@ def main_with_args(args=None):
             hash_config["hash_config"]["algorithm"] = "aes-gcm-siv"
             # Only apply template's algorithm if user didn't explicitly provide one
             if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
-                if args.action == "rekey":
-                    _fernet_replaced_by(  # gitlab#411
-                        args,
-                        f"the profile's cipher ({hash_config['hash_config']['algorithm']})",
-                        hash_config["hash_config"]["algorithm"],
-                    )
                 setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
             # Apply cascade mode from template if present
             if _profile_cascade_applies(args, hash_config):

@@ -146,7 +146,9 @@ def _add_keyring_arguments(subparser):
     keyring_group.add_argument(
         "--keyring-store",
         metavar="LABEL",
-        help="Store the password in the OS keyring under LABEL after successful operation",
+        help="Store the password in the OS keyring under LABEL. It is stored once the "
+        "options of the run are settled and before the operation itself: a run that is "
+        "refused for its options stores nothing, a run that fails later has stored it.",
     )
     keyring_group.add_argument(
         "--keyring-load",
@@ -1513,7 +1515,10 @@ def setup_rekey_parser(subparser):
         action=ExplicitAlgorithmAction,  # gitlab#411
         default=None,
         help="New encryption algorithm. Given here it is used as it is, also with "
-        "--standard or without any key-derivation option. Without it and without a "
+        "--standard or without any key-derivation option - except 'fernet', which a "
+        "profile or template replaces as on encrypt (the cascade under the default "
+        "profile and --standard, the template's cipher under --quick / --paranoid / "
+        "--template; with a key-derivation option Fernet is written). Without it and without a "
         "key-derivation option the default profile decides: its two-layer cascade "
         "(aes-256-gcm, then chacha20-poly1305) and its key derivation are written, "
         "whatever the source used; with a key-derivation option the source's algorithm "

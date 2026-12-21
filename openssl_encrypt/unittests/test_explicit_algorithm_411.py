@@ -339,9 +339,9 @@ class TestHowGivenIsRecorded(unittest.TestCase):
         self.assertIsNone(
             asked(ns(action="encrypt", algorithm_explicit=True, algorithm_requested="fernet"))
         )
-        self.assertEqual(
-            asked(ns(action="rekey", algorithm_explicit=True, algorithm_requested="fernet")),
-            "fernet",
+        # ... on rekey as well: the profile replaces it there as on encrypt
+        self.assertIsNone(
+            asked(ns(action="rekey", algorithm_explicit=True, algorithm_requested="fernet"))
         )
         self.assertIsNone(
             asked(ns(action="encrypt", algorithm_explicit=True, algorithm_requested="a,b"))
@@ -439,6 +439,29 @@ class TestRekey(_Case):
         self.assertIsNotNone(kwargs, f"rekey_file was not reached (status {code}): {err}")
         self.assertEqual(kwargs.get("new_algorithm"), "cascade", err)
         self.assertTrue(kwargs.get("cascade"))
+
+    def test_a_typed_fernet_is_replaced_as_release_149_replaced_it(self):
+        # measured on v1.4.9: the cascade without options and with --standard,
+        # Fernet with --template quick and with a key-derivation option
+        for options, algorithm, note in (
+            (("--algorithm", "fernet"), "cascade", True),
+            (("--algorithm", "fernet", "--standard"), "cascade", True),
+            (("--algorithm", "fernet", "--quick"), "aes-gcm-siv", True),
+            (("--algorithm", "fernet", "--paranoid"), "xchacha20-poly1305", True),
+            (("--algorithm", "fernet", "--template", "quick"), "fernet", False),
+            (("--algorithm", "fernet", "--enable-argon2", "--argon2-rounds", "1"), "fernet", False),
+        ):
+            with self.subTest(options=options):
+                code, err, kwargs = self._planned_rekey(*options, source_algorithm="aes-gcm")
+                self.assertIsNotNone(kwargs, f"rekey_file was not reached (status {code}): {err}")
+                self.assertEqual(kwargs.get("new_algorithm"), algorithm, err)
+                self.assertEqual(bool(kwargs.get("cascade")), algorithm == "cascade")
+                self.assertEqual("Note: --algorithm fernet is replaced by" in err, note, err)
+        code, err, kwargs = self._planned_rekey(
+            "--algorithm", "fernet", "--quiet", source_algorithm="aes-gcm"
+        )
+        self.assertEqual(kwargs.get("new_algorithm"), "cascade", err)
+        self.assertNotIn("is replaced by", err)
 
     def test_a_post_quantum_target_is_refused_before_a_password_is_used(self):
         with mock.patch("getpass.getpass", side_effect=AssertionError("prompted")):
@@ -544,6 +567,7 @@ class TestRekey(_Case):
         setup_rekey_parser(parser)
         action = next(a for a in parser._actions if "--algorithm" in a.option_strings)
         self.assertNotIn("inherit from file", action.help)
+        self.assertIn("except 'fernet'", action.help)
         self.assertIn("default profile", action.help)
         self.assertIn("post-quantum hybrid", action.help)
 
@@ -1344,6 +1368,70 @@ class TestAliasesOnRekey(_Case):
         self.assertEqual(kwargs.get("new_algorithm"), "chacha20-poly1305", err)
         self.assertFalse(kwargs.get("cascade"))
 
+    def test_what_an_alias_selected_is_said(self):
+        code, err, kwargs = self._rekey("--crypto-family", "chacha", "--secure")
+        self.assertIsNotNone(kwargs, err)
+        self.assertIn(
+            "Note: rekey writes chacha20-poly1305 (selected by --secure, --crypto-family chacha)",
+            err,
+        )
+        code, err, kwargs = self._rekey("--json", "--crypto-family", "chacha", "--secure")
+        self.assertIsNotNone(kwargs, err)
+        from openssl_encrypt.modules import json_output
+
+        self.assertTrue(
+            any("rekey writes chacha20-poly1305" in text for text in json_output.pending_warnings())
+        )
+        code, err, kwargs = self._rekey("--quiet", "--crypto-family", "chacha", "--secure")
+        self.assertIsNotNone(kwargs, err)
+        self.assertNotIn("rekey writes", err)
+
+    def test_an_alias_is_no_consent_to_losing_the_post_quantum_part(self):
+        if not crypt_core.PQC_AVAILABLE:
+            self.skipTest("post-quantum support is not installed")
+        hybrid = os.path.join(self.tmp, "hybrid.enc")
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            crypt_core.encrypt_file(
+                self.src,
+                hybrid,
+                PASSWORD.encode(),
+                hash_config={"sha256": 10},
+                quiet=True,
+                algorithm="ml-kem-768-hybrid",
+                pqc_store_private_key=True,
+            )
+        before = open(hybrid, "rb").read()
+
+        def rekey(*pre, post=()):
+            # the real header is read: no stand-in for the source's algorithm
+            with mock.patch.object(crypt_core, "rekey_file", return_value=True) as called:
+                with mock.patch("getpass.getpass", side_effect=AssertionError("prompted")):
+                    code, _stdout, err = _run_cli(
+                        [*pre, "rekey", "-i", hybrid, "-o", self.enc, *post], self.ENV
+                    )
+            if os.path.exists(self.enc):
+                os.unlink(self.enc)
+            return code, err, called.call_args
+
+        for pre in (
+            ("--crypto-family", "aes", "--secure"),
+            ("--crypto-family", "chacha", "--secure"),
+        ):
+            with self.subTest(pre=pre):
+                code, err, call = rekey(*pre)
+                self.assertEqual(code, 1, err)
+                self.assertIsNone(call)
+                self.assertIn("would not be a post-quantum hybrid any more", err)
+                self.assertIn("an alias does not count", err)
+        code, err, call = rekey()
+        self.assertEqual(code, 1, err)
+        self.assertIsNone(call)
+        # a typed algorithm is the user's decision
+        code, err, call = rekey(post=("--algorithm", "aes-gcm"))
+        self.assertIsNotNone(call, err)
+        self.assertEqual(call.kwargs.get("new_algorithm"), "aes-gcm")
+        self.assertEqual(open(hybrid, "rb").read(), before)
+
     def test_a_post_quantum_alias_is_refused_before_any_password(self):
         with mock.patch("getpass.getpass", side_effect=AssertionError("prompted")):
             code, err, kwargs = self._rekey("--quantum-safe", "pq-high", "--secure")
@@ -1389,8 +1477,15 @@ class TestALateRefusalLeavesNothingBehind(unittest.TestCase):
         self.assertGreater(store, source.index("all_hash_rounds_zero and all_kdfs_disabled"))
         self.assertLess(source.index("args._keyring_store_pending = True"), store)
 
-    def test_a_refusal_looks_after_a_random_password_that_was_delivered(self):
-        args = types.SimpleNamespace(json=False)
+    def test_a_refusal_announces_only_a_password_file_this_run_wrote(self):
+        # nothing was written by this run: no word about a file at that path
+        args = types.SimpleNamespace(json=False, random_password_out="/some/pw.txt")
+        with mock.patch.object(crypt_cli, "_warn_orphan_random_password") as warn:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                crypt_cli._refuse_request(args, "no")
+        warn.assert_not_called()
+        # this run wrote it: announced
+        args._random_password_file_written = True
         with mock.patch.object(crypt_cli, "_warn_orphan_random_password") as warn:
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 crypt_cli._refuse_request(args, "no")
@@ -1402,6 +1497,74 @@ class TestALateRefusalLeavesNothingBehind(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
                 crypt_cli._refuse_request(args, "no")
         self.assertEqual(caught.exception.code, 1)
+
+    def test_a_password_file_of_an_earlier_run_is_left_alone_and_not_called_removable(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        src, out = os.path.join(tmp, "plain"), os.path.join(tmp, "out.enc")
+        with open(src, "wb") as handle:
+            handle.write(PLAINTEXT)
+        earlier = os.path.join(tmp, "pw.txt")
+        with open(earlier, "w", encoding="utf-8") as handle:
+            handle.write("the password of yesterday's file\n")
+        code, _stdout, err = _run_cli(
+            ["encrypt", "-i", src, "-o", out, "--random", "24", "--random-password-out", earlier]
+            + ["--cascade", "--algorithm", "aes-gcm"]
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("--cascade requires comma-separated algorithms", err)
+        with open(earlier, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "the password of yesterday's file\n")
+        for phrase in ("may remain", "remove it", "pw.txt"):
+            self.assertNotIn(phrase, err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_the_flag_is_set_where_the_file_is_written(self):
+        import inspect
+
+        source = inspect.getsource(crypt_cli.main_with_args)
+        write = source.index("_write_generated_password_file(_random_out, generated_password)")
+        self.assertEqual(source.count("args._random_password_file_written = True"), 2)
+        self.assertGreater(source.index("args._random_password_file_written = True"), write)
+
+
+class TestSmallThings(_Case):
+    def test_a_named_template_is_loaded_once(self):
+        real = crypt_cli.get_template_config
+        loads = []
+
+        def counting(name):
+            loads.append(name)
+            return real(name)
+
+        args = types.SimpleNamespace(
+            action="encrypt",
+            algorithm="fernet",
+            algorithm_explicit=True,
+            algorithm_from_alias=True,
+            template="quick",
+            cascade=None,
+            json=False,
+        )
+        with mock.patch.object(crypt_cli, "get_template_config", side_effect=counting):
+            crypt_cli._settle_requested_algorithm(args)
+        self.assertEqual(loads, ["quick"])
+        self.assertIsInstance(args._loaded_template_config, dict)
+        import inspect
+
+        source = inspect.getsource(crypt_cli.main_with_args)
+        self.assertIn(
+            'getattr(args, "_loaded_template_config", None) or get_template_config(', source
+        )
+
+    def test_the_keyring_help_says_when_the_password_is_stored(self):
+        from openssl_encrypt.modules.crypt_cli_subparser import setup_encrypt_parser
+
+        parser = argparse.ArgumentParser()
+        setup_encrypt_parser(parser)
+        action = next(a for a in parser._actions if "--keyring-store" in a.option_strings)
+        self.assertNotIn("after successful operation", action.help)
+        self.assertIn("before the operation itself", action.help)
 
 
 if __name__ == "__main__":
