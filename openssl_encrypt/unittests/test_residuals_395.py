@@ -1054,7 +1054,8 @@ class TestSealDoesNotLookThroughLinks(_Drive):
 
         def walk_then_remove(source_dir):
             files = real_walk(source_dir)
-            (self.source / "a.txt").unlink()
+            # the tree is walked twice (sizes first, gitlab#398)
+            (self.source / "a.txt").unlink(missing_ok=True)
             return files
 
         with mock.patch.object(

@@ -59,17 +59,123 @@ logger = logging.getLogger(__name__)
 
 # fsync() answers of a file system that has no such operation (gitlab#396);
 # every other error is a failed write.
+#
+# gitlab#398: these answers say nothing about the data - they say that the
+# file system did not confirm it. The write goes on, and the user is told
+# once per run (_durability_unconfirmed), never silently:
+#  * EINVAL / ENOSYS / ENOTSUP / EOPNOTSUPP: no such operation here;
+#  * EPERM / EACCES: what some FUSE and MTP backends answer for it - POSIX
+#    reports a failed write-out as EIO, ENOSPC, EDQUOT or EROFS, never so;
+#  * EBADF: a descriptor that cannot be synced. On Windows os.fsync() is the
+#    C runtime's _commit(), which answers EBADF for EVERY failure of
+#    FlushFileBuffers - an unsupported flush and a failed one look the same
+#    there, which is why this is a warning and not a debug line.
 _FSYNC_UNSUPPORTED_ERRNOS = frozenset(
     code
     for code in (
         errno.EINVAL,
         errno.EBADF,
         errno.ENOSYS,
+        errno.EPERM,
+        errno.EACCES,
         getattr(errno, "ENOTSUP", None),
         getattr(errno, "EOPNOTSUPP", None),
     )
     if code is not None
 )
+
+_durability_warning_given = False
+
+
+def _durability_unconfirmed(error: OSError) -> None:
+    """Say once per run that the drive did not confirm a write-out (gitlab#398).
+
+    Args:
+        error: What ``os.fsync`` raised. Only its error code is reported.
+    """
+    global _durability_warning_given
+    if _durability_warning_given:
+        return
+    _durability_warning_given = True
+    code = errno.errorcode.get(error.errno, str(error.errno))
+    message = (
+        "WARNING: the drive's file system did not confirm that the data was written "
+        f"out (fsync: {code}). The files were written, but they may not be on the "
+        "medium yet: eject / unmount the drive safely before you remove it."
+    )
+    logger.warning(message)
+    try:
+        eprint(message)
+    except Exception:  # nosec B110
+        pass  # (stderr is gone: the log line above has to do)
+
+
+class _ViewSource:
+    """The ``fileobj`` of ``tarfile.addfile`` over a part of a buffer, without a copy.
+
+    gitlab#398: ``extractfile()`` hands the cleartext of a carried vault
+    member out in ``bytes`` chunks that nothing can wipe. This reads straight
+    from the (wiped) buffer the old vault was decrypted into.
+    """
+
+    def __init__(self, view: memoryview, start: int, size: int) -> None:
+        self._view = view
+        self._position = start
+        self._end = start + size
+
+    def read(self, count: int) -> memoryview:
+        """The next ``count`` bytes (fewer at the end) as a view."""
+        stop = min(self._end, self._position + max(0, count))
+        chunk = self._view[self._position : stop]
+        self._position = stop
+        return chunk
+
+
+class _WipedSource:
+    """The ``fileobj`` of ``tarfile.addfile`` over an unbuffered file (gitlab#398).
+
+    Every chunk is read into one scratch buffer - which :meth:`wipe` zeroes -
+    and hashed on the way, so the caller can tell whether a second read of the
+    file gives the same bytes.
+    """
+
+    _STEP = 64 * 1024
+
+    def __init__(self, raw) -> None:
+        self._raw = raw
+        self._scratch = bytearray(self._STEP)
+        self.digest = hashlib.sha256()
+
+    def read(self, count: int) -> memoryview:
+        """The next ``count`` bytes (fewer at the end of the file) as a view."""
+        count = max(0, count)
+        if count > len(self._scratch):
+            self.wipe()
+            self._scratch = bytearray(count)
+        view = memoryview(self._scratch)[:count]
+        filled = 0
+        while filled < count:
+            got = self._raw.readinto(view[filled:])
+            if not got:
+                break
+            filled += got
+        chunk = view[:filled]
+        self.digest.update(chunk)
+        return chunk
+
+    def digest_of_the_rest(self) -> bytes:
+        """SHA-256 of what the file holds from its current position on."""
+        again = hashlib.sha256()
+        while True:
+            chunk = self.read(len(self._scratch))
+            if not len(chunk):
+                break
+            again.update(chunk)
+        return again.digest()
+
+    def wipe(self) -> None:
+        """Zero the scratch buffer."""
+        self._scratch[:] = bytes(len(self._scratch))
 
 
 # The KDF a new drive gets when the user names no rounds at all.
@@ -171,6 +277,17 @@ class USBDriveCreator:
     # that name is not a salt, and the read must not be unbounded.
     _MAX_SALT_BYTES = 4096
     _DRIVE_READ_STEP = 1024 * 1024  # chunk size of _read_drive_file
+    # gitlab#398: a vault is ONE AES-256-GCM message, and the library seals at
+    # most 2**31 - 1 bytes in one message ("Data or associated data too long").
+    # No release can have written a larger vault, so a larger file at the
+    # vault's name is not one - it is not read into memory - and a workspace
+    # that would need more is refused before it is read.
+    _MAX_VAULT_CLEARTEXT_BYTES = 2**31 - 1
+    _MAX_VAULT_BYTES = NONCE_LENGTH + _MAX_VAULT_CLEARTEXT_BYTES + TAG_LENGTH
+    # gitlab#398: a seal holds one open directory per level, and the clean-up
+    # after it visits every entry. Both are bounded; neither recurses.
+    _MAX_WORKSPACE_DEPTH = 256
+    _MAX_WORKSPACE_ENTRIES = 1_000_000
     VERSION = "1.0"
 
     # Integrity manifest scan version (gitlab#132 F13). v2 manifests additionally
@@ -699,7 +816,7 @@ class USBDriveCreator:
                 body = blob[self.NONCE_LENGTH : -tag_length]
                 scratch = bytearray(len(body) + 16)
                 probe = Cipher(
-                    algorithms.AES(bytes(old_key)),
+                    algorithms.AES(old_key),
                     modes.GCM(blob[: self.NONCE_LENGTH], blob[-tag_length:]),
                 ).decryptor()
                 probe.update_into(body, scratch)
@@ -771,7 +888,12 @@ class USBDriveCreator:
             view[:] = bytes(len(view))
         finally:
             view.release()
-        buffer.close()
+        try:
+            buffer.close()
+        except BufferError:
+            # a view of it is still referenced (by the traceback of the error
+            # that brought us here); its content is zeroed all the same
+            pass
 
     def _carried_workspace_vault(
         self,
@@ -833,8 +955,15 @@ class USBDriveCreator:
             "do not need them), remove that file from the drive, and run create-usb again."
         )
         tag_length = 16
+        if entry.st_size > self._MAX_VAULT_BYTES:
+            # gitlab#398: not read - no seal can have written it
+            raise USBCreationError(
+                f"{self.DATA_DIR}/{self.VAULT_FILENAME} on the drive is larger than any "
+                "vault this tool writes, so it is not a workspace vault and cannot be "
+                "carried over. Move that file away (or remove it) and run create-usb again."
+            )
         try:
-            blob = self._read_drive_file(vault_path, None, "workspace vault")
+            blob = self._read_drive_file(vault_path, self._MAX_VAULT_BYTES, "workspace vault")
         except USBCreationError as error:
             raise unopened from error
         if blob is None:  # removed between the two calls
@@ -853,7 +982,9 @@ class USBDriveCreator:
                 view = cleartext.getbuffer()
                 try:
                     probe = Cipher(
-                        algorithms.AES(bytes(candidate_key)),
+                        # the key as it is: bytes(key) would be a copy
+                        # nothing wipes (gitlab#398)
+                        algorithms.AES(candidate_key),
                         modes.GCM(blob[: self.NONCE_LENGTH], blob[-tag_length:]),
                     ).decryptor()
                     written = probe.update_into(body, view)
@@ -1481,7 +1612,9 @@ class USBDriveCreator:
         )
 
         # bytearray, so secure_memzero can actually wipe it (gitlab#201).
-        return bytearray(kdf.derive(bytes(password)))
+        # The password buffer itself (SecureBytes is a bytearray): bytes()
+        # would leave a copy nothing wipes (gitlab#398).
+        return bytearray(kdf.derive(password))
 
     def _create_portable_config(self, custom_config: Optional[Dict], include_logs: bool) -> Dict:
         """Create portable configuration file"""
@@ -1649,7 +1782,9 @@ class USBDriveCreator:
         )
 
         def opened_file(fd: int, walked: os.stat_result, name: str):
-            handle = os.fdopen(fd, "rb")
+            # Unbuffered (gitlab#398): a buffered reader keeps cleartext in a
+            # buffer of its own that nothing wipes.
+            handle = os.fdopen(fd, "rb", buffering=0)
             try:
                 opened = os.fstat(handle.fileno())
                 # Where O_NOFOLLOW does not exist the descriptor must be the
@@ -1694,15 +1829,48 @@ class USBDriveCreator:
 
         dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
-        def walk(dir_fd: int, prefix: str):
+        def too_deep(name: str) -> USBCreationError:
+            return USBCreationError(
+                f"Cannot seal: {name} is nested deeper than {cls._MAX_WORKSPACE_DEPTH} "
+                "directories. Nothing was sealed or removed."
+            )
+
+        def listed(dir_fd: int, shown: str) -> List[str]:
             try:
-                names = sorted(os.listdir(dir_fd))
+                return sorted(os.listdir(dir_fd))
             except OSError as error:
-                raise unsealable(prefix or source_dir.name, error)
-            for entry in names:
+                raise unsealable(shown, error)
+
+        try:
+            root_fd = os.open(source_dir, dir_flags)
+        except OSError as error:
+            raise USBCreationError(
+                f"Cannot seal: {source_dir.name} is not a directory that can be opened "
+                "(a symbolic link is not followed). Nothing was sealed or removed."
+            ) from error
+        # gitlab#398: an explicit stack instead of recursion - one open
+        # directory and one list of names per level, in the order the
+        # recursive walk had (a directory's entries before its next sibling).
+        levels: List[Tuple[int, str, Any]] = []
+        seen = 0
+        try:
+            levels.append((root_fd, "", iter(listed(root_fd, source_dir.name))))
+            while levels:
+                dir_fd, prefix, names = levels[-1]
+                entry = next(names, None)
+                if entry is None:
+                    levels.pop()
+                    os.close(dir_fd)
+                    continue
                 if not prefix and entry in skip_top:
                     continue
                 name = prefix + entry
+                seen += 1
+                if seen > cls._MAX_WORKSPACE_ENTRIES:
+                    raise USBCreationError(
+                        f"Cannot seal: {source_dir.name} holds more than "
+                        f"{cls._MAX_WORKSPACE_ENTRIES} entries. Nothing was sealed or removed."
+                    )
                 try:
                     walked = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
                 except FileNotFoundError:
@@ -1710,6 +1878,8 @@ class USBDriveCreator:
                 except OSError as error:
                     raise unsealable(name, error)
                 if stat.S_ISDIR(walked.st_mode):
+                    if len(levels) > cls._MAX_WORKSPACE_DEPTH:
+                        raise too_deep(name)
                     try:
                         sub_fd = os.open(entry, dir_flags, dir_fd=dir_fd)
                     except FileNotFoundError:
@@ -1719,9 +1889,11 @@ class USBDriveCreator:
                     try:
                         if not os.path.samestat(walked, os.fstat(sub_fd)):
                             raise unsealable(name)
-                        yield from walk(sub_fd, name + "/")
-                    finally:
+                        below = iter(listed(sub_fd, name))
+                    except BaseException:
                         os.close(sub_fd)
+                        raise
+                    levels.append((sub_fd, name + "/", below))
                 elif stat.S_ISREG(walked.st_mode):
                     try:
                         fd = os.open(entry, file_flags, dir_fd=dir_fd)
@@ -1733,18 +1905,12 @@ class USBDriveCreator:
                     with handle:
                         yield name, handle, size
                 # links, FIFOs, sockets, devices: never sealed
-
-        try:
-            root_fd = os.open(source_dir, dir_flags)
-        except OSError as error:
-            raise USBCreationError(
-                f"Cannot seal: {source_dir.name} is not a directory that can be opened "
-                "(a symbolic link is not followed). Nothing was sealed or removed."
-            ) from error
-        try:
-            yield from walk(root_fd, "")
         finally:
-            os.close(root_fd)
+            for dir_fd, _prefix, _names in levels:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
 
     def _build_workspace_vault(
         self,
@@ -1827,11 +1993,70 @@ class USBDriveCreator:
                 taken[folded].add("/".join(parts))
                 taken_dirs[folded].update("/".join(parts[:i]) for i in range(1, len(parts)))
 
+        limit = self._MAX_VAULT_CLEARTEXT_BYTES
+
+        def too_large() -> USBCreationError:
+            return USBCreationError(
+                "Cannot seal: the workspace holds more than a vault can (about 2 GiB "
+                "together). Move large files out of it - they can be encrypted one by one "
+                "with 'crypt.py encrypt' - and seal again. Nothing was sealed or removed."
+            )
+
+        def changed(name: str) -> USBCreationError:
+            return USBCreationError(
+                f"Cannot seal {name}: it changed while it was read, so the vault would "
+                "hold a mix of its old and new content. Close the program that writes to "
+                "it and seal again. Nothing was sealed or removed."
+            )
+
+        def state(handle) -> tuple:
+            entry = os.fstat(handle.fileno())
+            return (
+                entry.st_dev,
+                entry.st_ino,
+                entry.st_size,
+                entry.st_mtime_ns,
+                entry.st_ctime_ns,
+            )
+
+        def room(name: str, size: int) -> int:
+            # header, content in whole blocks, and what a long name adds
+            extra = 0
+            encoded = len(name.encode("utf-8", "surrogateescape"))
+            if encoded > 90 or not name.isascii():
+                extra = 1024 + 512 * ((encoded + 64 + 511) // 512)
+            return 512 + 512 * ((size + 511) // 512) + extra
+
+        # gitlab#398: the archive is built in ONE allocation of the size it
+        # will have. A buffer that grows is moved, and every move leaves the
+        # cleartext written so far behind in memory nothing wipes. A first
+        # pass adds the sizes up (and refuses what no vault can hold before
+        # any of it is read); files that grow afterwards are refused below.
+        # ``expected`` errs on the large side (it sizes the buffer), ``least``
+        # on the small side (it refuses): nothing that fits is turned away.
+        expected = 2 * 10240
+        least = 0
+        if carried is not None:
+            expected += len(carried.getbuffer())
+        for name, _handle, size in self._iter_workspace_files(source_dir, skip_top=skip_top):
+            expected += room(name, size)
+            least += 512 + size
+            # (with a carried vault a loose file may give way to a carried one
+            # of its name: there, what is too much is found while packing)
+            if least > limit and carried is None:
+                raise too_large()
+        expected = min(expected, limit + 10240)
         buf = io.BytesIO()
+        scratch: Optional[_WipedSource] = None
+        carried_view = None
         try:
+            buf.seek(expected - 1)
+            buf.write(b"\x00")
+            buf.seek(0)
             with tarfile.open(fileobj=buf, mode="w") as tar:
                 if carried is not None:
                     carried.seek(0)
+                    carried_view = carried.getbuffer()
                     # "r:" - a plain archive, as a seal writes it; never a
                     # compressed one that would be inflated here.
                     with tarfile.open(fileobj=carried, mode="r:") as old:
@@ -1851,9 +2076,19 @@ class USBDriveCreator:
                                     "Unlock and check it, remove the vault and run "
                                     "create-usb again."
                                 )
-                            content = old.extractfile(member)
-                            if content is None:
-                                continue
+                            if buf.tell() + 512 + member.size > limit:
+                                raise too_large()
+                            if (
+                                getattr(member, "sparse", None) is None
+                                and 0 <= member.offset_data
+                                and member.offset_data + member.size <= len(carried_view)
+                            ):
+                                # straight from the wiped buffer (gitlab#398)
+                                content = _ViewSource(carried_view, member.offset_data, member.size)
+                            else:
+                                content = old.extractfile(member)
+                                if content is None:
+                                    continue
                             tar.addfile(entry(member.name, member.size), content)
                             take(member.name)
                             file_count += 1
@@ -1871,40 +2106,63 @@ class USBDriveCreator:
                             name,
                         )
                         continue
-                    before = os.fstat(handle.fileno())
-                    tar.addfile(entry(name, size), handle)
+                    if buf.tell() + 512 + size > limit:
+                        raise too_large()
+                    # gitlab#398: a file that grew, shrank or was written to
+                    # while it was read is not what the vault would hold - the
+                    # archive would have a mix. The descriptor's state is
+                    # taken before the read, after it and after a SECOND read
+                    # whose digest must be that of the first: time stamps
+                    # alone do not tell on a file system that keeps them to
+                    # two seconds (FAT) when the size stays the same.
+                    before = state(handle)
+                    scratch = _WipedSource(handle)
+                    try:
+                        try:
+                            tar.addfile(entry(name, size), scratch)
+                        except OSError as error:
+                            if error.errno is None:
+                                # tarfile's "unexpected end of data": shorter than it was
+                                raise changed(name) from error
+                            code = errno.errorcode.get(error.errno, str(error.errno))
+                            raise USBCreationError(
+                                f"Cannot seal {name}: it cannot be read ({code}). Nothing "
+                                "was sealed or removed."
+                            ) from error
+                        first = scratch.digest.digest()
+                        if scratch.digest_of_the_rest() != hashlib.sha256().digest():
+                            raise changed(name)  # longer than it was
+                        if state(handle) != before or before[2] != size:
+                            raise changed(name)
+                        handle.seek(0)
+                        if scratch.digest_of_the_rest() != first or state(handle) != before:
+                            raise changed(name)
+                    finally:
+                        scratch.wipe()
                     take(name)
                     if sealed is not None:
-                        # A file that grew, shrank or was written to while it
-                        # was read (gitlab#398: also at the same size - the
-                        # archive would hold a mix) is not what the vault holds.
-                        after = os.fstat(handle.fileno())
-                        unchanged = (before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
-                            after.st_size,
-                            after.st_mtime_ns,
-                            after.st_ctime_ns,
-                        )
-                        if unchanged and after.st_size == size:
-                            sealed.append(
-                                (
-                                    name,
-                                    after.st_dev,
-                                    after.st_ino,
-                                    after.st_size,
-                                    after.st_mtime_ns,
-                                    after.st_ctime_ns,
-                                )
-                            )
+                        sealed.append((name,) + before)
                     file_count += 1
+            end = buf.tell()
+            if end > limit:
+                raise too_large()
             nonce = os.urandom(self.NONCE_LENGTH)
             # Encrypt straight from the archive's own buffer (no getvalue():
             # that is an immutable cleartext copy nothing can wipe).
             view = buf.getbuffer()
             try:
-                ciphertext = AESGCM(key).encrypt(nonce, view, None)
+                archive = view[:end]
+                try:
+                    ciphertext = AESGCM(key).encrypt(nonce, archive, None)
+                finally:
+                    archive.release()
             finally:
                 view.release()
         finally:
+            if carried_view is not None:
+                carried_view.release()
+            if scratch is not None:
+                scratch.wipe()
             self._wipe_buffer(buf)
         return nonce + ciphertext, file_count
 
@@ -1941,62 +2199,232 @@ class USBDriveCreator:
         """
         sealed: list = []
         count = self._seal_workspace_vault(source_dir, vault_path, key, sealed=sealed)
-        for name, device, inode, size, modified, changed in sealed:
-            path = source_dir / name
-            try:
-                entry = os.lstat(path)
-                # Still the file that was read, with the content that was
-                # read: same file (where the file system numbers them), same
-                # size, not written to since.
-                same = (
-                    stat.S_ISREG(entry.st_mode)
-                    and not self._is_link_like(entry)
-                    and (entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns)
-                    == (size, modified, changed)
-                    and (
-                        not (inode and entry.st_ino)
-                        or (entry.st_dev, entry.st_ino) == (device, inode)
-                    )
-                )
-                if same:
-                    os.unlink(path)
-            except OSError:
-                continue
-
-        def clear(directory: str) -> int:
-            # What is left below: files, FIFOs, links and junctions (never
-            # entered). Directories that became empty go.
-            remaining = 0
-            try:
-                names = os.listdir(directory)
-            except OSError:
-                return 1
-            for entry_name in names:
-                below = os.path.join(directory, entry_name)
-                try:
-                    entry = os.lstat(below)
-                except OSError:
-                    continue
-                if stat.S_ISDIR(entry.st_mode) and not self._is_link_like(entry):
-                    inside = clear(below)
-                    if inside:
-                        remaining += inside
-                        continue
-                    try:
-                        os.rmdir(below)
-                    except OSError:
-                        remaining += 1
-                else:
-                    remaining += 1
-            return remaining
-
-        left = clear(str(source_dir))
+        # gitlab#398: by descriptor where the platform can (no directory of
+        # the way is a link, whatever happens to the tree meanwhile), by path
+        # elsewhere; neither recurses.
+        if self._clears_by_descriptor():
+            self._remove_sealed_by_descriptor(source_dir, sealed)
+            left = self._clear_by_descriptor(source_dir)
+        else:
+            self._remove_sealed_by_path(source_dir, sealed)
+            left = self._clear_by_path(source_dir)
         if not left:
             try:
                 os.rmdir(source_dir)
             except OSError:
                 pass
         return count, left
+
+    @classmethod
+    def _clears_by_descriptor(cls) -> bool:
+        """Whether the clean-up after a seal can go by directory descriptor."""
+        return (
+            cls._walks_by_descriptor()
+            and os.unlink in os.supports_dir_fd
+            and os.rmdir in os.supports_dir_fd
+        )
+
+    @classmethod
+    def _still_the_sealed_file(cls, entry, record) -> bool:
+        """Whether ``entry`` (not followed) is the file a seal read.
+
+        Args:
+            entry: The ``lstat`` result of the name now.
+            record: ``(name, st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)``
+                as :meth:`_build_workspace_vault` recorded it.
+
+        Returns:
+            True for the same regular file (where the file system numbers
+            them), with the same size, not written to since.
+        """
+        _name, device, inode, size, modified, changed = record
+        return (
+            stat.S_ISREG(entry.st_mode)
+            and not cls._is_link_like(entry)
+            and (entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns) == (size, modified, changed)
+            and (not (inode and entry.st_ino) or (entry.st_dev, entry.st_ino) == (device, inode))
+        )
+
+    def _remove_sealed_by_path(self, source_dir: Path, sealed: list) -> None:
+        """Remove the sealed files by path (platforms without ``dir_fd``)."""
+        for record in sealed:
+            path = source_dir / record[0]
+            try:
+                if self._still_the_sealed_file(os.lstat(path), record):
+                    os.unlink(path)
+            except OSError:
+                continue
+
+    def _remove_sealed_by_descriptor(self, source_dir: Path, sealed: list) -> None:
+        """Remove the sealed files, each relative to its opened directory.
+
+        Every directory on the way to a file is opened without following a
+        link, the file is examined and removed relative to that descriptor.
+        All descriptors are closed before this returns: the listing that
+        follows must not come through one that was open while entries went
+        (some file systems answer it from a stale snapshot).
+
+        Args:
+            source_dir: The directory that was sealed.
+            sealed: The records of :meth:`_build_workspace_vault`.
+        """
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        try:
+            root_fd = os.open(source_dir, dir_flags)
+        except OSError:
+            return
+        # the directory the previous file was in, kept open for the next one
+        current_parts: Optional[tuple] = None
+        current_fd = -1
+        try:
+            for record in sealed:
+                parts = tuple(record[0].split("/"))
+                parents, leaf = parts[:-1], parts[-1]
+                if parents != current_parts:
+                    if current_fd >= 0:
+                        os.close(current_fd)
+                    current_fd, current_parts = -1, None
+                    fd = os.dup(root_fd)
+                    try:
+                        for part in parents:
+                            below = os.open(part, dir_flags, dir_fd=fd)
+                            os.close(fd)
+                            fd = below
+                    except OSError:
+                        os.close(fd)
+                        continue
+                    current_fd, current_parts = fd, parents
+                try:
+                    entry = os.stat(leaf, dir_fd=current_fd, follow_symlinks=False)
+                    if self._still_the_sealed_file(entry, record):
+                        os.unlink(leaf, dir_fd=current_fd)
+                except OSError:
+                    continue
+        finally:
+            if current_fd >= 0:
+                os.close(current_fd)
+            os.close(root_fd)
+
+    def _clear_by_descriptor(self, source_dir: Path) -> int:
+        """Remove the directories below ``source_dir`` that are empty.
+
+        Args:
+            source_dir: The directory that was sealed (it stays).
+
+        Returns:
+            How many entries are left below it: files, FIFOs, links and
+            junctions (never entered), directories that cannot be examined,
+            and what lies beyond the depth and entry bounds.
+        """
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        try:
+            root_fd = os.open(source_dir, dir_flags)
+        except OSError:
+            return 1
+        # [descriptor, name in the parent, names still to visit, entries left]
+        levels: list = []
+        visited = 0
+        result = 0
+        try:
+            try:
+                levels.append([root_fd, None, iter(os.listdir(root_fd)), 0])
+            except OSError:
+                os.close(root_fd)
+                return 1
+            while levels:
+                level = levels[-1]
+                dir_fd, own_name, names, _left = level
+                entry_name = next(names, None)
+                if entry_name is None:
+                    levels.pop()
+                    os.close(dir_fd)
+                    if not levels:
+                        result = level[3]
+                    elif level[3]:
+                        levels[-1][3] += level[3]
+                    else:
+                        try:
+                            os.rmdir(own_name, dir_fd=levels[-1][0])
+                        except OSError:
+                            levels[-1][3] += 1
+                    continue
+                visited += 1
+                try:
+                    entry = os.stat(entry_name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISDIR(entry.st_mode) or self._is_link_like(entry):
+                    level[3] += 1
+                    continue
+                if len(levels) > self._MAX_WORKSPACE_DEPTH or visited > self._MAX_WORKSPACE_ENTRIES:
+                    level[3] += 1  # not entered: it stays
+                    continue
+                try:
+                    sub_fd = os.open(entry_name, dir_flags, dir_fd=dir_fd)
+                except OSError:
+                    level[3] += 1
+                    continue
+                try:
+                    if not os.path.samestat(entry, os.fstat(sub_fd)):
+                        raise OSError(errno.ESTALE, "replaced")
+                    below = iter(os.listdir(sub_fd))
+                except OSError:
+                    os.close(sub_fd)
+                    level[3] += 1
+                    continue
+                levels.append([sub_fd, entry_name, below, 0])
+        finally:
+            for level in levels:
+                try:
+                    os.close(level[0])
+                except OSError:
+                    pass
+        return result
+
+    def _clear_by_path(self, source_dir: Path) -> int:
+        """:meth:`_clear_by_descriptor` for platforms without ``dir_fd``."""
+        try:
+            top = os.listdir(source_dir)
+        except OSError:
+            return 1
+        # [path, names still to visit, entries left]
+        levels: list = [[str(source_dir), iter(top), 0]]
+        visited = 0
+        result = 0
+        while levels:
+            level = levels[-1]
+            entry_name = next(level[1], None)
+            if entry_name is None:
+                levels.pop()
+                if not levels:
+                    result = level[2]
+                elif level[2]:
+                    levels[-1][2] += level[2]
+                else:
+                    try:
+                        os.rmdir(level[0])
+                    except OSError:
+                        levels[-1][2] += 1
+                continue
+            visited += 1
+            below = os.path.join(level[0], entry_name)
+            try:
+                entry = os.lstat(below)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(entry.st_mode) or self._is_link_like(entry):
+                level[2] += 1
+                continue
+            if len(levels) > self._MAX_WORKSPACE_DEPTH or visited > self._MAX_WORKSPACE_ENTRIES:
+                level[2] += 1
+                continue
+            try:
+                names = os.listdir(below)
+            except OSError:
+                level[2] += 1
+                continue
+            levels.append([below, iter(names), 0])
+        return result
 
     def _seal_workspace_vault(
         self, source_dir: Path, vault_path: Path, key: bytes, sealed: Optional[list] = None
@@ -2062,7 +2490,8 @@ class USBDriveCreator:
         import tarfile
 
         # Not read_bytes(): that follows a link and blocks on a FIFO (gitlab#395).
-        blob = self._read_drive_file(vault_path, None, "workspace vault")
+        # Bounded (gitlab#398): no seal writes a larger vault.
+        blob = self._read_drive_file(vault_path, self._MAX_VAULT_BYTES, "workspace vault")
         if blob is None:
             raise FileNotFoundError(str(vault_path))
         if len(blob) <= self.NONCE_LENGTH:
@@ -2823,7 +3252,7 @@ fi
                 nonce = encrypted_data[: self.NONCE_LENGTH]
                 ciphertext = encrypted_data[self.NONCE_LENGTH :]
 
-                cipher = AESGCM(bytes(pbkdf2_key))
+                cipher = AESGCM(pbkdf2_key)  # no bytes() copy (gitlab#398)
                 try:
                     decrypted_data = cipher.decrypt(nonce, ciphertext, None)
                     integrity_data = json.loads(decrypted_data.decode("utf-8"))
@@ -3490,18 +3919,31 @@ if __name__ == "__main__":
             # may not be on the medium: it must not be renamed over the old.
             if sync_error.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
                 raise
-            logger.debug(f"Could not fsync {tmp_path}: {sync_error}")
+            # gitlab#398: tolerated, never silently
+            _durability_unconfirmed(sync_error)
         handle.close()
         os.replace(tmp_path, path)
         # Make the rename itself durable where a directory can be synced.
         try:
             dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         except OSError:
-            return
+            return  # no directory handles here (Windows): nothing to sync
         try:
             os.fsync(dir_fd)
         except OSError as sync_error:
-            logger.debug(f"Could not fsync {path.parent}: {sync_error}")
+            # The file is in place and its content was synced; what is not
+            # confirmed is the rename. Failing now would report a write that
+            # happened as one that did not (gitlab#398).
+            if sync_error.errno in _FSYNC_UNSUPPORTED_ERRNOS:
+                _durability_unconfirmed(sync_error)
+            else:
+                code = errno.errorcode.get(sync_error.errno, str(sync_error.errno))
+                logger.warning(
+                    "%s was written, but the drive reported an error when its directory "
+                    "was synced (%s); check the drive.",
+                    path.name,
+                    code,
+                )
         finally:
             os.close(dir_fd)
 
