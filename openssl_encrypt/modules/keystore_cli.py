@@ -202,8 +202,9 @@ def _warn_keystore_unlocked(lock_path: str, why: str) -> None:
     )
 
 
-#: Largest keystore file a load accepts: the limit of the JSON validator
-#: (``SecureJSONValidator.MAX_JSON_SIZE``), which refuses anything larger.
+#: Largest keystore a load accepts, in characters of decoded text: the limit
+#: of the JSON validator (``SecureJSONValidator.MAX_JSON_SIZE``), which
+#: refuses anything larger. At most twice as many bytes are read from a file.
 MAX_KEYSTORE_FILE_SIZE = 1024 * 1024
 
 #: Largest keystore file whose content is compared (a keystore takes a few
@@ -450,15 +451,20 @@ def _walk_directory(directory: str) -> Tuple[str, Optional[str]]:
     return resolved, None
 
 
+# Decided once, at import: whether files can be opened, replaced and removed
+# relative to a directory descriptor on this platform.
+_DIR_FD_CAPABLE = (
+    hasattr(os, "geteuid")
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and {os.open, os.stat, os.readlink, os.unlink, os.rename} <= os.supports_dir_fd
+    and os.listdir in os.supports_fd
+)
+
+
 def _dir_fd_capable() -> bool:
     """Whether files can be opened, replaced and removed relative to a directory descriptor."""
-    return (
-        hasattr(os, "geteuid")
-        and hasattr(os, "O_NOFOLLOW")
-        and hasattr(os, "O_DIRECTORY")
-        and {os.open, os.stat, os.readlink, os.unlink, os.rename} <= os.supports_dir_fd
-        and os.listdir in os.supports_fd
-    )
+    return _DIR_FD_CAPABLE
 
 
 def _open_resolved_directory(directory: str) -> Optional[int]:
@@ -470,14 +476,20 @@ def _open_resolved_directory(directory: str) -> Optional[int]:
     directory that was checked, whatever happens to the names afterwards
     (gitlab#405: no second look-up by name between the check and the use).
 
+    Directories on the way are only passed through (``O_PATH`` where the
+    system has it), so one that can be entered but not listed - a home
+    directory with mode 0711 - is no obstacle. The last directory is opened
+    for reading when that is allowed (it is then listed and synced as well),
+    else also only for passing through.
+
     Args:
         directory: An absolute path without links, as resolved just before.
 
     Returns:
         A directory descriptor the caller closes; ``None`` where descriptors
         cannot be used like that (Windows), or the directory is missing or
-        cannot be opened for reading - the caller then works by name, as
-        before, and that operation reports what is wrong.
+        cannot be entered - the caller then works by name, as before, and
+        that operation reports what is wrong.
 
     Raises:
         KeystorePathError: On the 1.5 line, when a component has become a
@@ -485,18 +497,29 @@ def _open_resolved_directory(directory: str) -> Optional[int]:
     """
     if not _dir_fd_capable() or not os.path.isabs(directory):
         return None
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    base = os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    reading = base | os.O_RDONLY
+    passing = base | getattr(os, "O_PATH", os.O_RDONLY)
+    parts = [part for part in directory.split(os.sep) if part and part != "."]
     try:
-        fd = os.open(os.sep, flags)
+        fd = os.open(os.sep, passing if parts else reading)
     except OSError:
         return None
     try:
-        for part in directory.split(os.sep):
-            if not part or part == ".":
-                continue
-            try:
-                following = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
-            except OSError:
+        for index, part in enumerate(parts):
+            attempts = (
+                [passing] if index < len(parts) - 1 or reading == passing else [reading, passing]
+            )
+            following = None
+            for flags in attempts:
+                try:
+                    following = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+                    break
+                except PermissionError:
+                    continue  # may be entered but not listed
+                except OSError:
+                    break
+            if following is None:
                 became_a_link = part == ".."
                 if not became_a_link:
                     try:
@@ -510,22 +533,32 @@ def _open_resolved_directory(directory: str) -> Optional[int]:
                         "the keystore path changed while it was checked (a directory on "
                         "the way was replaced by a link); nothing was read or written"
                     ) from None
-                os.close(fd)
-                fd = -1
                 return None
-            os.close(fd)
-            fd = following
+            try:
+                os.close(fd)
+            finally:
+                fd = following  # closed below if the close above failed
         opened, fd = fd, -1
         return opened
     finally:
         if fd >= 0:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _keystore_read_refused(text: str) -> None:
     """Refuse a load on the 1.5 line; on the 1.4 line return (the file is read by name)."""
     if REFUSE_UNTRUSTED_DIRECTORY_LINKS:
         raise KeystorePathError(text)
+
+
+def _not_regular_for_read(given: str) -> str:
+    return (
+        f"the keystore path '{sanitize_for_display(str(given))}' leads to something that is "
+        "not a regular file; the keystore was not read"
+    )
 
 
 def _open_keystore_by_descriptor(given: str) -> Optional[int]:
@@ -542,22 +575,22 @@ def _open_keystore_by_descriptor(given: str) -> Optional[int]:
 
     Returns:
         A descriptor of the regular file, or ``None`` when the file is to be
-        opened by name as before: descriptors cannot be used here, the file
-        or its directory is missing or unreadable (the open by name reports
-        it), or - on the 1.4 line only, after a warning - a link belongs to
-        somebody else or the path is not a regular file.
+        opened by name: descriptors cannot be used here or the directory
+        cannot be entered, or - on the 1.4 line only, where the file is then
+        read as 1.4.9 read it - a link belongs to somebody else, the path is
+        not a regular file, or a step failed for another reason than a link
+        that appeared.
 
     Raises:
-        KeystorePathError: On the 1.5 line: a link on the way belongs to
-            somebody else, the links form a loop, or the path does not lead
-            to a regular file.
+        KeystorePathError: A name that was looked at turned into a link
+            before it was opened (both lines). On the 1.5 line also: a link
+            on the way belongs to somebody else, the links form a loop, or
+            the path does not lead to a regular file.
+        OSError: On the 1.5 line, whatever a step of the walk failed with
+            (the file is not opened by name instead).
     """
     if not _dir_fd_capable():
         return None
-    not_regular = (
-        f"the keystore path '{sanitize_for_display(str(given))}' leads to something that is "
-        "not a regular file; the keystore was not read"
-    )
     directory, foreign = _walk_directory(os.path.dirname(given) or ".")
     name = os.path.basename(given)
     for _hop in range(_KEYSTORE_LINK_HOPS + 1):
@@ -566,7 +599,7 @@ def _open_keystore_by_descriptor(given: str) -> Optional[int]:
             _warn_untrusted_directory_link(foreign)
             return None
         if name in ("", ".", ".."):
-            _keystore_read_refused(not_regular)
+            _keystore_read_refused(_not_regular_for_read(given))
             return None
         directory_fd = _open_resolved_directory(directory)
         if directory_fd is None:
@@ -575,6 +608,8 @@ def _open_keystore_by_descriptor(given: str) -> Optional[int]:
             try:
                 found = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             except OSError:
+                if REFUSE_UNTRUSTED_DIRECTORY_LINKS:
+                    raise
                 return None
             if stat.S_ISLNK(found.st_mode):
                 link_path = os.path.join(directory, name)
@@ -584,6 +619,8 @@ def _open_keystore_by_descriptor(given: str) -> Optional[int]:
                 try:
                     pointed = os.readlink(name, dir_fd=directory_fd)
                 except OSError:
+                    if REFUSE_UNTRUSTED_DIRECTORY_LINKS:
+                        raise
                     return None
                 pointed = os.path.join(directory, pointed)
                 directory, foreign = _walk_directory(os.path.dirname(pointed) or ".")
@@ -595,7 +632,15 @@ def _open_keystore_by_descriptor(given: str) -> Optional[int]:
                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
                     dir_fd=directory_fd,
                 )
-            except OSError:
+            except OSError as error:
+                if error.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
+                    # it was no link a moment ago: never follow it by name now
+                    raise KeystorePathError(
+                        "the keystore path changed while it was checked (the file was "
+                        "replaced by a link); the keystore was not read"
+                    ) from None
+                if REFUSE_UNTRUSTED_DIRECTORY_LINKS:
+                    raise
                 return None
             try:
                 regular = stat.S_ISREG(os.fstat(fd).st_mode)
@@ -604,7 +649,7 @@ def _open_keystore_by_descriptor(given: str) -> Optional[int]:
                 raise
             if not regular:
                 os.close(fd)
-                _keystore_read_refused(not_regular)
+                _keystore_read_refused(_not_regular_for_read(given))
                 return None
             return fd
         finally:
@@ -612,6 +657,47 @@ def _open_keystore_by_descriptor(given: str) -> Optional[int]:
     _keystore_read_refused(_untrusted_link_text(given, "the keystore was not read"))
     _warn_untrusted_directory_link(given)
     return None
+
+
+def _open_keystore_by_name_checked(given: str) -> int:
+    """Open a keystore by name on the 1.5 line, with the checks of the last place.
+
+    Used only where the directory could not be opened by descriptor. The
+    linked directories were already checked by :func:`_walk_directory`; here
+    a link in the last place has to pass the ownership rule, and the file is
+    opened without blocking and has to be a regular file.
+
+    Args:
+        given: The keystore path as the caller has it.
+
+    Returns:
+        A descriptor of the regular file.
+
+    Raises:
+        KeystorePathError: A foreign link in the last place, or no regular file.
+        OSError: The file cannot be opened.
+    """
+    found = os.lstat(given)
+    if stat.S_ISLNK(found.st_mode):
+        link_path = os.path.join(
+            os.path.realpath(os.path.dirname(given) or "."), os.path.basename(given)
+        )
+        if not _keystore_link_is_trusted(link_path, found):
+            raise KeystorePathError(_untrusted_link_text(link_path, "the keystore was not read"))
+    fd = os.open(given, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not regular:
+        os.close(fd)
+        raise KeystorePathError(_not_regular_for_read(given))
+    return fd
+
+
+# Whether the note about a keystore that is opened by name was printed.
+_BY_NAME_LOADS_REPORTED: set = set()
 
 
 def _open_keystore_for_read(keystore_path: Any):
@@ -631,12 +717,27 @@ def _open_keystore_for_read(keystore_path: Any):
     given = os.fsdecode(keystore_path)
     fd = _open_keystore_by_descriptor(given)
     if fd is None:
-        return open(given, "r")
+        if _dir_fd_capable() and not _BY_NAME_LOADS_REPORTED:
+            _BY_NAME_LOADS_REPORTED.add(True)
+            eprint(
+                "Note: a keystore file is opened by name here, not relative to its "
+                "checked directory (the directory cannot be opened that way, or the "
+                "path is read as release 1.4.9 read it)."
+            )
+        if not (REFUSE_UNTRUSTED_DIRECTORY_LINKS and hasattr(os, "geteuid")):
+            return open(given, "r")
+        fd = _open_keystore_by_name_checked(given)
     try:
         return open(fd, "r")
     except BaseException:
         os.close(fd)
         raise
+
+
+def _loaded_file_state(keystore_path: Any) -> Tuple[Any, ...]:
+    """The :func:`_content_state` of the file a load of this keystore reads now."""
+    with _open_keystore_for_read(keystore_path) as handle:
+        return _content_state(handle.buffer.read(2 * MAX_KEYSTORE_FILE_SIZE + 1))
 
 
 def _untrusted_link_text(link: str, consequence: str) -> str:
@@ -1084,14 +1185,17 @@ class PQCKeystore:
                 # same bytes, exactly as the text-mode file would (gitlab#405).
                 raw = None
                 try:
-                    # never more than a keystore may hold (a load refuses a
-                    # larger one anyway): no unbounded read of a huge file
-                    raw = f.buffer.read(MAX_KEYSTORE_FILE_SIZE + 1)
+                    # bounded: a load refuses more than MAX_KEYSTORE_FILE_SIZE
+                    # characters of DECODED text (the validator's limit, as
+                    # in 1.4.9). The bytes may be more than that - a file
+                    # with CRLF line ends - so twice the limit is read and
+                    # the decision stays with the validator.
+                    raw = f.buffer.read(2 * MAX_KEYSTORE_FILE_SIZE + 1)
                 except (AttributeError, TypeError, ValueError):
                     raw = None  # not a real file object (a stand-in in a test)
-                if isinstance(raw, bytes) and len(raw) > MAX_KEYSTORE_FILE_SIZE:
+                if isinstance(raw, bytes) and len(raw) > 2 * MAX_KEYSTORE_FILE_SIZE:
                     raise KeystoreCorruptedError(
-                        "Keystore file is too large " f"(more than {MAX_KEYSTORE_FILE_SIZE} bytes)"
+                        f"Keystore file is too large (more than {MAX_KEYSTORE_FILE_SIZE} characters)"
                     )
                 if isinstance(raw, bytes):
                     json_content = io.TextIOWrapper(
@@ -1264,12 +1368,28 @@ class PQCKeystore:
         expected = self._disk_state
         if expected is _STATE_UNKNOWN:
             return
+        target, directory_fd = _write_target_and_directory(self.keystore_path)
         try:
-            current = _path_state(*_write_target_and_directory(self.keystore_path))
+            current = _path_state(target, directory_fd)
         except FileNotFoundError:
             return  # nothing there to lose
-        except OSError:
-            return
+        except OSError as error:
+            if directory_fd is None or error.errno not in (
+                errno.ELOOP,
+                getattr(errno, "EMLINK", errno.ELOOP),
+            ):
+                return
+            # The target is a symbolic link that this save replaces by a
+            # regular file. What must not be lost is the file a load reads
+            # through that link - the one this object was loaded from.
+            try:
+                current = _loaded_file_state(self.keystore_path)
+            except FileNotFoundError:
+                return  # a dangling link: nothing there to lose
+            except (OSError, KeystoreError):
+                if expected is None:
+                    return  # creating: nothing behind the link that could be read
+                current = None  # was read at load time, cannot be read now
         if current != expected:
             logger.warning("Keystore %s: %s", self.keystore_path, KeystoreChangedError.REASON)
             raise KeystoreChangedError()

@@ -13,6 +13,7 @@
 
 import base64
 import contextlib
+import errno
 import io
 import json
 import os
@@ -536,6 +537,152 @@ class TestSaveStaysInTheCheckedDirectory:
         keystore.load_keystore(STRONG)
         keystore.save_keystore()
         assert keystore_cli.keystore_write_target(path) == os.path.realpath(os.fsdecode(path))
+
+
+class TestKeystoreFileSizeLimit:
+    """The size limit is the validator's, on the decoded text, as in 1.4.9."""
+
+    def test_crlf_keystore_just_over_a_mebibyte_of_bytes(self, keystore_path):
+        keystore = PQCKeystore(keystore_path)
+        keystore.load_keystore(STRONG)
+        keystore.keystore_data["padding"] = [[1] * 1000 for _ in range(110)]
+        keystore.save_keystore()
+        raw = open(keystore_path, "rb").read()
+        assert len(raw) < 1024 * 1024
+        crlf = raw.replace(b"\n", b"\r\n")  # what a Windows text-mode save wrote
+        assert len(crlf) > 1024 * 1024
+        with open(keystore_path, "wb") as handle:
+            handle.write(crlf)
+        again = PQCKeystore(keystore_path)
+        again.load_keystore(STRONG)
+        assert len(again.keystore_data["padding"]) == 110
+        again.save_keystore()
+
+    def test_text_over_the_limit_is_refused(self, keystore_path):
+        raw = open(keystore_path, "rb").read()
+        with open(keystore_path, "wb") as handle:
+            handle.write(raw + b" " * (1024 * 1024))
+        with pytest.raises(KeystoreCorruptedError):
+            PQCKeystore(keystore_path).load_keystore(STRONG)
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs POSIX permissions (not root)"
+)
+class TestDescriptorWalkDetails:
+    def test_directory_that_can_be_passed_but_not_listed(self, tmp_path, capsys):
+        """A 0711 parent (a home directory) is no reason to fall back to names."""
+        parent = tmp_path / "home"
+        (parent / "me").mkdir(parents=True)
+        path = str(parent / "me" / "keys.pqc")
+        PQCKeystore(path).create_keystore(STRONG)
+        os.chmod(parent, 0o311)
+        try:
+            fd = keystore_cli._open_resolved_directory(str(parent / "me"))
+            assert fd is not None
+            os.close(fd)
+            keystore = PQCKeystore(path)
+            keystore.load_keystore(STRONG)
+            keystore.save_keystore()
+        finally:
+            os.chmod(parent, 0o755)
+        assert "opened by name" not in capsys.readouterr().err
+
+    def test_keystore_directory_itself_not_listable(self, tmp_path):
+        directory = tmp_path / "locked"
+        directory.mkdir()
+        path = str(directory / "keys.pqc")
+        PQCKeystore(path).create_keystore(STRONG)
+        os.chmod(directory, 0o300)
+        try:
+            keystore = PQCKeystore(path)
+            keystore.load_keystore(STRONG)
+            keystore.add_key("ml-kem-768", b"P" * 64, b"S" * 64)
+            keystore.save_keystore()
+        finally:
+            os.chmod(directory, 0o755)
+        again = PQCKeystore(path)
+        again.load_keystore(STRONG)
+        assert len(again.list_keys()) == 1
+
+    def test_name_that_became_a_link_is_never_reopened_by_name(self, keystore_path):
+        """ELOOP from the no-follow open: refused on both lines."""
+        real_open = os.open
+        name = os.path.basename(keystore_path)
+
+        def racing(path, flags, mode=0o777, *, dir_fd=None):
+            if path == name and dir_fd is not None and flags & os.O_NOFOLLOW:
+                raise OSError(errno.ELOOP, "now a link")
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(keystore_cli.os, "open", racing):
+            with pytest.raises(KeystoreError) as refusal:
+                PQCKeystore(keystore_path).load_keystore(STRONG)
+        assert "changed while it was checked" in str(refusal.value)
+
+    def test_other_open_errors(self, keystore_path):
+        real_open = os.open
+        name = os.path.basename(keystore_path)
+        by_name = []
+
+        def failing(path, flags, mode=0o777, *, dir_fd=None):
+            if path == name and dir_fd is not None and flags & os.O_NOFOLLOW:
+                raise PermissionError(errno.EACCES, "no")
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        keystore = PQCKeystore(keystore_path)
+        with mock.patch.object(keystore_cli.os, "open", failing):
+            if REFUSES_LINKED_DIRECTORY:
+                with pytest.raises(PermissionError):
+                    keystore.load_keystore(STRONG)
+            else:
+                keystore.load_keystore(STRONG)  # read by name, as 1.4.9 read it
+                assert keystore.list_keys() == by_name
+
+    def test_fallback_by_name_is_announced_once_and_still_checked(self, tmp_path, capsys):
+        path = str(tmp_path / "keys.pqc")
+        PQCKeystore(path).create_keystore(STRONG)
+        (tmp_path / "theirs.pqc").symlink_to(path)
+        os.mkfifo(tmp_path / "pipe.pqc")
+        keystore_cli._BY_NAME_LOADS_REPORTED.clear()
+        with mock.patch.object(keystore_cli, "_open_resolved_directory", lambda directory: None):
+            PQCKeystore(path).load_keystore(STRONG)
+            PQCKeystore(path).load_keystore(STRONG)
+            err = capsys.readouterr().err
+            assert err.count("opened by name") == 1
+            if REFUSES_LINKED_DIRECTORY:
+                with _foreign(tmp_path / "theirs.pqc"):
+                    with pytest.raises(KeystoreError):
+                        PQCKeystore(str(tmp_path / "theirs.pqc")).load_keystore(STRONG)
+                with pytest.raises(KeystoreError):
+                    PQCKeystore(str(tmp_path / "pipe.pqc")).load_keystore(STRONG)
+
+    def test_change_behind_a_link_that_a_save_replaces(self, tmp_path):
+        """The target of the save is the link itself: compare with the file that was read."""
+        shared = tmp_path / "shared"
+        shared.mkdir()
+        real = shared / "keys.pqc"
+        PQCKeystore(str(real)).create_keystore(STRONG)
+        link = tmp_path / "mine.pqc"
+        link.symlink_to(real)
+        os.chmod(shared, 0o555)  # a save cannot write there: it replaces the link
+        try:
+            keystore = PQCKeystore(str(link))
+            keystore.load_keystore(STRONG)
+            assert keystore_cli.keystore_write_target(str(link)) == str(link)
+            other = bytearray(real.read_bytes())
+            other[-2] = ord(" ") if other[-2] != ord(" ") else ord("\n")
+            with open(real, "r+b") as handle:  # another writer changed the file meanwhile
+                handle.write(bytes(other))
+            with pytest.raises(keystore_cli.KeystoreChangedError):
+                keystore.save_keystore()
+            assert os.path.islink(link)
+            fresh = PQCKeystore(str(link))
+            fresh.load_keystore(STRONG)
+            fresh.save_keystore()  # unchanged since its load: the link is replaced
+            assert not os.path.islink(link)
+        finally:
+            os.chmod(shared, 0o755)
 
 
 class TestRefusalsSayWhy:
