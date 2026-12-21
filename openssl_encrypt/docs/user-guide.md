@@ -26,84 +26,34 @@
 
 ### Overview
 
-The Flutter Desktop GUI provides a cross-platform interface for OpenSSL Encrypt with enhanced usability and native performance. The GUI is available for Linux, macOS, and Windows.
-
-### Prerequisites
-
-#### Linux
-```bash
-# Install Flutter dependencies
-sudo apt-get update
-sudo apt-get install curl git unzip xz-utils zip libglu1-mesa
-
-# Install Flutter SDK
-git clone https://github.com/flutter/flutter.git -b stable
-export PATH="$PATH:`pwd`/flutter/bin"
-flutter doctor
-```
-
-#### macOS
-```bash
-# Install Xcode command line tools
-xcode-select --install
-
-# Install Flutter SDK
-git clone https://github.com/flutter/flutter.git -b stable
-export PATH="$PATH:`pwd`/flutter/bin"
-flutter doctor
-
-# Accept Xcode license
-sudo xcodebuild -license accept
-```
-
-#### Windows
-```powershell
-# Download Flutter SDK from https://flutter.dev/docs/get-started/install/windows
-# Extract to C:\flutter
-# Add C:\flutter\bin to PATH environment variable
-
-# Verify installation
-flutter doctor
-```
+The desktop GUI is a separate application, developed and released in its own
+project, **openssl_encrypt_gui** (https://gitlab.rm-rf.ch/world/openssl_encrypt_gui).
+This repository and its Flatpak (`com.opensslencrypt.OpenSSLEncrypt`) contain
+the command-line tool only; the GUI is not built from here. Building the GUI
+from source needs the Flutter SDK; the prerequisites are in the GUI project's
+README.
 
 ### Installation Options
 
-#### Option 1: Flatpak Installation (Linux only)
+#### Option 1: Flatpak (Linux only)
 
 **Prerequisites**: Flatpak must be installed on your system.
 
-**Option 1A: Install from Custom Repository**
 ```bash
-# Install Flatpak (if not already installed)
-# Ubuntu/Debian:
-sudo apt install flatpak
+# Add the repository
+flatpak remote-add --if-not-exists openssl-encrypt https://flatpak.rm-rf.ch/openssl-encrypt.flatpakrepo
 
-# Fedora:
-sudo dnf install flatpak
+# Install the command-line app
+flatpak install openssl-encrypt com.opensslencrypt.OpenSSLEncrypt
 
-# Add custom repository
-flatpak remote-add --if-not-exists custom-repo https://flatpak.rm-rf.ch/custom-repo.flatpakrepo
-
-# Install OpenSSL Encrypt with Flutter GUI
-flatpak install custom-repo com.opensslencrypt.OpenSSLEncrypt
-
-# Run the GUI application
-flatpak run com.opensslencrypt.OpenSSLEncrypt --gui
+# Run it
+flatpak run com.opensslencrypt.OpenSSLEncrypt --help
 ```
 
-**Option 1B: Build Flatpak Locally**
-```bash
-# Clone the repository
-git clone https://gitlab.rm-rf.ch/world/openssl_encrypt/
-cd openssl_encrypt
-
-# Build and install Flatpak with Flutter GUI
-cd flatpak
-./build-flatpak --build-flutter
-
-# Run the GUI application
-flatpak run com.opensslencrypt.OpenSSLEncrypt --gui
-```
+The desktop GUI is its own Flatpak app (`com.opensslencrypt.OpenSSLEncryptGui`), built
+from the GUI project. To build the command-line Flatpak locally, run
+`./build-flatpak.sh --local-install` in the `flatpak/` directory
+(`--build-flutter` is no longer accepted).
 
 #### Option 2: Manual Installation (All Platforms)
 
@@ -134,7 +84,7 @@ The desktop GUI is now maintained and released as its own project,
 **openssl_encrypt_gui** (https://gitlab.rm-rf.ch/world/openssl_encrypt_gui). It
 is no longer built from this repository. Install it one of these ways:
 
-- **Flatpak** (bundles the CLI and GUI together) — the recommended install.
+- **Flatpak** — the GUI's own Flatpak app (`com.opensslencrypt.OpenSSLEncryptGui`).
 - **From source** — clone `openssl_encrypt_gui` and follow its README to run
   `flutter build <linux|macos|windows> --release`, then put the resulting
   launcher on `PATH` as `openssl-encrypt-gui` (or point `OPENSSL_ENCRYPT_GUI` at
@@ -410,9 +360,9 @@ python -m openssl_encrypt.crypt ACTION [OPTIONS]
 | `--algorithm ml-kem-512-hybrid` | ML-KEM-512 + AES | Level 1 (AES-128 equivalent) |
 | `--algorithm ml-kem-768-hybrid` | ML-KEM-768 + AES | Level 3 (AES-192 equivalent) |
 | `--algorithm ml-kem-1024-hybrid` | ML-KEM-1024 + AES | Level 5 (AES-256 equivalent) |
-| `--algorithm hqc-128-hybrid` | HQC-128 + AES | Level 1 (code-based) |
-| `--algorithm hqc-192-hybrid` | HQC-192 + AES | Level 3 (code-based) |
-| `--algorithm hqc-256-hybrid` | HQC-256 + AES | Level 5 (code-based) |
+
+The HQC hybrids (`hqc-128-hybrid`, `hqc-192-hybrid`, `hqc-256-hybrid`) are
+read-only: existing files still decrypt, encrypting with them is refused.
 
 ## Graphical User Interface
 
@@ -510,8 +460,6 @@ python -m openssl_encrypt.crypt encrypt -i important.txt --algorithm ml-kem-768-
 # Maximum security with ML-KEM-1024
 python -m openssl_encrypt.crypt encrypt -i top_secret.pdf --algorithm ml-kem-1024-hybrid
 
-# Alternative quantum-resistant algorithm (HQC)
-python -m openssl_encrypt.crypt encrypt -i data.txt --algorithm hqc-256-hybrid
 ```
 
 #### Custom Security Configuration
@@ -531,15 +479,16 @@ python -m openssl_encrypt.crypt encrypt -i file.txt \
 
 #### Keystore Operations
 ```bash
-# Create a new keystore
-python -m openssl_encrypt.keystore_cli_main create --keystore-path my_keys.pqc
+# Create a new keystore (the keystore tool is a module of its own;
+# --keystore goes before the command)
+python -m openssl_encrypt.modules.keystore_cli --keystore my_keys.pqc create
+
+# Encrypt using the keystore (the first encryption creates the key)
+python -m openssl_encrypt.crypt encrypt -i file.txt \
+    --keystore my_keys.pqc --algorithm ml-kem-768-hybrid
 
 # List keys in keystore
-python -m openssl_encrypt.keystore_cli_main list-keys --keystore-path my_keys.pqc
-
-# Encrypt using keystore key
-python -m openssl_encrypt.crypt encrypt -i file.txt \
-    --keystore my_keys.pqc --use-keystore-key --algorithm ml-kem-768-hybrid
+python -m openssl_encrypt.modules.keystore_cli --keystore my_keys.pqc list-keys
 ```
 
 ## Password Management
@@ -555,11 +504,11 @@ python -m openssl_encrypt.crypt encrypt -i file.txt \
 
 ```bash
 # Generate a 20-character password with all character types
-python -m openssl_encrypt.crypt generate-password --length 20 \
+python -m openssl_encrypt.crypt generate-password 20 \
     --use-lowercase --use-uppercase --use-digits --use-special
 
 # Generate a simple alphanumeric password
-python -m openssl_encrypt.crypt generate-password --length 16 \
+python -m openssl_encrypt.crypt generate-password 16 \
     --use-lowercase --use-uppercase --use-digits
 
 # Generate and use a random password for encryption.
@@ -680,32 +629,19 @@ For large files, OpenSSL Encrypt automatically uses streaming chunked encryption
 #### When It Activates
 
 Streaming mode activates automatically when all of the following are true:
-- Input file size is **above 10 MB** (configurable)
+- Input file size is **above 10 MB**
 - An **AEAD algorithm** is selected (AES-GCM, ChaCha20-Poly1305, XChaCha20-Poly1305, AES-GCM-SIV, AES-SIV)
 - Input is a **file** (not piped bytes)
 
-#### CLI Options
+There is nothing to configure on the command line: the `encrypt` command
+does not accept `--chunk-size`, `--no-streaming` or `--streaming-threshold`,
+and uses 1 MiB chunks.
 
-| Option | Description | Default |
-|--------|-------------|---------|
-| `--chunk-size SIZE` | Chunk size for streaming (e.g., `512K`, `1M`, `4M`) | `1M` |
-| `--no-streaming` | Disable streaming, load entire file into memory | Off |
-| `--streaming-threshold SIZE` | File size threshold for auto-activation | `10M` |
-
-#### Examples
+#### Example
 
 ```bash
 # Encrypt a large file (streaming auto-activates for files >10 MB)
 python -m openssl_encrypt.crypt encrypt -i database_backup.sql --algorithm aes-gcm
-
-# Use larger chunks for better throughput on fast storage
-python -m openssl_encrypt.crypt encrypt -i video.mp4 --algorithm aes-gcm --chunk-size 4M
-
-# Force one-shot encryption (loads entire file into memory)
-python -m openssl_encrypt.crypt encrypt -i largefile.bin --algorithm aes-gcm --no-streaming
-
-# Lower the threshold to stream smaller files
-python -m openssl_encrypt.crypt encrypt -i data.bin --algorithm chacha20-poly1305 --streaming-threshold 1M
 ```
 
 ### Dual Encryption
@@ -714,10 +650,10 @@ Combine password-based encryption with keystore keys for enhanced security:
 
 ```bash
 # Create keystore and encrypt with dual protection
+# (prompts for the file password and the keystore password)
 python -m openssl_encrypt.crypt encrypt -i critical.txt \
     --algorithm ml-kem-768-hybrid \
-    --keystore secure.pqc --use-keystore-key \
-    --password "additional-password"
+    --keystore secure.pqc --auto-create-keystore --dual-encrypt-key
 ```
 
 ### Batch Operations

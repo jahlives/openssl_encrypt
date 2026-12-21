@@ -8,10 +8,7 @@
 # Download and install (all dependencies included)
 flatpak install --user https://gitlab.rm-rf.ch/world/openssl_encrypt/-/packages/latest/openssl-encrypt-flatpak.flatpak
 
-# Run GUI
-flatpak run com.opensslencrypt.OpenSSLEncrypt --gui
-
-# Or CLI
+# Run the CLI (the desktop GUI is a separate Flatpak app, com.opensslencrypt.OpenSSLEncryptGui)
 flatpak run com.opensslencrypt.OpenSSLEncrypt encrypt -i myfile.txt
 ```
 
@@ -358,7 +355,6 @@ Flatpak provides a sandboxed application with all dependencies pre-built and inc
 
 - ✅ All post-quantum cryptography libraries (liboqs, liboqs-python)
 - ✅ Threefish cipher support
-- ✅ Flutter GUI with native Wayland/X11 support
 - ✅ All Python dependencies
 - ✅ Isolated from system packages (sandbox security)
 
@@ -378,10 +374,7 @@ Flatpak provides a sandboxed application with all dependencies pre-built and inc
 
 3. **Run the application:**
    ```bash
-   # GUI mode (Flutter desktop app)
-   flatpak run com.opensslencrypt.OpenSSLEncrypt --gui
-
-   # CLI mode
+   # The Flatpak is the command-line app
    flatpak run com.opensslencrypt.OpenSSLEncrypt --help
 
    # Encrypt a file
@@ -462,18 +455,14 @@ alias openssl-encrypt='flatpak run com.opensslencrypt.OpenSSLEncrypt'
 
 # After sourcing your profile:
 openssl-encrypt encrypt -i myfile.txt
-openssl-encrypt --gui
 ```
 
 #### Flatpak-Specific Features
 
-**GUI Mode:**
-The Flatpak includes a Flutter desktop application with:
-- Native Wayland and X11 support
-- Drag & drop file operations
-- Real-time progress monitoring
-- Configuration profiles
-- Dark/light theme switching
+**Desktop GUI:**
+This Flatpak is the command-line app. The desktop GUI is a separate
+application with its own Flatpak (`com.opensslencrypt.OpenSSLEncryptGui`), built from the
+`openssl_encrypt_gui` project.
 
 **Sandboxing:**
 The application runs in a secure sandbox with limited system access:
@@ -502,7 +491,6 @@ flatpak override --user com.opensslencrypt.OpenSSLEncrypt \
 - ✅ **Sandboxed security** - Isolated from system
 - ✅ **Cross-distribution** - Works on any Linux distro
 - ✅ **No conflicts** - Doesn't affect system packages
-- ✅ **GUI included** - Flutter desktop app pre-installed
 
 #### Disadvantages
 
@@ -518,8 +506,8 @@ flatpak override --user com.opensslencrypt.OpenSSLEncrypt \
 # For X11 systems, allow local connections
 xhost +local:
 
-# Then run GUI mode
-flatpak run com.opensslencrypt.OpenSSLEncrypt --gui
+# Then start the desktop GUI (its own Flatpak app)
+flatpak run com.opensslencrypt.OpenSSLEncryptGui
 ```
 
 **Permission denied downloading packages:**
