@@ -1308,6 +1308,31 @@ def _reject_unapplied_hkdf_algorithm(hash_config, format_version, xor_mode) -> N
 _CASCADE_HKDF_HASHES_READERS_ACCEPT = ("sha256", "sha384", "sha512", "sha3-256", "blake2b")
 # gitlab#314 (W-19): the streaming chunk sizes every reader schema accepts.
 _STREAMING_CHUNK_SIZE_BOUNDS = (1024, 64 * 1024 * 1024)
+
+
+def _checked_streaming_chunk_size(value):
+    """Return the streaming chunk size recorded in a file header, checked.
+
+    The metadata schema bounds this value already; the reader checks it again
+    at the point of use so that the chunk reader's allocation limit never
+    rests on the schema validator alone (gitlab#339).
+
+    Args:
+        value: ``streaming.chunk_size`` as parsed from the file header.
+
+    Returns:
+        The chunk size.
+
+    Raises:
+        ValidationError: If the value is not a positive integer.
+    """
+    # 1.4 line: only what can never have decrypted is refused here; the
+    # schema keeps enforcing its own bounds as in every earlier 1.4 release.
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValidationError("Invalid streaming chunk size in file metadata")
+    return value
+
+
 # gitlab#309 / gitlab#313: algorithm families whose files only the format 5 / 6
 # readers accept; a current writer produced files nothing can open.
 _READ_ONLY_HYBRID_PREFIXES = ("mayo-", "cross-", "hqc-")
@@ -15293,7 +15318,7 @@ def decrypt_file(
 
         streaming_meta = metadata["streaming"]
         nonce_prefix = base64.b64decode(streaming_meta["nonce_prefix"])
-        streaming_chunk_size = streaming_meta["chunk_size"]
+        streaming_chunk_size = _checked_streaming_chunk_size(streaming_meta["chunk_size"])
         expected_chunk_count = streaming_meta["chunk_count"]
 
         # Honor the file's XChaCha nonce format (absent => legacy 1) so 1.4.x
