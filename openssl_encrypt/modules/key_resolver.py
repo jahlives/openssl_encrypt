@@ -128,9 +128,29 @@ class KeyResolver:
 
         # Priority 1: Local identities (fast)
         logger.debug("Checking local identity store...")
-        local_identity = self.identity_store.get_by_name(
-            identifier, passphrase=None, load_private_keys=load_private_keys
-        )
+        # gitlab#419: only a NAME is looked up by name. The name rule refuses
+        # "@" and ":", so an e-mail address or a fingerprint used to end the
+        # resolution with "Invalid identity name" before the keyserver was
+        # asked. A full fingerprint is matched against the local store by
+        # value; an address has no local index and goes to the keyserver,
+        # whose binding, signature and confirmation checks below are unchanged.
+        from .key_bundle import identifier_kind
+
+        kind = identifier_kind(identifier)
+        if kind == "name":
+            local_identity = self.identity_store.get_by_name(
+                identifier, passphrase=None, load_private_keys=load_private_keys
+            )
+        elif kind == "fingerprint":
+            local_identity = self.identity_store.get_by_fingerprint(
+                identifier.lower(), passphrase=None, load_private_keys=False
+            )
+            if local_identity is not None and load_private_keys:
+                local_identity = self.identity_store.get_by_name(
+                    local_identity.name, passphrase=None, load_private_keys=True
+                )
+        else:
+            local_identity = None
 
         if local_identity:
             logger.info(f"Found '{identifier}' in local store")
