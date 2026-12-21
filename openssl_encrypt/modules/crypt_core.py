@@ -12582,6 +12582,12 @@ def _recover_envelope_dek(
             _want, _mat, _fn = "pqc", recovery_private_key, unlock_pqc_slot
         else:
             raise ValidationError("No password or recovery credential supplied")
+        if _want == "passphrase":
+            # gitlab#339: the summed Argon2id cost of the passphrase slots
+            # goes through the KDF ceilings before the first one runs.
+            from .recovery_slots import enforce_passphrase_slot_cost
+
+            enforce_passphrase_slot_cost(slots, allow_high_kdf_cost=allow_high_kdf_cost)
         for slot in slots:
             if slot.get("type") != _want:
                 continue
@@ -15038,6 +15044,12 @@ def decrypt_file(
             _want_type, _material = "passphrase", recovery_passphrase
         else:
             _want_type, _material = "pqc", recovery_private_key
+        if _want_type == "passphrase":
+            # gitlab#339: the summed Argon2id cost of the passphrase slots
+            # goes through the KDF ceilings before the first one runs.
+            from .recovery_slots import enforce_passphrase_slot_cost
+
+            enforce_passphrase_slot_cost(_slots, allow_high_kdf_cost=allow_high_kdf_cost)
         for _slot in _slots:
             if _slot.get("type") != _want_type:
                 continue

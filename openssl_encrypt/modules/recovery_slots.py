@@ -29,7 +29,7 @@ import json
 import os
 import secrets
 import sys
-from typing import List
+from typing import List, Optional
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -421,6 +421,78 @@ def unlock_passphrase_slot(slot: dict, passphrase: bytes) -> bytearray:
         return unwrap_dek(base64.b64decode(slot["wrap"]), kek)
     finally:
         secure_memzero(kek)
+
+
+def passphrase_slot_cost(slots) -> tuple:
+    """Estimate the work of trying a recovery passphrase against a slot set.
+
+    A recovery passphrase is tried against every passphrase slot in turn until
+    one unwraps, so the worst case is the SUM of the slots' Argon2id runs
+    (memory is used by one run at a time, so the peak is the maximum). The
+    parameters come from the unauthenticated header. Slots whose parameters
+    :func:`_validate_argon2_params` refuses never reach the KDF and count as
+    nothing.
+
+    Args:
+        slots: The file's ``dek_slots`` list (untrusted).
+
+    Returns:
+        tuple: ``(time_seconds, peak_memory_kb)`` over all passphrase slots.
+    """
+    from .decryption_estimator import estimate_standalone_kdf
+
+    total_seconds = 0.0
+    peak_memory_kb = 0
+    for slot in slots if isinstance(slots, list) else []:
+        if not isinstance(slot, dict) or slot.get("type") != "passphrase":
+            continue
+        params = slot.get("params")
+        argon2_params = params.get("argon2") if isinstance(params, dict) else None
+        if not isinstance(argon2_params, dict):
+            continue
+        try:
+            _validate_argon2_params(
+                argon2_params.get("time_cost"),
+                argon2_params.get("memory_cost"),
+                argon2_params.get("parallelism"),
+            )
+        except Exception:  # noqa: BLE001 - refused before the KDF, costs nothing
+            continue
+        seconds, memory_kb = estimate_standalone_kdf("argon2", argon2_params)
+        total_seconds += seconds
+        peak_memory_kb = max(peak_memory_kb, memory_kb)
+    return (total_seconds, peak_memory_kb)
+
+
+def enforce_passphrase_slot_cost(
+    slots, allow_high_kdf_cost: bool = False, interactive: Optional[bool] = None
+) -> None:
+    """Refuse a recovery-passphrase unlock whose slot set costs too much.
+
+    gitlab#339: the per-slot bounds and the slot-count cap still allow a
+    crafted file to ask for minutes of Argon2id before the slot-set MAC can
+    reject it. The summed cost goes through the same ceilings, with the same
+    override and the same interactive confirmation, as the main key
+    derivation. A set written by this program (default parameters) is far
+    below them.
+
+    Args:
+        slots: The file's ``dek_slots`` list (untrusted).
+        allow_high_kdf_cost: Explicit override (``--allow-high-kdf-cost``).
+        interactive: Whether to ask; ``None`` resolves to ``sys.stdin.isatty()``.
+
+    Raises:
+        ValidationError: Over a ceiling and neither overridden nor confirmed.
+    """
+    from .decryption_estimator import enforce_memory_ceiling, enforce_time_ceiling
+
+    total_seconds, peak_memory_kb = passphrase_slot_cost(slots)
+    enforce_memory_ceiling(
+        peak_memory_kb, allow_high_kdf_cost=allow_high_kdf_cost, interactive=interactive
+    )
+    enforce_time_ceiling(
+        total_seconds, allow_high_kdf_cost=allow_high_kdf_cost, interactive=interactive
+    )
 
 
 # --- PQC recipient recovery slots ----------------------------------------
