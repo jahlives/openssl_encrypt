@@ -2645,6 +2645,13 @@ def _add_key_to_keystore_locked(
     return key_id
 
 
+#: Commands the parser knows but the tool does not carry out, with the way out.
+UNIMPLEMENTED_COMMANDS = {
+    "import-key": "use import-qr, or PQCKeystore.import_key from Python",
+    "export-key": "use export-qr, or PQCKeystore.export_key from Python",
+}
+
+
 def main():
     """
     Main CLI entrypoint for keystore management
@@ -2686,16 +2693,17 @@ def main():
     create_parser.add_argument("--force", action="store_true", help="Overwrite existing keystore")
 
     # Add key
-    add_parser = subparsers.add_parser("add-key", help="Add a key to the keystore")
-    add_parser.add_argument("algorithm", help="The PQC algorithm name")
+    add_parser = subparsers.add_parser(
+        "add-key",
+        help="Generate a new key pair and add it to the keystore (prints the key ID)",
+    )
+    add_parser.add_argument(
+        "algorithm",
+        type=_add_key_algorithm,
+        help="Key type: " + ", ".join(ADD_KEY_ALGORITHMS),
+    )
     add_parser.add_argument("--key-description", help="Description of the key")
     add_parser.add_argument("--key-tags", help="Comma-separated list of tags")
-    add_parser.add_argument(
-        "--prompt-key-password",
-        action="store_true",
-        help="Use a separate password for the key",
-    )
-    add_parser.add_argument("--key-password-file", help="File containing the key password")
 
     # List keys
     list_parser = subparsers.add_parser("list-keys", help="List keys in the keystore")
@@ -2740,7 +2748,9 @@ def main():
     )
 
     # Import key
-    import_parser = subparsers.add_parser("import-key", help="Import a key from a file")
+    import_parser = subparsers.add_parser(
+        "import-key", help="Not implemented (use import-qr or the Python API)"
+    )
     import_parser.add_argument("key_file", help="Path to the key file")
     import_parser.add_argument("--key-file-password", help="Password for the key file")
     import_parser.add_argument("--key-description", help="Description for the imported key")
@@ -2753,7 +2763,9 @@ def main():
     import_parser.add_argument("--key-password-file", help="File containing the key password")
 
     # Export key
-    export_parser = subparsers.add_parser("export-key", help="Export a key to a file")
+    export_parser = subparsers.add_parser(
+        "export-key", help="Not implemented (use export-qr or the Python API)"
+    )
     export_parser.add_argument("key_id", help="The key ID to export")
     export_parser.add_argument("output_file", help="Path to save the key")
     export_parser.add_argument(
@@ -2827,6 +2839,13 @@ def main():
     # Parse arguments
     args = parser.parse_args()
 
+    if args.command in UNIMPLEMENTED_COMMANDS:
+        # a usage error (exit 2), not a run that looks like it failed half-way
+        parser.error(
+            f"{args.command} is not implemented in the command-line tool; "
+            + UNIMPLEMENTED_COMMANDS[args.command]
+        )
+
     # Get keystore password
     keystore_password = None
     if args.keystore_password:
@@ -2876,10 +2895,7 @@ def main():
                 eprint(f"Security level: {security_level.value}")
 
         elif args.command == "add-key":
-            # Not implemented in CLI, requires keypair
-            eprint("This command is not implemented in the CLI.")
-            eprint("Use the programmatic API to add keys.")
-            return 1
+            return handle_add_key_command(args, keystore_password)
 
         elif args.command == "list-keys":
             # Prompt for password if not provided
@@ -2896,7 +2912,8 @@ def main():
             if args.json:
                 import json
 
-                eprint(json.dumps(keys, indent=2))
+                # the document goes to stdout (gitlab#404); notes stay on stderr
+                print(json.dumps(keys, indent=2))
             else:
                 if not keys:
                     eprint("No keys in keystore")
@@ -2992,6 +3009,13 @@ def main():
                 use_master_password = True
             elif args.convert_key_to_separate:
                 use_master_password = False
+                eprint(
+                    "Warning: the encrypt and decrypt commands cannot supply a separate key "
+                    "password yet. A key converted this way is not picked for encryption and "
+                    "cannot be used with --key-id, and files that already use it cannot be "
+                    "decrypted with this keystore until the key is converted back "
+                    "(--convert-key-to-master)."
+                )
 
             # Prompt for keystore password
             if not keystore_password:
@@ -3105,18 +3129,6 @@ def main():
             keystore.close()
             eprint(f"Keystore '{args.keystore}' is now in the authenticated v2 format.")
 
-        elif args.command == "import-key":
-            # Not implemented in CLI
-            eprint("This command is not implemented in the CLI.")
-            eprint("Use the programmatic API to import keys.")
-            return 1
-
-        elif args.command == "export-key":
-            # Not implemented in CLI
-            eprint("This command is not implemented in the CLI.")
-            eprint("Use the programmatic API to export keys.")
-            return 1
-
         elif args.command == "export-qr":
             # Export key as QR code(s)
             return handle_export_qr_command(args, keystore_password)
@@ -3150,6 +3162,94 @@ def main():
         eprint(f"Error: {sanitize_for_display(str(e))}")
         return 1
 
+    return 0
+
+
+#: Key types ``add-key`` generates: the ones a keystore key is used for.
+ADD_KEY_ALGORITHMS = ("ml-kem-512", "ml-kem-768", "ml-kem-1024")
+
+
+def _add_key_algorithm(text: str) -> str:
+    """Parse the algorithm argument of ``add-key``.
+
+    Args:
+        text: The name as typed; case and a ``-hybrid`` suffix are ignored.
+
+    Returns:
+        The name under which the key is stored.
+
+    Raises:
+        argparse.ArgumentTypeError: Not a key type the keystore generates.
+    """
+    name = str(text).strip().lower()
+    if name.endswith("-hybrid"):
+        name = name[: -len("-hybrid")]
+    if name not in ADD_KEY_ALGORITHMS:
+        raise argparse.ArgumentTypeError(
+            "unsupported key type; choose one of: " + ", ".join(ADD_KEY_ALGORITHMS)
+        )
+    return name
+
+
+def handle_add_key_command(args, keystore_password) -> int:
+    """Generate a key pair and store it in an existing keystore (gitlab#404).
+
+    The key ID (generated, never chosen: files name their key by it) is the
+    only thing written to stdout. The private key is sealed under the
+    keystore password and never printed. A key with a password of its own is
+    not offered: the encrypt and decrypt commands have no way to supply one.
+
+    Args:
+        args: The parsed ``add-key`` command line.
+        keystore_password: The keystore password if one was given, else None.
+
+    Returns:
+        The exit code.
+    """
+    if not os.path.exists(args.keystore):
+        eprint(
+            f"Keystore not found at {sanitize_for_display(str(args.keystore))}; "
+            "create it first with the 'create' command"
+        )
+        return 1
+
+    if not keystore_password:
+        keystore_password = getpass.getpass("Enter keystore password: ")
+
+    tags = [tag.strip() for tag in (args.key_tags or "").split(",") if tag.strip()]
+
+    from .pqc import PQCipher
+
+    # one writer at a time from the load to the save (gitlab#382)
+    with keystore_write_lock(args.keystore):
+        keystore = PQCKeystore(args.keystore)
+        try:
+            keystore.load_keystore(keystore_password)
+            public_key, private_key = PQCipher(args.algorithm, quiet=True).generate_keypair()
+            try:
+                key_id = keystore.add_key(
+                    algorithm=args.algorithm,
+                    public_key=public_key,
+                    private_key=private_key,
+                    description=args.key_description or "",
+                    tags=tags,
+                    use_master_password=True,
+                )
+                keystore.save_keystore()
+            finally:
+                # wipes a mutable buffer; an immutable one is only dropped
+                secure_memzero(private_key)
+                del private_key
+        finally:
+            keystore.close()
+
+    print(key_id)
+    if not args.quiet:
+        eprint(f"Added a new {args.algorithm} key to {sanitize_for_display(str(args.keystore))}")
+        eprint(
+            "Encryptions with this key type and keystore use the newest key; "
+            "--key-id names a specific one."
+        )
     return 0
 
 

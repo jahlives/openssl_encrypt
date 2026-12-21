@@ -75,6 +75,194 @@ def _fresh_notes():
     yield
 
 
+class TestAddKey:
+    @needs_pqc
+    def test_generates_and_stores_a_key(self, keystore_path):
+        code, out, err = _main(
+            "--keystore",
+            keystore_path,
+            "--keystore-password",
+            STRONG,
+            "add-key",
+            "ml-kem-768",
+            "--key-description",
+            "rotation 2027",
+            "--key-tags",
+            "work, backup",
+        )
+        assert code == 0, err
+        key_id = out.strip()
+        assert UUID.match(key_id), out
+        assert "not implemented" not in err
+
+        keystore = PQCKeystore(keystore_path)
+        keystore.load_keystore(STRONG)
+        (entry,) = keystore.list_keys()
+        assert entry["key_id"] == key_id
+        assert entry["algorithm"] == "ml-kem-768"
+        assert entry["description"] == "rotation 2027"
+        assert entry["tags"] == ["work", "backup"]
+        assert entry["use_master_password"] is True
+        public_key, private_key = keystore.get_key(key_id)
+        assert len(public_key) == 1184 and len(private_key) == 2400
+
+        # the private key is nowhere in what the command printed
+        for text in (out, err):
+            assert base64.b64encode(bytes(private_key)).decode()[:40] not in text
+            assert bytes(private_key).hex()[:40] not in text
+
+    @needs_pqc
+    def test_hybrid_spelling_names_the_same_key_type(self, keystore_path):
+        code, out, err = _main(
+            "--keystore",
+            keystore_path,
+            "--keystore-password",
+            STRONG,
+            "--quiet",
+            "add-key",
+            "ML-KEM-1024-hybrid",
+        )
+        assert code == 0, err
+        keystore = PQCKeystore(keystore_path)
+        keystore.load_keystore(STRONG)
+        assert [k["algorithm"] for k in keystore.list_keys()] == ["ml-kem-1024"]
+
+    @needs_pqc
+    def test_second_key_for_one_algorithm(self, keystore_path):
+        ids = []
+        for _ in range(2):
+            code, out, err = _main(
+                "--keystore", keystore_path, "--keystore-password", STRONG, "add-key", "ml-kem-512"
+            )
+            assert code == 0, err
+            ids.append(out.strip())
+        assert ids[0] != ids[1]
+        keystore = PQCKeystore(keystore_path)
+        keystore.load_keystore(STRONG)
+        assert sorted(k["key_id"] for k in keystore.list_keys()) == sorted(ids)
+
+    def test_unknown_algorithm_is_a_usage_error(self, keystore_path):
+        code, out, err = _main(
+            "--keystore", keystore_path, "--keystore-password", STRONG, "add-key", "rot13"
+        )
+        assert code == 2
+        assert out == ""
+
+    def test_missing_keystore_is_not_created(self, tmp_path):
+        path = str(tmp_path / "absent.pqc")
+        code, out, err = _main(
+            "--keystore", path, "--keystore-password", STRONG, "add-key", "ml-kem-768"
+        )
+        assert code == 1
+        assert out == ""
+        assert not os.path.exists(path)
+
+    def test_wrong_password_adds_nothing(self, keystore_path):
+        before = open(keystore_path, "rb").read()
+        code, out, err = _main(
+            "--keystore",
+            keystore_path,
+            "--keystore-password",
+            STRONG + "x",
+            "add-key",
+            "ml-kem-768",
+        )
+        assert code == 1
+        assert out == ""
+        assert open(keystore_path, "rb").read() == before
+
+    @pytest.mark.parametrize("option", ["--prompt-key-password", "--key-password-file"])
+    def test_no_separate_key_password(self, keystore_path, tmp_path, option):
+        """Nothing in the encrypt / decrypt commands could supply such a password."""
+        before = open(keystore_path, "rb").read()
+        extra = [option] if option == "--prompt-key-password" else [option, str(tmp_path / "pw")]
+        code, out, err = _main(
+            "--keystore",
+            keystore_path,
+            "--keystore-password",
+            STRONG,
+            "add-key",
+            "ml-kem-768",
+            *extra,
+        )
+        assert code == 2
+        assert out == ""
+        assert open(keystore_path, "rb").read() == before
+
+
+class TestStubsAndUnusableKeys:
+    @pytest.mark.parametrize(
+        "argv", [["import-key", "some.key"], ["export-key", "some-id", "out.key"]]
+    )
+    def test_unimplemented_commands_are_usage_errors(self, keystore_path, argv):
+        before = open(keystore_path, "rb").read()
+        code, out, err = _main("--keystore", keystore_path, "--keystore-password", STRONG, *argv)
+        assert code == 2
+        assert out == ""
+        assert "not implemented" in err
+        assert open(keystore_path, "rb").read() == before
+
+    def test_separate_key_password_is_announced_as_unusable(self, keystore_path):
+        key_id = keystore_cli.add_key_to_keystore(
+            keystore_path, "ml-kem-768", b"P" * 64, b"S" * 64, STRONG, quiet=True
+        )
+        with mock.patch.object(keystore_cli.getpass, "getpass", return_value=KEY_PASSWORD):
+            code, out, err = _main(
+                "--keystore",
+                keystore_path,
+                "--keystore-password",
+                STRONG,
+                "change-key-password",
+                key_id,
+                "--convert-key-to-separate",
+            )
+        assert code == 0, err
+        assert "Warning" in err and "--key-id" in err
+        assert KEY_PASSWORD not in out + err
+        keystore = PQCKeystore(keystore_path)
+        keystore.load_keystore(STRONG)
+        assert keystore.list_keys()[0]["use_master_password"] is False  # warned, not refused
+
+    def test_no_warning_without_a_separate_password(self, keystore_path):
+        key_id = keystore_cli.add_key_to_keystore(
+            keystore_path, "ml-kem-768", b"P" * 64, b"S" * 64, STRONG, quiet=True
+        )
+        code, out, err = _main(
+            "--keystore",
+            keystore_path,
+            "--keystore-password",
+            STRONG,
+            "change-key-password",
+            key_id,
+            "--convert-key-to-master",
+        )
+        assert code == 0, err
+        assert "Warning" not in err
+
+
+class TestListKeysJson:
+    def test_empty_keystore_prints_a_json_list_on_stdout(self, keystore_path):
+        code, out, err = _main(
+            "--keystore", keystore_path, "--keystore-password", STRONG, "list-keys", "--json"
+        )
+        assert code == 0, err
+        assert json.loads(out) == []
+
+    def test_entries_are_on_stdout_without_key_material(self, keystore_path):
+        keystore_cli.add_key_to_keystore(
+            keystore_path, "ml-kem-768", b"P" * 64, b"S" * 64, STRONG, description="d"
+        )
+        code, out, err = _main(
+            "--keystore", keystore_path, "--keystore-password", STRONG, "list-keys", "--json"
+        )
+        assert code == 0, err
+        (entry,) = json.loads(out)
+        assert entry["algorithm"] == "ml-kem-768"
+        assert "private_key" not in entry and "public_key" not in entry and "salt" not in entry
+        assert base64.b64encode(b"S" * 64).decode() not in out + err
+        assert "{" not in err  # the document is not repeated on stderr
+
+
 def _foreign(link_path):
     """Make the ownership rule treat one link as somebody else's."""
     real = keystore_cli._keystore_link_is_trusted

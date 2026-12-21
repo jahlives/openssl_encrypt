@@ -68,7 +68,7 @@ python -m openssl_encrypt.modules.keystore_cli \
 ```
 
 2. **Encrypt a file** (the first encryption with an algorithm creates that
-   algorithm's key in the keystore; there is no separate "generate key" command):
+   algorithm's key in the keystore; `add-key` adds further keys):
 ```bash
 python -m openssl_encrypt.crypt encrypt -i document.pdf \
     --keystore secure.pqc \
@@ -149,6 +149,8 @@ python -m openssl_encrypt.modules.keystore_cli --keystore PATH list-keys
 **Options:**
 - `--keystore PATH` (before the command): Path to the keystore file
 - `--keystore-password PASSWORD` (before the command): Keystore password (will prompt if not provided)
+- `--json` (after the command): Print the list as a JSON document on stdout
+  (IDs, algorithm, creation time, description, tags; no key material)
 
 **Examples:**
 ```bash
@@ -164,11 +166,43 @@ python -m openssl_encrypt.modules.keystore_cli \
     list-keys
 ```
 
-#### Adding keys
-The keystore tool has no command that generates a key (`add-key` exists but
-only reports that it is not implemented). A key is created by the main CLI
-the first time a file is encrypted with an algorithm for which the keystore
-holds no key; later encryptions with that algorithm reuse it.
+#### add-key
+Generate a new key pair and store it in an existing keystore, protected by
+the keystore password. The key ID is printed on stdout (it is generated, not
+chosen); everything else goes to stderr. The private key is never shown.
+
+**Syntax:**
+```bash
+python -m openssl_encrypt.modules.keystore_cli --keystore PATH add-key ALGORITHM [OPTIONS]
+```
+
+`ALGORITHM` is `ml-kem-512`, `ml-kem-768` or `ml-kem-1024` (a `-hybrid`
+suffix is accepted and ignored).
+
+**Options:**
+- `--key-description TEXT`: Description shown by `list-keys`
+- `--key-tags TAGS`: Comma-separated tags
+
+**Examples:**
+```bash
+# Add a second ML-KEM-768 key, e.g. to rotate keys
+python -m openssl_encrypt.modules.keystore_cli --keystore secure.pqc \
+    add-key ml-kem-768 --key-description "rotation 2027"
+
+# Encrypt to one specific key (the ID printed by add-key or list-keys)
+python -m openssl_encrypt.crypt encrypt -i file.txt \
+    --algorithm ml-kem-768-hybrid \
+    --keystore secure.pqc --key-id KEY_ID
+```
+
+Without `--key-id`, an encryption uses the newest key of the algorithm that
+the keystore password opens, so a key added with `add-key` is used from then
+on. Older keys stay in the keystore and keep decrypting their files.
+
+#### Keys created by encrypting
+A key is also created by the main CLI the first time a file is encrypted
+with an algorithm for which the keystore holds no key; later encryptions with
+that algorithm reuse it.
 
 **Examples:**
 ```bash

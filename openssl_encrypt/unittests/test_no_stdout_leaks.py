@@ -101,6 +101,20 @@ STDOUT_WHITELIST = [
     # JSON documents carry only algorithm/config metadata, scores and advice text
     # (telemetry status exposes has_api_key as a boolean, not the key) — no
     # credential or key material. Security-reviewed 2026-08-09.
+    # keystore tool (gitlab#404): the --json key list went to stderr on this
+    # line; the list holds IDs, algorithm, dates, description and tags only.
+    (
+        "modules/keystore_cli.py",
+        "print(json.dumps(keys, indent=2))",
+        1,
+        "keystore key listing --json",
+    ),
+    (
+        "modules/keystore_cli.py",
+        "print(key_id)",
+        1,
+        "keystore add-key: the ID of the new key (gitlab#404); never key material",
+    ),
     (
         "modules/crypt_cli.py",
         "print(json.dumps(result, indent=2, ensure_ascii=False, default=str))",
