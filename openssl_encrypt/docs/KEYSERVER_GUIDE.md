@@ -708,12 +708,19 @@ Example:
 | Access token | `~/.openssl_encrypt/plugins/keyserver/token` | 0600 | JWT access token |
 | Refresh token | `~/.openssl_encrypt/plugins/keyserver/refresh_token` | 0600 | JWT refresh token |
 | Password | `~/.openssl_encrypt/plugins/keyserver/password` | 0600 | Stored login password (only with `--remember-password`) |
+| Cache | `~/.openssl_encrypt/plugins/keyserver/cache.db` | 0600 | SQLite database |
 
 The three credential files must live inside `~/.openssl_encrypt/plugins/keyserver/`
 (checked on real paths when the configuration is loaded); `config.json` entries
 pointing elsewhere are refused. A `config.json` writable by other users produces
 a warning.
-| Cache | `~/.openssl_encrypt/plugins/keyserver/cache.db` | 0600 | SQLite database |
+
+The cache directory must be private. A directory the plugin creates gets mode
+0700. A directory that already exists (for example a `cache_path` you
+configured) is **checked, not changed**: it must belong to you and must not be
+accessible to group or others, otherwise the plugin refuses to start and asks
+you to `chmod 700` it. The database file itself is never opened through a
+symbolic link.
 
 ---
 
@@ -903,6 +910,18 @@ print(f"Cleared {cleared} entries")
 3. **Local-first**: Local identity store is always checked before keyserver
 4. **HTTPS-only**: All communication over TLS (with optional certificate pinning)
 5. **Opt-in**: Plugin is disabled by default
+
+### Server Responses
+
+The keyserver is treated as untrusted input:
+
+- A response body is limited to 1 MiB **while it is received**; a larger or
+  endless body is cut off and reported as an error.
+- Redirects are never followed.
+- Tokens the server issues must be plain token strings (at most 8192
+  characters, no whitespace or control characters) before they are stored.
+- A proof-of-possession challenge must carry a 64-digit hexadecimal nonce and
+  a short identifier; anything else is refused.
 
 ### Token Security
 

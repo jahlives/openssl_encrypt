@@ -49,11 +49,13 @@ logger = logging.getLogger(__name__)
 
 # gitlab#354: upper bound for any server response body this plugin PARSES.
 # A key bundle is a few KiB; the largest legitimate body is a search result
-# of _MAX_SEARCH_CANDIDATES bundles, far below 1 MiB. Every request is made
-# with stream=False, so requests has already received the body when the
-# check runs: the cap bounds decoding/charset detection/JSON parsing of a
-# hostile body, not the transfer itself (that needs stream=True; follow-up).
+# of _MAX_SEARCH_CANDIDATES bundles, far below 1 MiB. gitlab#381: the cap
+# bounds the TRANSFER as well -- the plugin's session (_BoundedSession) asks
+# for a streamed response and reads at most this many bytes of it, so a
+# hostile server cannot make the client receive a multi-gigabyte body. The
+# checks below still run on what was read, before any decoding or parsing.
 _MAX_RESPONSE_BYTES = 1024 * 1024
+_RESPONSE_CHUNK_BYTES = 64 * 1024
 
 # gitlab#354 review: a token the server hands us is written verbatim into a
 # credential file; bound it and require a string.
@@ -92,9 +94,9 @@ def _declared_length(response) -> Optional[int]:
 def _materialised_length(response) -> Optional[int]:
     """Length of the already-downloaded body (bytes), or None if unknown.
 
-    With ``stream=False`` (every request this plugin makes) requests has
-    already read the body into ``response.content``; measuring it costs
-    nothing and, unlike ``.text``, does not run charset detection over it.
+    The plugin's session has already read the (bounded) body into
+    ``response.content``; measuring it costs nothing and, unlike ``.text``,
+    does not run charset detection over it.
     """
     content = getattr(response, "content", None)
     if isinstance(content, (bytes, bytearray)):
@@ -112,14 +114,75 @@ def _check_body_size(response) -> None:
     Raises:
         NetworkError: If the declared or materialised length is too large.
     """
-    # declared length first: with stream=True (follow-up) reading .content
-    # would download exactly the body this check exists to refuse
+    # declared length first: it needs no body at all
     for probe in (_declared_length, _materialised_length):
         length = probe(response)
         if length is not None and length > _MAX_RESPONSE_BYTES:
             raise NetworkError(
                 f"Keyserver response too large ({length} bytes; limit {_MAX_RESPONSE_BYTES})"
             )
+
+
+class _ResponseTooLarge(requests.exceptions.RequestException):
+    """A server response body exceeded ``_MAX_RESPONSE_BYTES`` in transfer."""
+
+
+def _read_bounded_body(response) -> None:
+    """Read a streamed response body, refusing more than the cap (gitlab#381).
+
+    The body is stored where ``response.content`` finds it, so every caller
+    keeps working unchanged. ``iter_content`` yields DECODED chunks, so a
+    compressed body is bounded by its expanded size.
+
+    Args:
+        response: A ``requests.Response`` obtained with ``stream=True``.
+
+    Raises:
+        _ResponseTooLarge: The declared or the received size is above the cap.
+    """
+    declared = _declared_length(response)
+    if declared is not None and declared > _MAX_RESPONSE_BYTES:
+        response.close()
+        raise _ResponseTooLarge(
+            f"Keyserver response too large ({declared} bytes; limit {_MAX_RESPONSE_BYTES})"
+        )
+    chunks = []
+    received = 0
+    try:
+        for chunk in response.iter_content(_RESPONSE_CHUNK_BYTES):
+            received += len(chunk)
+            if received > _MAX_RESPONSE_BYTES:
+                raise _ResponseTooLarge(
+                    f"Keyserver response too large (more than {_MAX_RESPONSE_BYTES} bytes)"
+                )
+            chunks.append(chunk)
+    except BaseException:
+        response.close()  # drop the connection; the rest of the body is never read
+        raise
+    # the two attributes requests itself sets once a body has been read
+    response._content = b"".join(chunks)
+    response._content_consumed = True
+
+
+class _BoundedSession(requests.Session):
+    """A session whose responses are never larger than the cap (gitlab#381).
+
+    Every request is sent with ``stream=True`` and its body is read through
+    :func:`_read_bounded_body` before the response is handed back. Redirects
+    are not followed here either: ``requests`` reads a redirect response's
+    whole body before it applies ``max_redirects``, so the redirect check is
+    made on the bounded response instead (the session never follows one,
+    gitlab#323).
+    """
+
+    def send(self, request, **kwargs):  # type: ignore[no-untyped-def]
+        follow = kwargs.pop("allow_redirects", True)
+        kwargs["stream"] = True
+        response = super().send(request, allow_redirects=False, **kwargs)
+        _read_bounded_body(response)
+        if follow and response.is_redirect:
+            raise requests.exceptions.TooManyRedirects("Exceeded 0 redirects.", response=response)
+        return response
 
 
 def _bounded_json(response):
@@ -384,7 +447,7 @@ class KeyserverPlugin(BasePlugin):
         )
 
         # Create requests session with certificate pinning if enabled
-        self.session = requests.Session()
+        self.session = _BoundedSession()
         # gitlab#323: never follow redirects. A 307/308 from a configured
         # keyserver would re-POST the login body (client_id, password) to an
         # attacker-chosen URL, outside the pinned adapter and the HTTPS-only

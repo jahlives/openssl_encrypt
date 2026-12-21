@@ -4422,7 +4422,11 @@ def handle_keyserver_command(args):
 
                 eprint("\n✓ Email confirmed! Registration complete.")
                 eprint("=" * 60)
-                eprint(f"Client ID:   {sanitize_for_display(result['client_id'])}")
+                # gitlab#381: the client id alone yields tokens, and this flow
+                # delivers it in the welcome email -- so the terminal shows it
+                # through the redaction chokepoint, as `keyserver login` does
+                eprint("Client ID:   " + debug_secret("", str(result["client_id"])))
+                eprint("             (sent to you in the welcome email; keep it secret)")
                 eprint(f"Token Type:  {sanitize_for_display(result.get('token_type', 'Bearer'))}")
                 eprint(f"Token File:  {config.api_token_file}")
                 eprint("=" * 60)
@@ -4433,7 +4437,11 @@ def handle_keyserver_command(args):
 
                 eprint("\n✓ Successfully registered with keyserver")
                 eprint("=" * 60)
+                # Shown in clear on purpose: an anonymous registration has no
+                # other way to hand the client id to the user, and it is
+                # needed for `keyserver login` once the tokens have expired.
                 eprint(f"Client ID:   {sanitize_for_display(result['client_id'])}")
+                eprint("             (keep it secret: it is enough to log in to this account)")
                 eprint(f"Expires:     {sanitize_for_display(result['expires_at'])}")
                 eprint(f"Token Type:  {sanitize_for_display(result['token_type'])}")
                 eprint(f"Token File:  {config.api_token_file}")

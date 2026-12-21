@@ -170,6 +170,19 @@ class KeyserverConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ConfigError(f"{name} must be a number")
+            if name.startswith("cache_") and not isinstance(value, int):
+                # gitlab#381: a TTL in whole seconds and an entry count are
+                # integers. Earlier releases took a float here, so it is
+                # rounded down (at least 1) with a warning, not refused.
+                if value != value or value in (float("inf"), float("-inf")):
+                    raise ConfigError(f"{name} must be a finite number")
+                coerced = max(1, int(value)) if value > 0 else int(value)
+                eprint(
+                    f"WARNING: keyserver setting {name} must be an integer; "
+                    f"using {coerced} instead of {value!r}"
+                )
+                value = coerced
+                setattr(self, name, value)
             if value <= 0:
                 raise ConfigError(f"{name} must be positive")
             if value > upper:

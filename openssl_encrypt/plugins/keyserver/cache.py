@@ -27,11 +27,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from ...modules.crypt_utils import eprint, sanitize_for_display
-from ...modules.file_permissions import (
-    PermissionLevel,
-    create_secure_directory,
-    create_secure_file,
-)
+from ...modules.file_permissions import PermissionLevel, create_secure_directory, create_secure_file
 from ...modules.key_bundle import PublicKeyBundle, identifier_kind
 
 logger = logging.getLogger(__name__)
@@ -179,13 +175,28 @@ class KeyserverCache:
         finally:
             os.close(fd)
 
-    def _init_database(self) -> None:
-        """Initialize SQLite database with schema."""
-        # sqlite3.connect() opens by path and follows links; refuse a link
-        # swapped in after _secure_cache_location() (gitlab#354 review)
+    def _connect(self) -> sqlite3.Connection:
+        """Open the cache database, refusing a symbolic link (gitlab#381).
+
+        ``sqlite3.connect`` opens by path and follows links. The 0700 cache
+        directory is what keeps other users from planting one; this check is
+        the second line for a link swapped in after
+        :meth:`_secure_cache_location`, and every open goes through it rather
+        than only the first.
+
+        Returns:
+            A new connection to the cache database.
+
+        Raises:
+            CacheError: If the cache path is a symbolic link.
+        """
         if os.path.islink(self.cache_path):
             raise CacheError(f"Keyserver cache file {self.cache_path} is a symbolic link")
-        with sqlite3.connect(self.cache_path) as conn:
+        return sqlite3.connect(self.cache_path)
+
+    def _init_database(self) -> None:
+        """Initialize SQLite database with schema."""
+        with self._connect() as conn:
             cursor = conn.cursor()
 
             # Create cache table
@@ -247,7 +258,7 @@ class KeyserverCache:
         now = int(time.time())
         expiry_cutoff = now - self.ttl_seconds
 
-        with sqlite3.connect(self.cache_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
@@ -351,7 +362,7 @@ class KeyserverCache:
 
         now = int(time.time())
 
-        with sqlite3.connect(self.cache_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
 
             # Serialize bundle
@@ -384,7 +395,7 @@ class KeyserverCache:
         now = int(time.time())
         expiry_cutoff = now - self.ttl_seconds
 
-        with sqlite3.connect(self.cache_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
 
             cursor.execute(
@@ -409,7 +420,7 @@ class KeyserverCache:
 
         Removes 10% of entries to reduce eviction frequency.
         """
-        with sqlite3.connect(self.cache_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
 
             # Get current count
@@ -445,7 +456,7 @@ class KeyserverCache:
         Returns:
             Number of entries deleted
         """
-        with sqlite3.connect(self.cache_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
 
             cursor.execute("SELECT COUNT(*) FROM cache")
@@ -467,7 +478,7 @@ class KeyserverCache:
         now = int(time.time())
         expiry_cutoff = now - self.ttl_seconds
 
-        with sqlite3.connect(self.cache_path) as conn:
+        with self._connect() as conn:
             cursor = conn.cursor()
 
             # Total entries
@@ -527,7 +538,7 @@ class KeyserverCache:
         now = int(time.time())
         expiry_cutoff = now - self.ttl_seconds
 
-        with sqlite3.connect(self.cache_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
 
