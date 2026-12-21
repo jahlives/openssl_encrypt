@@ -1015,7 +1015,9 @@ def setup_encrypt_parser(subparser):
         metavar="IGNORED",
         help="Use dual encryption for the keystore key (the file then needs both the "
         "keystore password and the file password). A value after the option is "
-        "accepted for compatibility and ignored.",
+        "accepted for compatibility and ignored (with a note). At most 8 existing "
+        "dual-encrypted keys are tried with the file password; when none opens, a "
+        "new key is added on every run unless --key-id names one.",
     )
     keystore_group.add_argument(
         "--auto-generate-key",

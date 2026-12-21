@@ -131,6 +131,30 @@ class KeystoreBusyError(KeystoreError):
         super().__init__(self.REASON)
 
 
+# A leftover temporary file of a save that died is removed by a later save
+# once it is this old; a writer holds the lock for seconds.
+STALE_KEYSTORE_TEMP_SECONDS = 600.0
+
+_UNLOCKED_KEYSTORES_REPORTED: set = set()
+
+
+def _warn_keystore_unlocked(lock_path: str, why: str) -> None:
+    """Say once per lock file that keystore writes are not serialised here.
+
+    Args:
+        lock_path: The lock file that cannot be used.
+        why: A fixed reason (no file content, no exception text).
+    """
+    if lock_path in _UNLOCKED_KEYSTORES_REPORTED:
+        return
+    _UNLOCKED_KEYSTORES_REPORTED.add(lock_path)
+    eprint(
+        f"Warning: the keystore lock file {sanitize_for_display(str(lock_path))} cannot be "
+        f"used ({why}); continuing without it. Do not run two commands that change this "
+        "keystore at the same time."
+    )
+
+
 def _file_state(st: os.stat_result) -> Tuple[int, int, int, int]:
     """Identity of one version of a file: device, inode, size, mtime."""
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
@@ -146,9 +170,11 @@ def _acquire_keystore_file_lock(lock_path: str, timeout: float) -> Optional[int]
     Returns:
         The locked descriptor, or ``None`` when no lock can be taken here at
         all (no ``fcntl``, a read-only directory, a file system without
-        ``flock``, a lock path that is not a regular file). Without a lock the
-        caller proceeds as before; lost updates are then still caught by the
-        changed-on-disk check in :meth:`PQCKeystore.save_keystore`.
+        ``flock``, a lock path that is not a regular file or belongs to
+        another user). Without a lock the caller proceeds as before, after a
+        warning (once per lock file; none on a platform without ``fcntl``);
+        lost updates are then still caught by the changed-on-disk check in
+        :meth:`PQCKeystore.save_keystore`.
 
     Raises:
         KeystoreBusyError: another process held the lock for ``timeout``.
@@ -167,10 +193,18 @@ def _acquire_keystore_file_lock(lock_path: str, timeout: float) -> Optional[int]
         )
     except OSError as error:
         logger.debug("keystore lock file unavailable (errno %s)", error.errno)
+        _warn_keystore_unlocked(lock_path, "it cannot be opened or created")
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            logger.debug("keystore lock path is not a regular file; continuing unlocked")
+        lock_stat = os.fstat(fd)
+        if not stat.S_ISREG(lock_stat.st_mode):
+            _warn_keystore_unlocked(lock_path, "it is not a regular file")
+            os.close(fd)
+            return None
+        if hasattr(os, "geteuid") and lock_stat.st_uid != os.geteuid():
+            # a file somebody else put there: they could hold the lock for
+            # ever and stop every write to this keystore
+            _warn_keystore_unlocked(lock_path, "it belongs to another user")
             os.close(fd)
             return None
         deadline = time.monotonic() + timeout
@@ -182,6 +216,7 @@ def _acquire_keystore_file_lock(lock_path: str, timeout: float) -> Optional[int]
                 if error.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EINTR):
                     # e.g. ENOLCK / EOPNOTSUPP: this file system cannot lock
                     logger.debug("keystore lock not supported here (errno %s)", error.errno)
+                    _warn_keystore_unlocked(lock_path, "this file system has no file locks")
                     os.close(fd)
                     return None
                 if time.monotonic() >= deadline:
@@ -653,12 +688,62 @@ class PQCKeystore:
         if not self.master_key:
             raise KeystoreError("Master key not available - cannot compute keystore integrity MAC")
 
-        with keystore_write_lock(self.keystore_path):
+        with keystore_write_lock(self.keystore_path) as locked:
             self._refuse_if_changed_on_disk()
             self._write_keystore_file()
+            if locked:
+                self._remove_stale_temp_files()
+
+    def _remove_stale_temp_files(self) -> None:
+        """Remove what a save that died left next to the keystore.
+
+        Called with the keystore lock held. A temporary file holds a whole
+        sealed keystore, after a password change possibly one under the old
+        password. Only this user's regular, singly linked files with the
+        temporary-file names of this keystore are removed (the fixed
+        ``<keystore>.tmp`` of releases up to 1.4.9 included), and only when
+        they are older than :data:`STALE_KEYSTORE_TEMP_SECONDS`, so a file a
+        writer without the lock is using right now is left alone.
+        """
+        if not hasattr(os, "geteuid"):
+            return
+        target = os.path.realpath(os.fspath(self.keystore_path))
+        directory, name = os.path.split(target)
+        prefix, suffix = f".{name}.", ".tmp"
+        candidates = [target + ".tmp"]
+        try:
+            for entry in os.listdir(directory or "."):
+                middle = entry[len(prefix) : -len(suffix)]
+                if (
+                    entry.startswith(prefix)
+                    and entry.endswith(suffix)
+                    and len(middle) == 16
+                    and all(char in "0123456789abcdef" for char in middle)
+                ):
+                    candidates.append(os.path.join(directory, entry))
+        except OSError:
+            return
+        now = time.time()
+        for path in candidates:
+            try:
+                found = os.lstat(path)
+                if (
+                    stat.S_ISREG(found.st_mode)
+                    and found.st_uid == os.geteuid()
+                    and found.st_nlink == 1
+                    and now - found.st_mtime > STALE_KEYSTORE_TEMP_SECONDS
+                ):
+                    os.unlink(path)
+            except OSError:
+                continue
 
     def _write_keystore_file(self) -> None:
-        """Seal the in-memory keystore and replace the file atomically."""
+        """Seal the in-memory keystore and replace the file atomically.
+
+        A keystore path that is a symbolic link is resolved once: the file the
+        link points to is replaced, the link stays, and the lock (taken on the
+        resolved path as well) covers the file that is written.
+        """
         # Update modification timestamp
         self.keystore_data["last_modified"] = (
             datetime.datetime.now(datetime.timezone.utc).isoformat() + "Z"
@@ -684,7 +769,8 @@ class PQCKeystore:
         # (O_EXCL; the fixed "<keystore>.tmp" let two writers interleave)
         from .file_permissions import PermissionLevel, create_secure_file
 
-        directory, name = os.path.split(os.fspath(self.keystore_path))
+        target = os.path.realpath(os.fspath(self.keystore_path))
+        directory, name = os.path.split(target)
         temp_path = os.path.join(directory, f".{name}.{secrets.token_hex(8)}.tmp")
         self._replacing_state = None
         fd = create_secure_file(temp_path, PermissionLevel.OWNER_ONLY, exclusive=True)
@@ -702,9 +788,21 @@ class PQCKeystore:
             # Atomically replace the original file
             # os.replace() works on both POSIX and Windows (os.rename fails on Windows if target exists)
             self._replacing_state = written
-            os.replace(temp_path, self.keystore_path)
+            os.replace(temp_path, target)
             replaced = True
             self._disk_state = written
+            # best effort: make the rename itself durable, or a power loss can
+            # bring the old keystore back under a file that names a new key
+            try:
+                directory_fd = os.open(
+                    directory or ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                )
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                pass
         finally:
             if not replaced:
                 if self._save_was_committed():
@@ -2941,6 +3039,7 @@ def _new_password_refused(args, password, what: str) -> bool:
         what,
         force=bool(getattr(args, "force_password", False)),
         quiet=bool(getattr(args, "quiet", False)),
+        args=args,
     )
 
 

@@ -10,12 +10,15 @@ messages.
 
 import argparse
 import base64
+import contextlib
 import errno
 import json
 import os
+import stat
 import subprocess
 import sys
 import textwrap
+import time
 from unittest import mock
 
 import pytest
@@ -505,3 +508,241 @@ class TestKeyfileMessages:
         assert "argon2-cffi" in text and "Wrong password" not in text
         text = crypt_cli._keyfile_unwrap_failure_text(ValueError("bad \x1b[31m tag"))
         assert "Wrong password?" in text and "\x1b" not in text
+
+
+class TestReviewFollowUps:
+    """Findings of the security review of the keystore changes (gitlab#382)."""
+
+    def _reset_warnings(self):
+        keystore_cli._UNLOCKED_KEYSTORES_REPORTED.clear()
+
+    def test_a_lock_file_of_another_user_is_not_trusted(self, tmp_path, capsys):
+        self._reset_warnings()
+        path = tmp_path / "ks.pqc"
+        keystore = _new_keystore(path)
+        key_id = _add(keystore)
+        with mock.patch.object(keystore_cli.os, "geteuid", return_value=os.geteuid() + 1):
+            for _attempt in range(2):
+                with keystore_write_lock(str(path)) as held:
+                    assert held is False
+        keystore.save_keystore()
+        err = capsys.readouterr().err
+        assert err.count("belongs to another user") == 1  # once per lock file
+        assert _keys_on_disk(path) == {key_id}
+
+    def test_proceeding_without_a_lock_is_said_out_loud(self, tmp_path, capsys):
+        self._reset_warnings()
+        path = tmp_path / "ks.pqc"
+        os.mkfifo(str(path) + ".lock")
+        keystore = _new_keystore(path)
+        _add(keystore)
+        keystore.save_keystore()
+        err = capsys.readouterr().err
+        assert "Warning: the keystore lock file" in err
+        assert "not a regular file" in err
+
+    def _args(self, path):
+        return argparse.Namespace(
+            algorithm="ml-kem-768-hybrid",
+            keystore=str(path),
+            keystore_password=KS_PASSWORD,
+            dual_encrypt_key=False,
+            quiet=True,
+            verbose=False,
+            force_password=False,
+        )
+
+    def test_reusing_a_key_needs_no_lock(self, tmp_path):
+        path = tmp_path / "ks.pqc"
+        first = {}
+        keystore_utils.auto_generate_pqc_key(self._args(path), first, format_version=3)
+        keys = _keys_on_disk(path)
+        assert len(keys) == 1
+
+        @contextlib.contextmanager
+        def busy(*_args, **_kwargs):
+            raise KeystoreBusyError()
+            yield  # pragma: no cover
+
+        second = {}
+        with mock.patch.object(keystore_cli, "keystore_write_lock", busy):
+            keypair, _private = keystore_utils.auto_generate_pqc_key(
+                self._args(path), second, format_version=3
+            )
+        assert keypair is not None
+        assert second == first
+        assert _keys_on_disk(path) == keys
+
+    def test_adding_a_key_still_takes_the_lock(self, tmp_path):
+        path = tmp_path / "ks.pqc"
+        _new_keystore(path).close()
+
+        @contextlib.contextmanager
+        def busy(*_args, **_kwargs):
+            raise KeystoreBusyError()
+            yield  # pragma: no cover
+
+        with mock.patch.object(keystore_cli, "keystore_write_lock", busy):
+            with pytest.raises(KeystoreError):
+                keystore_utils.auto_generate_pqc_key(self._args(path), {}, format_version=3)
+        assert _keys_on_disk(path) == set()
+
+    def test_a_key_added_meanwhile_is_found_under_the_lock(self, tmp_path):
+        """No second key when another run added one between the two looks."""
+        path = tmp_path / "ks.pqc"
+        _new_keystore(path).close()
+        real_lock = keystore_cli.keystore_write_lock
+        added = {}
+
+        @contextlib.contextmanager
+        def lock_after_another_writer(*lock_args, **lock_kwargs):
+            if not added:
+                other = {}
+                keystore_utils_args = self._args(path)
+                with mock.patch.object(keystore_cli, "keystore_write_lock", real_lock):
+                    keystore_utils.auto_generate_pqc_key(keystore_utils_args, other, 3)
+                added.update(other)
+            with real_lock(*lock_args, **lock_kwargs) as held:
+                yield held
+
+        mine = {}
+        with mock.patch.object(keystore_cli, "keystore_write_lock", lock_after_another_writer):
+            keystore_utils.auto_generate_pqc_key(self._args(path), mine, format_version=3)
+        assert mine == added
+        assert len(_keys_on_disk(path)) == 1
+
+    def test_a_symlinked_keystore_stays_a_link_and_its_target_is_updated(self, tmp_path):
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        target = real_dir / "ks.pqc"
+        _new_keystore(target).close()
+        link = tmp_path / "link.pqc"
+        os.symlink(target, link)
+        keystore = PQCKeystore(str(link))
+        keystore.load_keystore(KS_PASSWORD)
+        key_id = _add(keystore)
+        keystore.save_keystore()
+        keystore.close()
+        assert os.path.islink(link)
+        assert _keys_on_disk(target) == {key_id}
+        assert _keys_on_disk(link) == {key_id}
+        assert not [name for name in os.listdir(tmp_path) if name.endswith(".tmp")]
+
+    def test_old_temporary_files_of_a_dead_save_are_removed(self, tmp_path):
+        path = tmp_path / "ks.pqc"
+        keystore = _new_keystore(path)
+        old = time.time() - keystore_cli.STALE_KEYSTORE_TEMP_SECONDS - 60
+        stale = tmp_path / ".ks.pqc.0123456789abcdef.tmp"
+        legacy = tmp_path / "ks.pqc.tmp"
+        fresh = tmp_path / ".ks.pqc.fedcba9876543210.tmp"
+        other = tmp_path / ".ks.pqc.not-a-temp-name.tmp"
+        linked = tmp_path / ".ks.pqc.aaaaaaaaaaaaaaaa.tmp"
+        victim = tmp_path / "victim.txt"
+        victim.write_text("keep me")
+        for leftover in (stale, legacy, fresh, other):
+            leftover.write_text("{}")
+        os.symlink(victim, linked)
+        for leftover in (stale, legacy, other):
+            os.utime(leftover, (old, old))
+        os.utime(victim, (old, old))
+        _add(keystore)
+        keystore.save_keystore()
+        assert not stale.exists()
+        assert not legacy.exists()
+        assert fresh.exists()  # could belong to a writer that is still running
+        assert other.exists()  # not a name this code creates
+        assert os.path.islink(linked) and victim.read_text() == "keep me"
+
+    def test_nothing_is_swept_without_the_lock(self, tmp_path):
+        self._reset_warnings()
+        path = tmp_path / "ks.pqc"
+        keystore = _new_keystore(path)
+        old = time.time() - keystore_cli.STALE_KEYSTORE_TEMP_SECONDS - 60
+        stale = tmp_path / ".ks.pqc.0123456789abcdef.tmp"
+        stale.write_text("{}")
+        os.utime(stale, (old, old))
+        with mock.patch.object(
+            keystore_cli.fcntl, "flock", side_effect=OSError(errno.ENOLCK, "no locks")
+        ):
+            _add(keystore)
+            keystore.save_keystore()
+        assert stale.exists()
+
+    def test_the_directory_is_synced_after_the_replace(self, tmp_path):
+        path = tmp_path / "ks.pqc"
+        keystore = _new_keystore(path)
+        synced = []
+        real_fsync = os.fsync
+
+        def recording_fsync(fd):
+            synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+            return real_fsync(fd)
+
+        with mock.patch.object(keystore_cli.os, "fsync", recording_fsync):
+            _add(keystore)
+            keystore.save_keystore()
+        assert synced == [False, True]
+
+    def test_the_copy_of_a_file_key_is_made_under_the_lock(self, tmp_path):
+        path = tmp_path / "ks.pqc"
+        _new_keystore(path).close()
+        taken = []
+        real_lock = keystore_cli.keystore_write_lock
+
+        @contextlib.contextmanager
+        def recording_lock(lock_path, *lock_args, **lock_kwargs):
+            taken.append(lock_path)
+            with real_lock(lock_path, *lock_args, **lock_kwargs) as held:
+                yield held
+
+        metadata = {
+            "format_version": 3,
+            "dual_encryption": True,
+            "pqc_private_key": base64.b64encode(os.urandom(64)).decode(),
+            "pqc_public_key": base64.b64encode(os.urandom(32)).decode(),
+            "algorithm": "ml-kem-768-hybrid",
+        }
+        with mock.patch.object(keystore_cli, "keystore_write_lock", recording_lock):
+            keystore_utils.store_pqc_key_in_keystore(metadata, str(path), KS_PASSWORD, quiet=True)
+        assert taken and taken[0] == str(path)
+
+    def test_a_value_after_dual_encrypt_key_is_named_and_ignored(self, capsys):
+        from openssl_encrypt.modules.crypt_cli import _normalise_dual_encrypt_key
+
+        args = argparse.Namespace(dual_encrypt_key="my-key")
+        _normalise_dual_encrypt_key(args)
+        assert args.dual_encrypt_key is True
+        err = capsys.readouterr().err
+        assert "takes no value" in err and "my-key" not in err
+        for value in (True, False, None):
+            args = argparse.Namespace(dual_encrypt_key=value)
+            _normalise_dual_encrypt_key(args)
+            assert args.dual_encrypt_key is value
+        assert capsys.readouterr().err == ""
+
+    def test_the_abbreviated_keystore_password_option_is_ambiguous_by_design(self):
+        """Pinned: `encrypt --keystore-pass` named --keystore-password up to
+        1.4.9; with --keystore-password-file on the sub-command it is
+        ambiguous and argparse refuses it instead of guessing."""
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "openssl_encrypt.cli",
+                "encrypt",
+                "-i",
+                "in",
+                "-o",
+                "out",
+                "--keystore-pass",
+                "x",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=REPO_ROOT,
+            stdin=subprocess.DEVNULL,
+        )
+        assert result.returncode == 2
+        assert "ambiguous option" in result.stderr
+        assert "--keystore-password" in result.stderr

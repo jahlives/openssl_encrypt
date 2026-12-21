@@ -5462,7 +5462,9 @@ def _remember_keystore_password(args, keystore_password) -> None:
     The encrypt handler collects the keystore password and the keystore
     helpers then look for it on ``args`` again; without this an interactive
     run was asked for the same password twice (gitlab#382). A password given
-    by option or file is already found there and is left alone.
+    by option is already found there and is left alone; one typed or read
+    from ``--keystore-password-file`` is stored here. It stays on ``args``
+    (an immutable ``str``) until the process ends, like ``--keystore-password``.
 
     Args:
         args: Parsed command-line arguments.
@@ -5722,7 +5724,7 @@ def _gate_additional_new_password(args, password, what: str) -> None:
         password,
         what,
         force=getattr(args, "force_password", False),
-        policy=_password_policy_from_args(args),
+        args=args,
         quiet=getattr(args, "quiet", False),
     ):
         _exit_policy_refusal(args)
@@ -5981,6 +5983,25 @@ def _hsm_serial_arg(text):
     from .crypt_cli_subparser import _hsm_serial_arg as parse_serial_argument
 
     return parse_serial_argument(text)
+
+
+def _normalise_dual_encrypt_key(args) -> None:
+    """Say so when ``--dual-encrypt-key`` was given a value (gitlab#382).
+
+    The option is a switch. Releases up to 1.4.9 described its value as a key
+    identifier and then only tested it for truth; the value is still accepted
+    and still means "on", and the key is named with ``--key-id``.
+
+    Args:
+        args: The parsed command line.
+    """
+    value = getattr(args, "dual_encrypt_key", None)
+    if isinstance(value, str):
+        eprint(
+            "Note: --dual-encrypt-key takes no value; the value given is ignored. "
+            "Use --key-id to name a keystore key."
+        )
+        args.dual_encrypt_key = True
 
 
 def _apply_hsm_device_choice(args) -> None:
@@ -7483,7 +7504,9 @@ def main_with_args(args=None):
     keystore_group.add_argument(
         "--dual-encrypt-key",
         action="store_true",
-        help="Use dual encryption for the key (requires both keystore and file passwords)",
+        help="Use dual encryption for the key (requires both keystore and file passwords). "
+        "At most 8 existing dual-encrypted keys are tried with the file password; when "
+        "none opens, a new key is added on every run unless --key-id names one.",
     )
     keystore_group.add_argument(
         "--auto-generate-key",
@@ -8039,6 +8062,7 @@ def main_with_args(args=None):
     _resolve_stego_password_env(args)
 
     _apply_hsm_device_choice(args)
+    _normalise_dual_encrypt_key(args)
 
     # Resolve the optional second password (hidden keyed mode) exactly once, so
     # an interactive prompt is shown at most a single time per invocation.
@@ -8349,6 +8373,16 @@ def main_with_args(args=None):
 
             if not args.password:
                 args.password = getpass.getpass("Enter master password for USB encryption: ")
+
+            # gitlab#351: a NEW master password is checked against the policy.
+            # On a drive whose keystore.encrypted is kept, the password is the
+            # one that opens it and is not checked.
+            from .portable_media.usb_creator import drive_keeps_a_keystore
+
+            if not drive_keeps_a_keystore(
+                args.usb_path, getattr(args, "keystore_to_include", None)
+            ):
+                _gate_additional_new_password(args, args.password, "USB master password")
 
             # Build hash config from current args (using correct key format for create)
             hash_config = {}

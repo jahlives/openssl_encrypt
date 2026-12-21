@@ -222,5 +222,252 @@ class TestKeystoreCommands(unittest.TestCase):
         del creator
 
 
+NOT_TEXT = b"\xff\xfe\x80"  # a second password that is no UTF-8
+
+
+class TestPasswordsThatAreNotText(_Cli):
+    """gitlab#351 review: arbitrary bytes must neither crash nor be quoted."""
+
+    def _encrypt_with_fd(self, secret: bytes, *extra, env_extra=None):
+        plain = os.path.join(self.tmp, "p.txt")
+        with open(plain, "w") as handle:
+            handle.write("not text 351\n")
+        out = os.path.join(self.tmp, "p.enc")
+        argv = ["encrypt", "-i", plain, "-o", out, "--password", MAIN, "--quick", *extra]
+        env = dict(os.environ)
+        env.pop("PYTEST_CURRENT_TEST", None)
+        pass_fds = ()
+        read_fd = None
+        if env_extra is None:
+            read_fd, write_fd = os.pipe()
+            os.write(write_fd, secret)
+            os.close(write_fd)
+            argv += ["--second-password-fd", str(read_fd)]
+            pass_fds = (read_fd,)
+        else:
+            env = {os.fsencode(k): os.fsencode(v) for k, v in env.items()}
+            env.update(env_extra)
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "openssl_encrypt.cli", *argv],
+                capture_output=True,
+                timeout=300,
+                cwd=REPO_ROOT,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                pass_fds=pass_fds,
+            )
+        finally:
+            if read_fd is not None:
+                os.close(read_fd)
+        return result, out
+
+    def _assert_clean(self, result):
+        text = result.stderr.decode("utf-8", "replace")
+        self.assertNotIn("Traceback", text)
+        self.assertNotIn("UnicodeEncodeError", text)
+        self.assertNotIn("\\udc", text)
+        self.assertNotIn("can't encode", text)
+        return text
+
+    def test_bytes_from_a_descriptor(self):
+        result, out = self._encrypt_with_fd(NOT_TEXT)
+        text = self._assert_clean(result)
+        if ENFORCES:
+            self.assertEqual(result.returncode, 1, text)
+            self.assertIn("Second password validation failed", text)
+            self.assertFalse(os.path.exists(out))
+        else:
+            self.assertEqual(result.returncode, 0, text)
+            self.assertIn("Warning: Second password", text)
+            self.assertTrue(os.path.exists(out))
+
+    def test_forced_bytes_from_a_descriptor_encrypt(self):
+        result, out = self._encrypt_with_fd(NOT_TEXT, "--force-password")
+        text = self._assert_clean(result)
+        self.assertEqual(result.returncode, 0, text)
+        self.assertTrue(os.path.exists(out))
+
+    def test_bytes_from_the_environment_where_that_channel_exists(self):
+        from openssl_encrypt.modules import crypt_cli
+
+        name = getattr(crypt_cli, "SECOND_PASSWORD_ENV", None)
+        if name is None:
+            self.skipTest("this line has no second-password environment variable")
+        result, out = self._encrypt_with_fd(b"", env_extra={os.fsencode(name): NOT_TEXT})
+        text = self._assert_clean(result)
+        if ENFORCES:
+            self.assertEqual(result.returncode, 1, text)
+        else:
+            self.assertEqual(result.returncode, 0, text)
+            self.assertTrue(os.path.exists(out))
+
+    def test_the_check_itself_never_raises_or_quotes(self):
+        class Exploding:
+            def validate_password(self, *_args, **_kwargs):
+                raise UnicodeEncodeError("utf-8", "\udcff", 0, 1, "surrogates not allowed")
+
+        result, text = _call(NOT_TEXT, "Second password", policy=Exploding())
+        self.assertIs(result, not ENFORCES)
+        self.assertIn("not valid text", text)
+        self.assertNotIn("udcff", text)
+        self.assertNotIn("surrogates", text)
+
+    def test_the_common_password_list_ignores_what_is_not_text(self):
+        checker = password_policy.CommonPasswordChecker()
+        self.assertFalse(checker.is_common_password("\udcff\udcfe"))
+        self.assertTrue(checker.is_common_password("password"))
+
+
+class TestForceAndPolicyOptions(unittest.TestCase):
+    def test_force_does_not_depend_on_a_usable_policy(self):
+        args = SimpleNamespace(custom_password_list="/nonexistent/list-351", force_password=True)
+        self.assertEqual(_call(WEAK, "Keystore password", force=True, args=args), (True, ""))
+
+    def test_a_policy_that_cannot_be_built_is_a_clean_answer(self):
+        args = SimpleNamespace(custom_password_list="/nonexistent/list-351")
+        result, text = _call(STRONG, "Keystore password", args=args)
+        self.assertNotIn("Traceback", text)
+        if password_policy.CUSTOM_PASSWORD_LIST_MUST_LOAD:
+            self.assertFalse(result)
+            self.assertIn("cannot be applied", text)
+        else:
+            self.assertTrue(result)
+
+    def test_the_options_of_the_command_line_select_the_policy(self):
+        modest = "lowercase-only-pw"
+        result, _text = _call(modest, "Keystore password", quiet=True)
+        self.assertIs(result, not ENFORCES)
+        args = SimpleNamespace(password_policy="minimal", quiet=True)
+        self.assertEqual(_call(modest, "Keystore password", args=args, quiet=True), (True, ""))
+
+    def test_stand_in_arguments_fall_back_to_the_standard_policy(self):
+        policy = password_policy.policy_from_args(mock.MagicMock())
+        self.assertEqual(policy.min_length, password_policy.PasswordPolicy("standard").min_length)
+        policy = password_policy.policy_from_args(SimpleNamespace(min_password_length=True))
+        self.assertEqual(policy.min_length, password_policy.PasswordPolicy("standard").min_length)
+
+    def test_the_keystore_gates_hand_the_options_on(self):
+        import inspect
+
+        from openssl_encrypt.modules import crypt_cli, keystore_utils
+
+        for function in (
+            keystore_cli._new_password_refused,
+            keystore_utils.auto_generate_pqc_key,
+            crypt_cli._gate_additional_new_password,
+        ):
+            self.assertIn("args=args", inspect.getsource(function), function.__name__)
+
+
+class TestLiveUsbCommand(_Cli):
+    """The command users run: ``openssl-encrypt create-usb``."""
+
+    def test_a_weak_new_master_password(self):
+        drive = os.path.join(self.tmp, "drive")
+        os.mkdir(drive)
+        result = self._run("create-usb", "--usb-path", drive, "--password", WEAK, "--yes")
+        self.assertNotIn(WEAK, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        if ENFORCES:
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("USB master password validation failed", result.stderr)
+            self.assertEqual(os.listdir(drive), [])
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Warning: USB master password", result.stderr)
+            self.assertTrue(os.listdir(drive))
+
+    def test_force_creates_the_drive_without_a_word_about_the_policy(self):
+        drive = os.path.join(self.tmp, "drive")
+        os.mkdir(drive)
+        result = self._run(
+            "create-usb", "--usb-path", drive, "--password", WEAK, "--yes", "--force-password"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("USB master password", result.stderr)
+        self.assertTrue(os.listdir(drive))
+
+    def test_a_drive_that_keeps_its_keystore_is_opened_not_created(self):
+        from openssl_encrypt.modules.portable_media.usb_creator import drive_keeps_a_keystore
+
+        drive = os.path.join(self.tmp, "drive")
+        config = os.path.join(drive, "openssl_encrypt_portable", "config")
+        os.makedirs(config)
+        self.assertFalse(drive_keeps_a_keystore(drive))
+        with open(os.path.join(config, "keystore.encrypted"), "wb") as handle:
+            handle.write(b"sealed")
+        self.assertTrue(drive_keeps_a_keystore(drive))
+        self.assertTrue(drive_keeps_a_keystore(drive, os.path.join(self.tmp, "missing.pqc")))
+        replacement = os.path.join(self.tmp, "new.pqc")
+        with open(replacement, "wb") as handle:
+            handle.write(b"x")
+        self.assertFalse(drive_keeps_a_keystore(drive, replacement))
+
+
+class TestCustomListBounds(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pol351l-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _checker(self, path):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                return password_policy.CommonPasswordChecker(path), err.getvalue()
+            except Exception as error:  # the refusing line raises
+                return error, err.getvalue()
+
+    def test_every_kind_of_line_ending_separates_entries(self):
+        path = os.path.join(self.tmp, "list")
+        with open(path, "wb") as handle:
+            handle.write(b"first-entry\rsecond-entry\r\nthird-entry\nfourth-entry")
+        checker, _text = self._checker(path)
+        for word in ("first-entry", "second-entry", "third-entry", "fourth-entry"):
+            self.assertTrue(checker.is_common_password(word), word)
+        self.assertFalse(checker.is_common_password("first-entry\rsecond-entry"))
+
+    def test_the_number_of_entries_is_bounded(self):
+        path = os.path.join(self.tmp, "list")
+        with open(path, "w") as handle:
+            handle.write("".join(f"entry-number-{index}\n" for index in range(50)))
+        with mock.patch.object(password_policy, "MAX_PASSWORD_LIST_ENTRIES", 10):
+            result, text = self._checker(path)
+        self.assertIn("more than 10 entries", text)
+        if password_policy.CUSTOM_PASSWORD_LIST_MUST_LOAD:
+            self.assertIsInstance(result, Exception)
+        else:
+            self.assertFalse(result.is_common_password("entry-number-3"))
+
+    def test_a_list_without_line_endings_stays_inside_the_size_bound(self):
+        path = os.path.join(self.tmp, "list")
+        with open(path, "wb") as handle:
+            handle.write(b"a" * (3 * 1024 * 1024))
+        with mock.patch.object(password_policy, "MAX_PASSWORD_LIST_BYTES", 2 * 1024 * 1024):
+            _result, text = self._checker(path)
+        self.assertIn("larger than", text)
+
+    def test_a_pipe_as_the_list(self):
+        import threading
+
+        path = os.path.join(self.tmp, "fifo")
+        os.mkfifo(path)
+        if password_policy.PASSWORD_LIST_MUST_BE_REGULAR:
+            result, text = self._checker(path)  # must return at once, not hang
+            self.assertIsInstance(result, Exception)
+            self.assertIn("not a regular file", text)
+            return
+
+        def feed():
+            with open(path, "wb") as handle:
+                handle.write(b"from-the-pipe\nanother-entry\n")
+
+        writer = threading.Thread(target=feed, daemon=True)
+        writer.start()
+        checker, _text = self._checker(path)
+        writer.join(10)
+        self.assertTrue(checker.is_common_password("from-the-pipe"))
+
+
 if __name__ == "__main__":
     unittest.main()

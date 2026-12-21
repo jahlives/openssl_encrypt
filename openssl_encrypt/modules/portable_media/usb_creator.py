@@ -114,6 +114,29 @@ class USBSecurityProfile(Enum):
     PARANOID = "paranoid"
 
 
+def drive_keeps_a_keystore(usb_path, keystore_path=None) -> bool:
+    """Whether ``create-usb`` on this drive would keep an earlier ``keystore.encrypted``.
+
+    In that case the master password is the one that file was sealed with: it
+    opens existing data and is not a new password (gitlab#351). A kept
+    keystore that does not open with the password stops the creation, so a
+    planted file cannot be used to get a weak password accepted.
+
+    Args:
+        usb_path: The drive (the directory the installation goes into).
+        keystore_path: The keystore this run includes, if any; an existing
+            one replaces the keystore on the drive.
+
+    Returns:
+        True when ``config/keystore.encrypted`` is on the drive and this run
+        does not replace it.
+    """
+    if keystore_path and os.path.exists(keystore_path):
+        return False
+    kept = Path(usb_path) / _PORTABLE_DIR_NAME / USBDriveCreator.CONFIG_DIR / "keystore.encrypted"
+    return os.path.lexists(kept)
+
+
 class USBDriveCreator:
     """
     USB Drive Encryption and Portable Installation System

@@ -718,10 +718,15 @@ def store_pqc_key_in_keystore(metadata, keystore_path, keystore_password, key_id
         return None
 
     # Import necessary dependencies here to prevent circular imports
-    from .keystore_cli import PQCKeystore
+    from .keystore_cli import PQCKeystore, keystore_write_lock
     from .secure_memory import secure_memzero
 
+    # gitlab#382: one writer at a time from the load to the last change. The
+    # copy made here is a convenience: the encrypted key stays in the file's
+    # metadata, so a refusal (keystore busy or changed) loses nothing.
+    keystore_lock = contextlib.ExitStack()
     try:
+        keystore_lock.enter_context(keystore_write_lock(keystore_path))
         # Create or load keystore
         keystore = PQCKeystore(keystore_path)
         if not os.path.exists(keystore_path):
@@ -830,6 +835,7 @@ def store_pqc_key_in_keystore(metadata, keystore_path, keystore_password, key_id
             eprint(f"Error storing PQC key in keystore: {sanitize_for_display(str(e))}")
         return None
     finally:
+        keystore_lock.close()
         # Clean up sensitive data. encrypted_private_key holds the immutable
         # bytes returned by base64.b64decode, so it cannot be wiped in place
         # (see #81/#89): secure_memzero best-effort zeroes any throwaway copy
@@ -1107,79 +1113,100 @@ def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=Non
             # Create the underlying algorithm name without -hybrid
             pqc_algorithm = args.algorithm.replace("-hybrid", "")
 
-            # Create or load keystore
-            keystore_lock.enter_context(keystore_write_lock(args.keystore))
-            keystore = PQCKeystore(args.keystore)
-            if not os.path.exists(args.keystore):
-                # gitlab#351: the password of a keystore that is being created
-                from .password_policy import check_additional_new_password
-
-                if not check_additional_new_password(
-                    keystore_password,
-                    "Keystore password",
-                    force=bool(getattr(args, "force_password", False)),
-                    quiet=bool(getattr(args, "quiet", False)),
-                ):
-                    raise KeystoreRefusal(
-                        "the new keystore password does not meet the password policy"
-                    )
-                if not getattr(args, "quiet", False):
-                    eprint(f"Creating new keystore: {args.keystore}")
-                keystore.create_keystore(keystore_password, KeystoreSecurityLevel.STANDARD)
-            else:
-                keystore.load_keystore(keystore_password)
-
-            # Check for existing keys - also match dual_encryption status
-            keys = keystore.list_keys()
-            matching_keys = [
-                k
-                for k in keys
-                if _keystore_algorithm_key(k["algorithm"]) == _keystore_algorithm_key(pqc_algorithm)
-                and k.get("dual_encryption", False) == dual_encryption
-            ]
-
-            # gitlab#325: take the newest matching entry that actually opens
-            # with what we hold. An entry with its own key password, a dual
-            # entry sealed under another file password or one without a salt
-            # is skipped (a new key is generated below) instead of blocking
-            # every later encryption.
+            # Create or load keystore. An existing key is looked for WITHOUT
+            # the write lock first: an encryption that only reuses a key
+            # writes nothing and must not wait for, or fail on, another
+            # writer. Only when a keystore or a key has to be added is the
+            # lock taken, and the keystore read again under it (another run
+            # may have added the key in between).
             public_key = private_key = key_id = None
-            dual_attempts = 0
-            for candidate in matching_keys:
-                if not candidate.get("use_master_password", True):
-                    continue
-                if dual_encryption:
-                    # gitlab#382: each attempt costs a full key derivation
-                    if dual_attempts >= MAX_DUAL_KEY_CANDIDATES:
-                        if not getattr(args, "quiet", False):
-                            eprint(
-                                f"Note: the keystore holds more than {MAX_DUAL_KEY_CANDIDATES} "
-                                "dual-encrypted keys for this algorithm; only the newest "
-                                f"{MAX_DUAL_KEY_CANDIDATES} were tried with this file password. "
-                                "A new key is added; name the key with --key-id to encrypt "
-                                "to an existing one."
-                            )
-                        break
-                    dual_attempts += 1
-                try:
-                    if dual_encryption:
-                        public_key, private_key = keystore.get_key(
-                            candidate["key_id"], None, file_password
+            unopened_ids = set()  # not tried a second time under the lock
+            for locked in (False, True):
+                if locked:
+                    keystore_lock.enter_context(keystore_write_lock(args.keystore))
+                keystore = PQCKeystore(args.keystore)
+                if not os.path.exists(args.keystore):
+                    if not locked:
+                        continue  # a keystore is created under the lock only
+                    # gitlab#351: the password of a keystore that is being created
+                    from .password_policy import check_additional_new_password
+
+                    if not check_additional_new_password(
+                        keystore_password,
+                        "Keystore password",
+                        force=bool(getattr(args, "force_password", False)),
+                        quiet=bool(getattr(args, "quiet", False)),
+                        args=args,
+                    ):
+                        raise KeystoreRefusal(
+                            "the new keystore password does not meet the password policy"
                         )
-                    else:
-                        public_key, private_key = keystore.get_key(candidate["key_id"])
-                except KeystoreError:
-                    public_key = private_key = None
-                    continue
-                key_id = candidate["key_id"]
-                if not getattr(args, "quiet", False):
-                    eprint(
-                        "Using existing "
-                        f"{sanitize_for_display(str(candidate['algorithm']))[:60]} key from keystore"
-                    )
+                    if not getattr(args, "quiet", False):
+                        eprint(f"Creating new keystore: {args.keystore}")
+                    keystore.create_keystore(keystore_password, KeystoreSecurityLevel.STANDARD)
+                else:
+                    keystore.load_keystore(keystore_password)
+
+                # Check for existing keys - also match dual_encryption status
+                keys = keystore.list_keys()
+                matching_keys = [
+                    k
+                    for k in keys
+                    if _keystore_algorithm_key(k["algorithm"])
+                    == _keystore_algorithm_key(pqc_algorithm)
+                    and k.get("dual_encryption", False) == dual_encryption
+                ]
+
+                # gitlab#325: take the newest matching entry that actually opens
+                # with what we hold. An entry with its own key password, a dual
+                # entry sealed under another file password or one without a salt
+                # is skipped (a new key is generated below) instead of blocking
+                # every later encryption.
+                public_key = private_key = key_id = None
+                dual_attempts = 0
+                for candidate in matching_keys:
+                    if not candidate.get("use_master_password", True):
+                        continue
                     if dual_encryption:
-                        eprint("This key uses dual encryption (keystore password + file password)")
-                break
+                        # gitlab#382: each attempt costs a full key derivation
+                        if dual_attempts >= MAX_DUAL_KEY_CANDIDATES:
+                            if locked and not getattr(args, "quiet", False):
+                                eprint(
+                                    f"Note: the keystore holds more than {MAX_DUAL_KEY_CANDIDATES} "
+                                    "dual-encrypted keys for this algorithm; only the newest "
+                                    f"{MAX_DUAL_KEY_CANDIDATES} were tried with this file password. "
+                                    "A new key is added; name the key with --key-id to encrypt "
+                                    "to an existing one."
+                                )
+                            break
+                        dual_attempts += 1
+                    if candidate["key_id"] in unopened_ids:
+                        continue
+                    try:
+                        if dual_encryption:
+                            public_key, private_key = keystore.get_key(
+                                candidate["key_id"], None, file_password
+                            )
+                        else:
+                            public_key, private_key = keystore.get_key(candidate["key_id"])
+                    except KeystoreError:
+                        public_key = private_key = None
+                        unopened_ids.add(candidate["key_id"])
+                        continue
+                    key_id = candidate["key_id"]
+                    if not getattr(args, "quiet", False):
+                        eprint(
+                            "Using existing "
+                            f"{sanitize_for_display(str(candidate['algorithm']))[:60]} key from keystore"
+                        )
+                        if dual_encryption:
+                            eprint(
+                                "This key uses dual encryption (keystore password + file password)"
+                            )
+                    break
+
+                if key_id is not None:
+                    break
 
             if key_id is None:
                 # Generate new key
