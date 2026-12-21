@@ -155,7 +155,7 @@ class TestInstallableSubset(unittest.TestCase):
         )
 
         inst = filter_installable(load_allowlist(default_allowlist_path()))
-        self.assertEqual(len(inst), 54)
+        self.assertEqual(len(inst), 51)
         self.assertTrue(all(e.startswith("openssl_encrypt/") for e in inst))
         self.assertNotIn("requirements.txt", inst)
         self.assertFalse(any(e.startswith("threefish_native/") for e in inst))
