@@ -73,7 +73,7 @@ class InvalidFingerprintError(KeyBundleError):
 # a bundle. A FULL fingerprint (hex pairs with colons, 16-64 bytes) compares by
 # value, an address compares case-insensitively, anything else is an exact,
 # case-sensitive identity name. Prefixes are never identifiers.
-_FULL_FINGERPRINT_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){15,63}$")
+_FULL_FINGERPRINT_RE = re.compile(r"\A[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){15,63}\Z")
 
 
 def identifier_kind(identifier: str) -> str:

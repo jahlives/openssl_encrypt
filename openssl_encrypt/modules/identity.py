@@ -121,7 +121,7 @@ from .crypt_utils import eprint, sanitize_for_display
 
 # Strict pattern for identity names: alphanumeric, hyphens, underscores, dots.
 # No path separators, no ".." sequences, no leading dots.
-_IDENTITY_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+_IDENTITY_NAME_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9._-]*\Z")
 
 # Directory name the store uses for pinned contacts; never a valid entry name.
 _CONTACTS_DIR_NAME = "contacts"
@@ -259,7 +259,7 @@ def validate_identity_created_at(created_at) -> None:
 # and "." are deliberately excluded — no identity algorithm ever used them;
 # if 1.5.x exposes SLH-DSA under the legacy "SPHINCS+..." spelling, widen
 # this to the new canonical name, not to "+".
-_IDENTITY_ALGORITHM_RE = re.compile(r"^[A-Za-z0-9-]{1,32}$")
+_IDENTITY_ALGORITHM_RE = re.compile(r"\A[A-Za-z0-9-]{1,32}\Z")
 
 
 # gitlab#339: bounds for key material taken from an untrusted document or key
@@ -340,7 +340,7 @@ def validate_identity_algorithm(algorithm) -> None:
 # byte pairs joined by colons (pqc_signing.calculate_fingerprint). 191 chars
 # is a SHA-512 fingerprint (64 pairs); nothing legitimate is longer.
 _IDENTITY_FINGERPRINT_MAX = 191
-_IDENTITY_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2})+$")
+_IDENTITY_FINGERPRINT_RE = re.compile(r"\A[0-9a-f]{2}(:[0-9a-f]{2})+\Z")
 
 
 def validate_identity_fingerprint(fingerprint) -> None:
@@ -370,6 +370,58 @@ def validate_identity_fingerprint(fingerprint) -> None:
         or not _IDENTITY_FINGERPRINT_RE.match(fingerprint)
     ):
         raise IdentityError("Identity fingerprint is not a colon-separated hex fingerprint")
+
+
+def _replace_identity_files(files, create_secure_file) -> None:
+    """Write the files of an identity so that an interruption loses nothing (gitlab#419).
+
+    Every file is first written completely to a sibling that is created
+    exclusively and without following a link, and synced; only when all of
+    them exist are they renamed over their targets, in the order given. A
+    failure before the first rename removes the siblings and leaves every
+    target untouched. A rename replaces a link at the target instead of
+    writing through it.
+
+    Args:
+        files: ``(target, data, level)`` triples in the order to rename.
+        create_secure_file: The secure creator of ``file_permissions``.
+
+    Raises:
+        OSError: If a file cannot be written or renamed.
+    """
+    staged = []
+    try:
+        for target, data, level in files:
+            sibling = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+            fd = create_secure_file(sibling, level, exclusive=True)
+            staged.append((sibling, target))
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass  # a file system without fsync: the rename still is atomic
+        while staged:
+            sibling, target = staged[0]
+            os.replace(sibling, target)
+            staged.pop(0)
+    finally:
+        for sibling, _target in staged:
+            try:
+                os.unlink(sibling)
+            except OSError:
+                pass
+    try:
+        directory = os.open(str(files[0][0].parent), os.O_RDONLY)
+    except (OSError, IndexError):
+        return
+    try:
+        os.fsync(directory)
+    except OSError:
+        pass
+    finally:
+        os.close(directory)
 
 
 @dataclass
@@ -753,24 +805,15 @@ class Identity:
         if self.protection:
             identity_data["protection"] = self.protection.to_dict()
 
-        identity_json_path = path / "identity.json"
-        fd = create_secure_file(identity_json_path, PermissionLevel.OWNER_ONLY)
-        with os.fdopen(fd, "w") as f:
-            json.dump(identity_data, f, indent=2)
-
-        # Save public keys
-        enc_pub_path = path / "encryption_public.pem"
-        sig_pub_path = path / "signing_public.pem"
-
-        with open(enc_pub_path, "wb") as f:
-            f.write(self.encryption_public_key)
-        set_permissions(enc_pub_path, PermissionLevel.OWNER_WRITE_PUBLIC_READ)
-
-        with open(sig_pub_path, "wb") as f:
-            f.write(self.signing_public_key)
-        set_permissions(sig_pub_path, PermissionLevel.OWNER_WRITE_PUBLIC_READ)
-
-        # Save private keys if available
+        # gitlab#419: everything that can fail - the key derivation and any
+        # hardware-token work for BOTH private keys - happens before a single
+        # file of the identity is touched; then every file is written to an
+        # exclusively created sibling and renamed into place, private keys
+        # first and identity.json last. An interruption therefore leaves the
+        # old identity as it was (or, between the renames, private keys that
+        # the old identity.json still describes: same passphrase rules only
+        # change with identity.json's protection block, which goes last).
+        files = []  # (target, bytes, level) in the order they are renamed
         if self.encryption_private_key or self.signing_private_key:
             # Allow None passphrase for HSM_ONLY protection
             if not passphrase and (
@@ -779,30 +822,57 @@ class Identity:
                 raise ValueError("Passphrase required to save private keys")
 
             if self.encryption_private_key:
-                enc_priv_encrypted = _encrypt_private_key(
-                    self.encryption_private_key.get_bytes(),
-                    passphrase,
-                    self.protection,
-                    self.name,
-                    key_purpose="encryption",
+                files.append(
+                    (
+                        path / "encryption_private.pem",
+                        _encrypt_private_key(
+                            self.encryption_private_key.get_bytes(),
+                            passphrase,
+                            self.protection,
+                            self.name,
+                            key_purpose="encryption",
+                        ),
+                        PermissionLevel.OWNER_ONLY,
+                    )
                 )
-                enc_priv_path = path / "encryption_private.pem"
-                fd = create_secure_file(enc_priv_path, PermissionLevel.OWNER_ONLY)
-                with os.fdopen(fd, "wb") as f:
-                    f.write(enc_priv_encrypted)
 
             if self.signing_private_key:
-                sig_priv_encrypted = _encrypt_private_key(
-                    self.signing_private_key.get_bytes(),
-                    passphrase,
-                    self.protection,
-                    self.name,
-                    key_purpose="signing",
+                files.append(
+                    (
+                        path / "signing_private.pem",
+                        _encrypt_private_key(
+                            self.signing_private_key.get_bytes(),
+                            passphrase,
+                            self.protection,
+                            self.name,
+                            key_purpose="signing",
+                        ),
+                        PermissionLevel.OWNER_ONLY,
+                    )
                 )
-                sig_priv_path = path / "signing_private.pem"
-                fd = create_secure_file(sig_priv_path, PermissionLevel.OWNER_ONLY)
-                with os.fdopen(fd, "wb") as f:
-                    f.write(sig_priv_encrypted)
+
+        files.append(
+            (
+                path / "encryption_public.pem",
+                self.encryption_public_key,
+                PermissionLevel.OWNER_WRITE_PUBLIC_READ,
+            )
+        )
+        files.append(
+            (
+                path / "signing_public.pem",
+                self.signing_public_key,
+                PermissionLevel.OWNER_WRITE_PUBLIC_READ,
+            )
+        )
+        files.append(
+            (
+                path / "identity.json",
+                json.dumps(identity_data, indent=2).encode("utf-8"),
+                PermissionLevel.OWNER_ONLY,
+            )
+        )
+        _replace_identity_files(files, create_secure_file)
 
         logger.info(f"Saved identity '{self.name}' to {path}")
 
