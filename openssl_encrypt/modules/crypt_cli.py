@@ -4640,7 +4640,7 @@ def handle_keyserver_command(args):
         except KeyNotFoundError:
             eprint(f"✗ Key not found for '{args.identifier}'")
         except TrustDeclinedError:
-            eprint("✗ Import cancelled (user declined to trust key)")
+            eprint("✗ Import cancelled (the key was not confirmed at a terminal)")
         except Exception as e:
             eprint(f"✗ Failed to import key: {sanitize_for_display(e)}")
 

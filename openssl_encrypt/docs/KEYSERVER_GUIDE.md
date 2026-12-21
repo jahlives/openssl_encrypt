@@ -390,6 +390,8 @@ Fetch a key from the keyserver and import it to your local identity store.
 
 ```bash
 # Prompts for trust confirmation (always; there is no option to skip it)
+# The question is asked on the terminal and answered there: standard input is
+# not read, and a run without a terminal does not import the key.
 openssl-encrypt keyserver import alice@example.com
 ```
 

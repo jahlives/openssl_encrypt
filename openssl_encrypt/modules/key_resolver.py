@@ -18,10 +18,10 @@ Resolution order:
 """
 
 import logging
-import os
+import sys
 from typing import TYPE_CHECKING, Callable, Optional
 
-from .crypt_utils import eprint, prompt_and_read, sanitize_for_display
+from .crypt_utils import eprint, sanitize_for_display
 from .identity import Identity, IdentityNamespaceCollisionError, IdentityStore
 from .key_bundle import InvalidFingerprintError, InvalidSignatureError
 
@@ -63,7 +63,7 @@ class KeyResolver:
         # Create resolver
         store = IdentityStore()
         keyserver = KeyserverPlugin()
-        resolver = KeyResolver(store, keyserver, trust_callback=prompt_user_trust)
+        resolver = KeyResolver(store, keyserver)  # asks at the terminal
 
         # Resolve identity
         try:
@@ -199,14 +199,57 @@ class KeyResolver:
         raise KeyNotFoundError(f"Key not found for identifier: '{identifier}'")
 
 
-def default_trust_callback(bundle: "PublicKeyBundle") -> bool:
+def _ask_on_the_terminal(prompt: str) -> Optional[str]:
+    """Put a question on the controlling terminal and read the answer there.
+
+    The trust decision for a key from a keyserver is made by a person who has
+    just been shown the fingerprint. Standard input is not that person: with
+    ``yes | ...`` or a redirected file it answers without anyone reading
+    anything (gitlab#403), so it is never consulted here.
+
+    Args:
+        prompt: The question, including any trailing space.
+
+    Returns:
+        The line typed at the terminal (without the newline, "" at end of
+        input), or ``None`` when the process has no terminal to ask on.
+    """
+    if sys.platform == "win32":
+        try:
+            import msvcrt
+
+            if not sys.stdin.isatty():
+                return None
+            for character in prompt:
+                msvcrt.putwch(character)
+            return sys.stdin.readline().rstrip("\r\n")
+        except Exception:
+            return None
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8", errors="replace") as terminal:
+            terminal.write(prompt)
+            terminal.flush()
+            return terminal.readline().rstrip("\r\n")
+    except OSError:
+        return None
+
+
+def default_trust_callback(
+    bundle: "PublicKeyBundle",
+    ask: Optional[Callable[[str], Optional[str]]] = None,
+) -> bool:
     """
     Default trust callback that prompts user interactively.
 
     This displays the bundle information and asks the user to confirm trust.
+    The answer is read from the controlling terminal, never from standard
+    input; without a terminal the key is not trusted.
 
     Args:
         bundle: PublicKeyBundle to verify
+        ask: Replaces the terminal question (takes the prompt, returns the
+            answer or ``None`` for "nobody to ask"). For callers with their
+            own way of reaching the user, and for tests.
 
     Returns:
         True if user trusts the key, False otherwise
@@ -246,38 +289,15 @@ def default_trust_callback(bundle: "PublicKeyBundle") -> bool:
     eprint()
 
     try:
-        response = prompt_and_read("Trust and import this key? [y/N]: ").strip().lower()
-        return response in ("y", "yes")
+        response = (ask or _ask_on_the_terminal)("Trust and import this key? [y/N]: ")
     except (KeyboardInterrupt, EOFError):
         eprint("\nAborted")
         return False
-
-
-def silent_trust_callback(bundle: "PublicKeyBundle") -> bool:
-    """
-    Silent trust callback that automatically trusts all keys.
-
-    WARNING: This should ONLY be used for testing. In production,
-    always use interactive trust confirmation.
-
-    Args:
-        bundle: PublicKeyBundle
-
-    Returns:
-        Always True
-
-    Raises:
-        RuntimeError: If called outside of a test environment
-    """
-    if os.environ.get("OPENSSL_ENCRYPT_TESTING") != "1":
-        raise RuntimeError(
-            "silent_trust_callback is only allowed in test environments. "
-            "Set OPENSSL_ENCRYPT_TESTING=1 to override."
+    if response is None:
+        eprint(
+            "Not trusted: a key from a keyserver is only accepted after the fingerprint "
+            "above was confirmed at a terminal, and this run has none. Run the command "
+            "in a terminal; standard input is not asked."
         )
-    logger.warning("Using silent trust callback - automatically trusting all keys (TESTING ONLY)")
-    return True
-
-
-if __name__ == "__main__":
-    # Simple test
-    eprint("KeyResolver module loaded successfully")
+        return False
+    return response.strip().lower() in ("y", "yes")

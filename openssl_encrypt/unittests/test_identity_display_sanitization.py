@@ -476,9 +476,8 @@ class TestKeyserverSurfaces(unittest.TestCase):
         with mock.patch.object(PublicKeyBundle, "__post_init__", lambda self: None):
             bundle = self._bundle(email=FORGED, created_at=FORGED)
         stderr = io.StringIO()
-        with mock.patch("builtins.input", return_value="n"):
-            with redirect_stderr(stderr):
-                trusted = default_trust_callback(bundle)
+        with redirect_stderr(stderr):
+            trusted = default_trust_callback(bundle, ask=lambda prompt: "n")
         self.assertFalse(trusted)
         assert_no_controls(self, stderr.getvalue())
 

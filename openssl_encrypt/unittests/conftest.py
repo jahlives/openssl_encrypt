@@ -15,10 +15,8 @@ from openssl_encrypt.modules.debug_redaction import set_show_secrets
 
 # gitlab#338: production code no longer looks at PYTEST_CURRENT_TEST. What the
 # suite needs from it is requested explicitly here: error messages that carry
-# their details (the assertions read them), and the named opt-in of the
-# keyserver trust callback used by tests (inherited by CLI subprocesses).
+# their details (the assertions read them).
 set_error_details(True)
-os.environ.setdefault("OPENSSL_ENCRYPT_TESTING", "1")
 
 
 @pytest.fixture(autouse=True)

@@ -355,3 +355,70 @@ class TestWorkerNoticesADeadHost:
         from openssl_encrypt.modules.plugin_system import plugin_sandbox
 
         assert plugin_sandbox._host_is_gone(os.getppid() + 1) is True
+
+
+class TestTrustIsConfirmedAtTheTerminal:
+    """gitlab#403 review: standard input cannot confirm a keyserver key."""
+
+    @staticmethod
+    def _bundle():
+        from openssl_encrypt.modules.key_bundle import PublicKeyBundle
+
+        bundle = PublicKeyBundle.__new__(PublicKeyBundle)
+        for field, value in (
+            ("name", "alice"),
+            ("email", "alice@example.com"),
+            ("fingerprint", "ab" * 32),
+            ("encryption_algorithm", "ML-KEM-768"),
+            ("signing_algorithm", "ML-DSA-65"),
+            ("created_at", "2026-01-01T00:00:00Z"),
+        ):
+            object.__setattr__(bundle, field, value)
+        return bundle
+
+    def test_the_answer_decides(self, capsys) -> None:
+        from openssl_encrypt.modules.key_resolver import default_trust_callback
+
+        bundle = self._bundle()
+        assert default_trust_callback(bundle, ask=lambda prompt: " Yes ") is True
+        assert default_trust_callback(bundle, ask=lambda prompt: "") is False
+        assert default_trust_callback(bundle, ask=lambda prompt: "maybe") is False
+        assert "ab" * 32 in capsys.readouterr().err
+
+    def test_nobody_to_ask_means_not_trusted_and_says_why(self, capsys) -> None:
+        from openssl_encrypt.modules.key_resolver import default_trust_callback
+
+        assert default_trust_callback(self._bundle(), ask=lambda prompt: None) is False
+        assert "terminal" in capsys.readouterr().err
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="needs a session without a terminal")
+    def test_standard_input_does_not_answer(self) -> None:
+        script = (
+            "import sys\n"
+            "from openssl_encrypt.unittests.test_backlog_g6_1410 import "
+            "TestTrustIsConfirmedAtTheTerminal as T\n"
+            "from openssl_encrypt.modules.key_resolver import default_trust_callback\n"
+            "print('TRUSTED' if default_trust_callback(T._bundle()) else 'REFUSED')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            input="y\nyes\ny\n",
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=REPO_ROOT,
+            start_new_session=True,  # no controlling terminal
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip().endswith("REFUSED")
+        assert "standard input is not asked" in result.stderr
+
+    def test_no_callback_that_trusts_without_asking_ships(self) -> None:
+        from openssl_encrypt.modules import key_resolver
+
+        assert not hasattr(key_resolver, "silent_trust_callback")
+        for directory, _subdirs, files in os.walk(os.path.join(PACKAGE, "modules")):
+            for name in files:
+                if name.endswith(".py"):
+                    with open(os.path.join(directory, name), encoding="utf-8") as handle:
+                        assert "OPENSSL_ENCRYPT_TESTING" not in handle.read(), name
