@@ -307,6 +307,9 @@ class USBDriveCreator:
     # (encrypting files onto the drive) does not trip verification.
     #   (values compared against the FIRST path component under portable_root)
     _INTEGRITY_MUTABLE_SUBDIRS = ("data", "logs")  # == DATA_DIR, LOGS_DIR
+    #: gitlab#418: where decrypted data is written below DATA_DIR (unlock, and
+    #: the drive script's ``decrypt -o <relative>``); verify-usb flags a link there.
+    _WORKSPACE_OUTPUT_DIRS = ("unlocked", "decrypted")
     # Artifacts legitimately not in the manifest: the manifest itself, and files
     # written after it (the cryptographic hash manifest + its instructions).
     _INTEGRITY_EXCLUDED_NAMES = (".integrity", "hash_manifest.enc", "VERIFY_INTEGRITY.md")
@@ -2958,43 +2961,273 @@ class USBDriveCreator:
         nonce, ciphertext = blob[: self.NONCE_LENGTH], blob[self.NONCE_LENGTH :]
         plaintext = AESGCM(key).decrypt(nonce, ciphertext, None)
 
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_root = dest_dir.resolve()
+        # gitlab#418: the destination is claimed as a real directory (never a
+        # link, never created through one) and every member is written
+        # relative to directories opened without following links.
+        claimed = self._claim_unlock_directory(dest_dir)
+        root_fd = self._open_unlock_root(dest_dir, claimed)
         count = 0
-        with tarfile.open(fileobj=io.BytesIO(plaintext), mode="r") as tar:
-            for member in tar.getmembers():
-                if not member.isfile():
-                    # Only regular files are ever sealed; ignore anything else
-                    # (dirs are recreated implicitly, links are never trusted).
-                    continue
-                # The DIRECTORY the member goes into is resolved and must be
-                # inside the workspace; the member's own name is then written
-                # without following a link (gitlab#391), so it needs no
-                # resolving - and resolving it would chase a planted link.
-                leaf = Path(member.name).name
-                parent = (dest_dir / member.name).parent.resolve()
-                if leaf in ("", ".", "..") or (
-                    parent != dest_root and dest_root not in parent.parents
-                ):
-                    raise USBCreationError(
-                        f"Refusing to extract vault member outside workspace: {member.name}"
-                    )
-                parent.mkdir(parents=True, exist_ok=True)
-                extracted = tar.extractfile(member)
-                if extracted is None:
-                    continue
-                # gitlab#391: written to a new owner-only file that is renamed
-                # into place, so a link standing at the member's name is
-                # replaced, never written through.
+        try:
+            with tarfile.open(fileobj=io.BytesIO(plaintext), mode="r") as tar:
+                for member in tar.getmembers():
+                    if not member.isfile():
+                        # Only regular files are ever sealed; ignore anything else
+                        # (dirs are recreated implicitly, links are never trusted).
+                        continue
+                    parts = self._vault_member_parts(member.name)
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        continue
+                    # gitlab#391: written to a new owner-only file that is renamed
+                    # into place, so a link standing at the member's name is
+                    # replaced, never written through.
+                    try:
+                        if root_fd is not None:
+                            self._extract_member_by_descriptor(root_fd, parts, extracted.read())
+                        else:
+                            self._extract_member_by_path(dest_dir, parts, extracted.read())
+                    except OSError as error:
+                        # e.g. a directory standing at the member's name
+                        raise USBCreationError(
+                            f"Cannot write vault member {member.name}: {error}"
+                        ) from error
+                    count += 1
+        finally:
+            if root_fd is not None:
                 try:
-                    self._write_drive_file(parent / leaf, extracted.read())
-                except OSError as error:
-                    # e.g. a directory standing at the member's name
-                    raise USBCreationError(
-                        f"Cannot write vault member {member.name}: {error}"
-                    ) from error
-                count += 1
+                    os.close(root_fd)
+                except OSError:
+                    pass
         return count
+
+    @classmethod
+    def _unlock_link_refusal(cls, path) -> USBCreationError:
+        """The refusal for a link where decrypted data would be written (gitlab#418)."""
+        return USBCreationError(
+            f"{path} on the drive is a symbolic link or junction, or not a directory; "
+            "refusing to write decrypted data through it. Remove it and try again."
+        )
+
+    @classmethod
+    def _claim_unlock_directory(cls, dest_dir: Path):
+        """Create the unlock destination, or accept an existing real directory.
+
+        gitlab#418: ``mkdir(exist_ok=True)`` followed by ``resolve()`` accepted
+        a link planted at ``data/unlocked`` and extracted the vault's cleartext
+        to wherever it pointed, outside the drive, while saying "unlocked into
+        data/unlocked". ``verify-usb`` does not look below ``data/``.
+
+        Args:
+            dest_dir: The directory to extract into. Its parent (the drive's
+                workspace) is created if it is missing.
+
+        Returns:
+            os.stat_result: The ``lstat`` of the claimed directory.
+
+        Raises:
+            USBCreationError: ``dest_dir`` is a link of any kind or not a directory.
+        """
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(dest_dir)  # never follows a link in the final component
+        except FileExistsError:
+            pass
+        try:
+            entry = os.lstat(dest_dir)
+        except OSError as error:
+            raise USBCreationError(f"Cannot examine {dest_dir}: {error}") from error
+        if cls._is_link_like(entry) or not stat.S_ISDIR(entry.st_mode):
+            raise cls._unlock_link_refusal(dest_dir)
+        return entry
+
+    @staticmethod
+    def _extracts_by_descriptor() -> bool:
+        """Whether vault members can be written relative to open directories."""
+        return (
+            hasattr(os, "O_DIRECTORY")
+            and hasattr(os, "O_NOFOLLOW")
+            and os.open in os.supports_dir_fd
+            and os.mkdir in os.supports_dir_fd
+            and os.rename in os.supports_dir_fd
+            and os.unlink in os.supports_dir_fd
+        )
+
+    @classmethod
+    def _unlock_dir_flags(cls) -> int:
+        """Flags that open a directory itself, never what a link there points to."""
+        return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+    @classmethod
+    def _open_unlock_root(cls, dest_dir: Path, claimed) -> Optional[int]:
+        """Open the claimed destination without following a link.
+
+        Args:
+            dest_dir: The destination :meth:`_claim_unlock_directory` accepted.
+            claimed: Its ``lstat`` from the claim.
+
+        Returns:
+            Optional[int]: The directory descriptor, or None where the
+            platform cannot write relative to one (walk by path).
+
+        Raises:
+            USBCreationError: The name no longer leads to the claimed directory.
+        """
+        if not cls._extracts_by_descriptor():
+            return None
+        try:
+            root_fd = os.open(dest_dir, cls._unlock_dir_flags())
+        except OSError as error:
+            raise cls._unlock_link_refusal(dest_dir) from error
+        opened = os.fstat(root_fd)
+        if (opened.st_dev, opened.st_ino) != (claimed.st_dev, claimed.st_ino):
+            os.close(root_fd)
+            raise cls._unlock_link_refusal(dest_dir)
+        return root_fd
+
+    @staticmethod
+    def _vault_member_parts(name: str) -> List[str]:
+        """Split a vault member name into safe path components (gitlab#418).
+
+        Only relative names without ``..`` are extracted: no seal writes
+        anything else, and a name is never resolved on the file system (that
+        would chase a planted link).
+
+        Args:
+            name: The member name from the authenticated archive.
+
+        Returns:
+            List[str]: The components, the last one being the file name.
+
+        Raises:
+            USBCreationError: An absolute name, a drive, ``..`` or no file name.
+        """
+        text = str(name)
+        refusal = USBCreationError(f"Refusing to extract vault member outside workspace: {name}")
+        if os.sep != "/":
+            text = text.replace(os.sep, "/")
+        if text.startswith("/") or os.path.splitdrive(text)[0] or "\x00" in text:
+            raise refusal
+        parts = [part for part in text.split("/") if part not in ("", ".")]
+        if not parts or any(part == ".." for part in parts):
+            raise refusal
+        if text.endswith(("/", "/.")):
+            raise refusal
+        return parts
+
+    @classmethod
+    def _extract_member_by_descriptor(cls, root_fd: int, parts: List[str], data: bytes) -> None:
+        """Write one vault member below an opened destination directory.
+
+        Every directory on the way is created (if missing) and opened
+        relative to its parent without following a link, and the file is
+        written to an exclusive sibling that is renamed into place inside the
+        opened directory - a name swapped for a link meanwhile is not used.
+
+        Args:
+            root_fd: The opened destination directory.
+            parts: The member's path components.
+            data: Its content.
+
+        Raises:
+            USBCreationError: A link or a non-directory stands on the way.
+            OSError: The file cannot be written.
+        """
+        opened: List[int] = []
+        current = root_fd
+        try:
+            for part in parts[:-1]:
+                try:
+                    os.mkdir(part, dir_fd=current)
+                except FileExistsError:
+                    pass
+                try:
+                    below = os.open(part, cls._unlock_dir_flags(), dir_fd=current)
+                except OSError as error:
+                    raise USBCreationError(
+                        "Refusing to extract vault member through a link or a "
+                        f"non-directory: {'/'.join(parts)}"
+                    ) from error
+                opened.append(below)
+                current = below
+            leaf = parts[-1]
+            tmp_name = f".{leaf}.{secrets.token_hex(8)}.tmp"
+            flags = (
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_WRONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=current)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    try:
+                        os.fsync(handle.fileno())
+                    except OSError as sync_error:
+                        if sync_error.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+                            raise
+                        _durability_unconfirmed(sync_error)
+                os.rename(tmp_name, leaf, src_dir_fd=current, dst_dir_fd=current)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name, dir_fd=current)
+                except OSError:
+                    pass
+                raise
+        finally:
+            for descriptor in reversed(opened):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+
+    @classmethod
+    def _extract_member_by_path(cls, dest_dir: Path, parts: List[str], data: bytes) -> None:
+        """Write one vault member by path (platforms without ``dir_fd``).
+
+        Every directory on the way is examined without following a link
+        before the write and again after it; one that is a link, or is no
+        longer the directory that was examined, fails the extraction.
+
+        Args:
+            dest_dir: The claimed destination directory.
+            parts: The member's path components.
+            data: Its content.
+
+        Raises:
+            USBCreationError: A link or a non-directory stands on the way.
+            OSError: The file cannot be written.
+        """
+        refusal = USBCreationError(
+            f"Refusing to extract vault member through a link or a non-directory: {'/'.join(parts)}"
+        )
+
+        def examined(path: Path):
+            try:
+                entry = os.lstat(path)
+            except OSError as error:
+                raise refusal from error
+            if cls._is_link_like(entry) or not stat.S_ISDIR(entry.st_mode):
+                raise refusal
+            return entry
+
+        levels = [(dest_dir, examined(dest_dir))]
+        current = dest_dir
+        for part in parts[:-1]:
+            current = current / part
+            try:
+                os.mkdir(current)
+            except FileExistsError:
+                pass
+            levels.append((current, examined(current)))
+        cls._write_drive_file(current / parts[-1], data)
+        for path, before in levels:
+            after = examined(path)
+            if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+                raise refusal
 
     def _create_encrypted_workspace(
         self, workspace_dir: Path, key: bytes, sealed_files: Optional[int] = None
@@ -3226,8 +3459,13 @@ fi
 
         return raw
 
-    def _sha256_file(self, path: Path) -> str:
+    def _sha256_file(self, path: Path, whole: bool = False) -> str:
         """SHA-256 of a regular file on a drive we do not trust.
+
+        With ``whole`` (verification, gitlab#418 review): a file larger than
+        the hashing bound is refused instead of being hashed in part, because
+        a digest of its first ``_MAX_HASH_BYTES`` says nothing about what
+        follows them.
 
         Streamed in fixed-size chunks and hard-bounded so a very large
         attacker-supplied file cannot exhaust memory (gitlab#132), and opened
@@ -3253,9 +3491,12 @@ fi
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(path, flags)
         try:
-            mode = os.fstat(fd).st_mode
+            opened = os.fstat(fd)
+            mode = opened.st_mode
             if not stat.S_ISREG(mode):
                 raise OSError(f"Not a regular file: {path}")
+            if whole and opened.st_size > self._MAX_HASH_BYTES:
+                raise OSError(f"Larger than the part that is hashed: {path}")
             # Clear O_NONBLOCK now that we know it is a regular file, so the
             # reads below behave normally.
             if hasattr(os, "O_NONBLOCK"):
@@ -3506,11 +3747,12 @@ fi
                     continue
 
                 try:
-                    current_hash = self._sha256_file(full_path)
+                    current_hash = self._sha256_file(full_path, whole=True)
                 except OSError:
                     # A listed name that is no longer a regular file -- a
                     # planted FIFO, a directory, a symlink out of the drive --
-                    # is a substitution, so it IS tampering (gitlab#202).
+                    # is a substitution, so it IS tampering (gitlab#202). So is
+                    # a file that grew beyond the part a digest covers.
                     verification_results["failed_files"] += 1
                     verification_results["tampered_files"].append(file_path)
                     continue
@@ -3599,6 +3841,17 @@ fi
                             # drive is neither a legit tool file nor a directory.
                             verification_results["added_files"] += 1
                             verification_results["added_file_list"].append(rel)
+
+            # gitlab#418: the workspace below data/ is the user's and is not
+            # walked, but a LINK at one of the two names decrypted data is
+            # written to redirects that data off the drive. Flag it (the names
+            # are examined, never descended).
+            for _output_name in self._WORKSPACE_OUTPUT_DIRS:
+                _output_rel = os.path.join(self.DATA_DIR, _output_name)
+                if self._is_drive_link(os.path.join(str(portable_root), _output_rel)):
+                    if _output_rel not in verification_results["added_file_list"]:
+                        verification_results["added_files"] += 1
+                        verification_results["added_file_list"].append(_output_rel)
 
             # Overall verification status
             verification_results["integrity_ok"] = (
@@ -3938,6 +4191,54 @@ def _normalise_output_args(args):
     return out
 
 
+def _workspace_link_refusal(path):
+    eprint(
+        "ERROR: %s on the drive is a symbolic link or junction, or not a directory; "
+        "refusing to write decrypted data through it. Remove it and try again." % path
+    )
+    sys.exit(1)
+
+
+def _claim_workspace_dir(path):
+    """Create a directory for decrypted data, or accept an existing real one.
+
+    A link planted at this name would send the decrypted data wherever it
+    points, off the drive (verify-usb does not walk data/)."""
+    import stat as _stat
+
+    path = Path(path)
+    try:
+        os.mkdir(str(path))  # never follows a link in the final component
+    except FileExistsError:
+        pass
+    try:
+        entry = os.lstat(str(path))
+    except OSError:
+        _workspace_link_refusal(path)
+    reparse = getattr(entry, "st_file_attributes", 0) & 0x400
+    if _stat.S_ISLNK(entry.st_mode) or reparse or not _stat.S_ISDIR(entry.st_mode):
+        _workspace_link_refusal(path)
+
+
+def _claim_workspace_output(base_dir, relative):
+    """The path of a relative decrypt output below base_dir, links refused.
+
+    base_dir and every directory of the relative name are claimed as real
+    directories; the file itself is written by the tool, which does not
+    follow a link at the output name."""
+    base_dir = Path(base_dir)
+    _claim_workspace_dir(base_dir)
+    parts = [p for p in str(relative).replace(os.sep, "/").split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        eprint("ERROR: the output name %r leaves the drive's workspace." % (relative,))
+        sys.exit(1)
+    current = base_dir
+    for part in parts[:-1]:
+        current = current / part
+        _claim_workspace_dir(current)
+    return str(current / parts[-1])
+
+
 def run_unlock(script_dir, workspace_dir):
     """Decrypt data/workspace.vault into data/unlocked/ for editing."""
     creator, key = _load_workspace_key(script_dir)
@@ -3949,6 +4250,8 @@ def run_unlock(script_dir, workspace_dir):
             eprint("No workspace.vault found in data/. Nothing to unlock.")
             sys.exit(1)
         unlocked = workspace_dir / "unlocked"
+        # said here in plain words; the library refuses the same link again
+        _claim_workspace_dir(unlocked)
         n = creator._unlock_workspace_vault(vault_path, unlocked, key)
         eprint("Unlocked %d file(s) into %s" % (n, unlocked))
         eprint("Edit them, then run 'python crypt.py seal' to re-encrypt.")
@@ -4118,9 +4421,7 @@ def main():
 
                         # Handle output path - if relative, put in data/decrypted/
                         if not output_file.startswith('/') and not Path(output_file).is_absolute():
-                            decrypted_dir = workspace_dir / "decrypted"
-                            decrypted_dir.mkdir(exist_ok=True)
-                            output_file = str(decrypted_dir / output_file)
+                            output_file = _claim_workspace_output(workspace_dir / "decrypted", output_file)
                             eprint(f"💾 Saving decrypted file to: {Path(output_file).relative_to(script_dir)}")
 
                         modified_args.extend([args[i], output_file])
