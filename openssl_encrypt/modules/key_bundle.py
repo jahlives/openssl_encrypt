@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 from .crypt_utils import eprint
 from .identity import (
     IdentityError,
+    decode_key_field,
     validate_identity_created_at,
     validate_identity_email,
     validate_identity_fingerprint,
@@ -427,11 +428,15 @@ class PublicKeyBundle:
                 email=data.get("email"),
                 fingerprint=data["fingerprint"],
                 created_at=data["created_at"],
-                encryption_public_key=base64.b64decode(data["encryption_public_key"]),
-                signing_public_key=base64.b64decode(data["signing_public_key"]),
+                encryption_public_key=decode_key_field(
+                    data["encryption_public_key"], "encryption_public_key"
+                ),
+                signing_public_key=decode_key_field(
+                    data["signing_public_key"], "signing_public_key"
+                ),
                 encryption_algorithm=data["encryption_algorithm"],
                 signing_algorithm=data["signing_algorithm"],
-                self_signature=base64.b64decode(data["self_signature"]),
+                self_signature=decode_key_field(data["self_signature"], "self_signature"),
             )
             if verify:
                 try:

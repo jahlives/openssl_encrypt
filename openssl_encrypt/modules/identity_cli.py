@@ -992,6 +992,18 @@ def cmd_change_password(args) -> int:
             eprint(error_msg, file=sys.stderr)
             return 1
 
+        # gitlab#339: an identity protected by the hardware key alone has no
+        # passphrase. The command used to ask for two, ignore both and report
+        # success; say what is the case instead.
+        protection = getattr(identity_check, "protection", None)
+        if protection is not None and protection.level == ProtectionLevel.HSM_ONLY:
+            print(
+                f"ERROR: Identity '{sanitize_for_display(args.identity_name)}' is protected "
+                "by its hardware key only and has no passphrase to change",
+                file=sys.stderr,
+            )
+            return 1
+
         # Get old passphrase
         old_passphrase = prompt_passphrase("Current passphrase: ")
 

@@ -262,6 +262,65 @@ def validate_identity_created_at(created_at) -> None:
 _IDENTITY_ALGORITHM_RE = re.compile(r"^[A-Za-z0-9-]{1,32}$")
 
 
+# gitlab#339: bounds for key material taken from an untrusted document or key
+# store. The largest value in use is an SLH-DSA signature of about 50 KiB
+# (about 67 KiB encoded); public keys and wrapped private keys are far smaller.
+MAX_ENCODED_KEY_FIELD_CHARS = 256 * 1024
+MAX_KEY_FILE_BYTES = 1024 * 1024
+
+
+def decode_key_field(value, field: str) -> bytes:
+    """Decode a base64 key or signature field of an untrusted document.
+
+    Not strict on the 1.4 line: characters outside the alphabet are skipped,
+    as every earlier 1.4 release did, so no stored or exchanged document that
+    was accepted before is refused.
+
+    Args:
+        value: The field value as parsed from JSON.
+        field: The field name, for the error message.
+
+    Returns:
+        The decoded bytes.
+
+    Raises:
+        IdentityError: If the value is not a string, is longer than
+            MAX_ENCODED_KEY_FIELD_CHARS or is not valid base64.
+    """
+    if not isinstance(value, str):
+        raise IdentityError(f"{field} must be a base64 string")
+    if len(value) > MAX_ENCODED_KEY_FIELD_CHARS:
+        raise IdentityError(
+            f"{field} exceeds the maximum of {MAX_ENCODED_KEY_FIELD_CHARS} characters"
+        )
+    try:
+        return base64.b64decode(value, validate=False)
+    except ValueError:  # binascii.Error is a ValueError
+        raise IdentityError(f"{field} is not valid base64") from None
+
+
+def read_key_file(path) -> bytes:
+    """Read one key file of an identity directory with a size bound.
+
+    Args:
+        path: Path of the key file.
+
+    Returns:
+        The file contents.
+
+    Raises:
+        IdentityError: If the file is larger than MAX_KEY_FILE_BYTES.
+    """
+    with open(path, "rb") as f:
+        data = f.read(MAX_KEY_FILE_BYTES + 1)
+    if len(data) > MAX_KEY_FILE_BYTES:
+        raise IdentityError(
+            f"key file '{sanitize_for_display(os.path.basename(str(path)))}' exceeds "
+            f"the maximum of {MAX_KEY_FILE_BYTES} bytes"
+        )
+    return data
+
+
 def validate_identity_algorithm(algorithm) -> None:
     """Validate an algorithm identifier from an untrusted source.
 
@@ -551,10 +610,8 @@ class Identity:
         enc_pub_path = path / "encryption_public.pem"
         sig_pub_path = path / "signing_public.pem"
 
-        with open(enc_pub_path, "rb") as f:
-            enc_public_key = f.read()
-        with open(sig_pub_path, "rb") as f:
-            sig_public_key = f.read()
+        enc_public_key = read_key_file(enc_pub_path)
+        sig_public_key = read_key_file(sig_pub_path)
 
         # Fail closed if the stored fingerprint does not match the fingerprint
         # recomputed from the public keys just loaded (gitlab#230, scan F6/F7,
@@ -602,10 +659,8 @@ class Identity:
                 raise ValueError("Passphrase required to load private keys")
 
             # Load encrypted private keys
-            with open(enc_priv_path, "rb") as f:
-                enc_priv_encrypted = f.read()
-            with open(sig_priv_path, "rb") as f:
-                sig_priv_encrypted = f.read()
+            enc_priv_encrypted = read_key_file(enc_priv_path)
+            sig_priv_encrypted = read_key_file(sig_priv_path)
 
             # Decrypt private keys (pass protection and identity name)
             enc_private_key = _decrypt_private_key(
@@ -805,9 +860,11 @@ class Identity:
             created_at=data["created_at"],
             encryption_algorithm=data["encryption_algorithm"],
             signing_algorithm=data["signing_algorithm"],
-            encryption_public_key=base64.b64decode(data["encryption_public_key"]),
+            encryption_public_key=decode_key_field(
+                data["encryption_public_key"], "encryption_public_key"
+            ),
             encryption_private_key=None,
-            signing_public_key=base64.b64decode(data["signing_public_key"]),
+            signing_public_key=decode_key_field(data["signing_public_key"], "signing_public_key"),
             signing_private_key=None,
             is_own_identity=False,
         )
