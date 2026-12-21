@@ -29,6 +29,36 @@ from .crypt_errors import (
     KeystoreVersionError,
 )
 
+# Keystore paths already reported as readable by others (one warning per path).
+_EXPOSED_KEYSTORES_REPORTED: set = set()
+
+
+def _warn_if_keystore_is_exposed(keystore_path: str) -> None:
+    """Warn when other users of the system can read the keystore file.
+
+    The keys in a keystore are encrypted under the master password, so this is
+    a warning and never a refusal (gitlab#339): a readable file hands everyone
+    on the system an offline attack on that password.
+
+    Args:
+        keystore_path: Path of the keystore file about to be loaded.
+    """
+    if os.name != "posix":
+        return
+    try:
+        mode = os.stat(keystore_path).st_mode
+    except OSError:
+        return
+    if not mode & 0o077 or keystore_path in _EXPOSED_KEYSTORES_REPORTED:
+        return
+    _EXPOSED_KEYSTORES_REPORTED.add(keystore_path)
+    print(
+        f"WARNING: keystore '{sanitize_for_display(str(keystore_path))}' is accessible to "
+        f"other users (mode {mode & 0o777:03o}); restrict it (chmod 600).",
+        file=sys.stderr,
+    )
+
+
 # Import secure_delete_file only if it's available
 try:
     from .crypt_utils import eprint, secure_delete_file
@@ -247,6 +277,8 @@ class PQCKeystore:
         """
         if not os.path.exists(self.keystore_path):
             raise FileNotFoundError(f"Keystore not found at {self.keystore_path}")
+
+        _warn_if_keystore_is_exposed(self.keystore_path)
 
         # Load keystore file
         try:
