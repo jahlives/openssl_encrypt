@@ -1160,6 +1160,34 @@ def setup_encrypt_parser(subparser):
         "Requires integrity plugin configuration at ~/.openssl_encrypt/plugins/integrity/config.json",
     )
 
+    # Streaming options (gitlab#404): the encrypt action reads these three,
+    # but only the legacy single parser defined them, so the sub-command
+    # refused them as unrecognized arguments.
+    streaming_group = subparser.add_argument_group(
+        "Streaming options", "Chunked encryption of large files"
+    )
+    streaming_group.add_argument(
+        "--chunk-size",
+        type=str,
+        default=None,
+        metavar="SIZE",
+        help="Chunk size for streaming encryption (e.g. '512K', '1M', '4M'). "
+        "Default: 1M. Only used for files above the streaming threshold.",
+    )
+    streaming_group.add_argument(
+        "--no-streaming",
+        action="store_true",
+        help="Disable streaming mode and load the entire file into memory.",
+    )
+    streaming_group.add_argument(
+        "--streaming-threshold",
+        type=str,
+        default=None,
+        metavar="SIZE",
+        help="File size from which streaming mode is used (e.g. '10M', '100M'). "
+        "Default: 10M. Smaller files are encrypted in one piece.",
+    )
+
 
 def setup_decrypt_parser(subparser):
     """Set up arguments specific to the decrypt command."""

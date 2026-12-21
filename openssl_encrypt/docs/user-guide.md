@@ -633,9 +633,23 @@ Streaming mode activates automatically when all of the following are true:
 - An **AEAD algorithm** is selected (AES-GCM, ChaCha20-Poly1305, XChaCha20-Poly1305, AES-GCM-SIV, AES-SIV)
 - Input is a **file** (not piped bytes)
 
-There is nothing to configure on the command line: the `encrypt` command
-does not accept `--chunk-size`, `--no-streaming` or `--streaming-threshold`,
-and uses 1 MiB chunks.
+Three options of the `encrypt` command change this:
+
+- `--streaming-threshold SIZE` — the file size from which streaming is used (default `10M`)
+- `--chunk-size SIZE` — the size of one chunk (default `1M`; 1 KiB to 64 MiB)
+- `--no-streaming` — never stream; the whole file is read into memory
+
+`SIZE` is a number of bytes or a number followed by `K`, `M` or `G`.
+
+```bash
+# Stream every file above 1 MiB, in 512 KiB chunks
+python -m openssl_encrypt.crypt encrypt -i backup.tar -o backup.tar.enc \
+    --algorithm aes-gcm --streaming-threshold 1M --chunk-size 512K
+
+# Encrypt a large file in one piece
+python -m openssl_encrypt.crypt encrypt -i backup.tar -o backup.tar.enc \
+    --algorithm aes-gcm --no-streaming
+```
 
 #### Example
 

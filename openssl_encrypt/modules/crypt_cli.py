@@ -5684,6 +5684,39 @@ def _report_asymmetric_decrypt_failure(args, exc: BaseException) -> None:
             emit_json_error("asymmetric decryption failed (see stderr for details)")
 
 
+def _streaming_size_option(args, attr: str, flag: str) -> Optional[int]:
+    """Read ``--chunk-size`` / ``--streaming-threshold`` of an encrypt run (gitlab#404).
+
+    Exits with status 1 on a value that is no positive size; the range a
+    chunk size must lie in is checked by ``encrypt_file``.
+
+    Args:
+        args: The parsed command line.
+        attr: Attribute name of the option.
+        flag: Its spelling, for the message.
+
+    Returns:
+        The size in bytes, or None when the option was not given.
+    """
+    text = getattr(args, attr, None)
+    if text is None or text == "":
+        return None
+    from .streaming import parse_size_string
+
+    try:
+        size = parse_size_string(text) if isinstance(text, str) else None
+    except (ValueError, IndexError):
+        size = None
+    if size is None or size <= 0:
+        eprint(
+            f"ERROR: Invalid {flag}: expected a positive size such as 512K, 1M or 4M "
+            "(a number of bytes, or a number followed by K, M or G)"
+        )
+        _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
+        sys.exit(1)
+    return size
+
+
 def _password_policy_from_args(args) -> PasswordPolicy:
     """Build the PasswordPolicy selected by the policy option group."""
     params = {}
@@ -11596,24 +11629,10 @@ def main_with_args(args=None):
 
         if args.action == "encrypt":
             # Parse streaming size arguments
-            _streaming_chunk_size = None
-            _streaming_threshold = None
-            if getattr(args, "chunk_size", None):
-                from .streaming import parse_size_string
-
-                try:
-                    _streaming_chunk_size = parse_size_string(args.chunk_size)
-                except ValueError as e:
-                    eprint(f"ERROR: Invalid --chunk-size: {e}", file=sys.stderr)
-                    sys.exit(1)
-            if getattr(args, "streaming_threshold", None):
-                from .streaming import parse_size_string
-
-                try:
-                    _streaming_threshold = parse_size_string(args.streaming_threshold)
-                except ValueError as e:
-                    eprint(f"ERROR: Invalid --streaming-threshold: {e}", file=sys.stderr)
-                    sys.exit(1)
+            _streaming_chunk_size = _streaming_size_option(args, "chunk_size", "--chunk-size")
+            _streaming_threshold = _streaming_size_option(
+                args, "streaming_threshold", "--streaming-threshold"
+            )
 
             # Check if asymmetric mode (--for flag present)
             if hasattr(args, "for_identity") and args.for_identity:
