@@ -314,3 +314,159 @@ class TestKeystoreCreatedForAKeyCopy:
         PQCKeystore(path).create_keystore(WEAK)
         key_id = keystore_utils.store_pqc_key_in_keystore(_dual_metadata(), path, WEAK, quiet=True)
         assert key_id is not None
+
+
+# --- gitlab#406 -------------------------------------------------------------
+
+#: Every key-type name a release could put into a keystore entry: what an
+#: encryption stores (the --algorithm value without "-hybrid", in the ML-KEM
+#: and the older kyber spelling), what a key copied from a file header is
+#: stored as, and the spellings older schemas already listed.
+PRODUCIBLE_KEY_TYPES = sorted(
+    {
+        spelling % size
+        for size in (512, 768, 1024)
+        for spelling in (
+            "ml-kem-%d",
+            "ML-KEM-%d",
+            "kyber%d",
+            "Kyber%d",
+            "kyber-%d",
+            "Kyber-%d",
+            "ml-kem-%d-chacha20",
+        )
+    }
+    | {name % level for level in (128, 192, 256) for name in ("hqc-%d", "HQC-%d")}
+    | {name % level for level in (128, 192, 256) for name in ("cross-%d", "CROSS-%d")}
+    | {name % level for level in (1, 3, 5) for name in ("mayo-%d", "MAYO-%d")}
+)
+
+#: A keystore exactly as the v1.4.9 release wrote it after one ML-KEM-512 key
+#: was stored (dummy key bytes, password STRONG). No later load opened it.
+KEYSTORE_FROM_1_4_9 = (
+    "ewogICJ2ZXJzaW9uIjogMiwKICAiY3JlYXRlZCI6ICIyMDI2LTEyLTIxVDE0OjQxOjA3LjY1MDQzMSswMDowMFoi"
+    "LAogICJsYXN0X21vZGlmaWVkIjogIjIwMjYtMTItMjFUMTQ6NDE6MDcuOTIwNTc0KzAwOjAwWiIsCiAgInNlY3Vy"
+    "aXR5X2xldmVsIjogInN0YW5kYXJkIiwKICAiZW5jcnlwdGlvbiI6IHsKICAgICJzYWx0IjogInRtOFA3QkhxK0ZQ"
+    "cGk4K2ZYYnBFTlE9PSIsCiAgICAicGJrZGYyX2l0ZXJhdGlvbnMiOiAxMDAwMDAsCiAgICAiYXJnb24yX3RpbWVf"
+    "Y29zdCI6IDMsCiAgICAiYXJnb24yX21lbW9yeV9jb3N0IjogNjU1MzYsCiAgICAiYXJnb24yX3BhcmFsbGVsaXNt"
+    "IjogNAogIH0sCiAgImtleXMiOiB7CiAgICAiYTRmMmIwZDktZWRlMi00YTRhLWFkN2UtOGU4M2I5Yjg4YTJjIjog"
+    "ewogICAgICAiYWxnb3JpdGhtIjogIm1sLWtlbS01MTIiLAogICAgICAiY3JlYXRlZCI6ICIyMDI2LTEyLTIxVDE0"
+    "OjQxOjA3LjkyMDUyNSswMDowMFoiLAogICAgICAiZGVzY3JpcHRpb24iOiAid3JpdHRlbiBieSAxLjQuOSIsCiAg"
+    "ICAgICJ0YWdzIjogW10sCiAgICAgICJ1c2VfbWFzdGVyX3Bhc3N3b3JkIjogdHJ1ZSwKICAgICAgInB1YmxpY19r"
+    "ZXkiOiAiVUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJR"
+    "VUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJRVUE9PSIsCiAgICAgICJwcml2YXRlX2tleSI6ICJteUlLM29pbDJONW9N"
+    "ZkxOYzlDdDZxU2hiNlRISGRIek9helRWdFZVenJVTkN5OEUwYXNTUlVYakQ5NVBOSUVpUDQ1WUZDZFpuNkhaWDBR"
+    "MmhMOUYxLzF2WTJldFpIOVZFYkV5Z0h3QWVudkRjV3JvU1p3WHhWZDlocXM9IgogICAgfQogIH0sCiAgInRlc3Rf"
+    "a2V5IjogInUrc08wc3JlYjJ6dDNiRURMSGF6eUh2QWd5QU9wSXBFMUhVazJKK04wb1pTMldJdkdWdEt2K1lSVm1B"
+    "UmVmb1ZiZkJOcjJiajVCUUtPem9ZRXl0aCIsCiAgImludGVncml0eSI6IHsKICAgICJhbGciOiAiSE1BQy1TSEEy"
+    "NTYiLAogICAgIm1hYyI6ICIvZVF2S1o4UGh2NEQvVmpxNTNhVGNBZFQ4YVlSbjBpamN6WE91SjlaeHBNPSIKICB9"
+    "Cn0="
+)
+
+
+class TestStoredKeyTypesLoadAgain:
+    """A key type the tool stores must pass the keystore schema on the next load.
+
+    ML-KEM-512 did not: one ``encrypt --algorithm ml-kem-512-hybrid --keystore``
+    left a keystore that no command could open any more.
+    """
+
+    @pytest.mark.parametrize("algorithm", PRODUCIBLE_KEY_TYPES)
+    def test_keystore_with_this_key_type_loads(self, keystore_path, algorithm):
+        key_id = keystore_cli.add_key_to_keystore(
+            keystore_path, algorithm, b"P" * 64, b"S" * 64, STRONG, quiet=True
+        )
+        keystore = PQCKeystore(keystore_path)
+        keystore.load_keystore(STRONG)
+        assert [k["key_id"] for k in keystore.list_keys()] == [key_id]
+        assert bytes(keystore.get_key(key_id)[1]) == b"S" * 64
+
+    @pytest.mark.parametrize(
+        "header_name", ["ml-kem-512-hybrid", "kyber512-hybrid", "hqc-192-hybrid", "mayo-3-hybrid"]
+    )
+    def test_key_copied_from_a_file_header(self, tmp_path, header_name):
+        path = str(tmp_path / "copy.pqc")
+        metadata = _dual_metadata()
+        metadata["encryption"]["algorithm"] = header_name
+        key_id = keystore_utils.store_pqc_key_in_keystore(metadata, path, STRONG, quiet=True)
+        assert key_id is not None
+        keystore = PQCKeystore(path)
+        keystore.load_keystore(STRONG)
+        assert keystore.list_keys()[0]["algorithm"] == header_name[: -len("-hybrid")]
+
+    def test_keystore_written_by_1_4_9_with_an_ml_kem_512_key(self, tmp_path):
+        path = tmp_path / "from-1.4.9.pqc"
+        path.write_bytes(base64.b64decode(KEYSTORE_FROM_1_4_9))
+        os.chmod(path, 0o600)
+        keystore = PQCKeystore(str(path))
+        keystore.load_keystore(STRONG)
+        (entry,) = keystore.list_keys()
+        assert entry["algorithm"] == "ml-kem-512"
+        assert bytes(keystore.get_key(entry["key_id"])[1]) == b"S" * 64
+        keystore.save_keystore()  # and it can be changed again
+        again = PQCKeystore(str(path))
+        again.load_keystore(STRONG)
+        assert len(again.list_keys()) == 1
+
+
+class TestNoUnloadableKeystoreIsWritten:
+    def test_refusal_names_the_key_type_without_debug_mode(self, keystore_path):
+        from openssl_encrypt.modules import crypt_errors
+
+        crypt_errors.set_error_details(False)
+        try:
+            with pytest.raises(KeystoreError) as refusal:
+                keystore_cli.add_key_to_keystore(
+                    keystore_path, "rot13", b"P" * 64, b"S" * 64, STRONG, quiet=True
+                )
+        finally:
+            crypt_errors.set_error_details(True)
+        assert "rot13" in str(refusal.value)
+        assert "Debug info" not in str(refusal.value)
+
+    def test_unknown_key_type_is_not_saved(self, keystore_path):
+        before = open(keystore_path, "rb").read()
+        with pytest.raises(KeystoreError) as refusal:
+            keystore_cli.add_key_to_keystore(
+                keystore_path, "rot13", b"P" * 64, b"S" * 64, STRONG, quiet=True
+            )
+        assert "rot13" in str(refusal.value)
+        assert open(keystore_path, "rb").read() == before
+        leftovers = [n for n in os.listdir(os.path.dirname(keystore_path)) if n.endswith(".tmp")]
+        assert leftovers == []
+        keystore = PQCKeystore(keystore_path)
+        keystore.load_keystore(STRONG)  # the file on disk still opens
+        assert keystore.list_keys() == []
+
+    def test_refusal_does_not_echo_key_material(self, keystore_path):
+        keystore = PQCKeystore(keystore_path)
+        keystore.load_keystore(STRONG)
+        key_id = keystore.add_key("ml-kem-768", b"P" * 64, b"S" * 64)
+        stored = keystore.keystore_data["keys"][key_id]["private_key"]
+        keystore.keystore_data["keys"][key_id]["algorithm"] = "x" * 500 + "\x1b[31m"
+        with pytest.raises(KeystoreError) as refusal:
+            keystore.save_keystore()
+        text = str(refusal.value)
+        assert stored not in text
+        assert "\x1b" not in text and len(text) < 600
+
+    def test_oversized_keystore_is_not_saved(self, keystore_path):
+        before = open(keystore_path, "rb").read()
+        keystore = PQCKeystore(keystore_path)
+        keystore.load_keystore(STRONG)
+        keystore.keystore_data["padding"] = "A" * (1024 * 1024 + 1)
+        with pytest.raises(KeystoreError):
+            keystore.save_keystore()
+        assert open(keystore_path, "rb").read() == before
+
+    def test_cli_names_the_key_type(self, keystore_path, tmp_path):
+        """The reason reaches the user of an encryption that would add such a key."""
+        metadata = _dual_metadata()
+        metadata["encryption"]["algorithm"] = "frodo-640-hybrid"
+        before = open(keystore_path, "rb").read()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            key_id = keystore_utils.store_pqc_key_in_keystore(metadata, keystore_path, STRONG)
+        assert key_id is None
+        assert "frodo-640" in err.getvalue()
+        assert open(keystore_path, "rb").read() == before

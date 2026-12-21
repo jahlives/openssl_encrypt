@@ -144,6 +144,31 @@ class KeystorePathError(KeystoreError):
         super().__init__(detail or self.REASON)
 
 
+class KeystoreUnloadableError(KeystoreError):
+    """A save was refused because the result could not be loaded again (gitlab#406)."""
+
+    # shown without --debug as well: the escaped, shortened key-type names
+    # and fixed wording; never another value of the keystore
+    ALWAYS_DETAILED = True
+    PLAIN_DETAILS = True
+
+    REASON = (
+        "the keystore was not saved: it would not pass the checks applied when a "
+        "keystore is loaded; the file on disk is unchanged"
+    )
+
+    def __init__(self, key_types: Optional[List[str]] = None) -> None:
+        if key_types:
+            names = ", ".join(f"'{name}'" for name in key_types[:5])
+            super().__init__(
+                f"the keystore was not saved: key type {names} is not one the keystore "
+                "format knows, so the keystore could not be loaded again; the file on "
+                "disk is unchanged"
+            )
+        else:
+            super().__init__(self.REASON)
+
+
 class KeystoreBusyError(KeystoreError):
     """Another process kept the keystore lock for longer than the timeout."""
 
@@ -1111,6 +1136,54 @@ class PQCKeystore:
             except OSError:
                 continue
 
+    def _refuse_unloadable_keystore(self, payload: bytes) -> None:
+        """Refuse to write a keystore that :meth:`load_keystore` would not accept.
+
+        The file about to be written is put through the check a load applies
+        (size and structure limits, the keystore schema). A key type the
+        schema does not list used to be saved all the same, and from then on
+        no command could open the keystore, with every key in it (gitlab#406).
+
+        Args:
+            payload: The serialised keystore.
+
+        Raises:
+            KeystoreUnloadableError: The keystore would not load; nothing was
+                written and the file on disk is unchanged.
+        """
+        try:
+            from .json_validator import (
+                JSONSecurityError,
+                JSONValidationError,
+                get_json_validator,
+                secure_keystore_loads,
+            )
+        except ImportError:
+            return  # a load falls back to plain JSON in that case, too
+        try:
+            secure_keystore_loads(payload.decode("ascii"))
+            return
+        except (JSONSecurityError, JSONValidationError):
+            # never the validator's text: it can quote values of the keystore
+            pass
+        known: Optional[set] = None
+        try:
+            entries = get_json_validator().schemas["keystore"]["properties"]["keys"]
+            for entry in entries["patternProperties"].values():
+                known = set(entry["properties"]["algorithm"]["enum"])
+        except (AttributeError, KeyError, TypeError):
+            known = None
+        unknown = []
+        if known is not None:
+            keys = self.keystore_data.get("keys", {})
+            for key_data in keys.values() if isinstance(keys, dict) else ():
+                algorithm = key_data.get("algorithm") if isinstance(key_data, dict) else None
+                if algorithm is not None and (
+                    not isinstance(algorithm, str) or algorithm not in known
+                ):
+                    unknown.append(sanitize_for_display(str(algorithm))[:60])
+        raise KeystoreUnloadableError(sorted(set(unknown)))
+
     def _write_keystore_file(self) -> None:
         """Seal the in-memory keystore and replace the file atomically.
 
@@ -1144,6 +1217,8 @@ class PQCKeystore:
         # bytes, so that what is written is what is fingerprinted on every
         # platform (json.dumps escapes everything outside ASCII)
         payload = json.dumps(self.keystore_data, indent=2).encode("ascii")
+        # gitlab#406: never write a keystore the next load would refuse
+        self._refuse_unloadable_keystore(payload)
 
         # A new file with secure permissions and a name nobody else uses
         # (O_EXCL; the fixed "<keystore>.tmp" let two writers interleave)
