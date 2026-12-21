@@ -98,8 +98,8 @@ from .hsm_cr_pepper import (
     CR_RESPONSE_LENGTH,
 )
 from .hsm_cr_pepper import is_valid_device_tag as _cr_is_valid_device_tag
-from .hsm_cr_pepper import is_wellformed_device_tag as _cr_is_wellformed_device_tag
 from .hsm_cr_pepper import is_valid_serial as _cr_is_valid_serial
+from .hsm_cr_pepper import is_wellformed_device_tag as _cr_is_wellformed_device_tag
 
 # Import integrity plugin for remote metadata verification
 try:
