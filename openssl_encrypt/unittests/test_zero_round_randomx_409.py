@@ -45,7 +45,11 @@ FILES = (
 PLAINTEXT = b"secret plaintext 409\n"
 RIGHT = "Right-Password-409!"
 WRONG = "Some-Other-Password-000?"
-HATCH = {"OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF": "randomx"}
+# the switch of the 1.5 line: a token of its own
+HATCH = {"OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF": "randomx-zero-round"}
+# a fifth fixture: v1.4.9 `encrypt --randomx-mode fast --sha256-rounds 5` - the
+# stage contributed nothing, the key still depends on the password
+PARTIAL = "v149_sha256_rounds_fernet.enc"
 
 
 def _run_cli(argv, env=None):
@@ -111,7 +115,7 @@ class TestTheFilesOfRelease149(_Case):
                         self.assertFalse(os.path.exists(self.out))
                         self.assertIn("ran zero times", err)
                         self.assertIn("1.4.10", err)
-                        self.assertIn("OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=randomx", err)
+                        self.assertIn("OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=randomx-zero-round", err)
                     self.assertNotIn(password, err)
 
     def test_the_recovery_switch_opens_them_on_both_lines(self):
@@ -140,6 +144,8 @@ class TestTheFilesOfRelease149(_Case):
         self.assertEqual(document["status"], "ok")
         self.assertEqual(len(document["warnings"]), 1)
         self.assertIn("does NOT depend on its password", document["warnings"][0])
+        # the warning names the file it is about (batch runs)
+        self.assertIn(FILES[1], document["warnings"][0])
 
     def test_a_refusal_under_json_is_one_error_document(self):
         if DECRYPTS:
@@ -148,7 +154,11 @@ class TestTheFilesOfRelease149(_Case):
         self.assertNotEqual(code, 0)
         lines = [line for line in stdout.strip().splitlines() if line.strip()]
         self.assertEqual(len(lines), 1)
-        self.assertEqual(json.loads(lines[0])["status"], "error")
+        document = json.loads(lines[0])
+        self.assertEqual(document["status"], "error")
+        # the reason comes from the header alone: it is in the document
+        self.assertIn("ran zero times", document["error"]["message"])
+        self.assertIn("randomx-zero-round", document["error"]["message"])
 
     def test_the_api(self):
         source = os.path.join(FIXTURES, FILES[1])
@@ -244,6 +254,12 @@ class TestNothingWritesSuchAFile(_Case):
         record = {"enabled": True, "rounds": 0}
         with mock.patch.dict(os.environ, HATCH), contextlib.redirect_stderr(io.StringIO()):
             self.assertTrue(allowed({"_is_from_decryption_metadata": True}, record))
+            self.assertFalse(
+                allowed(
+                    {"_is_from_decryption_metadata": True, "_deny_zero_round_randomx": True},
+                    record,
+                )
+            )
             self.assertFalse(allowed({}, record))
             self.assertFalse(allowed(None, record))
             self.assertFalse(
@@ -382,6 +398,287 @@ class TestJsonWarnings(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["warnings"], ["first", "second"])
         json_output.reset_emitted()
         self.assertEqual(json_output.pending_warnings(), [])
+
+
+class TestAWriterCannotClaimToBeADecryption(_Case):
+    """Review of gitlab#409: the decryption marker is no caller's to set."""
+
+    def setUp(self):
+        super().setUp()
+        self.src = os.path.join(self.tmp, "plain")
+        with open(self.src, "wb") as handle:
+            handle.write(PLAINTEXT)
+        self.enc = os.path.join(self.tmp, "new.enc")
+
+    def _config(self):
+        return {
+            "_is_from_decryption_metadata": True,
+            "sha256": 0,
+            "randomx": {"enabled": True, "rounds": 0, "mode": "light", "height": 1},
+        }
+
+    def test_the_marker_in_the_configuration_changes_nothing(self):
+        for label, extra in (
+            ("independent", {}),
+            ("sequential", {"format_version": 13, "xor_mode": "sequential"}),
+            ("envelope", {"envelope": True}),
+        ):
+            for env in ({}, HATCH):
+                with self.subTest(path=label, env=env):
+                    config = self._config()
+                    with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(
+                        io.StringIO()
+                    ):
+                        with self.assertRaises(Exception):
+                            encrypt_file(
+                                self.src,
+                                self.enc,
+                                RIGHT.encode(),
+                                quiet=True,
+                                algorithm="aes-gcm",
+                                hash_config=config,
+                                **extra,
+                            )
+                    self.assertFalse(os.path.exists(self.enc))
+                    # the caller's dictionary is left as it was
+                    self.assertTrue(config["_is_from_decryption_metadata"])
+                    self.assertNotIn("_deny_dropped_stage_recovery", config)
+
+    def test_the_writer_configuration(self):
+        settle = crypt_core._writer_hash_config
+        given = {"_is_from_decryption_metadata": True, "sha256": 3}
+        settled = settle(given)
+        self.assertIsNot(settled, given)
+        self.assertNotIn("_is_from_decryption_metadata", settled)
+        self.assertTrue(settled["_deny_dropped_stage_recovery"])
+        self.assertEqual(settled["sha256"], 3)
+        self.assertIsNone(settle(None))
+        self.assertFalse(
+            crypt_core._zero_round_randomx_recovery(settled, {"enabled": True, "rounds": 0})
+        )
+
+    def test_the_markers_are_not_written_into_the_file(self):
+        import base64
+
+        config = {
+            "_is_from_decryption_metadata": True,
+            "sha256": 2,
+            "argon2": {
+                "enabled": True,
+                "time_cost": 1,
+                "memory_cost": 8192,
+                "parallelism": 1,
+                "hash_len": 32,
+                "type": 2,
+                "rounds": 1,
+            },
+        }
+        with contextlib.redirect_stderr(io.StringIO()):
+            encrypt_file(
+                self.src,
+                self.enc,
+                RIGHT.encode(),
+                quiet=True,
+                algorithm="aes-gcm",
+                hash_config=config,
+            )
+            with open(self.enc, "rb") as handle:
+                header = base64.b64decode(handle.read().split(b":")[0])
+            self.assertNotIn(b"_deny_dropped_stage_recovery", header)
+            self.assertNotIn(b"_is_from_decryption_metadata", header)
+            self.assertTrue(decrypt_file(self.enc, self.out, RIGHT.encode(), quiet=True))
+            with self.assertRaises(Exception):
+                decrypt_file(self.enc, self.out + ".2", WRONG.encode(), quiet=True)
+
+
+class TestWhatTheWarningSays(_Case):
+    def test_disclosed_and_unauthenticated(self):
+        text = crypt_core.ZERO_ROUND_RANDOMX_WARNING
+        self.assertIn("anyone could have created or changed it", text)
+        self.assertIn("proves nothing about who wrote it", text)
+        metadata = crypt_core.extract_file_metadata(os.path.join(FIXTURES, FILES[0]))["metadata"]
+        assessment = crypt_core.assess_decrypt_compatibility(metadata)
+        texts = assessment["notes"] + [issue["detail"] for issue in assessment["issues"]]
+        self.assertTrue(any("anyone could have created or changed it" in text for text in texts))
+        if not DECRYPTS:
+            _code, _stdout, err = self._decrypt(FILES[0], RIGHT, "--no-estimate")
+            self.assertIn("anyone could have created or changed it", err)
+
+    def test_a_header_only_rekey_says_what_to_do(self):
+        source = os.path.join(self.tmp, "envelope.enc")
+        shutil.copy(os.path.join(FIXTURES, "v149_api_envelope_aes_gcm.enc"), source)
+        target = os.path.join(self.tmp, "rekeyed.enc")
+        err = io.StringIO()
+        if DECRYPTS:
+            # the 1.4 line reads the file: the rekey is a FULL re-encryption
+            # with a new file key under the default key derivation
+            with contextlib.redirect_stderr(err):
+                self.assertTrue(
+                    crypt_core.rekey_file(
+                        source, target, RIGHT.encode(), b"New-Password-409-x!", quiet=True
+                    )
+                )
+                metadata = crypt_core.extract_file_metadata(target)["metadata"]
+                self.assertEqual(crypt_core.zero_round_kdf_stages(metadata), [])
+                self.assertTrue(decrypt_file(target, self.out, b"New-Password-409-x!", quiet=True))
+                self.assertEqual(self._content(), PLAINTEXT)
+                for wrong in (RIGHT.encode(), WRONG.encode()):
+                    with self.assertRaises(Exception):
+                        decrypt_file(target, self.out + ".x", wrong, quiet=True)
+            self.assertIn("does NOT depend on its password", err.getvalue())
+            return
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(Exception) as caught:
+                crypt_core.rekey_file(
+                    source, target, RIGHT.encode(), b"New-Password-409-x!", quiet=True
+                )
+        text = str(caught.exception) + err.getvalue()
+        self.assertIn("ran zero times", text)
+        self.assertNotIn("must be an integer", text)
+        self.assertFalse(os.path.exists(target))
+
+
+class TestOnlyADecryptionGetsTheRecovery(_Case):
+    """Second review (R1): nothing that re-wraps the file key reproduces the stage."""
+
+    def setUp(self):
+        super().setUp()
+        self.source = os.path.join(self.tmp, "envelope.enc")
+        shutil.copy(os.path.join(FIXTURES, "v149_api_envelope_aes_gcm.enc"), self.source)
+        self.before = open(self.source, "rb").read()
+        self.target = os.path.join(self.tmp, "slots.enc")
+
+    def _refused(self, call):
+        with mock.patch.dict(os.environ, HATCH), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(Exception) as caught:
+                call()
+        self.assertIn("Decrypt it and encrypt the data again", str(caught.exception))
+        self.assertEqual(open(self.source, "rb").read(), self.before)
+        self.assertFalse(os.path.exists(self.target))
+
+    def test_add_recovery_is_refused(self):
+        from openssl_encrypt.modules.recovery_slots import generate_recovery_code
+
+        for password in (RIGHT, WRONG):
+            self._refused(
+                lambda: crypt_core.add_recovery_slots(
+                    self.source,
+                    self.target,
+                    [{"type": "recovery_code", "code": generate_recovery_code()}],
+                    password=password.encode(),
+                )
+            )
+
+    def test_remove_recovery_is_refused(self):
+        self._refused(
+            lambda: crypt_core.remove_recovery_slot(
+                self.source, self.target, "any-slot", password=RIGHT.encode()
+            )
+        )
+
+    def test_the_envelope_key_helper_never_takes_the_recovery(self):
+        metadata = crypt_core.extract_file_metadata(self.source)["metadata"]
+        for allow in (False, True):
+            with mock.patch.dict(os.environ, HATCH), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(Exception):
+                    crypt_core._derive_envelope_kek(
+                        RIGHT.encode(),
+                        metadata["derivation_config"],
+                        "aes-gcm",
+                        metadata["format_version"],
+                        metadata.get("xor_mode", "sequential"),
+                        allow_dropped_recovery=allow,
+                    )
+
+    def test_the_refusal_helper(self):
+        refuse = crypt_core.refuse_header_rewrite_of_zero_round_file
+        self.assertIsNone(refuse({"format_version": 14, "derivation_config": {}}, "change"))
+        self.assertIsNone(refuse(None, "change"))
+        metadata = crypt_core.extract_file_metadata(os.path.join(FIXTURES, PARTIAL))["metadata"]
+        with self.assertRaises(ValueError) as caught:
+            refuse(metadata, "change")
+        self.assertIn("contributed nothing", str(caught.exception))
+
+
+class TestTheSwitchOfThe15Line(_Case):
+    """Second review (R3): a token of its own."""
+
+    def test_the_other_tokens_do_not_open_the_file(self):
+        if DECRYPTS:
+            self.skipTest("the 1.4 line decrypts these files without a switch")
+        for env in (
+            {"OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF": "randomx"},
+            {"OPENSSL_ENCRYPT_ALLOW_DROPPED_RANDOMX": "1"},
+            {"OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF": "argon2,scrypt,balloon,hkdf,randomx"},
+        ):
+            with self.subTest(env=env):
+                code, _stdout, err = self._decrypt(FILES[1], RIGHT, "--no-estimate", env=env)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(os.path.exists(self.out))
+                self.assertIn("randomx-zero-round", err)
+
+    def test_the_token_is_read_from_a_list(self):
+        given = crypt_core._zero_round_randomx_token_given
+        for value, expected in (
+            ("randomx-zero-round", True),
+            (" hkdf , RANDOMX-ZERO-ROUND ", True),
+            ("randomx", False),
+            ("", False),
+        ):
+            with mock.patch.dict(os.environ, {"OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF": value}):
+                self.assertIs(given(), expected, value)
+
+
+class TestAStageThatOnlyContributedNothing(_Case):
+    """Second review (R4): with hash rounds the key still depends on the password."""
+
+    def test_classification(self):
+        kind = crypt_core.zero_round_randomx_file
+        load = lambda name: crypt_core.extract_file_metadata(  # noqa: E731
+            os.path.join(FIXTURES, name)
+        )["metadata"]
+        for name in FILES:
+            self.assertIs(kind(load(name)), True, name)
+        self.assertIs(kind(load(PARTIAL)), False)
+        self.assertIsNone(kind({"format_version": 14, "derivation_config": {"kdf_config": {}}}))
+        self.assertIsNone(kind(None))
+        whole = crypt_core._zero_round_randomx_is_whole_key
+        zero = {"enabled": True, "rounds": 0}
+        self.assertTrue(whole({"randomx": zero}))
+        self.assertTrue(whole({"randomx": zero, "sha256": 0, "pbkdf2_iterations": 1000}))
+        self.assertTrue(whole({"randomx": zero, "argon2": {"enabled": True, "rounds": 0}}))
+        self.assertTrue(whole({"randomx": zero, "scrypt": {"enabled": False, "rounds": 5}}))
+        self.assertFalse(whole({"randomx": zero, "sha256": 5}))
+        self.assertFalse(whole({"randomx": zero, "blake2b": {"rounds": 3}}))
+        self.assertFalse(whole({"randomx": zero, "argon2": {"enabled": True, "rounds": 1}}))
+        self.assertFalse(whole({"randomx": zero, "balloon": {"enabled": True, "rounds": 2}}))
+
+    def test_the_file_needs_its_password_and_the_text_says_what_is_true(self):
+        env = None if DECRYPTS else HATCH
+        code, _stdout, err = self._decrypt(PARTIAL, WRONG, "--no-estimate", env=env)
+        self.assertNotEqual(code, 0)
+        self.assertFalse(os.path.exists(self.out) and os.path.getsize(self.out))
+        code, _stdout, err = self._decrypt(PARTIAL, RIGHT, "--no-estimate", env=env)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self._content(), PLAINTEXT)
+        self.assertIn("contributed nothing to the key", err)
+        self.assertNotIn("does NOT depend on its password", err)
+
+    def test_the_assessment(self):
+        metadata = crypt_core.extract_file_metadata(os.path.join(FIXTURES, PARTIAL))["metadata"]
+        assessment = crypt_core.assess_decrypt_compatibility(metadata)
+        texts = assessment["notes"] + [issue["detail"] for issue in assessment["issues"]]
+        flagged = [text for text in texts if "key derivation stage ran zero times" in text]
+        self.assertEqual(len(flagged), 1, texts)
+        self.assertIn("contributed nothing", flagged[0])
+        self.assertNotIn("does not depend on its password", flagged[0])
+
+    def test_refused_without_the_switch_on_the_15_line(self):
+        if DECRYPTS:
+            self.skipTest("the 1.4 line decrypts these files")
+        code, _stdout, err = self._decrypt(PARTIAL, RIGHT, "--no-estimate")
+        self.assertNotEqual(code, 0)
+        self.assertIn("contributed nothing to the key", err)
 
 
 if __name__ == "__main__":

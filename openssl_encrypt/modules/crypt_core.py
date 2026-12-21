@@ -1624,11 +1624,18 @@ def _reject_truncated_randomx_output(hash_config) -> None:
                 f"Refusing to encrypt: {text} Leave --randomx-hash-len at "
                 f"{RANDOMX_MIN_HASH_LEN}."
             )
-        # not gated on quiet: this is about what the key is worth
-        eprint(
-            f"WARNING: {text} Release 1.5.0 refuses this; leave --randomx-hash-len at "
+        # not gated on quiet: this is about what the key is worth. Said once
+        # per run (the pre-flight and the encryption both come here) and
+        # carried in the --json document.
+        warning = (
+            f"{text} Release 1.5.0 refuses this; leave --randomx-hash-len at "
             f"{RANDOMX_MIN_HASH_LEN}."
         )
+        from .json_output import add_warning, pending_warnings
+
+        if warning not in pending_warnings():
+            add_warning(warning)
+            eprint(f"WARNING: {warning}")
         return
 
 
@@ -3528,14 +3535,155 @@ def compute_hash_independent(
 #   OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=randomx is set.
 ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT = True
 
+# What the stage did to the key (measured on the tags, formats 11, 13 and 14):
+# the zero-round component cancels the initial-hash component and nothing
+# else. With no hash rounds and no Argon2 / scrypt / Balloon stage that ran,
+# nothing is left - the key is the same for every password (a PBKDF2
+# iteration count and a hardware-token pepper do not change that on this
+# path). With one of them the key still depends on the password; the RandomX
+# stage the header promises just added nothing.
 ZERO_ROUND_RANDOMX_WARNING = (
     "the key of this file does NOT depend on its password. It was written by a "
     "release from 1.4.2 to 1.4.9 with a RandomX option but without "
     "--enable-randomx, which recorded a RandomX stage that ran zero times; "
-    "anyone who has the file can decrypt it, with any password. Treat its content "
-    "as disclosed to whoever could read the file, and encrypt the data again with "
-    "this release (then delete the old file)."
+    "anyone who has the file can decrypt it, with any password - and anyone could "
+    "have created or changed it: that it decrypts proves nothing about who wrote "
+    "it. Treat its content as disclosed to whoever could read the file and as "
+    "unauthenticated, and encrypt the data again with this release (then delete "
+    "the old file)."
 )
+ZERO_ROUND_RANDOMX_PARTIAL_WARNING = (
+    "this file records a RandomX key-derivation stage that ran zero times (written "
+    "by a release from 1.4.2 to 1.4.9 with a RandomX option but without "
+    "--enable-randomx). The stage contributed nothing to the key: the protection "
+    "of the file rests on its remaining hash rounds and key-derivation stages "
+    "alone. Encrypt the data again with this release."
+)
+# 1.5 line: the switch that lets a decryption reproduce the zero-round stage.
+# A token of its own in OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF: "randomx" (which
+# makes the sequential chain skip a failing RandomX stage) and the older
+# OPENSSL_ENCRYPT_ALLOW_DROPPED_RANDOMX=1 do not open it.
+ZERO_ROUND_RANDOMX_SWITCH = "randomx-zero-round"
+# The file a decryption is working on, for messages (set by decrypt_file).
+_ZERO_ROUND_CURRENT_FILE = contextvars.ContextVar("zero_round_current_file", default=None)
+
+_ZERO_ROUND_HASHES = (
+    "sha512",
+    "sha384",
+    "sha256",
+    "sha224",
+    "sha3_512",
+    "sha3_384",
+    "sha3_256",
+    "sha3_224",
+    "blake2b",
+    "blake3",
+    "shake256",
+    "shake128",
+    "whirlpool",
+)
+_ZERO_ROUND_OTHER_KDFS = ("argon2", "scrypt", "balloon", "hkdf")
+
+
+def _zero_round_randomx_is_whole_key(hash_config) -> bool:
+    """Whether nothing but the zero-round RandomX stage shaped the key (gitlab#409).
+
+    Args:
+        hash_config: The flat key-derivation configuration of the run (hash
+            names with their rounds, one record per KDF).
+
+    Returns:
+        bool: True when no hash has rounds and no other KDF stage ran - the
+        key then does not depend on the password. False when something else
+        contributes; also for a configuration that cannot be read.
+    """
+    if not isinstance(hash_config, dict):
+        return True
+
+    def rounds_of(value) -> int:
+        if isinstance(value, dict):
+            value = value.get("rounds", 0)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return 0
+        return value
+
+    if any(rounds_of(hash_config.get(name)) > 0 for name in _ZERO_ROUND_HASHES):
+        return False
+    for name in _ZERO_ROUND_OTHER_KDFS:
+        record = hash_config.get(name)
+        if isinstance(record, dict) and record.get("enabled", False):
+            # hkdf has a default of one round
+            if rounds_of(record.get("rounds", 1 if name == "hkdf" else 0)) >= 1:
+                return False
+    return True
+
+
+def _zero_round_metadata_config(metadata) -> dict:
+    """The flat view of a header's key-derivation record, for the helpers above."""
+    flat: dict = {}
+    derivation = metadata.get("derivation_config") if isinstance(metadata, dict) else None
+    if isinstance(derivation, dict):
+        for section in (derivation.get("hash_config"), derivation.get("kdf_config")):
+            if isinstance(section, dict):
+                flat.update(section)
+    return flat
+
+
+def zero_round_randomx_file(metadata) -> Optional[bool]:
+    """Classify a header with respect to the zero-round RandomX stage (gitlab#409).
+
+    Args:
+        metadata: Parsed metadata dictionary from the file header.
+
+    Returns:
+        None when the header has no zero-round RandomX stage on the
+        independent path; True when the key does not depend on the password;
+        False when the stage merely contributed nothing.
+    """
+    try:
+        if "randomx" not in zero_round_kdf_stages(metadata):
+            return None
+        version = metadata.get("format_version", 1)
+        independent = metadata.get("xor_mode") == "independent" or (
+            isinstance(version, int)
+            and not isinstance(version, bool)
+            and (version in (11, 12) or version >= 14)
+        )
+        if not independent:
+            return None
+        return _zero_round_randomx_is_whole_key(_zero_round_metadata_config(metadata))
+    except Exception:  # nosec B110 - a detection aid must never abort its caller
+        return None
+
+
+def refuse_header_rewrite_of_zero_round_file(metadata, what: str) -> None:
+    """Refuse an operation that would re-wrap the key of such a file (gitlab#409 review).
+
+    Adding or removing a recovery slot and a header-only rekey keep the file
+    key and its password slot: the result would be a freshly written file
+    that is as open as the old one. Only a decryption gets the recovery.
+
+    Args:
+        metadata: Parsed metadata dictionary from the file header.
+        what: The operation, for the message (``"add a recovery slot to"``).
+
+    Raises:
+        UserFacingRefusal: For a header with a zero-round RandomX stage on
+            the independent path.
+    """
+    kind = zero_round_randomx_file(metadata)
+    if kind is None:
+        return
+    state = (
+        "its key does not depend on the password"
+        if kind
+        else "the stage contributed nothing to its key"
+    )
+    raise UserFacingRefusal(
+        f"Refusing to {what} this file: it records a RandomX key-derivation stage that "
+        f"ran zero times (written by a release from 1.4.2 to 1.4.9), so {state}, and "
+        "this operation would keep that key. Decrypt it and encrypt the data again."
+    )
 
 
 def zero_round_kdf_stages(metadata) -> list:
@@ -3576,13 +3724,50 @@ def zero_round_kdf_stages(metadata) -> list:
     return found
 
 
+def _writer_hash_config(hash_config):
+    """The key-derivation configuration a WRITER works with (gitlab#409 review).
+
+    The decrypt-only recoveries (a dropped stage, the zero-round RandomX
+    stage) are gated on a marker inside the configuration. The decrypt paths
+    set it on a configuration they built from the file; a caller of
+    ``encrypt_file`` could set it too and have a key written that those
+    recoveries derive. A writer therefore works on a copy without the
+    decryption marker and with the marker that denies every recovery.
+
+    Args:
+        hash_config: The caller's configuration (any object).
+
+    Returns:
+        A shallow copy with the markers set for writing; anything that is no
+        dict is returned as it is.
+    """
+    if not isinstance(hash_config, dict):
+        return hash_config
+    settled = dict(hash_config)
+    settled.pop("_is_from_decryption_metadata", None)
+    settled["_deny_dropped_stage_recovery"] = True
+    return settled
+
+
+def _zero_round_randomx_token_given() -> bool:
+    """Whether the decrypt-only switch for the zero-round stage is set (1.5 line)."""
+    import os
+
+    return ZERO_ROUND_RANDOMX_SWITCH in {
+        item.strip().lower()
+        for item in os.environ.get("OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF", "").split(",")
+        if item.strip()
+    }
+
+
 def _zero_round_randomx_recovery(hash_config, randomx_config) -> bool:
     """Whether a RandomX stage recorded with rounds 0 is reproduced (gitlab#409).
 
-    Only ever for a decryption (the marker the decrypt paths set) and never
-    for a key that is written (the marker of the rekey fast path). Says what
-    the file is - on stderr whatever ``quiet`` is, in the log, and as a
-    warning of the ``--json`` document.
+    Only ever for a decryption that produces the plaintext (the marker the
+    decrypt paths set), never for a key that is written or re-wrapped (the
+    markers of the writers, of the rekey fast path and of the recovery-slot
+    management). Says what the file is - on stderr whatever ``quiet`` is, in
+    the log, and as a warning of the ``--json`` document.
 
     Args:
         hash_config: The key-derivation configuration of the run.
@@ -3590,6 +3775,10 @@ def _zero_round_randomx_recovery(hash_config, randomx_config) -> bool:
 
     Returns:
         bool: True when the zero-round derivation may be reproduced.
+
+    Raises:
+        DecryptionRefusal: On the line that refuses, for a decryption without
+            the switch (the reason comes from the header alone).
     """
     rounds = randomx_config.get("rounds", 1) if isinstance(randomx_config, dict) else 1
     if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds != 0:
@@ -3598,27 +3787,49 @@ def _zero_round_randomx_recovery(hash_config, randomx_config) -> bool:
         return False
     if hash_config.get("_deny_dropped_stage_recovery", False):
         return False
-    if not (
-        ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT
-        or _dropped_stage_recovery_allowed(hash_config, "randomx")
-    ):
-        # Quiet-proof and before the generic error: the reason is in the
-        # public header, and this is the only place the way out is named.
-        eprint(
-            "Error: this file records a RandomX key-derivation stage that ran zero "
-            "times (written by a release from 1.4.2 to 1.4.9 with a RandomX option but "
-            "without --enable-randomx). Its key does not depend on the password, and "
-            "this release refuses such a derivation. To get the data back, decrypt it "
-            "with release 1.4.10 or later of the 1.4 line, or once with "
-            "OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=randomx set, and encrypt it again."
-        )
+    if hash_config.get("_deny_zero_round_randomx", False):
         return False
-    eprint(f"WARNING: {ZERO_ROUND_RANDOMX_WARNING}")
+    whole_key = _zero_round_randomx_is_whole_key(hash_config)
+    current = _ZERO_ROUND_CURRENT_FILE.get()
+    label = f"{sanitize_for_display(str(current))[:200]}: " if current else ""
+    if not (ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT or _zero_round_randomx_token_given()):
+        state = (
+            "Its key does not depend on the password: anyone who has the file can "
+            "decrypt it, and anyone could have created or changed it."
+            if whole_key
+            else "The stage contributed nothing to the key; the protection of the file "
+            "rests on its remaining hash rounds and key-derivation stages alone."
+        )
+        reason = (
+            f"{label}this file records a RandomX key-derivation stage that ran zero "
+            "times (written by a release from 1.4.2 to 1.4.9 with a RandomX option but "
+            f"without --enable-randomx). {state} This release refuses such a "
+            "derivation. To get the data back, decrypt it with release 1.4.10 or later "
+            "of the 1.4 line, or once with "
+            f"OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF={ZERO_ROUND_RANDOMX_SWITCH} set, and "
+            "encrypt it again."
+        )
+        # Quiet-proof, and in the error document of a --json run: the reason
+        # is in the public header, the same for every password.
+        eprint(f"Error: {reason}")
+        try:
+            from .json_output import note_error_reason
+
+            note_error_reason(reason)
+        except Exception:  # nosec B110 - the reason above was printed
+            pass
+        raise DecryptionRefusal(reason)
+    warning = label + (
+        ZERO_ROUND_RANDOMX_WARNING if whole_key else ZERO_ROUND_RANDOMX_PARTIAL_WARNING
+    )
+    # always said, whatever ``quiet`` is and however often this process
+    # decrypts such a file; the --json document carries it once per file
+    eprint(f"WARNING: {warning}")
     logger.warning("zero-round RandomX stage reproduced for decryption (gitlab#409)")
     try:
         from .json_output import add_warning
 
-        add_warning(ZERO_ROUND_RANDOMX_WARNING)
+        add_warning(warning)
     except Exception:  # nosec B110 - the warning above was printed
         pass
     return True
@@ -8003,6 +8214,7 @@ def encrypt_file_asymmetric(
     # gitlab#391: this path derives on the sequential v7 chain and has no
     # other pre-flight; an enabled stage with no round to run is refused
     # before anything else happens.
+    hash_config = _writer_hash_config(hash_config)
     _reject_zero_pass_kdf_rounds(hash_config)
 
     # Validate input
@@ -8896,6 +9108,9 @@ def encrypt_file(
     # Fail closed on hash stages no derivation path executes (gitlab#294):
     # recording their rounds would claim work the derived key never received.
     # Raised before any archiving/temp files, like the refusals above.
+    # gitlab#409 (review): what a caller puts into hash_config must not turn
+    # an encryption into a "decryption" for the recovery hatches
+    hash_config = _writer_hash_config(hash_config)
     _reject_unapplied_hash_rounds(hash_config)
 
     # gitlab#337: same fail-closed policy for scrypt/balloon/hkdf rounds > 1
@@ -11536,19 +11751,24 @@ def assess_decrypt_compatibility(metadata) -> dict:
         # ran zero times. For RandomX on the independent path the key does
         # not depend on the password.
         zero_round = zero_round_kdf_stages(metadata)
-        _zr_version = metadata.get("format_version", 1)
-        _zr_independent = metadata.get("xor_mode") == "independent" or (
-            isinstance(_zr_version, int)
-            and not isinstance(_zr_version, bool)
-            and (_zr_version in (11, 12) or _zr_version >= 14)
-        )
+        _zr_kind = zero_round_randomx_file(metadata)
         for stage in zero_round:
-            if stage == "randomx" and _zr_independent:
-                detail = (
-                    "key derivation stage ran zero times: randomx (rounds 0). The key "
-                    "of this file does not depend on its password - anyone who has the "
-                    "file can decrypt it. Encrypt the data again"
-                )
+            if stage == "randomx" and _zr_kind is not None:
+                if _zr_kind:
+                    detail = (
+                        "key derivation stage ran zero times: randomx (rounds 0). The "
+                        "key of this file does not depend on its password - anyone who "
+                        "has the file can decrypt it, and anyone could have created or "
+                        "changed it (a successful decryption proves nothing about who "
+                        "wrote it). Encrypt the data again"
+                    )
+                else:
+                    detail = (
+                        "key derivation stage ran zero times: randomx (rounds 0). The "
+                        "stage contributed nothing to the key; the protection of the "
+                        "file rests on its remaining hash rounds and key-derivation "
+                        "stages alone. Encrypt the data again"
+                    )
                 if ZERO_ROUND_RANDOMX_DECRYPTS_BY_DEFAULT:
                     notes.append(detail + " (this release still decrypts the file).")
                 else:
@@ -11556,7 +11776,8 @@ def assess_decrypt_compatibility(metadata) -> dict:
                         "zero_round_kdf",
                         "randomx",
                         detail + ": decrypt with release 1.4.10 or later of the 1.4 "
-                        "line, or once with OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=randomx",
+                        "line, or once with OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF="
+                        f"{ZERO_ROUND_RANDOMX_SWITCH}",
                     )
             else:
                 notes.append(
@@ -12234,6 +12455,10 @@ def _derive_envelope_kek(
     """
     salt = base64.b64decode(derivation_config["salt"])
     hash_config = _flatten_derivation_config(derivation_config)
+    # gitlab#409 (review): every caller re-wraps a file key (rekey fast path,
+    # recovery-slot management) - none of them may reproduce the zero-round
+    # RandomX stage, whatever the unwrap side is allowed otherwise.
+    hash_config["_deny_zero_round_randomx"] = True
     if not allow_dropped_recovery:
         # Secure default: only explicit UNWRAP callers may honor the
         # decrypt-only dropped-stage recovery hatch. The rekey fast-path's
@@ -13610,6 +13835,7 @@ def add_recovery_slots(
     from .recovery_slots import build_recovery_slots, compute_slot_set_mac
 
     meta, payload = _read_envelope_file(input_file)
+    refuse_header_rewrite_of_zero_round_file(meta, "add a recovery slot to")
     aad_before = envelope_aad(meta)
     # Crafted container shapes are refused before the password is consumed
     # (gitlab#280; mirrors the gitlab#277 validate-before-credential rule).
@@ -13663,6 +13889,7 @@ def remove_recovery_slot(
     from .recovery_slots import compute_slot_set_mac
 
     meta, payload = _read_envelope_file(input_file)
+    refuse_header_rewrite_of_zero_round_file(meta, "remove a recovery slot from")
     aad_before = envelope_aad(meta)
     # Crafted container shapes are refused before the password is consumed
     # (gitlab#280; mirrors the gitlab#277 validate-before-credential rule).
@@ -14451,6 +14678,8 @@ def decrypt_file(
         KeyDerivationError: If key derivation fails
         AuthenticationError: If integrity verification fails
     """
+    # gitlab#409: for messages about what this file is (batch runs)
+    _ZERO_ROUND_CURRENT_FILE.set(input_file if isinstance(input_file, str) else None)
     # Input validation with standardized errors
     if not input_file or not isinstance(input_file, str):
         raise ValidationError("Input file path must be a non-empty string")

@@ -33,6 +33,7 @@ def reset_emitted() -> None:
     global _document_emitted
     _document_emitted = False
     del _warnings[:]
+    del _error_reason[:]
 
 
 def mark_emitted() -> None:
@@ -64,6 +65,29 @@ def add_warning(message: str) -> None:
     text = str(message)
     if text not in _warnings:
         _warnings.append(text)
+
+
+_error_reason: list = []
+
+
+def note_error_reason(message: str) -> None:
+    """Record why this run is about to fail, for its error document (gitlab#409).
+
+    Only for reasons that are safe to show: facts of the request or of a
+    public file header, the same for every password. The final error
+    document of a ``--json`` run carries the first one instead of the generic
+    text.
+
+    Args:
+        message: Human-readable reason (no secrets).
+    """
+    if not _error_reason:
+        _error_reason.append(str(message))
+
+
+def pending_error_reason() -> str:
+    """Return the recorded reason for the failure of this run, or ``""``."""
+    return _error_reason[0] if _error_reason else ""
 
 
 def pending_warnings() -> list:

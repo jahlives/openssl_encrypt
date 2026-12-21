@@ -6820,16 +6820,20 @@ def _derived_value_shows_password(derived, password, salt=None) -> bool:
     hardware token, by bytes of the token's response), cut to the output
     length. Checked on the result, so it holds whatever the cause.
 
+    At least four bytes must agree: fewer can be chance (one in 256 per
+    byte). A password shorter than that counts only together with the bytes
+    that follow it in that layout - the salt.
+
     Args:
         derived: The value about to be printed.
         password: The password of the run (``str`` or bytes-like).
-        minimum: The least number of leading bytes that must agree. Below
-            four bytes a match can be chance (one in 256 per byte); the line
-            that only warns compares a shorter password in full.
+        salt: The salt of the run, to recognise a password of fewer than four
+            bytes; without it such a password is never reported.
 
     Returns:
-        bool: True when the leading bytes of the value are the password's
-        (the whole value, or the whole password).
+        bool: True when the value starts with the password (the whole value,
+        or the whole password - then followed by the salt as far as needed to
+        make four bytes).
     """
     import hmac
 
@@ -10386,9 +10390,7 @@ def main_with_args(args=None):
             # gitlab#407: never hand out the password as its own "derived" value
             # without a word (1.4 line: said - also in the --json document -
             # and the value stays what 1.4.9 printed)
-            if _derived_value_shows_password(
-                derived, derive_password, 4 if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES else 1
-            ):
+            if _derived_value_shows_password(derived, derive_password, salt):
                 if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
                     eprint(f"Error: {_DERIVED_VALUE_IS_INPUT_TEXT}")
                     if getattr(args, "json", False):
@@ -15612,10 +15614,12 @@ def main_with_args(args=None):
     # whose path never reached an emitter still owes its caller an error
     # envelope (details are on stderr as before).
     if getattr(args, "json", False) and exit_code not in (0, None):
-        from .json_output import document_emitted, emit_json_error
+        from .json_output import document_emitted, emit_json_error, pending_error_reason
 
         if not document_emitted():
-            emit_json_error("operation failed (see stderr for details)")
+            # gitlab#409: a reason that derives from the request or a public
+            # header alone is carried; everything else stays generic
+            emit_json_error(pending_error_reason() or "operation failed (see stderr for details)")
     sys.exit(exit_code)
 
 
