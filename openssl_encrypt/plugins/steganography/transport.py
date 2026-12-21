@@ -226,6 +226,12 @@ class SteganographyTransport:
             # Hide data
             stego_data = self.stego.hide_data(cover_data, encrypted_data)
 
+            # Read it back before anything is written (gitlab#388): a cover the
+            # data does not survive in (samples compressed again, a sample
+            # format the hiding does not take, the end marker inside the data)
+            # must not end as a file that looks like a success.
+            self._verify_hidden_data(stego_data, encrypted_data)
+
             # Write output
             with open(output_media_path, "wb") as f:
                 f.write(stego_data)
@@ -234,6 +240,39 @@ class SteganographyTransport:
             if isinstance(e, (SteganographyError, CoverMediaError, CapacityError)):
                 raise
             raise SteganographyError(f"Failed to hide data in media: {e}")
+
+    def _verify_hidden_data(self, stego_data: bytes, expected: bytes) -> None:
+        """Extract from freshly written media and compare with what was hidden.
+
+        Works the way ``extract_data_from_media`` does: the format is detected
+        from the bytes and a new instance is built for it.
+
+        Args:
+            stego_data: The media as it would be written.
+            expected: The data that was hidden.
+
+        Raises:
+            SteganographyError: The data does not come back unchanged. The
+                message names neither data.
+        """
+        refusal = (
+            "the hidden data could not be read back from the result; nothing was "
+            "written. Use another cover (a lossless format such as PNG, or another file)"
+        )
+        hiding_instance = self.stego
+        try:
+            media_format = self._detect_media_format(stego_data)
+            if media_format == "UNKNOWN":
+                raise SteganographyError(refusal)
+            self._create_stego_instance(media_format)
+            try:
+                recovered = self.stego.extract_data(stego_data)
+            except Exception as error:
+                raise SteganographyError(f"{refusal} ({type(error).__name__})") from None
+            if not isinstance(recovered, (bytes, bytearray)) or bytes(recovered) != expected:
+                raise SteganographyError(refusal)
+        finally:
+            self.stego = hiding_instance
 
     def extract_data_from_media(self, stego_media_path: str) -> bytes:
         """

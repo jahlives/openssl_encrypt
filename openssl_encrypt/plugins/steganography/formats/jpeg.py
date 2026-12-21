@@ -300,48 +300,48 @@ class JPEGSteganography(SteganographyBase):
             return self._extract_basic(image)
 
     def _hide_basic(self, image: Image.Image, binary_data: str) -> Image.Image:
-        """Basic DCT hiding using simple LSB of coefficients"""
-        try:
-            # Convert image to numpy array
-            img_array = np.array(image)
+        """Basic DCT hiding using simple LSB of coefficients
 
-            # Simple implementation: modify pixel values slightly
-            # In a full implementation, this would work with actual DCT coefficients
-            flat_pixels = img_array.flatten()
+        Raises:
+            Exception: Whatever goes wrong; the cover is never handed back as
+                the result (gitlab#388).
+        """
+        # Convert image to numpy array
+        img_array = np.array(image)
 
-            # Hide data in pixel LSBs (simplified approach)
-            data_index = 0
-            for i in range(min(len(binary_data), len(flat_pixels))):
-                if data_index < len(binary_data):
-                    # Modify LSB of pixel value
-                    bit_value = int(binary_data[data_index])
-                    flat_pixels[i] = (flat_pixels[i] & 0xFE) | bit_value
-                    data_index += 1
+        # Simple implementation: modify pixel values slightly
+        # In a full implementation, this would work with actual DCT coefficients
+        flat_pixels = img_array.flatten()
 
-            # Store data length at the beginning for extraction
-            # This is a simple approach - embed length in first 32 pixels
-            data_length = len(binary_data)
-            for i in range(32):
-                if i < len(flat_pixels):
-                    bit_value = (data_length >> i) & 1
-                    # Use bits 1 (second LSB) for length to avoid conflict
-                    flat_pixels[i] = (flat_pixels[i] & 0xFD) | (bit_value << 1)
+        # Hide data in pixel LSBs (simplified approach)
+        data_index = 0
+        for i in range(min(len(binary_data), len(flat_pixels))):
+            if data_index < len(binary_data):
+                # Modify LSB of pixel value
+                bit_value = int(binary_data[data_index])
+                flat_pixels[i] = (flat_pixels[i] & 0xFE) | bit_value
+                data_index += 1
 
-            # Skip the length storage area when hiding actual data
-            data_index = 0
-            for i in range(32, min(32 + len(binary_data), len(flat_pixels))):
-                if data_index < len(binary_data):
-                    bit_value = int(binary_data[data_index])
-                    flat_pixels[i] = (flat_pixels[i] & 0xFE) | bit_value
-                    data_index += 1
+        # Store data length at the beginning for extraction
+        # This is a simple approach - embed length in first 32 pixels
+        data_length = len(binary_data)
+        for i in range(32):
+            if i < len(flat_pixels):
+                bit_value = (data_length >> i) & 1
+                # Use bits 1 (second LSB) for length to avoid conflict
+                flat_pixels[i] = (flat_pixels[i] & 0xFD) | (bit_value << 1)
 
-            # Reshape back to image
-            modified_array = flat_pixels.reshape(img_array.shape)
-            return Image.fromarray(modified_array.astype(np.uint8))
+        # Skip the length storage area when hiding actual data
+        data_index = 0
+        for i in range(32, min(32 + len(binary_data), len(flat_pixels))):
+            if data_index < len(binary_data):
+                bit_value = int(binary_data[data_index])
+                flat_pixels[i] = (flat_pixels[i] & 0xFE) | bit_value
+                data_index += 1
 
-        except Exception as e:
-            logger.error(f"Basic JPEG hiding failed: {e}")
-            return image  # Return original on error
+        # Reshape back to image
+        modified_array = flat_pixels.reshape(img_array.shape)
+        return Image.fromarray(modified_array.astype(np.uint8))
 
     def _extract_basic(self, image: Image.Image) -> str:
         """Extract data using basic method"""
