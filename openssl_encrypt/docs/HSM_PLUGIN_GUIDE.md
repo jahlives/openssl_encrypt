@@ -101,9 +101,15 @@ openssl-encrypt encrypt --hsm yubikey \
      (`hsm_config.pepper_derivation`) and both keep decrypting
    - Deterministic: Same challenge always produces same response
    - The YubiKey serial is recorded (`hsm_config.device_serial`) and that
-     device is challenged on decryption; with several devices connected and
-     none matching, the tool refuses instead of picking one (OnlyKey exposes
-     no serial, so exactly one OnlyKey may be connected)
+     device is challenged on decryption; files from the 1.5 line record a
+     salted digest of the serial instead (`hsm_config.device_tag`) and are
+     read the same way. With several devices connected and none matching,
+     the tool refuses instead of picking one; `--hsm-serial N` (or
+     `OPENSSL_ENCRYPT_HSM_SERIAL`) names the device to use (OnlyKey exposes
+     no serial, so exactly one OnlyKey may be connected).
+     The digest raises the cost of recovering the serial from a file; it does
+     not hide it from someone who already knows the serial or can narrow it
+     down (serials are printed on the device)
 
 2. **Slot Detection**:
    - Scans slot 1 and slot 2

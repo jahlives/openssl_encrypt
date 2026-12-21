@@ -1023,6 +1023,9 @@ SECRET_VALUE_CLI_OPTIONS = frozenset(
         # Steganographic security password (gitlab#215 item 5): a real
         # secret, distinct from the encryption password.
         "--stego-password",
+        # gitlab#355: not a secret, but a device identifier this project
+        # keeps out of logs.
+        "--hsm-serial",
     }
 )
 
@@ -5835,6 +5838,31 @@ def _consume_encrypt_signer_passphrase(args):
     return None
 
 
+def _hsm_serial_arg(text):
+    """argparse type for the legacy parser's --hsm-serial (same rule as the sub-commands)."""
+    from .crypt_cli_subparser import _hsm_serial_arg as parse_serial_argument
+
+    return parse_serial_argument(text)
+
+
+def _apply_hsm_device_choice(args) -> None:
+    """Hand ``--hsm-serial`` to the challenge-response plugins (gitlab#355).
+
+    Args:
+        args: The parsed command line; commands without the option are a no-op.
+    """
+    from .hsm_cr_pepper import set_explicit_device_serial
+
+    serial = getattr(args, "hsm_serial", None)
+    if serial is not None and getattr(args, "hsm", None) not in ("yubikey", "onlykey"):
+        # an option that would be ignored is refused (same rule as gitlab#276)
+        eprint("Error: --hsm-serial needs --hsm yubikey or --hsm onlykey")
+        sys.exit(2)
+    # Always set, also to None: a second run in the same process must not
+    # inherit the device named for the first one.
+    set_explicit_device_serial(serial)
+
+
 def _resolve_second_password(args):
     """Resolve the optional second password (keyed hidden mode) to bytes or None.
 
@@ -7664,6 +7692,13 @@ def main_with_args(args=None):
         "YubiKey 1..2, OnlyKey 1..12. "
         "If not specified, the plugin will auto-detect the configured slot.",
     )
+    plugin_group.add_argument(
+        "--hsm-serial",
+        type=_hsm_serial_arg,
+        metavar="SERIAL",
+        help="Use the challenge-response token with this serial number (only needed "
+        "when several tokens are connected; see OPENSSL_ENCRYPT_HSM_SERIAL).",
+    )
 
     # Streaming encryption options
     streaming_group = parser.add_argument_group(
@@ -7864,6 +7899,8 @@ def main_with_args(args=None):
     # F21/F22 (gitlab#258): accept the steganography password via the
     # CRYPT_STEGO_PASSWORD environment variable (out of the world-readable argv).
     _resolve_stego_password_env(args)
+
+    _apply_hsm_device_choice(args)
 
     # Resolve the optional second password (hidden keyed mode) exactly once, so
     # an interactive prompt is shown at most a single time per invocation.

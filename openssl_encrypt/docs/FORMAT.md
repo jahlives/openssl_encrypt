@@ -13,6 +13,10 @@
 > the device response is HKDF-SHA256-normalised into a 32-byte pepper; absent = the legacy raw 20-byte response)
 > and `device_serial` (the YubiKey the file was encrypted with; selection only, not key material). Both sit inside
 > the bulk AAD like the rest of `hsm_config`. §5.6. Every file written before the amendment keeps decrypting.
+> *Amended 2026-12-21 (gitlab#355, hardening; spec version unchanged):* a third additive member,
+> `encryption.hsm_config.device_tag`, names the device without storing its serial (a salted Argon2id digest of
+> the serial). The 1.5 line writes it in place of `device_serial`; the 1.4 line keeps writing `device_serial`;
+> every reader accepts either and refuses a file that carries both. Selection only, inside the bulk AAD. §5.6.
 > *Amended 2026-12-16 (gitlab#346, reader rule; spec version unchanged):* §3.3 payload decoding is written out
 > as an explicit three-step rule and the reference (`crypt_core.payload_decode()`, clean-room decryptor) no
 > longer relies on CPython's non-validating `base64` decoder. Behaviour delta for crafted input only: a `=`
@@ -900,7 +904,8 @@ tool's own v3 fixtures with `xchacha20-poly1305`, `aes-gcm-siv` and
 
 A file that needs a pepper carries, under `encryption`: `hsm_plugin` (with
 `hsm_config.slot`, and since 1.5.0 / 1.4.10 optionally
-`hsm_config.pepper_derivation` and `hsm_config.device_serial`, gitlab#324) for
+`hsm_config.pepper_derivation` and one of `hsm_config.device_serial` /
+`hsm_config.device_tag`, gitlab#324 / gitlab#355) for
 a hardware pepper, and/or `pepper_plugin` + `pepper_name` for a server-held
 pepper. Obtaining the bytes (device challenge-response, server unwrap governed
 by `pepper_wrap_version`) is out of scope, with one normative exception for the
@@ -916,7 +921,37 @@ hsm_pepper = HKDF-SHA256(ikm = response, salt = salt,             pepper_derivat
 A reader MUST refuse any other `pepper_derivation` value and MUST NOT fall back
 to `raw` for it. `device_serial` (integer) only selects the device to
 challenge; it never enters the derivation, so a fleet device holding the same
-secret still decrypts. Vector: response `b617318655057264e28bc0b6fb378c8ef146be00`
+secret still decrypts.
+
+`device_tag` does the same without putting the serial into the file. It is an
+object with exactly three members:
+
+```
+device_tag = { "scheme": "argon2id-v1",
+               "salt":   base64(16 random bytes),
+               "digest": base64(Argon2id(secret = "openssl_encrypt/hsm/device-tag/v1" || 0x00 || decimal(serial),
+                                          salt = salt, t = 3, m = 65536 KiB, p = 1, L = 16)) }
+```
+
+`decimal(serial)` is the serial in ASCII decimal digits without sign or leading
+zeros. Argon2id is version 0x13 with empty key and associated data; `salt` and
+`digest` are standard-alphabet base64 with padding. A reader that enumerates several devices computes the digest for each
+serial and challenges the one that matches (constant-time comparison); a device
+that exposes no serial never matches. For the challenge-response family a
+reader MUST refuse a `device_tag` that is not an object with a `scheme` name
+(`[a-z0-9][a-z0-9-]{0,63}`), an `argon2id-v1` tag with other or additional
+members or with a `salt` / `digest` that is not exactly 16 bytes, and a file
+that carries both `device_serial` and `device_tag`. A tag of another scheme (at
+most 8 string members of at most 256 characters) is not an error: the tag only
+selects, so such a file names no device for that reader, as does any tag for a
+reader that cannot evaluate Argon2id. The digest is not a secret-keeping construction:
+a serial has well under 32 bits, so the memory-hard digest only makes recovering
+it by enumeration expensive (and impossible to do for many files at once), and
+anyone who already knows a serial can confirm it against a file. The 1.5 line
+writes `device_tag`, the 1.4 line writes `device_serial`. Vector (tag): serial
+`12345678`, salt `000102030405060708090a0b0c0d0e0f` → digest `3d332c39a15ee21f40432b6d8f2503ea`.
+
+Vector (pepper): response `b617318655057264e28bc0b6fb378c8ef146be00`
 (RFC 2202 case 1), salt `000102030405060708090a0b0c0d0e0f` →
 `1f99a1fa6a7c748ebec300885a8be622da5b1fff0c4d7b52e527d14972fcdf3d`.
 What enters the derivation:
@@ -6731,7 +6766,7 @@ Everything here is read-only compatibility. A prototype MAY skip it.
 - **v4:** the nested shape of §4 without `encryption_data`. **v5:** adds
   `encryption.encryption_data`. **v6:** adds `encryption.hsm_plugin`,
   `hsm_config.slot`, `pepper_plugin`, `pepper_name`, `derivation_config.keystore_id`
-  (`hsm_config.pepper_derivation` / `hsm_config.device_serial` are 1.5.0 / 1.4.10 additions at any version ≥ 6, §5.6).
+  (`hsm_config.pepper_derivation` / `hsm_config.device_serial` / `hsm_config.device_tag` are 1.5.0 / 1.4.10 additions at any version ≥ 6, §5.6).
 - **v7:** asymmetric recipient shape (§9.2). **v8:** cascade fields (§4.1).
   **v9–v11:** as v8; `xor_mode` first appears at v6-shaped writers as
   `"sequential"` for 8/10 and `"independent"` for ≥ 11, absent for 9.

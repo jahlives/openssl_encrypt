@@ -80,13 +80,36 @@ def _piv_slot_arg(value):
     return parsed
 
 
-def _add_piv_hsm_arguments(group):
-    """Add PIV/PKCS#11 backend arguments to an existing HSM argument group.
+def _hsm_serial_arg(text):
+    """argparse type for ``--hsm-serial``; the message never repeats the input."""
+    from .hsm_cr_pepper import parse_serial_text
 
-    These apply only when ``--hsm piv`` is selected. For PIV, ``--hsm-slot`` is
+    try:
+        return parse_serial_text(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "a device serial is a non-negative decimal number"
+        ) from None
+
+
+def _add_piv_hsm_arguments(group):
+    """Add the device choice and the PIV/PKCS#11 backend arguments to an HSM argument group.
+
+    ``--hsm-serial`` applies to the challenge-response tokens. The PIV
+    arguments apply only when ``--hsm piv`` is selected. For PIV, ``--hsm-slot`` is
     reused as the PKCS#11 slot index. The PIN is never a CLI argument -- it is
     prompted interactively with getpass, or supplied by a Bio key's fingerprint.
     """
+    group.add_argument(
+        "--hsm-serial",
+        type=_hsm_serial_arg,
+        metavar="SERIAL",
+        help="Use the challenge-response token with this serial number. Needed "
+        "only when several tokens are connected and the file does not name "
+        "one of them; a token that exposes no serial (OnlyKey) cannot be "
+        "chosen this way. The environment variable OPENSSL_ENCRYPT_HSM_SERIAL "
+        "does the same.",
+    )
     group.add_argument(
         "--hsm-pkcs11-lib",
         metavar="PATH",
@@ -2051,7 +2074,11 @@ def setup_derive_password_parser(subparser):
         "HSM Options",
         "Mix a hardware-derived pepper into the KDF cascade. Reproducing "
         "the output then requires the same password, the same salt, AND "
-        "the same secret loaded on the hardware token.",
+        "the same secret loaded on the hardware token. derive-password uses the "
+        "token's response as it is (not the HKDF-normalised pepper that "
+        "encrypt records in a file), and neither the slot nor the device is "
+        "stored anywhere: note them yourself. With several tokens connected, "
+        "name one with --hsm-serial.",
     )
     hsm_group.add_argument(
         "--hsm",

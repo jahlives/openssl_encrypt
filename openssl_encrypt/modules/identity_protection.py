@@ -30,6 +30,7 @@ from .hsm_cr_pepper import (
     CR_PEPPER_LENGTH,
     CR_RESPONSE_LENGTH,
     HSMBackendUnavailableError,
+    HSMDeviceSelectionError,
 )
 from .secure_memory import SecureBytes, secure_memzero
 
@@ -444,6 +445,10 @@ class IdentityKeyProtectionService:
         except HSMBackendUnavailableError as e:
             # gitlab#375: "install yubikey-manager" must not become "no slot";
             # typed like every other HSM failure of this service, hint kept
+            raise HSMNotAvailableError(str(e)) from None
+        except HSMDeviceSelectionError as e:
+            # gitlab#355: several devices (or a named one that is absent) is
+            # not "no slot configured"; the message says what to do
             raise HSMNotAvailableError(str(e)) from None
         except Exception:
             return None

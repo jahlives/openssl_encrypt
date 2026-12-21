@@ -390,7 +390,9 @@ class TestOnlykeyPepperDerivation(unittest.TestCase):
         with patch.object(plugin, "_list_onlykey_devices", return_value=[d1, d2]), patch(
             "yubikit.yubiotp.YubiOtpSession"
         ):
-            self.assertIsNone(plugin._find_challenge_response_slot())
+            # gitlab#355: the ambiguity is reported as such, not as "no slot"
+            with self.assertRaises(hsm_cr_pepper.HSMDeviceSelectionError):
+                plugin._find_challenge_response_slot()
         d1.open_connection.assert_not_called()
 
     def test_cross_device_peppers_stay_identical(self):

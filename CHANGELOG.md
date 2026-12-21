@@ -588,6 +588,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **HSM device binding: the serial stays out of new 1.5 files and out of the
+  log; a device can be named when several are connected** (gitlab#355).
+  A file encrypted with a YubiKey names the device it was encrypted with so
+  that decryption challenges the right one. The 1.5 line now records a
+  salted Argon2id digest of the serial (`hsm_config.device_tag`) instead of
+  the serial; the 1.4 line keeps recording `hsm_config.device_serial`.
+  Both lines read both forms and refuse a file that carries both. The
+  digest makes recovering the serial by enumeration expensive and keeps it
+  out of `--info`; it cannot stop someone who already knows a serial from
+  confirming it against a file. The log line for "recorded device is not
+  connected" no longer contains serials. With several tokens connected and
+  none named by the file, `--hsm-serial N` or
+  `OPENSSL_ENCRYPT_HSM_SERIAL=N` chooses the device (it wins over the
+  recorded one; a named device that is not connected is refused). An
+  identity command with several tokens connected now says so instead of
+  "no slot configured". The `derive-password --hsm` help states that the raw
+  token response is used and that neither slot nor device is stored.
+  FORMAT.md §5.6 specifies the digest with a test vector.
+
 - **Production code no longer behaves differently when `PYTEST_CURRENT_TEST`
   is set** (gitlab#338, gitlab#351). The variable - which any process can
   carry - switched off the three password-policy gates of `encrypt`, added

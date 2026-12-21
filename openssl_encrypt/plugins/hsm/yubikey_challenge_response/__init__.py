@@ -36,9 +36,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ....modules.crypt_utils import eprint, tty_clear_line, tty_write
 from ....modules.hsm_cr_pepper import (
+    HSMDeviceSelectionError,
+    explicit_device_serial,
     is_valid_serial,
     normalise_cr_pepper,
     requested_derivation,
+    requested_device_tag,
     requested_serial,
     select_bound_device,
 )
@@ -114,11 +117,14 @@ class YubikeyHSMPlugin(HSMPlugin):
             entries.append((device, serial if is_valid_serial(serial) else None))
         return entries
 
-    def _select_device(self, wanted_serial: Optional[int] = None) -> Tuple[Any, Optional[int]]:
+    def _select_device(
+        self, wanted_serial: Optional[int] = None, wanted_tag: Optional[Any] = None
+    ) -> Tuple[Any, Optional[int]]:
         """Pick the Yubikey to challenge (see ``hsm_cr_pepper.select_bound_device``).
 
         Args:
             wanted_serial: Serial recorded with the file, or ``None``.
+            wanted_tag: Device tag recorded with the file, or ``None``.
 
         Returns:
             ``(device, serial)`` of the chosen Yubikey.
@@ -126,7 +132,13 @@ class YubikeyHSMPlugin(HSMPlugin):
         Raises:
             RuntimeError: No Yubikey, or several and none can be bound.
         """
-        return select_bound_device(self._list_devices(), wanted_serial, _DEVICE_LABEL)
+        return select_bound_device(
+            self._list_devices(),
+            wanted_serial,
+            _DEVICE_LABEL,
+            wanted_tag=wanted_tag,
+            explicit_serial=explicit_device_serial(),
+        )
 
     def _find_challenge_response_slot(self, device: Any = None) -> Optional[int]:
         """
@@ -180,6 +192,8 @@ class YubikeyHSMPlugin(HSMPlugin):
 
             return None
 
+        except HSMDeviceSelectionError:
+            raise  # gitlab#355: "several devices" is not "no slot configured"
         except Exception as e:
             self.logger.error(f"Error detecting Yubikey slot: {e}")
             return None
@@ -282,6 +296,7 @@ class YubikeyHSMPlugin(HSMPlugin):
             try:
                 derivation = requested_derivation(context.config)
                 wanted_serial = requested_serial(context.config)
+                wanted_tag = requested_device_tag(context.config)
             except ValueError as e:
                 return PluginResult.error_result(str(e))
 
@@ -297,7 +312,7 @@ class YubikeyHSMPlugin(HSMPlugin):
                 self.logger.info(f"Using manually specified slot {slot}")
 
             # Pick the device once; slot detection and the challenge use the same one.
-            device, serial = self._select_device(wanted_serial)
+            device, serial = self._select_device(wanted_serial, wanted_tag)
 
             if not slot:
                 # Auto-detect slot

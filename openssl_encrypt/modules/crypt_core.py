@@ -83,6 +83,7 @@ from .crypt_utils import eprint, prompt_and_read, safe_open_file, sanitize_for_d
 # --debug --unsafe-show-secrets).
 from .debug_redaction import debug_secret
 from .hsm_cr_pepper import CONFIG_KEY_DERIVATION as _CR_CONFIG_KEY_DERIVATION
+from .hsm_cr_pepper import CONFIG_KEY_DEVICE_TAG as _CR_CONFIG_KEY_DEVICE_TAG
 from .hsm_cr_pepper import CONFIG_KEY_SERIAL as _CR_CONFIG_KEY_SERIAL
 from .hsm_cr_pepper import CR_FAMILY_PLUGIN_IDS as _CR_FAMILY_PLUGIN_IDS
 from .hsm_cr_pepper import (
@@ -92,6 +93,8 @@ from .hsm_cr_pepper import (
     CR_PEPPER_LENGTH,
     CR_RESPONSE_LENGTH,
 )
+from .hsm_cr_pepper import is_valid_device_tag as _cr_is_valid_device_tag
+from .hsm_cr_pepper import is_wellformed_device_tag as _cr_is_wellformed_device_tag
 from .hsm_cr_pepper import is_valid_serial as _cr_is_valid_serial
 
 # Import integrity plugin for remote metadata verification
@@ -6512,13 +6515,16 @@ def _build_hsm_config(slot, pepper_derivation, device_serial):
         slot: Slot the plugin used (already range-checked by the caller), or None.
         pepper_derivation: Derivation the plugin reported (e.g. ``"hkdf-sha256-v1"``),
             or None for plugins that do not report one (legacy shape: slot only).
-        device_serial: Device serial the plugin reported, or None.
+        device_serial: What names the device: the serial the plugin reported
+            (stored as ``device_serial``), a device tag built by
+            ``hsm_cr_pepper.new_device_tag`` (stored as ``device_tag``, the
+            serial itself is then not recorded; gitlab#355), or None.
 
     Returns:
         The dict to store, or None when nothing is to be recorded.
 
     Raises:
-        ValueError: Malformed derivation name or serial.
+        ValueError: Malformed derivation name, serial or device tag.
     """
     config = {}
     if slot is not None:
@@ -6529,7 +6535,11 @@ def _build_hsm_config(slot, pepper_derivation, device_serial):
         ):
             raise ValueError("Invalid HSM pepper derivation name")
         config["pepper_derivation"] = pepper_derivation
-    if device_serial is not None:
+    if isinstance(device_serial, dict):
+        if not _cr_is_valid_device_tag(device_serial):
+            raise ValueError("Invalid HSM device tag")
+        config[_CR_CONFIG_KEY_DEVICE_TAG] = dict(device_serial)
+    elif device_serial is not None:
         if not _cr_is_valid_serial(device_serial):
             raise ValueError("Invalid HSM device serial: must be a non-negative integer")
         config["device_serial"] = device_serial
@@ -6598,10 +6608,22 @@ def _apply_hsm_binding(hsm_context, stored_config, plugin_id: str) -> None:
         raise KeyDerivationError("Unsupported HSM pepper derivation recorded in file metadata")
     hsm_context.config[_CR_CONFIG_KEY_DERIVATION] = derivation
     serial = stored_config.get(_CR_CONFIG_KEY_SERIAL)
+    device_tag = stored_config.get(_CR_CONFIG_KEY_DEVICE_TAG)
+    if serial is not None and device_tag is not None:
+        # gitlab#355: a writer records one or the other; both is not a file
+        # any release produces, and which one would win must not be a guess.
+        raise KeyDerivationError("Ambiguous HSM device binding recorded in file metadata")
     if serial is not None:
         if not _cr_is_valid_serial(serial):
             raise KeyDerivationError("Invalid HSM device serial recorded in file metadata")
         hsm_context.config[_CR_CONFIG_KEY_SERIAL] = serial
+    if device_tag is not None:
+        if not _cr_is_wellformed_device_tag(device_tag):
+            raise KeyDerivationError("Invalid HSM device tag recorded in file metadata")
+        # A tag of a later scheme names no device for this version: the tag
+        # only selects, so the file still decrypts with the one connected token.
+        if _cr_is_valid_device_tag(device_tag):
+            hsm_context.config[_CR_CONFIG_KEY_DEVICE_TAG] = dict(device_tag)
 
 
 def create_metadata_v5(
@@ -11372,6 +11394,9 @@ def print_file_info(input_file: str, json_output: bool = False, second_password=
             serial = hsm_config.get("device_serial")
             if serial is not None:
                 eprint(f"    Device serial:   {sanitize_for_display(str(serial))}")
+            if _cr_is_valid_device_tag(hsm_config.get(_CR_CONFIG_KEY_DEVICE_TAG)):
+                # gitlab#355: the serial itself is not in the file
+                eprint("    Device binding:  salted digest of the serial (serial not stored)")
 
     # Pepper info
     pepper_plugin = encryption.get("pepper_plugin")

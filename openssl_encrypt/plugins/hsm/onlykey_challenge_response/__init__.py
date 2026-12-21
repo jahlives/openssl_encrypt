@@ -42,8 +42,11 @@ from typing import Any, Iterable, List, Optional, Set, Tuple
 
 from ....modules.hsm_cr_pepper import (
     HSMBackendUnavailableError,
+    HSMDeviceSelectionError,
+    explicit_device_serial,
     normalise_cr_pepper,
     requested_derivation,
+    requested_device_tag,
     requested_serial,
     select_bound_device,
 )
@@ -295,7 +298,9 @@ class OnlykeyHSMPlugin(HSMPlugin):
             RuntimeError: No OnlyKey, or more than one.
         """
         entries = [(device, None) for device in self._list_onlykey_devices()]
-        device, _ = select_bound_device(entries, None, "OnlyKey")
+        device, _ = select_bound_device(
+            entries, None, "OnlyKey", explicit_serial=explicit_device_serial()
+        )
         return device
 
     def _find_challenge_response_slot(self, device: Any = None):
@@ -326,6 +331,8 @@ class OnlykeyHSMPlugin(HSMPlugin):
                 device = self._select_device()
             except OnlyKeyUnavailableError:
                 raise  # the clear "install yubikey-manager" message must reach the user
+            except HSMDeviceSelectionError:
+                raise  # gitlab#355: "several devices" is not "no slot configured"
             except RuntimeError as e:
                 logger.error(str(e))
                 return None
@@ -530,6 +537,7 @@ class OnlykeyHSMPlugin(HSMPlugin):
             try:
                 derivation = requested_derivation(context.config)
                 requested_serial(context.config)  # validated; cannot be matched
+                requested_device_tag(context.config)  # validated; cannot be matched
             except ValueError as e:
                 return PluginResult.error_result(str(e))
 
