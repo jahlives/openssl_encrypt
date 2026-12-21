@@ -500,6 +500,12 @@ class CommonPasswordChecker:
             # flag; load it explicitly so the semantics are by design, not
             # by accident.
             self._load_embedded_passwords()
+            # gitlab#405 (review): ... and the default lists as well. With a
+            # custom list they used to be skipped, so a one-line custom list
+            # made the check accept what it refuses without the option.
+            for path in self.DEFAULT_PATHS:
+                if os.path.exists(path):
+                    self._load_password_list(path)
             self.loaded_at_least_one = True
         else:
             # Try all default paths
