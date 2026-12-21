@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from urllib.parse import urlsplit
 
-from ...modules.crypt_utils import eprint
+from ...modules.crypt_utils import eprint, sanitize_for_display
 from ...modules.file_permissions import (
     PermissionLevel,
     check_permissions,
@@ -496,6 +496,8 @@ class KeyserverConfig:
             mode_is_meaningful = not (sys.platform == "win32" and not _permissions._HAS_WIN32)
             if mode_is_meaningful and not check_permissions(directory, PermissionLevel.OWNER_FULL):
                 raise ConfigError("the keyserver data directory is accessible to other users")
+            if not mode_is_meaningful:
+                _warn_unchecked_data_dir(directory)
             for number in range(100):
                 target = directory / ("client_id" if number == 0 else f"client_id.{number}")
                 try:
@@ -687,6 +689,31 @@ class KeyserverConfig:
             ConfigError: If the path is refused or the deletion fails.
         """
         return _clear_credential_file(self.password_file, "password", "password_file")
+
+
+_UNCHECKED_DATA_DIR_WARNED = False
+
+
+def _warn_unchecked_data_dir(directory: Path) -> None:
+    """Say once that nobody checked who can reach the data directory.
+
+    gitlab#405: on Windows without pywin32 neither the owner nor the access
+    list of the directory can be examined before a credential is written
+    into it.
+
+    Args:
+        directory: The keyserver data directory.
+    """
+    global _UNCHECKED_DATA_DIR_WARNED
+    if _UNCHECKED_DATA_DIR_WARNED:
+        return
+    _UNCHECKED_DATA_DIR_WARNED = True
+    eprint(
+        "WARNING: the access rights of the keyserver data directory "
+        f"'{sanitize_for_display(str(directory))}' cannot be checked on this system "
+        "(install pywin32 to enable the check); make sure no other user can read or "
+        "write it."
+    )
 
 
 def keyserver_data_dir() -> Optional[Path]:

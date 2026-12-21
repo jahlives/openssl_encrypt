@@ -230,6 +230,9 @@ class _RequestWatch:
         self._finished = False
         self._lock = threading.Lock()
         self._sockets: list = []
+        # Second handles of connections that are still being set up (see
+        # note_connecting); closed, never shut down, when the request ends.
+        self._handles: list = []
         self._timer = threading.Timer(budget_seconds, self._expire)
         self._timer.daemon = True
         self._previous = None
@@ -241,11 +244,33 @@ class _RequestWatch:
         return self
 
     def __exit__(self, *exc_info) -> None:
-        self._timer.cancel()
+        self.finish()
         self._local.watch = self._previous
+
+    def finish(self) -> bool:
+        """Disarm the watch; from here on no socket is shut down.
+
+        Called as soon as the body has been read, so a timer that fires
+        afterwards cannot touch a connection that is back in the pool
+        (gitlab#405). May be called more than once.
+
+        Returns:
+            True when the timer had fired before the watch was disarmed: the
+            connections of this request were shut down then, whether or not
+            the request noticed.
+        """
+        self._timer.cancel()
         with self._lock:
             self._finished = True
             self._sockets.clear()
+            handles, self._handles = self._handles, []
+            expired = self.expired
+        for handle in handles:
+            try:
+                handle.close()
+            except Exception:  # nosec B110 - closing a duplicate handle
+                pass
+        return expired
 
     @classmethod
     def note(cls, sock) -> None:
@@ -260,6 +285,35 @@ class _RequestWatch:
                 cls._shut(sock)
             elif not any(known is sock for known in watch._sockets):
                 watch._sockets.append(sock)
+
+    @classmethod
+    def note_connecting(cls, sock) -> None:
+        """Register a connection that is about to be wrapped (TLS, proxy).
+
+        Wrapping a socket for TLS detaches the object it was given, so
+        shutting that object down later does nothing, and the wrapped socket
+        is not reachable before the handshake is over. A second handle of the
+        same connection, taken here, still reaches it: shutting it down ends
+        a handshake that outlasts the budget (gitlab#405).
+        """
+        watch = getattr(cls._local, "watch", None)
+        if watch is None or sock is None:
+            return
+        try:
+            handle = sock.dup()
+        except Exception:  # nosec B110 - not a real socket; note() covers it
+            return
+        with watch._lock:
+            if not watch._finished:
+                if watch.expired:
+                    cls._shut(handle)
+                else:
+                    watch._handles.append(handle)
+                    return
+        try:
+            handle.close()
+        except Exception:  # nosec B110 - closing a duplicate handle
+            pass
 
     @staticmethod
     def _shut(sock) -> None:
@@ -277,7 +331,7 @@ class _RequestWatch:
                 return
             self.expired = True
             sockets, self._sockets = self._sockets, []
-            for sock in sockets:
+            for sock in sockets + self._handles:
                 self._shut(sock)
 
 
@@ -292,10 +346,12 @@ def _watched_pool_class(base_pool: type) -> type:
     class WatchedConnection(base_conn):  # type: ignore[misc,valid-type]
         def _new_conn(self):  # type: ignore[no-untyped-def]
             sock = super()._new_conn()
-            # Covers the TCP phase. A TLS handshake is bounded by the socket
-            # timeouts only: wrapping detaches this object, so shutting it
-            # down then has no effect; the wrapped socket is noted in connect().
+            # Covers the TCP phase and, through a second handle of the same
+            # connection, whatever is negotiated over it before connect()
+            # returns (TLS handshake, proxy tunnel): wrapping detaches this
+            # object, so shutting it down then has no effect.
             _RequestWatch.note(sock)
+            _RequestWatch.note_connecting(sock)
             return sock
 
         def connect(self):  # type: ignore[no-untyped-def]
@@ -444,6 +500,17 @@ class _BoundedSession(requests.Session):
         """Report no redirect target, so ``requests`` never drains the body."""
         return None
 
+    def _drop_pooled_connections(self, request) -> None:  # type: ignore[no-untyped-def]
+        """Close the idle connections of the adapter serving ``request``.
+
+        After the watchdog fired, a connection it shut down may sit in the
+        pool; the adapter opens new ones on demand.
+        """
+        try:
+            self.get_adapter(request.url).close()
+        except Exception:  # nosec B110 - nothing pooled for an unknown scheme
+            pass
+
     def send(self, request, **kwargs):  # type: ignore[no-untyped-def]
         follow = kwargs.pop("allow_redirects", True)
         kwargs["stream"] = True
@@ -462,15 +529,20 @@ class _BoundedSession(requests.Session):
             except BaseException as error:
                 if response is not None:
                     response.close()
-                if watch.expired and isinstance(error, Exception):
-                    # whatever the shut-down socket made the transport raise
-                    raise requests.exceptions.ReadTimeout(
-                        "Keyserver request exceeded its time budget"
-                    ) from None
+                if watch.finish():
+                    self._drop_pooled_connections(request)
+                    if isinstance(error, Exception):
+                        # whatever the shut-down socket made the transport raise
+                        raise requests.exceptions.ReadTimeout(
+                            "Keyserver request exceeded its time budget"
+                        ) from None
                 raise
-            if watch.expired:
-                # the timer fired between the last read and here
+            if watch.finish():
+                # The timer fired between the last read and here. The
+                # connection may already be back in the pool, shut down:
+                # nothing of that pool serves a later request.
                 response.close()
+                self._drop_pooled_connections(request)
                 raise requests.exceptions.ReadTimeout("Keyserver request exceeded its time budget")
         if follow and response.is_redirect:
             raise requests.exceptions.TooManyRedirects("Exceeded 0 redirects.", response=response)

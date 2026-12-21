@@ -99,7 +99,15 @@ def password_file_text(path, what: str = "password", encoding: Optional[str] = N
     except (OSError, ValueError) as error:
         # Only the path and the operating system's reason are shown; a
         # decoding error would quote bytes of the file.
-        reason = getattr(error, "strerror", None) or "the content is not valid text"
+        reason = getattr(error, "strerror", None)
+        if not reason:
+            if isinstance(error, UnicodeError):
+                reason = "the content is not valid text"
+            elif isinstance(error, ValueError):
+                # e.g. a NUL character in the name: nothing was read
+                reason = "the path is not usable"
+            else:
+                reason = "the file cannot be read"
         raise PasswordFileUnreadable(
             f"cannot read the {what} file "
             f"'{sanitize_for_display(str(path))}': {sanitize_for_display(str(reason))}"

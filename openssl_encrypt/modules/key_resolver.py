@@ -232,6 +232,15 @@ def _ask_on_the_terminal(prompt: str, shown_first: str = "") -> Optional[str]:
                 return None
             for character in shown_first.replace("\n", "\r\n") + prompt:
                 msvcrt.putwch(character)
+            try:
+                # Keys typed before the question was shown are not an answer
+                # to it (same rule as the tcflush below).
+                for _ in range(65536):
+                    if not msvcrt.kbhit():
+                        break
+                    msvcrt.getwch()
+            except Exception:  # nosec B110 - no console input to drop
+                pass
             return sys.stdin.readline().rstrip("\r\n")
         except Exception:
             return None
@@ -245,16 +254,22 @@ def _ask_on_the_terminal(prompt: str, shown_first: str = "") -> Optional[str]:
         os.close(descriptor)
         return None
     try:
+        # Imported before the question is written: the time an import takes
+        # must not lie between showing the question and dropping type-ahead,
+        # or a quick answer would be dropped with it.
+        import termios
+    except Exception:  # no termios on this platform
+        termios = None  # type: ignore[assignment]
+    try:
         with io.TextIOWrapper(raw, encoding="utf-8", errors="replace") as terminal:
             terminal.write(shown_first + prompt)
             terminal.flush()
             try:
                 # Keys typed before the question was shown (type-ahead, or a
                 # paste meant for another prompt) are not an answer to it.
-                import termios
-
-                termios.tcflush(descriptor, termios.TCIFLUSH)
-            except Exception:  # nosec B110 - no termios here, or not a terminal
+                if termios is not None:
+                    termios.tcflush(descriptor, termios.TCIFLUSH)
+            except Exception:  # nosec B110 - not a terminal
                 pass
             return terminal.readline().rstrip("\r\n")
     except (OSError, ValueError):
