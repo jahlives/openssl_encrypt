@@ -21,6 +21,10 @@ from .keystore_utils import (
 )
 
 
+class _KeyNotCopied(Exception):
+    """The embedded key did not reach the keystore; leave the file's header alone."""
+
+
 def encrypt_file_with_keystore(
     input_file: str,
     output_file: str,
@@ -35,10 +39,19 @@ def encrypt_file_with_keystore(
     key_id: Optional[str] = None,
     dual_encryption: bool = False,
     pqc_dual_encryption: bool = False,  # For backward compatibility, prefer using dual_encryption
+    force_password: bool = False,
+    keystore_policy_args: Any = None,
     **kwargs,
 ) -> bool:
     """
     Enhanced version of encrypt_file that ensures key ID is properly stored in metadata
+
+    When the written file embeds its (encrypted) private key, a copy of that
+    key is put into the keystore. The copy is a convenience: when it is
+    refused or fails (the new keystore's password does not meet the policy,
+    the keystore is busy, changed on disk or would not load again), the file
+    is left exactly as it was written and still holds the key; no success is
+    reported for the copy.
 
     Args:
         input_file: Path to input file
@@ -54,6 +67,11 @@ def encrypt_file_with_keystore(
         key_id: ID of the key to use from keystore
         dual_encryption: Whether to use dual encryption (requires both keystore and file passwords)
         pqc_dual_encryption: Whether to use dual encryption for PQC keys (requires both keystore and file passwords)
+        force_password: Accept a password for a keystore that the key copy
+            CREATES although it fails the password policy (the encrypt run's
+            ``--force-password``)
+        keystore_policy_args: The parsed command line of the encrypt run; its
+            password-policy options select the policy for that check
         **kwargs: Additional arguments for encrypt_file
 
     Returns:
@@ -166,13 +184,20 @@ def encrypt_file_with_keystore(
                         from .keystore_utils import store_pqc_key_in_keystore
 
                         # Store the key in the keystore - passing the complete metadata
-                        store_pqc_key_in_keystore(
+                        stored_key_id = store_pqc_key_in_keystore(
                             metadata,
                             keystore_file,
                             keystore_password,
                             key_id=key_id,
                             quiet=quiet,
+                            force_password=force_password,
+                            args=keystore_policy_args,
                         )
+                        if stored_key_id is None:
+                            # refused or failed (the reason is already
+                            # printed): the embedded key is the only copy,
+                            # so the header must stay as it was written
+                            raise _KeyNotCopied()
 
                         # Create a clean copy of the metadata to avoid any reference issues
                         import copy
@@ -323,6 +348,12 @@ def encrypt_file_with_keystore(
                                 eprint(
                                     "Successfully stored PQC key in keystore and removed from metadata"
                                 )
+                except _KeyNotCopied:
+                    if not quiet:
+                        eprint(
+                            "The PQC key was not copied to the keystore; "
+                            "the file keeps its embedded (encrypted) key"
+                        )
                 except Exception as e:
                     if not quiet:
                         eprint(

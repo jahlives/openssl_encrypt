@@ -34,12 +34,36 @@ class KeystoreRefusal(KeystoreError):
     ``reason`` is always static text written in this code base, never text
     taken from another exception, a file or the command line, so it can be
     printed as it is (gitlab#382). Any other ``KeystoreError`` is reported
-    with a generic message.
+    with a generic message. The one exception are the path and "would not
+    load again" refusals of the keystore module (:func:`_refusal_with_own_text`):
+    their text is fixed wording around an escaped path or key-type name.
     """
 
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+def _refusal_with_own_text(error: BaseException) -> Optional["KeystoreRefusal"]:
+    """Turn a keystore refusal that explains itself into a :class:`KeystoreRefusal`.
+
+    ``KeystorePathError`` (a link somebody else controls, not a regular
+    file) and ``KeystoreUnloadableError`` (the keystore would not load again)
+    say what the user has to change. Reporting them as "wrong keystore
+    password?" or "could not be opened or updated" hides that (gitlab#405).
+
+    Args:
+        error: What a keystore operation raised.
+
+    Returns:
+        The refusal carrying the error's own text, or ``None`` for any other
+        error (the caller keeps its generic message).
+    """
+    from .keystore_cli import KeystorePathError, KeystoreUnloadableError
+
+    if isinstance(error, (KeystorePathError, KeystoreUnloadableError)):
+        return KeystoreRefusal(str(error))
+    return None
 
 
 def _coerce_format_version(container: Optional[Dict[str, Any]], default: int) -> int:
@@ -642,13 +666,16 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
     return None, None, None
 
 
-def _new_keystore_password_accepted(keystore_password, force_password: bool, quiet: bool) -> bool:
+def _new_keystore_password_accepted(
+    keystore_password, force_password: bool, quiet: bool, args=None
+) -> bool:
     """Whether a keystore may be created under this password (gitlab#351 / gitlab#405).
 
     Args:
         keystore_password: The password of the keystore that would be created.
         force_password: The caller accepts a password that fails the policy.
         quiet: Suppress the warning of the line that only warns.
+        args: Parsed command line whose policy options select the policy.
 
     Returns:
         False when the keystore must not be created (the reason is printed).
@@ -656,7 +683,7 @@ def _new_keystore_password_accepted(keystore_password, force_password: bool, qui
     from .password_policy import check_additional_new_password
 
     if check_additional_new_password(
-        keystore_password, "Keystore password", force=bool(force_password), quiet=quiet
+        keystore_password, "Keystore password", force=bool(force_password), quiet=quiet, args=args
     ):
         return True
     eprint(
@@ -667,7 +694,13 @@ def _new_keystore_password_accepted(keystore_password, force_password: bool, qui
 
 
 def store_pqc_key_in_keystore(
-    metadata, keystore_path, keystore_password, key_id=None, quiet=False, force_password=False
+    metadata,
+    keystore_path,
+    keystore_password,
+    key_id=None,
+    quiet=False,
+    force_password=False,
+    args=None,
 ):
     """
     Extract already-encrypted private key from metadata and store it in the keystore
@@ -681,6 +714,9 @@ def store_pqc_key_in_keystore(
         force_password: Accept a password for a keystore that is CREATED here
             although it does not meet the password policy (gitlab#405). The
             password of an existing keystore is never judged.
+        args: The parsed command line of the encrypt run, whose password
+            policy options select the policy for that check (the standard
+            policy without it).
 
     Returns:
         str: The key ID used to store the key; None when nothing was stored
@@ -765,7 +801,7 @@ def store_pqc_key_in_keystore(
         # its new password as one created by the keystore tool or by an
         # encryption. Checked before the lock, so a refusal leaves no file.
         new_password_accepted = os.path.exists(keystore_path) or _new_keystore_password_accepted(
-            keystore_password, force_password, quiet
+            keystore_password, force_password, quiet, args
         )
         if not new_password_accepted:
             return None
@@ -774,7 +810,7 @@ def store_pqc_key_in_keystore(
         keystore = PQCKeystore(keystore_path)
         if not os.path.exists(keystore_path):
             # the file went away since the check above: judge the password now
-            if not _new_keystore_password_accepted(keystore_password, force_password, quiet):
+            if not _new_keystore_password_accepted(keystore_password, force_password, quiet, args):
                 return None
             if not quiet:
                 eprint(f"Creating new keystore: {keystore_path}")
@@ -1028,7 +1064,10 @@ def load_keystore_keypair_for_encryption(args, key_id, file_password=None):
         try:
             keystore.load_keystore(get_keystore_password(args))
             entries = {k["key_id"]: k for k in keystore.list_keys()}
-        except Exception:
+        except Exception as error:
+            own_text = _refusal_with_own_text(error)
+            if own_text is not None:
+                raise own_text from None
             raise KeystoreRefusal(
                 "the keystore could not be opened (wrong keystore password?)"
             ) from None
@@ -1395,6 +1434,12 @@ def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=Non
                 logger.info(f"Error with keystore: {type(e).__name__}")
             if keystore is not None:
                 keystore.close()
+            own_text = _refusal_with_own_text(e)
+            if own_text is not None:
+                # the path leads through somebody else's link or to no regular
+                # file, or the keystore would not load again: the error names
+                # the link or the key type
+                raise own_text from None
             static_reason = getattr(type(e), "REASON", None)
             if isinstance(e, KeystoreError) and isinstance(static_reason, str):
                 # another writer got in the way (KeystoreBusyError /

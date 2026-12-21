@@ -22,8 +22,8 @@ from unittest import mock
 
 import pytest
 
-from openssl_encrypt.modules import keystore_cli, keystore_utils
-from openssl_encrypt.modules.crypt_errors import KeystoreError
+from openssl_encrypt.modules import keystore_cli, keystore_utils, keystore_wrapper
+from openssl_encrypt.modules.crypt_errors import KeystoreCorruptedError, KeystoreError
 from openssl_encrypt.modules.keystore_cli import PQCKeystore
 
 # Per line: the 1.5 line refuses, the 1.4 line warns and continues.
@@ -188,6 +188,52 @@ class TestAddKey:
         assert code == 2
         assert out == ""
         assert open(keystore_path, "rb").read() == before
+
+
+class TestAddKeyArgumentLimits:
+    """What the keystore format would refuse is a usage error, before any key exists."""
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--key-tags", "has space"],
+            ["--key-tags", "ok,no/slash"],
+            ["--key-tags", "t" * 33],
+            ["--key-tags", ",".join(f"t{i}" for i in range(21))],
+            ["--key-description", "d" * 257],
+        ],
+    )
+    def test_refused_by_the_parser(self, keystore_path, extra):
+        before = open(keystore_path, "rb").read()
+        code, out, err = _main(
+            "--keystore",
+            keystore_path,
+            "--keystore-password",
+            STRONG,
+            "add-key",
+            "ml-kem-768",
+            *extra,
+        )
+        assert code == 2
+        assert out == ""
+        assert open(keystore_path, "rb").read() == before
+
+    @needs_pqc
+    def test_limits_themselves_are_accepted(self, keystore_path):
+        code, out, err = _main(
+            "--keystore",
+            keystore_path,
+            "--keystore-password",
+            STRONG,
+            "--quiet",
+            "add-key",
+            "ml-kem-768",
+            "--key-tags",
+            ",".join(["t" * 32] + [f"t{i}" for i in range(19)]),
+            "--key-description",
+            "d" * 256,
+        )
+        assert code == 0, err
 
 
 class TestStubsAndUnusableKeys:
@@ -371,6 +417,127 @@ class TestLinkedDirectories:
             assert keystore_cli.keystore_write_target(str(link)) == str(link)
 
 
+class TestReadFollowsTheSameRule:
+    """A load walks the whole chain a save walks: every link, in every place."""
+
+    def _expect(self, keystore, capsys):
+        if REFUSES_LINKED_DIRECTORY:
+            with pytest.raises(KeystoreError) as refusal:
+                keystore.load_keystore(STRONG)
+            assert "link" in str(refusal.value)
+            assert not keystore.keystore_data
+        else:
+            keystore.load_keystore(STRONG)
+            assert keystore.list_keys() == []
+            assert "Warning: the keystore path leads through the link" in capsys.readouterr().err
+
+    def test_foreign_directory_link_behind_a_keystore_link(self, tmp_path, capsys):
+        real = tmp_path / "real"
+        real.mkdir()
+        PQCKeystore(str(real / "keys.pqc")).create_keystore(STRONG)
+        (tmp_path / "via").symlink_to(real)
+        link = tmp_path / "mine.pqc"
+        link.symlink_to(tmp_path / "via" / "keys.pqc")
+        own = PQCKeystore(str(link))
+        own.load_keystore(STRONG)  # all links are the user's own: read as ever
+        with _foreign(tmp_path / "via"):
+            self._expect(PQCKeystore(str(link)), capsys)
+
+    def test_foreign_link_in_the_last_place(self, tmp_path, capsys):
+        PQCKeystore(str(tmp_path / "keys.pqc")).create_keystore(STRONG)
+        link = tmp_path / "theirs.pqc"
+        link.symlink_to(tmp_path / "keys.pqc")
+        with _foreign(link):
+            self._expect(PQCKeystore(str(link)), capsys)
+
+    def test_foreign_link_in_the_middle_of_a_chain(self, tmp_path, capsys):
+        PQCKeystore(str(tmp_path / "keys.pqc")).create_keystore(STRONG)
+        (tmp_path / "second.pqc").symlink_to(tmp_path / "keys.pqc")
+        (tmp_path / "first.pqc").symlink_to("second.pqc")
+        PQCKeystore(str(tmp_path / "first.pqc")).load_keystore(STRONG)
+        with _foreign(tmp_path / "second.pqc"):
+            self._expect(PQCKeystore(str(tmp_path / "first.pqc")), capsys)
+
+    def test_link_loop_in_the_last_place(self, tmp_path):
+        (tmp_path / "a.pqc").symlink_to("b.pqc")
+        (tmp_path / "b.pqc").symlink_to("a.pqc")
+        with pytest.raises(Exception):
+            PQCKeystore(str(tmp_path / "a.pqc")).load_keystore(STRONG)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+class TestLoadOpensARegularFileOnly:
+    def test_fifo_is_not_waited_for(self, tmp_path):
+        if not REFUSES_LINKED_DIRECTORY:
+            pytest.skip("the maintenance line reads whatever 1.4.9 read")
+        path = tmp_path / "keys.pqc"
+        os.mkfifo(path)
+        with pytest.raises(KeystoreError) as refusal:
+            PQCKeystore(str(path)).load_keystore(STRONG)  # would block without a writer
+        assert "regular file" in str(refusal.value)
+
+    def test_directory(self, tmp_path):
+        (tmp_path / "keys.pqc").mkdir()
+        with pytest.raises(Exception) as refusal:
+            PQCKeystore(str(tmp_path / "keys.pqc")).load_keystore(STRONG)
+        if REFUSES_LINKED_DIRECTORY:
+            assert "regular file" in str(refusal.value)
+
+    def test_oversized_file_is_not_read_whole(self, tmp_path):
+        import tracemalloc
+
+        path = tmp_path / "keys.pqc"
+        with open(path, "wb") as handle:
+            handle.truncate(64 * 1024 * 1024)  # sparse
+        assert keystore_cli.MAX_KEYSTORE_FILE_SIZE == 1024 * 1024
+        tracemalloc.start()
+        try:
+            with pytest.raises(KeystoreCorruptedError):
+                PQCKeystore(str(path)).load_keystore(STRONG)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 16 * 1024 * 1024  # never the 64 MiB of the file
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="descriptor-relative saves are POSIX only")
+class TestSaveStaysInTheCheckedDirectory:
+    def test_directory_swapped_after_the_lock_was_taken(self, tmp_path):
+        """What was resolved under the lock is where the save lands (no second lookup)."""
+        real, moved, other = tmp_path / "real", tmp_path / "moved", tmp_path / "other"
+        real.mkdir()
+        other.mkdir()
+        path = str(real / "keys.pqc")
+        PQCKeystore(path).create_keystore(STRONG)
+        keystore = PQCKeystore(path)
+        keystore.load_keystore(STRONG)
+        keystore.add_key("ml-kem-768", b"P" * 64, b"S" * 64)
+        with keystore_cli.keystore_write_lock(path):
+            os.rename(real, moved)
+            os.symlink(other, real)  # the name now leads somewhere else
+            keystore.save_keystore()
+        assert os.listdir(other) == []
+        after = PQCKeystore(str(moved / "keys.pqc"))
+        after.load_keystore(STRONG)
+        assert len(after.list_keys()) == 1
+        assert [n for n in os.listdir(moved) if n.endswith(".tmp")] == []
+
+    def test_lock_file_is_beside_the_checked_file(self, tmp_path):
+        real = tmp_path / "real"
+        real.mkdir()
+        path = str(real / "keys.pqc")
+        PQCKeystore(path).create_keystore(STRONG)
+        assert sorted(os.listdir(real)) == ["keys.pqc", "keys.pqc.lock"]
+
+    def test_bytes_path(self, tmp_path):
+        path = os.fsencode(str(tmp_path / "keys.pqc"))
+        PQCKeystore(path).create_keystore(STRONG)
+        keystore = PQCKeystore(path)
+        keystore.load_keystore(STRONG)
+        keystore.save_keystore()
+        assert keystore_cli.keystore_write_target(path) == os.path.realpath(os.fsdecode(path))
+
+
 class TestRefusalsSayWhy:
     """Outside the test suite error details are off; these refusals keep their text."""
 
@@ -502,6 +669,124 @@ class TestKeystoreCreatedForAKeyCopy:
         PQCKeystore(path).create_keystore(WEAK)
         key_id = keystore_utils.store_pqc_key_in_keystore(_dual_metadata(), path, WEAK, quiet=True)
         assert key_id is not None
+
+
+def _fake_encrypt_with_embedded_key(written):
+    """Stand-in for the core: writes a file whose header carries an embedded key."""
+
+    def fake(input_file, output_file, password, **kwargs):
+        header = _dual_metadata()
+        header["derivation_config"]["kdf_config"]["pqc_keystore_key_id"] = "wanted"
+        content = base64.b64encode(json.dumps(header).encode()) + b":payload"
+        with open(output_file, "wb") as handle:
+            handle.write(content)
+        written.append(content)
+        return True
+
+    return fake
+
+
+class TestWrapperKeyCopy:
+    """keystore_wrapper: the copy of an embedded key into the keystore (S3 / S4)."""
+
+    def _run(self, tmp_path, stored, capsys, **extra):
+        written, calls = [], []
+
+        def store(*args, **kwargs):
+            calls.append(kwargs)
+            return stored
+
+        output = str(tmp_path / "out.enc")
+        with mock.patch.object(
+            keystore_wrapper, "original_encrypt_file", _fake_encrypt_with_embedded_key(written)
+        ), mock.patch.object(keystore_utils, "store_pqc_key_in_keystore", store):
+            assert keystore_wrapper.encrypt_file_with_keystore(
+                str(tmp_path / "in"),
+                output,
+                b"file password",
+                hash_config={"sha256": 1, "pbkdf2_iterations": 1000},
+                algorithm="ml-kem-768-hybrid",
+                keystore_file=str(tmp_path / "keys.pqc"),
+                keystore_password=STRONG,
+                key_id="wanted",
+                dual_encryption=True,
+                **extra,
+            )
+        return written[0], open(output, "rb").read(), calls, capsys.readouterr().err
+
+    def test_refused_copy_leaves_the_file_alone(self, tmp_path, capsys):
+        written, on_disk, calls, err = self._run(tmp_path, None, capsys)
+        assert len(calls) == 1
+        assert on_disk == written  # the embedded key is still the only copy
+        assert "Successfully" not in err
+        assert "not copied" in err
+
+    def test_successful_copy(self, tmp_path, capsys):
+        written, on_disk, calls, err = self._run(tmp_path, "wanted", capsys)
+        assert "Successfully stored PQC key in keystore" in err
+        header = json.loads(base64.b64decode(on_disk.split(b":")[0]))
+        if REFUSES_LINKED_DIRECTORY:  # the 1.5 line never rewrites the header
+            assert on_disk == written
+        else:  # the 1.4 line removes the embedded copy once the keystore has it
+            assert "pqc_private_key" not in header["encryption"]
+
+    def test_policy_and_override_reach_the_copy(self, tmp_path, capsys):
+        marker = object()
+        _w, _d, calls, _e = self._run(
+            tmp_path, "wanted", capsys, force_password=True, keystore_policy_args=marker
+        )
+        assert calls[0]["force_password"] is True
+        assert calls[0]["args"] is marker
+
+    def test_policy_options_select_the_policy_of_the_copy(self, tmp_path):
+        """A longer minimum length from the command line applies to the new keystore."""
+        import argparse
+
+        path = str(tmp_path / "copy.pqc")
+        strict = argparse.Namespace(min_password_length=64)
+        key_id = keystore_utils.store_pqc_key_in_keystore(
+            _dual_metadata(), path, STRONG, quiet=True, args=strict
+        )
+        if ENFORCES:
+            assert key_id is None and not os.path.exists(path)
+        else:
+            assert key_id is not None
+
+
+class TestKeyIdPathKeepsTheReason:
+    def test_own_text_of_path_and_unloadable_refusals(self):
+        for error in (
+            keystore_cli.KeystorePathError("the keystore path leads through the link 'x'"),
+            keystore_cli.KeystoreUnloadableError(["rot13"]),
+        ):
+            refusal = keystore_utils._refusal_with_own_text(error)
+            assert isinstance(refusal, keystore_utils.KeystoreRefusal)
+            assert refusal.reason == str(error)
+        assert keystore_utils._refusal_with_own_text(KeystoreError("secret detail")) is None
+        assert keystore_utils._refusal_with_own_text(ValueError("x")) is None
+
+    def test_key_id_through_a_foreign_link(self, tmp_path):
+        if not REFUSES_LINKED_DIRECTORY:
+            pytest.skip("the maintenance line warns and reads")
+        import argparse
+
+        real = tmp_path / "real"
+        real.mkdir()
+        PQCKeystore(str(real / "keys.pqc")).create_keystore(STRONG)
+        (tmp_path / "via").symlink_to(real)
+        args = argparse.Namespace(
+            keystore=str(tmp_path / "via" / "keys.pqc"),
+            keystore_password=STRONG,
+            keystore_password_file=None,
+            algorithm="ml-kem-768-hybrid",
+            dual_encrypt_key=False,
+            quiet=True,
+        )
+        with _foreign(tmp_path / "via"):
+            with pytest.raises(keystore_utils.KeystoreRefusal) as refusal:
+                keystore_utils.load_keystore_keypair_for_encryption(args, "some-id")
+        assert "link" in refusal.value.reason
+        assert "wrong keystore password" not in refusal.value.reason
 
 
 # --- gitlab#406 -------------------------------------------------------------

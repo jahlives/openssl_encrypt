@@ -243,8 +243,9 @@ class TestChangeMasterPassword:
         keystore.save_keystore()
         real_replace = os.replace
 
-        def replace_then_interrupt(source, target):
-            real_replace(source, target)
+        def replace_then_interrupt(source, target, **where):
+            # "where": the directory descriptors of a save by descriptor (gitlab#405)
+            real_replace(source, target, **where)
             raise KeyboardInterrupt()
 
         with mock.patch.object(keystore_cli.os, "replace", side_effect=replace_then_interrupt):
