@@ -13338,6 +13338,62 @@ def remove_recovery_slot(
     return True
 
 
+def _rekey_full_reencrypt_reasons(
+    *,
+    requested_algorithm: bool,
+    requested_derivation: bool,
+    hardware_token: bool,
+    pepper: bool,
+    parallel_kdf: bool,
+    pqc_key: bool,
+    weak_format: bool,
+    format_version,
+) -> str:
+    """Why a rekey of an envelope file cannot rewrite the header alone (gitlab#398).
+
+    Mirrors the conditions of the header-only path in :func:`rekey_file`.
+
+    Args:
+        requested_algorithm: An algorithm or cascade was asked for.
+        requested_derivation: A key-derivation configuration, XOR mode or
+            another format version was asked for.
+        hardware_token: The rekey runs with a hardware token.
+        pepper: The rekey runs with a pepper plugin or a named pepper.
+        parallel_kdf: Parallel key derivation was asked for.
+        pqc_key: A post-quantum private key was passed.
+        weak_format: The source's format version is one a rekey migrates.
+        format_version: The source's format version, for the text.
+
+    Returns:
+        The reasons as one phrase for a message.
+    """
+    reasons = []
+    if requested_algorithm:
+        reasons.append("an algorithm was given")
+    if requested_derivation:
+        reasons.append("a key-derivation configuration or format version was given")
+    if hardware_token:
+        reasons.append("a hardware token is used")
+    if pepper:
+        reasons.append("a pepper is used")
+    if parallel_kdf:
+        reasons.append("parallel key derivation was asked for")
+    if pqc_key:
+        reasons.append("a post-quantum key is used")
+    if weak_format:
+        reasons.append(f"format version {format_version} is always migrated by a rekey")
+    if not reasons:
+        # every option allowed it, the file did not
+        return (
+            "the file's own header does not allow a header-only rekey: its format "
+            "version, its key-derivation record or a binding to a hardware token"
+        )
+    return (
+        "; ".join(reasons) + " - a rekey without such options rewrites only the header "
+        "and keeps the slots, where the file allows it"
+    )
+
+
 def _rekey_source_recovery_slots(file_metadata) -> Optional[bool]:
     """Whether a rekey source is an envelope file, and whether it has recovery slots.
 
@@ -13635,14 +13691,27 @@ def rekey_file(
         _source_slots = _rekey_source_recovery_slots(file_metadata)
         if _source_slots is not None:
             if _source_slots and not allow_drop_recovery:
+                # gitlab#398: say WHY the header-only path is not taken here
+                _why = _rekey_full_reencrypt_reasons(
+                    requested_algorithm=new_algorithm is not None or cascade or bool(cipher_names),
+                    requested_derivation=hash_config is not None
+                    or xor_mode is not None
+                    or not (
+                        new_format_version is None or new_format_version == original_format_version
+                    ),
+                    hardware_token=hsm_plugin is not None,
+                    pepper=pepper_plugin is not None or pepper_name is not None,
+                    parallel_kdf=bool(parallel_kdf),
+                    pqc_key=pqc_private_key is not None,
+                    weak_format=original_format_version in _UNSAFE_SEQUENTIAL_XOR_VERSIONS,
+                    format_version=original_format_version,
+                )
                 _refusal = (
-                    "Refusing to rekey: this rekey re-encrypts the file in full, and the "
-                    "result would not carry the source's recovery slots - its recovery "
-                    "codes, passphrases or shares would stop working. Where the file "
-                    "allows it, a rekey without options that change the encryption or "
-                    "key derivation rewrites only the header and keeps them. Otherwise "
-                    "confirm with --allow-drop-recovery (allow_drop_recovery=True) and "
-                    "add new slots afterwards with add-recovery."
+                    f"Refusing to rekey: this rekey re-encrypts the file in full ({_why}), "
+                    "and the result would not carry the source's recovery slots - its "
+                    "recovery codes, passphrases or shares would stop working. Confirm "
+                    "with --allow-drop-recovery (allow_drop_recovery=True) and add new "
+                    "slots afterwards with add-recovery."
                 )
                 # Printed as well: outside debug mode the error type shows no
                 # details, and the user has to learn which flag is asked for.

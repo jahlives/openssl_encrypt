@@ -805,7 +805,7 @@ class TestDerivePasswordScryptCostFactor(unittest.TestCase):
                 "--scrypt-rounds",
                 "1",
                 "--scrypt-n",
-                "1024",
+                "16384",
             ],
             self.ENV,
         )

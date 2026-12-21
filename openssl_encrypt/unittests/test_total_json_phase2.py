@@ -123,7 +123,7 @@ class TestDeriveAndGeneratePassword(unittest.TestCase):
                 "--scrypt-rounds",
                 "1",
                 "--scrypt-n",
-                "1024",
+                "16384",
                 "--output-length",
                 "16",
             ]
@@ -142,7 +142,7 @@ class TestDeriveAndGeneratePassword(unittest.TestCase):
                 "--scrypt-rounds",
                 "1",
                 "--scrypt-n",
-                "1024",
+                "16384",
                 "--output-length",
                 "16",
                 "--output-format",
@@ -182,7 +182,7 @@ class TestCapabilitiesRegistration(unittest.TestCase):
             "--scrypt-rounds",
             "1",
             "--scrypt-n",
-            "1024",
+            "16384",
             "generate-password",
         ):
             if endpoint not in manifest["commands"]:

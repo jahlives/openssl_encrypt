@@ -6529,9 +6529,11 @@ _DERIVE_PASSWORD_STRETCHING_STAGES = ("argon2", "scrypt", "balloon", "randomx")
 def _derive_password_fallback_runs(stages: list, args) -> bool:
     """Whether the PBKDF2 fallback of the 1.4 line takes the place of ``stages``.
 
-    It runs only when a KDF was asked for and NONE ran: not next to a stage
-    that really runs, not with a zero-round RandomX stage (it marks the key
-    as stretched) and - not established - next to hkdf.
+    Measured on v1.4.9 (gitlab#398): the fallback runs when an Argon2, scrypt
+    or Balloon stage was asked for and none of the stretching stages ran. A
+    RandomX stage that is enabled stops it even when it runs zero times (it
+    marks the key as stretched). HKDF plays no part: the 1.4 line never
+    applies that stage in this action, with or without rounds.
 
     Args:
         stages: Result of :func:`_derive_password_zero_round_stages`.
@@ -6540,13 +6542,150 @@ def _derive_password_fallback_runs(stages: list, args) -> bool:
     Returns:
         bool: True when the value is stretched by that fallback.
     """
-    if not stages or args is None or "randomx" in stages or "hkdf" in stages:
+    if args is None or not any(stage in stages for stage in ("argon2", "scrypt", "balloon")):
+        return False
+    if getattr(args, "enable_randomx", False):
         return False
     return not any(
         getattr(args, f"enable_{stage}", False)
-        for stage in _DERIVE_PASSWORD_ROUND_STAGES
+        for stage in _DERIVE_PASSWORD_STRETCHING_STAGES
         if stage not in stages
     )
+
+
+# gitlab#398: the least work a stretching stage of ``derive-password`` must do.
+# Argon2 always runs with time cost 3 and 65536 KiB here and RandomX has no
+# cost option that lowers its work, so only scrypt and Balloon can be turned
+# down to nothing (``--scrypt-n 2``, ``--balloon-space-cost 16``).
+# scrypt: 128 * N * r bytes of memory, at least 16 MiB (N 16384 with r 8).
+_DERIVE_PASSWORD_MIN_SCRYPT_N_TIMES_R = 16384 * 8
+# Balloon: the space cost below which the stage itself warns, and at least the
+# work of the default time cost on that space.
+_DERIVE_PASSWORD_MIN_BALLOON_SPACE = 16384
+_DERIVE_PASSWORD_MIN_BALLOON_WORK = 3 * 16384
+
+
+def _derive_password_stages_under_floor(args) -> list:
+    """Stretching stages of a ``derive-password`` run whose cost is too low (gitlab#398).
+
+    Args:
+        args: The parsed command-line namespace of the run.
+
+    Returns:
+        list: ``(stage, description)`` pairs for stages that really run but
+        below the minimum work; empty when there are none.
+    """
+
+    def number(name, default):
+        value = getattr(args, name, default)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return default
+        return value
+
+    unrun = _derive_password_zero_round_stages(args)
+    weak = []
+    if getattr(args, "enable_scrypt", False) and "scrypt" not in unrun:
+        n, r = number("scrypt_n", 0), number("scrypt_r", 8)
+        if n > 0 and n * max(r, 0) < _DERIVE_PASSWORD_MIN_SCRYPT_N_TIMES_R:
+            weak.append(
+                (
+                    "scrypt",
+                    f"scrypt with --scrypt-n {n} and --scrypt-r {r} (the minimum is "
+                    "--scrypt-n 16384 with --scrypt-r 8, about 16 MiB of memory)",
+                )
+            )
+    if getattr(args, "enable_balloon", False) and "balloon" not in unrun:
+        space, time_cost = number("balloon_space_cost", 65536), number("balloon_time_cost", 3)
+        if (
+            space < _DERIVE_PASSWORD_MIN_BALLOON_SPACE
+            or space * max(time_cost, 0) < _DERIVE_PASSWORD_MIN_BALLOON_WORK
+        ):
+            weak.append(
+                (
+                    "balloon",
+                    f"Balloon with --balloon-space-cost {space} and --balloon-time-cost "
+                    f"{time_cost} (the minimum is --balloon-space-cost 16384 with "
+                    "--balloon-time-cost 3)",
+                )
+            )
+    return weak
+
+
+def _derive_password_floor_message(args) -> Optional[str]:
+    """What to say when nothing in a ``derive-password`` run stretches enough (gitlab#398).
+
+    A stage below the minimum is no finding next to one that does real work
+    (Argon2 or RandomX with rounds, or scrypt / Balloon at or above the
+    minimum): the value is then as hard to guess as that stage makes it.
+
+    Args:
+        args: The parsed command-line namespace of the run.
+
+    Returns:
+        The text without the ``Error:`` / ``WARNING:`` prefix, or None.
+    """
+    weak = _derive_password_stages_under_floor(args)
+    if not weak:
+        return None
+    unrun = _derive_password_zero_round_stages(args)
+    weak_names = [stage for stage, _text in weak]
+    if any(
+        getattr(args, f"enable_{stage}", False) and stage not in unrun and stage not in weak_names
+        for stage in _DERIVE_PASSWORD_STRETCHING_STAGES
+    ):
+        return None
+    found = "; ".join(text for _stage, text in weak)
+    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+        return (
+            f"the password-stretching of this run is below the minimum work: {found}. "
+            "Such a value does not slow down guessing the password. Raise the cost, or "
+            "add --enable-argon2 --argon2-rounds 1. The 1.4 releases derive a value "
+            "for this command line; use 1.4.x to move away from such a value."
+        )
+    return (
+        f"the password-stretching of this run is below the minimum work: {found}. "
+        "Such a value does not slow down guessing the password. Release 1.5.0 refuses "
+        "this command line: move what the value protects to one derived with a higher "
+        "cost, or with --enable-argon2 --argon2-rounds 1."
+    )
+
+
+def _derived_value_shows_password(derived, password) -> bool:
+    """Whether a derived value starts with the password itself (gitlab#398).
+
+    Measured on v1.4.9: a RandomX stage that is enabled without rounds, in a
+    run without hash rounds, leaves the key material as it came in - the
+    "derived" value is the password followed by the salt, cut to the output
+    length. Checked on the result, so it holds whatever the cause.
+
+    Args:
+        derived: The value about to be printed.
+        password: The password of the run (``str`` or bytes-like).
+
+    Returns:
+        bool: True when at least four leading bytes of the value are the
+        password's (the whole value, or the whole password).
+    """
+    import hmac
+
+    if isinstance(password, str):
+        password = password.encode("utf-8", "surrogateescape")
+    try:
+        shown, secret = bytes(derived), bytes(password)
+    except (TypeError, ValueError):
+        return False
+    length = min(len(shown), len(secret))
+    if length < 4:
+        return False
+    return hmac.compare_digest(shown[:length], secret[:length])
+
+
+_DERIVED_VALUE_IS_INPUT_TEXT = (
+    "the value this command line derives is NOT derived at all: it is the password "
+    "itself (followed by the salt), unhashed. A stage that is enabled without its "
+    "rounds option does this when no hash rounds are given. Whoever holds this value "
+    "holds the password: change the password and what the value protected."
+)
 
 
 def _derive_password_stretches(args) -> bool:
@@ -6751,6 +6890,10 @@ def _derive_password_kdf_refusal(args) -> Optional[str]:
         if _derive_password_lacks_stretching(args):
             return _derive_password_no_stretching_message()
     problems = _derive_password_option_problems(args)
+    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES and not problems:
+        under_floor = _derive_password_floor_message(args)
+        if under_floor:
+            return under_floor
     return problems[0][1] if problems else None
 
 
@@ -9705,6 +9848,10 @@ def main_with_args(args=None):
             # leaves the value just as unstretched
             if not _derive_password_stretches(args):
                 eprint(f"WARNING: {_derive_password_no_stretching_message()}")
+            # gitlab#398: a stage that runs, but with next to no work
+            _under_floor = _derive_password_floor_message(args)
+            if _under_floor:
+                eprint(f"WARNING: {_under_floor}")
 
         # Resolve password
         derive_password = None
@@ -10039,6 +10186,17 @@ def main_with_args(args=None):
             # Truncate to requested length in a wipeable buffer; the
             # memoryview avoids an intermediate immutable slice copy.
             derived = bytearray(memoryview(key)[:output_length])
+
+            # gitlab#398: never hand out the password as its own "derived" value
+            # without a word (1.4 line: said, the value stays what 1.4.9 printed)
+            if _derived_value_shows_password(derived, derive_password):
+                if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+                    eprint(f"Error: {_DERIVED_VALUE_IS_INPUT_TEXT}")
+                    sys.exit(1)
+                eprint(
+                    f"WARNING: {_DERIVED_VALUE_IS_INPUT_TEXT} (Release 1.5.0 "
+                    "refuses this command line.)"
+                )
 
             # Output the derived key
             _json_rc = 0

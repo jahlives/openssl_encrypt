@@ -191,13 +191,13 @@ def _staged(**kw):
     )
     base = {f"enable_{stage}": True, f"{stage}_rounds": 1}
     if stage == "scrypt":
-        base["scrypt_n"] = 1024  # no cost factor, no scrypt stage (gitlab#397)
+        base["scrypt_n"] = 16384  # no cost factor, no scrypt stage (gitlab#397)
     base.update(kw)
     return _args(**base)
 
 
 # the same on a command line
-SCRYPT_STAGE = ("--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "1024")
+SCRYPT_STAGE = ("--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "16384")
 BALLOON_STAGE = (
     "--enable-balloon",
     "--balloon-rounds",
@@ -232,7 +232,7 @@ class TestDerivePasswordRule(unittest.TestCase):
                 with self.subTest(stage=stage, rounds=rounds):
                     real = {f"enable_{stage}": True, f"{stage}_rounds": rounds}
                     if stage == "scrypt":
-                        real["scrypt_n"] = 1024
+                        real["scrypt_n"] = 16384
                     args = _staged(**real)
                     self.assertEqual(crypt_cli._derive_password_zero_round_stages(args), [])
                     self.assertIsNone(crypt_cli._derive_password_kdf_refusal(args))
@@ -273,7 +273,7 @@ class TestDerivePasswordRule(unittest.TestCase):
             ({"argon2_preset": "paranoid"}, "--argon2-preset"),
             ({"argon2_parallelism": 2}, "--argon2-parallelism"),
             ({"scrypt_rounds": 3}, "--scrypt-rounds"),
-            ({"scrypt_n": 1024}, "--scrypt-n"),
+            ({"scrypt_n": 16384}, "--scrypt-n"),
             ({"balloon_rounds": 2}, "--balloon-rounds"),
             ({"randomx_rounds": 2}, "--randomx-rounds"),
             ({"randomx_mode": "fast"}, "--randomx-mode"),
@@ -511,8 +511,8 @@ class TestDerivePasswordCommand(unittest.TestCase):
         """No false refusal: --enable-balloon itself sets the legacy use_balloon
         attribute before this action runs."""
         for extra in (
-            ("--enable-balloon", "--balloon-rounds", "1", "--balloon-space-cost", "16"),
-            ("--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "1024"),
+            ("--enable-balloon", "--balloon-rounds", "1", "--balloon-space-cost", "16384"),
+            ("--enable-scrypt", "--scrypt-rounds", "1", "--scrypt-n", "16384"),
             (*SCRYPT_STAGE, "--enable-hkdf"),
             (*SCRYPT_STAGE, "--enable-hkdf", "--hkdf-rounds", "2", "--hkdf-algorithm", "sha512"),
             (
