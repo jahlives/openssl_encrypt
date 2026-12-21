@@ -104,6 +104,26 @@ class TestTiffModes(unittest.TestCase):
         after = np.array(Image.open(io.BytesIO(stego))).astype(np.uint16)
         self.assertTrue(np.array_equal(before & 0xFFFE, after & 0xFFFE))
 
+    def test_big_endian_sixteen_bit_cover_keeps_its_byte_order(self):
+        rng = np.random.default_rng(16)
+        samples = rng.integers(0, 65536, (64, 64), dtype=np.uint16)
+        cover = _tiff(Image.frombytes("I;16B", (64, 64), samples.astype(">u2").tobytes()))
+        self.assertEqual(cover[:2], b"MM")
+        for password in (None, "pw"):
+            stego = _stego(password).hide_data(cover, SECRET)
+            self.assertEqual(stego[:2], b"MM")
+            self.assertEqual(Image.open(io.BytesIO(stego)).mode, "I;16B")
+            self.assertEqual(_stego(password).extract_data(stego), SECRET)
+            after = np.array(Image.open(io.BytesIO(stego))).astype(np.uint16)
+            self.assertTrue(np.array_equal(samples & 0xFFFE, after & 0xFFFE))
+
+    def test_a_rebuilt_image_of_another_mode_is_refused(self):
+        image = Image.open(io.BytesIO(_cover("P")))
+        other = Image.new("L", image.size)
+        with mock.patch.object(Image, "frombytes", return_value=other):
+            with self.assertRaises(CoverMediaError):
+                _stego()._hide_in_tiff(image, "0101")
+
     def test_sample_formats_that_never_took_the_data_are_refused(self):
         for mode in ("I", "F", "1"):
             with self.subTest(mode=mode):
@@ -215,9 +235,63 @@ class TestTransportReadsBackWhatItHid(unittest.TestCase):
         """The marker inside the data would cut it short on extraction."""
         self._write_cover(_cover("RGB"))
         payload = b"abc\xff\xff\xff\xfedef" + SECRET
-        with self.assertRaises(SteganographyError):
+        with self.assertRaises(SteganographyError) as caught:
             SteganographyTransport().hide_data_in_media(payload, self.cover, self.output)
         self.assertFalse(os.path.exists(self.output))
+        message = str(caught.exception)
+        self.assertIn("encrypt", message.lower())
+        self.assertIn("again", message)
+        self.assertNotIn("another cover", message)
+
+    def test_a_failed_write_keeps_the_earlier_output(self):
+        self._write_cover(_cover("RGB"))
+        with open(self.output, "wb") as handle:
+            handle.write(b"earlier")
+        with mock.patch("os.replace", side_effect=OSError("no space")):
+            with self.assertRaises(SteganographyError):
+                SteganographyTransport().hide_data_in_media(SECRET, self.cover, self.output)
+        with open(self.output, "rb") as handle:
+            self.assertEqual(handle.read(), b"earlier")
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["cover", "output"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes")
+    def test_output_mode_and_links(self):
+        self._write_cover(_cover("RGB"))
+        previous = os.umask(0o027)
+        try:
+            SteganographyTransport().hide_data_in_media(SECRET, self.cover, self.output)
+        finally:
+            os.umask(previous)
+        self.assertEqual(os.stat(self.output).st_mode & 0o777, 0o640)
+        # an existing output keeps its mode
+        os.chmod(self.output, 0o600)
+        SteganographyTransport().hide_data_in_media(SECRET, self.cover, self.output)
+        self.assertEqual(os.stat(self.output).st_mode & 0o777, 0o600)
+        # a link is written through, as open() did
+        link = os.path.join(self.tmp.name, "link")
+        os.symlink(self.output, link)
+        os.unlink(self.output)
+        SteganographyTransport().hide_data_in_media(SECRET, self.cover, link)
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(SteganographyTransport().extract_data_from_media(self.output), SECRET)
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["cover", "link", "output"])
+
+
+@unittest.skipUnless(AVAILABLE, "steganography dependencies not available")
+class TestHelpText(unittest.TestCase):
+    def test_hide_option_says_which_covers_are_refused(self):
+        import subprocess  # nosec B404
+        import sys
+
+        result = subprocess.run(  # nosec B603
+            [sys.executable, "-m", "openssl_encrypt.crypt", "encrypt", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        text = " ".join(result.stdout.split())
+        self.assertIn("--stego-hide", text)
+        self.assertIn("JPEG and WAV covers are currently refused", text)
 
 
 if __name__ == "__main__":

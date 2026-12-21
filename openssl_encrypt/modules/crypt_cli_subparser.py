@@ -1041,7 +1041,7 @@ def setup_encrypt_parser(subparser):
     stego_group.add_argument(
         "--stego-hide",
         metavar="COVER_MEDIA",
-        help="Hide encrypted data in cover media instead of writing to file (supports PNG, BMP, JPEG, TIFF, WAV, FLAC, MP3 formats)",
+        help="Hide encrypted data in cover media instead of writing to file (PNG, BMP, TIFF with 8-bit or 16-bit samples, lossless WEBP, FLAC, MP3). The result is read back before it is written. JPEG and WAV covers are currently refused: data hidden in them could not be extracted (gitlab#408); extraction is unchanged",
     )
     stego_group.add_argument(
         "--stego-method",
@@ -1056,7 +1056,7 @@ def setup_encrypt_parser(subparser):
             "multi_level",
         ],
         default="lsb",
-        help="Steganographic method to use (default: lsb). For JPEG: f5, outguess, or basic. For images (TIFF/PNG/BMP): lsb or adaptive. For audio (WAV/FLAC/MP3): lsb",
+        help="Steganographic method to use (default: lsb). For images (TIFF/PNG/BMP): lsb or adaptive. For audio (FLAC/MP3): lsb. f5, outguess and basic are the JPEG methods (JPEG covers are currently refused, see --stego-hide)",
     )
     stego_group.add_argument(
         "--stego-bits-per-channel",

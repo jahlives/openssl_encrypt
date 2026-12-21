@@ -9,6 +9,8 @@ can replace file I/O operations.
 
 import logging
 import os
+import stat
+import tempfile
 from typing import Optional
 
 from .core import CapacityError, CoverMediaError, SteganographyConfig, SteganographyError
@@ -232,9 +234,8 @@ class SteganographyTransport:
             # must not end as a file that looks like a success.
             self._verify_hidden_data(stego_data, encrypted_data)
 
-            # Write output
-            with open(output_media_path, "wb") as f:
-                f.write(stego_data)
+            # Write output: complete or not at all
+            self._write_output(output_media_path, stego_data)
 
         except Exception as e:
             if isinstance(e, (SteganographyError, CoverMediaError, CapacityError)):
@@ -270,9 +271,81 @@ class SteganographyTransport:
             except Exception as error:
                 raise SteganographyError(f"{refusal} ({type(error).__name__})") from None
             if not isinstance(recovered, (bytes, bytearray)) or bytes(recovered) != expected:
+                marker = getattr(hiding_instance, "eof_marker", None)
+                if marker and marker in expected:
+                    # nothing is wrong with the cover: the data itself holds
+                    # the byte sequence that marks its end
+                    raise SteganographyError(
+                        "the encrypted data happens to contain the byte sequence that "
+                        "marks the end of hidden data and would be cut short on "
+                        "extraction; nothing was written. Encrypt the file again (a new "
+                        "salt and nonce give different data) and hide that result"
+                    )
                 raise SteganographyError(refusal)
         finally:
             self.stego = hiding_instance
+
+    @staticmethod
+    def _write_output(output_media_path: str, stego_data: bytes) -> None:
+        """Write the media so that a failure leaves an earlier file as it was.
+
+        A temporary file beside the target (created exclusively, owner-only
+        until it is complete), flushed to disk, given the mode of the file it
+        replaces - or the mode a newly created file would have had - and
+        renamed over the target. A link is written through, as ``open`` did;
+        a target that is no regular file (a pipe, a device) is written
+        directly.
+
+        Args:
+            output_media_path: Where the media goes.
+            stego_data: Its bytes.
+
+        Raises:
+            OSError: The file could not be written; the target is unchanged.
+        """
+        target = os.path.realpath(output_media_path)
+        try:
+            existing = os.stat(target)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            with open(target, "wb") as handle:
+                handle.write(stego_data)
+            return
+        if existing is not None:
+            mode = stat.S_IMODE(existing.st_mode)
+        else:
+            current = os.umask(0)
+            os.umask(current)
+            mode = 0o666 & ~current
+        directory = os.path.dirname(target) or "."
+        fd, temporary = tempfile.mkstemp(prefix=".stego_", suffix=".part", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(stego_data)
+                handle.flush()
+                os.fsync(handle.fileno())
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), mode)
+            if not hasattr(os, "fchmod"):
+                os.chmod(temporary, mode)  # pragma: no cover - Windows
+            os.replace(temporary, target)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+        try:
+            directory_fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(directory_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(directory_fd)
 
     def extract_data_from_media(self, stego_media_path: str) -> bytes:
         """

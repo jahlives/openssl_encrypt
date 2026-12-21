@@ -80,9 +80,9 @@ These features are fully implemented and available in current releases.
   - `stego_wav.py`, `stego_flac.py`, `stego_mp3.py`, `stego_webp.py`
 - **Features**:
   - ✅ PNG steganography
-  - ✅ JPEG steganography
-  - ✅ TIFF steganography
-  - ✅ WAV audio steganography
+  - ⚠️ JPEG steganography - extraction only; hiding is refused since 1.4.10 (the data could not be extracted again, gitlab#408)
+  - ✅ TIFF steganography (8-bit and 16-bit samples; bilevel, 32-bit and floating-point TIFFs are refused as covers since 1.4.10)
+  - ⚠️ WAV audio steganography - extraction only; hiding is refused since 1.4.10 (the data could not be extracted again, gitlab#408)
   - ✅ FLAC audio steganography
   - ✅ MP3 steganography (FIXED in v1.3.0)
   - ✅ WEBP steganography (FIXED in v1.3.0)
@@ -91,7 +91,7 @@ These features are fully implemented and available in current releases.
   - 📋 Archive steganography (ZIP, TAR, 7z files) - future
   - 📋 Filesystem steganography (hidden partitions, slack space) - future
   - 📋 Print media steganography (QR codes, dot patterns) - future
-- **Note**: As of v1.3.0, ALL steganography formats for images and audio are working. WEBP and MP3, which were previously disabled due to algorithmic issues, have been fixed and are now fully functional.
+- **Note**: As of v1.3.0, ALL steganography formats for images and audio are working. WEBP and MP3, which were previously disabled due to algorithmic issues, have been fixed and are now fully functional. **1.4.10:** a hide is read back before the output is written; JPEG and WAV covers never gave the data back and are refused until gitlab#408 is resolved. Extraction is unchanged.
 
 ### 6. **Portable Media & Offline Distribution** (v1.3.0+)
 - **Status**: ✅ FULLY IMPLEMENTED
@@ -315,7 +315,7 @@ These features are **explicitly excluded** due to the project's core security re
 | Configuration Management | ✅ DONE | Medium | High | Low | Wizard, templates, security analysis |
 | Testing Framework | ✅ DONE | High | High | Low | Fuzzing, KAT, benchmarks, side-channel, memory |
 | Post-Quantum Crypto | ✅ DONE | High | High | Low | ML-KEM, Kyber, hybrid modes |
-| Steganography | ✅ DONE | Medium | Medium | Medium | ALL formats working as of v1.3.0 |
+| Steganography | ✅ DONE | Medium | Medium | Medium | PNG, BMP, TIFF, WEBP, FLAC, MP3; hiding in JPEG and WAV refused since 1.4.10 (gitlab#408) |
 | Portable Media | ✅ DONE | Medium | Medium | Low | USB, QR codes, air-gapped |
 | HSM Integration (Yubikey) | ✅ DONE | High | High | Low | Challenge-Response, auto-detection |
 | Key Management | 🚧 PARTIAL | High | High | Low | Storage ✅, Rotation 📋 |
@@ -383,7 +383,7 @@ These features are **explicitly excluded** due to the project's core security re
   - Excellent post-quantum cryptography support (ML-KEM, Kyber)
   - Complete plugin system with 7 types and capability-based security
   - Comprehensive testing framework (fuzzing, KAT, benchmarks, side-channel resistance, memory safety)
-  - All steganography formats working (PNG, JPEG, TIFF, WAV, FLAC, WEBP, MP3)
+  - Steganography formats: PNG, TIFF, FLAC, WEBP, MP3 (hiding in JPEG and WAV is refused since 1.4.10: the data could not be extracted again, gitlab#408; extraction is unchanged)
   - HSM integration with Yubikey Challenge-Response
   - Configuration wizard and template management
   - Portable media and offline key distribution

@@ -378,15 +378,19 @@ class TIFFSteganography(SteganographyBase):
         else:
             final_array = modified_array
 
-        # Create modified image. No ``mode`` argument for fromarray: Pillow 13
-        # refuses it for 16-bit data, and the 8-bit modes that an array
-        # shape does not tell apart (P, LA, CMYK, ...) are built from the
-        # raw samples instead.
+        # Create modified image from the raw samples, in the cover's own mode.
+        # Not fromarray(..., mode=...): Pillow 13 refuses a mode for 16-bit
+        # data, and an array's shape does not tell P, LA or CMYK apart. A
+        # 16-bit cover keeps its byte order.
         if is_16bit:
-            modified_image = Image.fromarray(final_array)
+            order = ">u2" if image.mode.endswith("B") else "<u2"
+            samples = final_array.astype(order).tobytes()
         else:
-            modified_image = Image.frombytes(
-                image.mode, image.size, np.ascontiguousarray(final_array).tobytes()
+            samples = np.ascontiguousarray(final_array).tobytes()
+        modified_image = Image.frombytes(image.mode, image.size, samples)
+        if modified_image.mode != image.mode or modified_image.size != image.size:
+            raise CoverMediaError(
+                f"TIFF pixel format {image.mode!r} could not be rebuilt for hiding"
             )
 
         return modified_image
