@@ -450,6 +450,49 @@ class TestLiveUsbCommand(_Cli):
         self.assertNotIn("USB master password", result.stderr)
         self.assertTrue(os.listdir(drive))
 
+    def test_a_weak_manifest_password(self):
+        """Second review: the manifest password is a new password on every creation."""
+        drive = os.path.join(self.tmp, "drive")
+        os.mkdir(drive)
+        result = self._run(
+            "create-usb",
+            "--usb-path",
+            drive,
+            "--password",
+            STRONG,
+            "--manifest-password",
+            WEAK,
+            "--yes",
+        )
+        self.assertNotIn(WEAK, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("USB master password", result.stderr)
+        if ENFORCES:
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("USB manifest password validation failed", result.stderr)
+            self.assertEqual(os.listdir(drive), [])
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Warning: USB manifest password", result.stderr)
+            self.assertTrue(os.listdir(drive))
+
+    def test_a_new_rekey_password_under_a_policy_that_cannot_be_built(self):
+        from openssl_encrypt.modules import crypt_cli
+
+        args = SimpleNamespace(custom_password_list="/nonexistent/list-351b")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            verdict = crypt_cli._check_new_password_policy(args, STRONG, "New password")
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertNotIn(STRONG, err.getvalue())
+        if password_policy.CUSTOM_PASSWORD_LIST_MUST_LOAD:
+            self.assertFalse(verdict)
+            self.assertIn("cannot be applied", err.getvalue())
+        else:
+            self.assertTrue(verdict)
+        args.force_password = True
+        self.assertTrue(crypt_cli._check_new_password_policy(args, WEAK, "New password"))
+
     def test_a_drive_that_keeps_its_keystore_is_opened_not_created(self):
         from openssl_encrypt.modules.portable_media.usb_creator import drive_keeps_a_keystore
 

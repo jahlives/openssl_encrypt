@@ -5735,7 +5735,14 @@ def _check_new_password_policy(args, password: str, what: str) -> bool:
     """
     if getattr(args, "force_password", False):
         return True
-    policy = _password_policy_from_args(args)
+    try:
+        policy = _password_policy_from_args(args)
+    except crypt_errors.ValidationError:
+        # e.g. a custom common-password list that cannot be used; the reason
+        # was printed where it was found
+        eprint(f"{what} cannot be checked: the selected password policy cannot be applied")
+        eprint("Use --force-password to bypass validation (not recommended)")
+        return False
     valid, messages = policy.validate_password(password, quiet=True)
     if valid:
         return True
@@ -8472,6 +8479,10 @@ def main_with_args(args=None):
                 args.usb_path, getattr(args, "keystore_to_include", None)
             ):
                 _gate_additional_new_password(args, args.password, "USB master password")
+            if getattr(args, "manifest_password", None):
+                # the manifest is written anew on every creation, so this
+                # password is always a new one
+                _gate_additional_new_password(args, args.manifest_password, "USB manifest password")
 
             # Build hash config from current args (using correct key format for create)
             hash_config = {}

@@ -1129,6 +1129,13 @@ def auto_generate_pqc_key(args, hash_config, format_version=3, file_password=Non
             unopened_ids = set()  # not tried a second time under the lock
             for locked in (False, True):
                 if locked:
+                    if keystore is not None:
+                        # the first pass found nothing to reuse: drop its copy
+                        # of the master key now, not when the object is collected
+                        try:
+                            keystore.close()
+                        except Exception:  # nosec B110 - wiping is best effort
+                            pass
                     keystore_lock.enter_context(keystore_write_lock(args.keystore))
                 keystore = PQCKeystore(args.keystore)
                 if not os.path.exists(args.keystore):
