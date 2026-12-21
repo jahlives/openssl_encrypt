@@ -35,7 +35,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from .plugin_ast_analyzer import analyze_plugin_code
 from .plugin_base import BasePlugin, PluginCapability, PluginResult, PluginSecurityContext
@@ -789,6 +789,22 @@ def _load_worker_plugin(document) -> BasePlugin:
     return plugin
 
 
+def _host_is_gone(host_pid: Optional[int]) -> bool:
+    """Whether the process that started this worker is no longer its parent.
+
+    The parent-death signal is armed inside the worker, after the spawn: a
+    host that died in between is not reported by it. A worker whose parent
+    is not the host any more was re-parented (gitlab#402).
+
+    Args:
+        host_pid: The process id of the host, as multiprocessing recorded it.
+
+    Returns:
+        bool: True when the worker must not go on.
+    """
+    return host_pid is not None and os.getppid() != host_pid
+
+
 def _confined_worker_main(blob, result_sink, log_sink=None):
     """Entry point of the spawned worker process (gitlab#303).
 
@@ -814,6 +830,10 @@ def _confined_worker_main(blob, result_sink, log_sink=None):
             if log_fd is not None:
                 keep.append(log_fd)
             os_sandbox.detach_from_session(keep_fds=keep, output_fd=log_fd)
+            if _host_is_gone(multiprocessing.parent_process().pid):
+                # gitlab#402: the host died before the parent-death signal
+                # was armed; nobody is left to bound or reap this worker
+                os._exit(1)
         document = json.loads(bytes(blob).decode("utf-8"))
         scratch = document["scratch"]
         # temporary files of the plugin (and of this module) live in the

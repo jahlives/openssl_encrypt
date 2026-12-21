@@ -488,11 +488,18 @@ class TestSyscallFilterProgram(unittest.TestCase):
                 self.assertEqual(got(arch["fcntl"], 3, 8), deny, label)
                 self.assertEqual(got(arch["fcntl"], 3, 15), deny, label)
                 self.assertEqual(got(arch["fcntl"], 3, 1), allow, label)
+                # gitlab#402: leases and the pipe-buffer quota
+                self.assertEqual(got(arch["fcntl"], 3, 1024), deny, label)
+                self.assertEqual(got(arch["fcntl"], 3, 1031), deny, label)
+                self.assertEqual(got(arch["fcntl"], 3, 1032), allow, label)  # F_GETPIPE_SZ
                 self.assertEqual(got(arch["ioctl"], 3, 0x8901), deny, label)
                 self.assertEqual(got(arch["ioctl"], 3, 0x8902), deny, label)
                 self.assertEqual(got(arch["ioctl"], 3, 0x5401), allow, label)
                 self.assertEqual(got(arch["ioctl"], 3, 0x40086602), allow if files else deny, label)
                 self.assertEqual(got(arch["ioctl"], 3, 0x401C5820), allow if files else deny, label)
+                # gitlab#402: fs-verity and the inode generation of a file merely opened
+                self.assertEqual(got(arch["ioctl"], 3, 0x40806685), allow if files else deny, label)
+                self.assertEqual(got(arch["ioctl"], 3, 0x40087602), allow if files else deny, label)
                 for call, number in arch["exec"].items():
                     self.assertEqual(got(number), allow if execute else deny, label + (call,))
                 self.assertEqual(got(arch["clone"], 0x8011), deny, label)  # CLONE_PARENT

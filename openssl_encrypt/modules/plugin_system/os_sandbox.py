@@ -372,8 +372,17 @@ _CLONE_NEW_NAMESPACES = 0x7E020080
 _CLONE_PARENT = 0x00008000
 _FS_IOC_SETFLAGS = 0x40086602
 _FS_IOC_FSSETXATTR = 0x401C5820
+# gitlab#402: both work on a descriptor opened read-only by the file's owner -
+# fs-verity makes the file immutable for good, the other rewrites its inode
+# generation. _IOW('f', 133, struct fsverity_enable_arg) / _IOW('v', 2, long).
+_FS_IOC_ENABLE_VERITY = 0x40806685
+_FS_IOC_SETVERSION = 0x40087602
 _F_SETOWN = 8
 _F_SETOWN_EX = 15
+# gitlab#402: a lease delivers a signal when another process opens the file and
+# delays that open; the pipe size counts against the user's pipe-buffer quota.
+_F_SETLEASE = 1024
+_F_SETPIPE_SZ = 1031
 _FIOSETOWN = 0x8901
 _SIOCSPGRP = 0x8902
 _BPF_JGT_K = 0x25
@@ -811,13 +820,24 @@ def _syscall_filter(
     for number in sorted(arch["self_or_zero"].values()):
         program += unless_argument_is(number, 0, [0, pid])
     # signal delivery set up on a descriptor (to any process of the user)
-    program += if_argument_is(arch["fcntl"], 1, [_F_SETOWN, _F_SETOWN_EX])
+    program += if_argument_is(
+        arch["fcntl"], 1, [_F_SETOWN, _F_SETOWN_EX, _F_SETLEASE, _F_SETPIPE_SZ]
+    )
     if allow_all_files:
         program += if_argument_is(arch["ioctl"], 1, [_FIOSETOWN, _SIOCSPGRP])
     else:
         # ... and the inode flags / attributes of a file it merely opened
         program += if_argument_is(
-            arch["ioctl"], 1, [_FIOSETOWN, _SIOCSPGRP, _FS_IOC_SETFLAGS, _FS_IOC_FSSETXATTR]
+            arch["ioctl"],
+            1,
+            [
+                _FIOSETOWN,
+                _SIOCSPGRP,
+                _FS_IOC_SETFLAGS,
+                _FS_IOC_FSSETXATTR,
+                _FS_IOC_ENABLE_VERITY,
+                _FS_IOC_SETVERSION,
+            ],
         )
         for number in sorted(arch["metadata"].values()):
             program += refuse(number)
