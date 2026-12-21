@@ -32,6 +32,7 @@ def reset_emitted() -> None:
     """Reset the emitted flag (start of an invocation; in-process tests)."""
     global _document_emitted
     _document_emitted = False
+    del _warnings[:]
 
 
 def mark_emitted() -> None:
@@ -47,6 +48,29 @@ def mark_emitted() -> None:
     _document_emitted = True
 
 
+_warnings: list = []
+
+
+def add_warning(message: str) -> None:
+    """Record a warning for the document of this run (gitlab#409).
+
+    A machine caller does not see stderr; a warning about what a result is
+    worth has to travel in the document. The envelope gets a top-level
+    ``warnings`` list when there is at least one.
+
+    Args:
+        message: Human-readable warning (no secrets).
+    """
+    text = str(message)
+    if text not in _warnings:
+        _warnings.append(text)
+
+
+def pending_warnings() -> list:
+    """Return the warnings recorded for the document of this run."""
+    return list(_warnings)
+
+
 def emit_json(data: Any) -> None:
     """Print the success envelope for ``data`` as one stdout JSON document.
 
@@ -55,7 +79,10 @@ def emit_json(data: Any) -> None:
     """
     global _document_emitted
     _document_emitted = True
-    print(json.dumps({"status": "ok", "data": data}), flush=True)
+    document = {"status": "ok", "data": data}
+    if _warnings:
+        document["warnings"] = list(_warnings)
+    print(json.dumps(document), flush=True)
 
 
 def emit_json_error(message: str) -> None:
@@ -66,4 +93,7 @@ def emit_json_error(message: str) -> None:
     """
     global _document_emitted
     _document_emitted = True
-    print(json.dumps({"status": "error", "error": {"message": str(message)}}), flush=True)
+    document = {"status": "error", "error": {"message": str(message)}}
+    if _warnings:
+        document["warnings"] = list(_warnings)
+    print(json.dumps(document), flush=True)
