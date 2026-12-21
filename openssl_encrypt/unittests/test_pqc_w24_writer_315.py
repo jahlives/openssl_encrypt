@@ -87,6 +87,7 @@ class TestEncryptFile(unittest.TestCase):
                     quiet=True,
                     algorithm=EncryptionAlgorithm.ML_KEM_768_HYBRID,
                     encryption_data="threefish-512",
+                    pqc_store_private_key=True,  # gitlab#410: no key pair is passed
                 )
         derive.assert_not_called()
         self.assertIn("gitlab#315", str(ctx.exception))
