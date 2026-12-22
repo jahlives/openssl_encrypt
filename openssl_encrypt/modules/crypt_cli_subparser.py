@@ -407,7 +407,8 @@ def _add_hash_kdf_arguments(subparser):
         "--pbkdf2-iterations",
         type=int,
         default=0,
-        help="Number of PBKDF2 iterations (default: 100000)",
+        help="PBKDF2 iterations of the sequential chain (--use-xor-composition). Deprecated: "
+        "encrypt refuses it, and the default key derivation never runs PBKDF2.",
     )
 
     # Balloon Hashing options
@@ -1806,7 +1807,8 @@ def setup_rekey_parser(subparser):
         "--pbkdf2-iterations",
         type=int,
         default=0,
-        help="Number of PBKDF2 iterations (default: 100000)",
+        help="PBKDF2 iterations of the sequential chain (--use-xor-composition). Deprecated: "
+        "encrypt refuses it, and the default key derivation never runs PBKDF2.",
     )
 
     # Balloon Hashing options

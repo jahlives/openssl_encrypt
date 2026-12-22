@@ -40,7 +40,7 @@ class TestSaltDerivationVersions(unittest.TestCase):
         # Basic hash config for faster tests
         self.hash_config = {
             "sha512": 0,
-            "sha256": 0,
+            "sha256": 1000,
             "sha3_256": 0,
             "sha3_512": 0,
             "blake2b": 0,
@@ -55,7 +55,7 @@ class TestSaltDerivationVersions(unittest.TestCase):
                 "hash_len": 16,
                 "type": 2,
             },
-            "pbkdf2_iterations": 1000,
+            "pbkdf2_iterations": 0,  # gitlab#416: not applied on the default derivation
         }
 
     def tearDown(self):

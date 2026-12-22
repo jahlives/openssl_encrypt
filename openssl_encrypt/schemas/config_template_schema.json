@@ -301,7 +301,7 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 10000000,
-          "description": "PBKDF2 iteration count (minimum 1000 for security)"
+          "description": "PBKDF2 iteration count of the sequential chain (--use-xor-composition) only. The default independent-XOR key derivation never runs PBKDF2: a count above 0 is refused there. Use 0 and enable Argon2, scrypt, Balloon or RandomX"
         },
         "type": {
           "type": "string",

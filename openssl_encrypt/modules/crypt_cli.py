@@ -8766,7 +8766,8 @@ def main_with_args(args=None):
         "--pbkdf2-iterations",
         type=int,
         default=0,
-        help="Number of PBKDF2 iterations (default: 100000)",
+        help="PBKDF2 iterations of the sequential chain (--use-xor-composition). Deprecated: "
+        "encrypt refuses it, and the default key derivation never runs PBKDF2.",
     )
 
     # Scrypt parameters group - updated to match the template naming
@@ -12726,9 +12727,17 @@ def main_with_args(args=None):
         and isinstance(hash_config, dict)
         and _cli_single_pass_kdf_rounds(args)
     ):
-        from .crypt_core import LATEST_STABLE_FORMAT_VERSION, _reject_unapplied_kdf_parameters
+        from .crypt_core import (
+            LATEST_STABLE_FORMAT_VERSION,
+            _reject_unapplied_kdf_parameters,
+            _reject_unapplied_pbkdf2,
+        )
 
         try:
+            # gitlab#416: a template is the one way a PBKDF2 count reaches
+            # this derivation, which never runs PBKDF2. Refused like
+            # --pbkdf2-iterations, whatever else the template enables.
+            _reject_unapplied_pbkdf2(hash_config, LATEST_STABLE_FORMAT_VERSION, None, strict=True)
             # gitlab#337 rounds, gitlab#387 hkdf hash name
             _reject_unapplied_kdf_parameters(
                 hash_config,

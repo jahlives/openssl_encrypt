@@ -362,7 +362,7 @@ class TestCryptCore(unittest.TestCase):
         # produced files that failed to decrypt.
         self.basic_hash_config = {
             "sha512": 0,  # Reduced from potentially higher values
-            "sha256": 0,
+            "sha256": 1000,
             "sha3_256": 0,  # Reduced from potentially higher values
             "sha3_512": 0,
             "blake2b": 0,  # Added for testing new hash function
@@ -384,7 +384,7 @@ class TestCryptCore(unittest.TestCase):
                 "type": 2,  # Argon2id
                 "rounds": 1,
             },
-            "pbkdf2_iterations": 1000,  # Reduced for testing
+            "pbkdf2_iterations": 0,  # gitlab#416: not applied on the default derivation
         }
 
         # Define stronger hash config for specific tests
@@ -1472,7 +1472,7 @@ class TestEncryptionEdgeCases(unittest.TestCase):
         # Basic hash config for testing
         self.basic_hash_config = {
             "sha512": 0,
-            "sha256": 0,
+            "sha256": 1000,
             "sha3_256": 0,
             "sha3_512": 0,
             "whirlpool": 0,
@@ -1485,7 +1485,7 @@ class TestEncryptionEdgeCases(unittest.TestCase):
                 "hash_len": 16,
                 "type": 2,
             },
-            "pbkdf2_iterations": 1000,  # Low value for tests
+            "pbkdf2_iterations": 0,  # gitlab#416: not applied on the default derivation
         }
 
     def tearDown(self):

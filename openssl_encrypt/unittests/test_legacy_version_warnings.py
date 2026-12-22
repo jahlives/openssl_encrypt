@@ -20,7 +20,7 @@ from openssl_encrypt.modules.crypt_core import (
     encrypt_file,
 )
 
-FAST_CONFIG = {"sha256": 1, "pbkdf2_iterations": 1000}
+FAST_CONFIG = {"sha256": 1}  # gitlab#416: no PBKDF2 count (dropped with a warning there)
 PASSWORD = b"legacy-warning-test-password"
 
 
