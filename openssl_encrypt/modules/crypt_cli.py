@@ -8654,6 +8654,83 @@ def _report_output_after_failed_hide(output_file, ciphertext) -> None:
         )
 
 
+def _stage_in_place_plaintext(target: str) -> str:
+    """Create the file an in-place decryption is written to first (gitlab#415).
+
+    A sibling of ``target`` with a random name, created exclusively, without
+    following a link and owner-only, so the rename that installs it stays on
+    one file system.
+
+    Args:
+        target: The file the user named, which the plaintext will replace.
+
+    Returns:
+        str: The path of the empty staging file.
+    """
+    directory = os.path.dirname(os.path.abspath(target))
+    stage = os.path.join(directory, f".{os.path.basename(target)}.{uuid.uuid4().hex[:12]}.tmp")
+    error = _reserve_output_path(stage)
+    if error:
+        eprint(
+            "Error: the temporary file for --overwrite could not be created beside "
+            f"the input: {error}"
+        )
+        sys.exit(1)
+    return stage
+
+
+def _discard_in_place_stage(stage, pending: list) -> None:
+    """Remove the staging file of a failed in-place decryption (gitlab#415).
+
+    It can hold a part of the plaintext, so it is overwritten before it is
+    unlinked; whatever fails here is left to the cleanup at exit.
+
+    Args:
+        stage: The staging file, or None when the run did not stage.
+        pending: The list of files the run removes at exit.
+    """
+    if not stage:
+        return
+    try:
+        if os.path.isfile(stage) and not os.path.islink(stage):
+            if os.path.getsize(stage) == 0 or not secure_shred_file(stage, 1, True):
+                os.unlink(stage)
+        forget_reserved_output(stage)
+        if not os.path.lexists(stage) and stage in pending:
+            pending.remove(stage)
+    except OSError:
+        pass
+
+
+def _install_in_place_plaintext(stage: str, target: str) -> None:
+    """Put a completely written staging file in the place of ``target`` (gitlab#415).
+
+    The data is synced before the rename and the directory after it, so the
+    name leads either to the old file or to the complete new one.
+
+    Args:
+        stage: The staging file from :func:`_stage_in_place_plaintext`.
+        target: The file to replace.
+    """
+    fd = os.open(stage, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(stage, target)
+    forget_reserved_output(stage)
+    try:
+        dir_fd = os.open(os.path.dirname(os.path.abspath(target)), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 class _DispatchFailed(BaseException):
     """A dispatch branch failed after it reported why (gitlab#420).
 
@@ -15986,6 +16063,16 @@ def main_with_args(args=None):
                                             )
                                             sys.exit(1)
 
+                                    # gitlab#415: an ARMORED file decrypted in place. args.input is the
+                                    # de-armored temporary copy, so for the core this is a write to another
+                                    # file - and the user's only ciphertext was truncated and rewritten in
+                                    # place. The plaintext is staged beside it (exclusive, no link followed,
+                                    # owner-only), synced and renamed over it; a failed run leaves the
+                                    # armored file as it was.
+                                    _in_place_stage = None
+                                    if args.overwrite and source_input != args.input:
+                                        _in_place_stage = _stage_in_place_plaintext(output_file)
+                                        temp_files_to_cleanup.append(_in_place_stage)
                                     # Decrypt
                                     try:
                                         # gitlab#321: the return value (a bytes copy of the
@@ -15993,7 +16080,7 @@ def main_with_args(args=None):
                                         # plaintext's only destination.
                                         decrypt_file_asymmetric(
                                             input_file=args.input,
-                                            output_file=output_file,
+                                            output_file=_in_place_stage or output_file,
                                             recipient=recipient,
                                             sender_public_key=sender_public_key,
                                             sender_signing_algorithm=sender_signing_algorithm,
@@ -16008,7 +16095,16 @@ def main_with_args(args=None):
                                                 args, "allow_high_kdf_cost", False
                                             ),
                                         )
+                                        if _in_place_stage:
+                                            _install_in_place_plaintext(
+                                                _in_place_stage, output_file
+                                            )
+                                            temp_files_to_cleanup.remove(_in_place_stage)
                                     except Exception as e:
+                                        # partial plaintext is not left beside the user's file until exit
+                                        _discard_in_place_stage(
+                                            _in_place_stage, temp_files_to_cleanup
+                                        )
                                         _report_asymmetric_decrypt_failure(args, e)
                                         sys.exit(1)
                                     # gitlab#349: the reservation IS the result now.

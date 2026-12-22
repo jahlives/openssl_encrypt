@@ -188,5 +188,77 @@ class TestModeOfTheRecipientPlaintext(_Recipient):
         self.assertEqual(stat.S_IMODE(os.stat(enc).st_mode) & 0o077, 0)
 
 
+class TestArmoredRecipientFileInPlace(_Recipient):
+    """``decrypt -i msg.asc --with-key … --overwrite``: the input the core
+    sees is the de-armored temporary copy, so it took the user's file for a
+    distinct output and truncated the only ciphertext before rewriting it."""
+
+    def test_the_plaintext_replaces_the_armored_file(self):
+        asc = self._for_alice("msg.asc", "--armor")
+        os.chmod(asc, 0o644)
+        code, err = self._open_in_place(asc, "--quiet")
+        self.assertEqual(code, 0, err[-800:])
+        self.assertEqual(self._text(asc), b"gitlab#415\n")
+        self.assertEqual(stat.S_IMODE(os.stat(asc).st_mode) & 0o077, 0)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["msg.asc", "plain.txt"])
+
+    def test_a_failure_in_the_middle_of_the_write_leaves_the_armored_file(self):
+        from openssl_encrypt.modules import crypt_core
+
+        asc = self._for_alice("msg.asc", "--armor")
+        before = self._text(asc)
+        real = crypt_core._open_distinct_output
+        written_to = []
+
+        def failing(path, *args, **kwargs):
+            handle = real(path, *args, **kwargs)
+            written_to.append(os.path.basename(str(path)))
+
+            def partial(data):
+                handle.write(data[: max(1, len(data) // 2)])
+                handle.flush()
+                raise OSError(28, "No space left on device")
+
+            wrapper = mock.MagicMock(wraps=handle)
+            wrapper.write = partial
+            wrapper.__enter__.return_value = wrapper
+            wrapper.__exit__.side_effect = lambda *exc: handle.close()
+            return wrapper
+
+        with mock.patch.object(crypt_core, "_open_distinct_output", failing):
+            code, _err = self._open_in_place(asc, "--quiet")
+        self.assertNotEqual(code, 0)
+        self.assertTrue(written_to, "the failure was not injected")
+        self.assertNotIn("msg.asc", written_to)  # never the user's file itself
+        self.assertEqual(self._text(asc), before)
+        # ... and the part of the plaintext that was written is gone
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["msg.asc", "plain.txt"])
+
+    def test_a_wrong_passphrase_leaves_the_armored_file(self):
+        asc = self._for_alice("msg.asc", "--armor")
+        before = self._text(asc)
+        code, _err = self._open_in_place(asc, "--quiet", prompt="not-the-passphrase")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self._text(asc), before)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["msg.asc", "plain.txt"])
+
+    def test_a_link_given_as_the_input_is_replaced_not_written_through(self):
+        asc = self._for_alice("real.asc", "--armor")
+        link = os.path.join(self.tmp, "link.asc")
+        os.symlink(asc, link)
+        before = self._text(asc)
+        code, err = self._open_in_place(link, "--quiet")
+        self.assertEqual(code, 0, err[-800:])
+        self.assertEqual(self._text(asc), before)  # the target keeps the ciphertext
+        self.assertFalse(os.path.islink(link))
+        self.assertEqual(self._text(link), b"gitlab#415\n")
+
+    def test_a_binary_recipient_file_in_place_still_works(self):
+        enc = self._for_alice("msg.enc")
+        code, err = self._open_in_place(enc, "--quiet")
+        self.assertEqual(code, 0, err[-800:])
+        self.assertEqual(self._text(enc), b"gitlab#415\n")
+
+
 if __name__ == "__main__":
     unittest.main()
