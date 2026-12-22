@@ -203,13 +203,36 @@ def _read_detection_prefix(input_file: str) -> bytes:
         return f.read(_DETECT_PREFIX_CAP)
 
 
-def _peeled_detection_prefix(input_file: str, content, second_password):
+def _peel_is_a_header(metadata_b64) -> bool:
+    """Whether a peeled hidden header is what a header looks like (gitlab#427).
+
+    Args:
+        metadata_b64: The base64 text a peel returned.
+
+    Returns:
+        bool: True for base64 of a JSON object that carries a format version.
+    """
+    try:
+        metadata = json.loads(base64.b64decode(bytes(metadata_b64), validate=True))
+    except (ValueError, TypeError, RecursionError):
+        return False
+    return isinstance(metadata, dict) and "format_version" in metadata
+
+
+def _peeled_detection_prefix(input_file: str, content, second_password, hidden=None):
     """Give format detection the plain header of a hidden-format file (gitlab#427).
 
     Args:
         input_file: Path of the file ``content`` was read from.
         content: What the detection read from the start of the file.
         second_password: The second password of the run, or None.
+        hidden: What the command line says about the format: False for
+            ``--legacy-format`` (never peeled), True for ``--hidden-header``,
+            None to find out. When finding out, a peel is used only if its
+            result is a header: a plain container whose header is longer
+            than the classification reads looks like a hidden one, and a
+            keyless peel of it can "succeed" on what is no header at all -
+            the file then took the password route instead of its own.
 
     Returns:
         ``content`` unchanged for a plain container, or for a hidden one whose
@@ -220,6 +243,8 @@ def _peeled_detection_prefix(input_file: str, content, second_password):
     """
     from .hidden_header import is_hidden_format
 
+    if hidden is False:
+        return content
     if (
         input_file == "/dev/stdin"
         or input_file.startswith("/proc/")
@@ -231,15 +256,19 @@ def _peeled_detection_prefix(input_file: str, content, second_password):
             prefix = handle.read(65536)
     except OSError:
         return content
-    if not is_hidden_format(prefix):
+    if hidden is None and not is_hidden_format(prefix):
         return content
     from .crypt_core import _maybe_peel_hidden
 
     try:
-        peeled = _maybe_peel_hidden(input_file, False, second_password, None)
+        peeled = _maybe_peel_hidden(input_file, False, second_password, hidden)
     except Exception:
         return content
-    return content if peeled is None else peeled[0] + b":"
+    if peeled is None:
+        return content
+    if hidden is None and not _peel_is_a_header(peeled[0]):
+        return content
+    return peeled[0] + b":"
 
 
 def _read_header_for_asymmetric_probe(handle) -> bytearray:
@@ -296,12 +325,17 @@ def _detect_metadata_loads(metadata_json):
     return json.loads(metadata_json)
 
 
-def detect_encryption_type(input_file: str) -> dict:
+def detect_encryption_type(input_file: str, hidden=None, second_password=None) -> dict:
     """
     Read file and detect encryption type from metadata.
 
     Args:
         input_file: Path to encrypted file
+        hidden: False for ``--legacy-format``, True for ``--hidden-header``,
+            None to find out (see ``_peeled_detection_prefix``)
+        second_password: The second password of the run; with it the header
+            of a KEYED hidden file is peeled too, so that the identity it is
+            encrypted to is found (gitlab#427)
 
     Returns:
         Dictionary with:
@@ -320,7 +354,7 @@ def detect_encryption_type(input_file: str) -> dict:
         # gitlab#427: a keyless hidden-header file is peeled so that the
         # detection below works unchanged (a keyed one stays undetected here
         # and is settled by the decrypt step, which has the second password)
-        content = _peeled_detection_prefix(input_file, content, None)
+        content = _peeled_detection_prefix(input_file, content, second_password, hidden)
 
         metadata = None
 
@@ -12250,7 +12284,9 @@ def main_with_args(args=None):
         and not getattr(args, "key_identity", None)
     ):
         try:
-            encryption_info = detect_encryption_type(args.input)
+            # gitlab#427: what the command line says about the format decides
+            # whether a header is peeled at all
+            encryption_info = detect_encryption_type(args.input, _hidden_for_decrypt(args))
         except Exception as e:
             # If detection fails, assume symmetric and continue
             if args.debug:
@@ -15945,7 +15981,9 @@ def main_with_args(args=None):
                     # keyed one - so that the file takes the recipient-mode
                     # route below; it used to fall through to the password
                     # path, which has no password for it.
-                    content = _peeled_detection_prefix(args.input, content, _hidden_second_password)
+                    content = _peeled_detection_prefix(
+                        args.input, content, _hidden_second_password, _hidden_for_decrypt(args)
+                    )
                     # Check if it's the new format: base64(metadata):base64(data)
                     if b":" in content:
                         colon_pos = content.index(b":")
