@@ -43,7 +43,7 @@ class TestStoredContentHash(unittest.TestCase):
         for content in (*MARKERS, b"other content", b""):
             with self.subTest(content=content):
                 result, err = self._holds(content, crypt_core.calculate_hash(content))
-                self.assertTrue(result)
+                self.assertEqual(result, (True, False))
                 self.assertEqual(err, "")
         self.assertEqual(json_output._warnings, [])
 
@@ -52,7 +52,7 @@ class TestStoredContentHash(unittest.TestCase):
             with self.subTest(content=content):
                 json_output.reset_emitted()
                 result, err = self._holds(content, crypt_core.calculate_hash(b""))
-                self.assertTrue(result)
+                self.assertEqual(result, (True, True))
                 self.assertIn("WARNING", err)
                 self.assertIn("does not match the decrypted content", err)
                 self.assertEqual(len(json_output._warnings), 1)
@@ -61,8 +61,29 @@ class TestStoredContentHash(unittest.TestCase):
         for content in (b"Hello World\n", b"hello world", b"other", b"", b"PQC_EMPTY_FILE_MARKER "):
             with self.subTest(content=content):
                 result, err = self._holds(content, crypt_core.calculate_hash(b"something else"))
-                self.assertFalse(result)
+                self.assertEqual(result, (False, False))
                 self.assertEqual(err, "")
+
+    def test_a_stored_value_that_cannot_be_a_hash_is_a_mismatch_before_any_comparison(self):
+        from openssl_encrypt.modules import crypt_errors
+
+        for stored in (7, 10**9, b"abc", ["a"], {"x": 1}, 1.5, True, "a" * 129, "f" * 100000):
+            with self.subTest(stored=type(stored).__name__):
+                with mock.patch.object(
+                    crypt_errors,
+                    "constant_time_compare",
+                    side_effect=AssertionError("must not be compared"),
+                ):
+                    result, err = self._holds(b"other content", stored)
+                    self.assertEqual(result, (False, False))
+                    json_output.reset_emitted()
+                    result, err = self._holds(b"Hello World", stored)
+                    self.assertEqual(result, (True, True))
+                    self.assertIn("WARNING", err)
+
+    def test_no_green_check_after_a_reported_mismatch(self):
+        source = inspect.getsource(decrypt_file)
+        self.assertIn('eprint("⚠️" if _mismatch_reported else "✅")', source)
 
     def test_decrypt_file_uses_it_and_no_longer_skips_the_comparison(self):
         source = inspect.getsource(decrypt_file)

@@ -35,7 +35,7 @@ import time
 import warnings
 from enum import Enum
 from functools import wraps
-from typing import Any, Callable, Optional, TypeVar, Union, cast
+from typing import Any, Callable, Optional, Tuple, TypeVar, Union, cast
 
 import cryptography.exceptions
 from cryptography.fernet import Fernet
@@ -14937,7 +14937,11 @@ def _note_legacy_unchecked_content_mismatch() -> None:
         pass
 
 
-def _stored_content_hash_holds(decrypted_data, original_hash) -> bool:
+#: Longest text a stored content hash can be (SHA-512 in hexadecimal).
+_STORED_CONTENT_HASH_MAX_CHARS = 128
+
+
+def _stored_content_hash_holds(decrypted_data, original_hash) -> Tuple[bool, bool]:
     """Compare the decrypted content with the plaintext hash stored in the file.
 
     gitlab#419: the comparison is made whatever the content is. Up to 1.4.9
@@ -14954,18 +14958,25 @@ def _stored_content_hash_holds(decrypted_data, original_hash) -> bool:
         original_hash: The plaintext hash the file stores.
 
     Returns:
-        bool: False when the content must be refused.
+        Tuple[bool, bool]: ``(holds, mismatch_reported)`` - ``holds`` is False
+        when the content must be refused; ``mismatch_reported`` is True when
+        the hash did NOT match and the content is returned all the same.
     """
     from .crypt_errors import constant_time_compare
 
-    computed_hash = calculate_hash(decrypted_data)
-    # constant-time comparison to prevent timing attacks
-    if constant_time_compare(computed_hash, original_hash):
-        return True
+    # A stored value that cannot be a hash (not text, or longer than any
+    # digest in hexadecimal) is a mismatch before anything is compared.
+    if (
+        isinstance(original_hash, str)
+        and len(original_hash) <= _STORED_CONTENT_HASH_MAX_CHARS
+        # constant-time comparison to prevent timing attacks
+        and constant_time_compare(calculate_hash(decrypted_data), original_hash)
+    ):
+        return True, False
     if any(marker == decrypted_data for marker in _LEGACY_UNCHECKED_CONTENTS):
         _note_legacy_unchecked_content_mismatch()
-        return True
-    return False
+        return True, True
+    return False, False
 
 
 @secure_decrypt_error_handler
@@ -16968,7 +16979,8 @@ def decrypt_file(
     if original_hash:
         if not quiet:
             eprint("Verifying decrypted content integrity", end=" ")
-        if not _stored_content_hash_holds(decrypted_data, original_hash):
+        _hash_holds, _mismatch_reported = _stored_content_hash_holds(decrypted_data, original_hash)
+        if not _hash_holds:
             if not quiet:
                 eprint("❌")  # Red X symbol
 
@@ -16983,7 +16995,8 @@ def decrypt_file(
             # decryption; the mismatch is an error for every algorithm)
             raise AuthenticationError("Content integrity verification failed")
         elif not quiet:
-            eprint("✅")  # Green check symbol
+            # no green check for a mismatch that was only reported
+            eprint("⚠️" if _mismatch_reported else "✅")
 
     # Emit telemetry event (if enabled) - successful decryption
     try:
