@@ -187,8 +187,10 @@ def main():
 
     from .modules.crypt_cli import main as cli_main
 
-    cli_main()
+    # gitlab#420: the result is the exit status. It was discarded, so every
+    # failure that is reported by a return value ended the process with 0.
+    return cli_main()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

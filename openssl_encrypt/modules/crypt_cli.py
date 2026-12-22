@@ -8229,6 +8229,14 @@ def _record_single_pass_template_rounds(hash_config, args) -> None:
                 )
 
 
+class _DispatchFailed(BaseException):
+    """A dispatch branch failed after it reported why (gitlab#420).
+
+    Not an ``Exception``: the branches raise it from inside ``except Exception``
+    regions of their own, which must not swallow it.
+    """
+
+
 def main_with_args(args=None):
     """Main logic with pre-parsed arguments (or None to parse from command line)"""
     from .json_output import reset_emitted
@@ -14255,12 +14263,11 @@ def main_with_args(args=None):
 
                                 registry = CipherRegistry.default()
                             except ImportError:
-                                if not args.quiet:
-                                    eprint(
-                                        "Error: Cipher registry not available for cascade mode",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                eprint(
+                                    "Error: Cipher registry not available for cascade mode",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
 
                             # Determine cipher chain (preset or custom)
                             if args.cascade is True:
@@ -14268,14 +14275,13 @@ def main_with_args(args=None):
                                 if "," in args.algorithm:
                                     cipher_names = [c.strip() for c in args.algorithm.split(",")]
                                 else:
-                                    if not args.quiet:
-                                        eprint(
-                                            "Error: --cascade requires comma-separated algorithms "
-                                            "(e.g., --cascade --algorithm aes-256-gcm,chacha20-poly1305) "
-                                            "or a preset (e.g., --cascade=standard)",
-                                            file=sys.stderr,
-                                        )
-                                    return 1
+                                    eprint(
+                                        "Error: --cascade requires comma-separated algorithms "
+                                        "(e.g., --cascade --algorithm aes-256-gcm,chacha20-poly1305) "
+                                        "or a preset (e.g., --cascade=standard)",
+                                        file=sys.stderr,
+                                    )
+                                    raise _DispatchFailed()
                             elif args.cascade in CASCADE_PRESETS:
                                 # Preset mode
                                 cipher_names = CASCADE_PRESETS[args.cascade]
@@ -14284,44 +14290,40 @@ def main_with_args(args=None):
                                         f"Using cascade preset '{args.cascade}': {' → '.join(cipher_names)}"
                                     )
                             else:
-                                if not args.quiet:
-                                    available_presets = ", ".join(CASCADE_PRESETS.keys())
-                                    eprint(
-                                        f"Error: Unknown cascade preset '{args.cascade}'. "
-                                        f"Available: {available_presets}",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                available_presets = ", ".join(CASCADE_PRESETS.keys())
+                                eprint(
+                                    f"Error: Unknown cascade preset '{sanitize_for_display(str(args.cascade))[:80]}'. "
+                                    f"Available: {available_presets}",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
 
                             # Validate minimum 2 ciphers
                             if len(cipher_names) < 2:
-                                if not args.quiet:
-                                    eprint(
-                                        "Error: Cascade mode requires at least 2 ciphers",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                eprint(
+                                    "Error: Cascade mode requires at least 2 ciphers",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
 
                             # Validate that all ciphers exist and are available
                             for cipher_name in cipher_names:
                                 if not registry.exists(cipher_name):
                                     available = ", ".join(registry.list_names())
-                                    if not args.quiet:
-                                        eprint(
-                                            f"Error: Unknown cipher '{cipher_name}'. "
-                                            f"Available: {available}",
-                                            file=sys.stderr,
-                                        )
-                                    return 1
+                                    eprint(
+                                        f"Error: Unknown cipher '{sanitize_for_display(cipher_name)[:80]}'. "
+                                        f"Available: {available}",
+                                        file=sys.stderr,
+                                    )
+                                    raise _DispatchFailed()
 
                                 if not registry.is_available(cipher_name):
-                                    if not args.quiet:
-                                        eprint(
-                                            f"Error: Cipher '{cipher_name}' not available. "
-                                            "Install required dependencies.",
-                                            file=sys.stderr,
-                                        )
-                                    return 1
+                                    eprint(
+                                        f"Error: Cipher '{sanitize_for_display(cipher_name)[:80]}' not available. "
+                                        "Install required dependencies.",
+                                        file=sys.stderr,
+                                    )
+                                    raise _DispatchFailed()
 
                             # Run diversity validation (if not disabled)
                             if not getattr(args, "no_diversity_check", False):
@@ -14370,15 +14372,14 @@ def main_with_args(args=None):
 
                                     # Abort if errors or strict mode with warnings
                                     if has_error or (strict_mode and has_warning):
-                                        if not args.quiet:
-                                            eprint(
-                                                "\nCascade diversity validation failed. "
-                                                "Use --no-diversity-check to bypass.",
-                                                file=sys.stderr,
-                                            )
+                                        eprint(
+                                            "\nCascade diversity validation failed. "
+                                            "Use --no-diversity-check to bypass.",
+                                            file=sys.stderr,
+                                        )
                                         # Pre-encryption abort: the dispatch
                                         # finally announces the orphan (gitlab#223).
-                                        return 1
+                                        raise _DispatchFailed()
 
                                 except ImportError:
                                     # Validator not available, skip
@@ -14496,7 +14497,7 @@ def main_with_args(args=None):
                                         # Stego failed: no usable encrypted output
                                         # survives; the dispatch finally announces
                                         # the orphan (gitlab#223).
-                                        return 1
+                                        raise _DispatchFailed()
                                 else:
                                     # Fallback to normal file output
                                     os.replace(temp_output, output_file)
@@ -14505,7 +14506,7 @@ def main_with_args(args=None):
                                 eprint(f"Steganography error: {e}")
                                 # Stego failed: the dispatch finally announces
                                 # the orphan (gitlab#223).
-                                return 1
+                                raise _DispatchFailed()
                         else:
                             # Normal file output
                             os.replace(temp_output, output_file)
@@ -14599,7 +14600,7 @@ def main_with_args(args=None):
                     else:
                         available_presets = ", ".join(CASCADE_PRESETS.keys())
                         eprint(
-                            f"Error: Unknown cascade preset '{args.cascade}'. "
+                            f"Error: Unknown cascade preset '{sanitize_for_display(str(args.cascade))[:80]}'. "
                             f"Available: {available_presets}",
                             file=sys.stderr,
                         )
@@ -14618,7 +14619,7 @@ def main_with_args(args=None):
                         if not registry.exists(cipher_name):
                             available = ", ".join(registry.list_names())
                             eprint(
-                                f"Error: Unknown cipher '{cipher_name}'. "
+                                f"Error: Unknown cipher '{sanitize_for_display(cipher_name)[:80]}'. "
                                 f"Available: {available}",
                                 file=sys.stderr,
                             )
@@ -14626,7 +14627,7 @@ def main_with_args(args=None):
 
                         if not registry.is_available(cipher_name):
                             eprint(
-                                f"Error: Cipher '{cipher_name}' not available. "
+                                f"Error: Cipher '{sanitize_for_display(cipher_name)[:80]}' not available. "
                                 "Install required dependencies.",
                                 file=sys.stderr,
                             )
@@ -14913,12 +14914,11 @@ def main_with_args(args=None):
 
                             registry = CipherRegistry.default()
                         except ImportError:
-                            if not args.quiet:
-                                eprint(
-                                    "Error: Cipher registry not available for cascade mode",
-                                    file=sys.stderr,
-                                )
-                            return 1
+                            eprint(
+                                "Error: Cipher registry not available for cascade mode",
+                                file=sys.stderr,
+                            )
+                            raise _DispatchFailed()
 
                         # Determine cipher chain (preset or custom)
                         if args.cascade is True:
@@ -14926,14 +14926,13 @@ def main_with_args(args=None):
                             if "," in args.algorithm:
                                 cipher_names = [c.strip() for c in args.algorithm.split(",")]
                             else:
-                                if not args.quiet:
-                                    eprint(
-                                        "Error: --cascade requires comma-separated algorithms "
-                                        "(e.g., --cascade --algorithm aes-256-gcm,chacha20-poly1305) "
-                                        "or a preset (e.g., --cascade=standard)",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                eprint(
+                                    "Error: --cascade requires comma-separated algorithms "
+                                    "(e.g., --cascade --algorithm aes-256-gcm,chacha20-poly1305) "
+                                    "or a preset (e.g., --cascade=standard)",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
                         elif args.cascade in CASCADE_PRESETS:
                             # Preset mode
                             cipher_names = CASCADE_PRESETS[args.cascade]
@@ -14942,44 +14941,40 @@ def main_with_args(args=None):
                                     f"Using cascade preset '{args.cascade}': {' → '.join(cipher_names)}"
                                 )
                         else:
-                            if not args.quiet:
-                                available_presets = ", ".join(CASCADE_PRESETS.keys())
-                                eprint(
-                                    f"Error: Unknown cascade preset '{args.cascade}'. "
-                                    f"Available: {available_presets}",
-                                    file=sys.stderr,
-                                )
-                            return 1
+                            available_presets = ", ".join(CASCADE_PRESETS.keys())
+                            eprint(
+                                f"Error: Unknown cascade preset '{sanitize_for_display(str(args.cascade))[:80]}'. "
+                                f"Available: {available_presets}",
+                                file=sys.stderr,
+                            )
+                            raise _DispatchFailed()
 
                         # Validate minimum 2 ciphers
                         if len(cipher_names) < 2:
-                            if not args.quiet:
-                                eprint(
-                                    "Error: Cascade mode requires at least 2 ciphers",
-                                    file=sys.stderr,
-                                )
-                            return 1
+                            eprint(
+                                "Error: Cascade mode requires at least 2 ciphers",
+                                file=sys.stderr,
+                            )
+                            raise _DispatchFailed()
 
                         # Validate that all ciphers exist and are available
                         for cipher_name in cipher_names:
                             if not registry.exists(cipher_name):
                                 available = ", ".join(registry.list_names())
-                                if not args.quiet:
-                                    eprint(
-                                        f"Error: Unknown cipher '{cipher_name}'. "
-                                        f"Available: {available}",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                eprint(
+                                    f"Error: Unknown cipher '{sanitize_for_display(cipher_name)[:80]}'. "
+                                    f"Available: {available}",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
 
                             if not registry.is_available(cipher_name):
-                                if not args.quiet:
-                                    eprint(
-                                        f"Error: Cipher '{cipher_name}' not available. "
-                                        "Install required dependencies.",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                eprint(
+                                    f"Error: Cipher '{sanitize_for_display(cipher_name)[:80]}' not available. "
+                                    "Install required dependencies.",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
 
                         # Run diversity validation (if not disabled)
                         if not getattr(args, "no_diversity_check", False):
@@ -15025,13 +15020,12 @@ def main_with_args(args=None):
 
                                 # Abort if errors or strict mode with warnings
                                 if has_error or (strict_mode and has_warning):
-                                    if not args.quiet:
-                                        eprint(
-                                            "\nCascade diversity validation failed. "
-                                            "Use --no-diversity-check to bypass.",
-                                            file=sys.stderr,
-                                        )
-                                    return 1
+                                    eprint(
+                                        "\nCascade diversity validation failed. "
+                                        "Use --no-diversity-check to bypass.",
+                                        file=sys.stderr,
+                                    )
+                                    raise _DispatchFailed()
 
                             except ImportError:
                                 # Validator not available, skip
@@ -15142,10 +15136,10 @@ def main_with_args(args=None):
                                     eprint(f"Data successfully hidden in image: {output_file}")
                             else:
                                 eprint(f"Steganography error: {result.message}")
-                                return 1
+                                raise _DispatchFailed()
                     except Exception as e:
                         eprint(f"Steganography error: {e}")
-                        return 1
+                        raise _DispatchFailed()
 
             if success:
                 # Feature #2: wrap the finished file in ASCII armor if requested.
@@ -15899,10 +15893,10 @@ def main_with_args(args=None):
                                         eprint(f"Extracted {len(encrypted_data)} bytes from image")
                                 else:
                                     eprint(f"Steganography extraction error: {result.message}")
-                                    return 1
+                                    raise _DispatchFailed()
                         except Exception as e:
                             eprint(f"Steganography extraction error: {e}")
-                            return 1
+                            raise _DispatchFailed()
 
                     # Get original file permissions before doing anything
                     # (of the user's file where the input is a de-armored copy)
@@ -16251,10 +16245,10 @@ def main_with_args(args=None):
                                     eprint(f"Extracted {len(encrypted_data)} bytes from image")
                             else:
                                 eprint(f"Steganography extraction error: {result.message}")
-                                return 1
+                                raise _DispatchFailed()
                     except Exception as e:
                         eprint(f"Steganography extraction error: {e}")
-                        return 1
+                        raise _DispatchFailed()
 
                 # Check if we should use keystore integration
                 if hasattr(args, "keystore") and args.keystore:
@@ -16739,6 +16733,11 @@ def main_with_args(args=None):
                         }
                     )
 
+    except _DispatchFailed:
+        # gitlab#420: a failure that used to "return 1" from inside this try.
+        # The return left exit_code at 0, so the reservation of -o was kept
+        # as a result and the process ended with status 0.
+        exit_code = 1
     except SystemExit as _se:
         # gitlab#359: a non-zero exit is a failed run for the output reservation
         if _se.code not in (0, None):

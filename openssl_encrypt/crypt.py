@@ -59,5 +59,6 @@ if __name__ == "__main__":
     # Configure logging based on verbose and debug flags
     configure_logging(args.verbose, args.debug)
 
-    # Call the main function with all arguments
-    main()
+    # Call the main function with all arguments; its result is the exit
+    # status (gitlab#420)
+    sys.exit(main())
