@@ -33,14 +33,10 @@ from ..core import (
     SteganographyConfig,
     SteganographyUtils,
 )
+from ..core.limits import STEGO_EXTRACT_MAX_PIXELS, refuse_oversized_image  # noqa: F401
 
 # Set up module logger
 logger = logging.getLogger(__name__)
-
-
-#: gitlab#419: most pixels an image may have for extraction (the count from
-#: which Pillow warns of a decompression bomb, about 89 megapixels).
-STEGO_EXTRACT_MAX_PIXELS = 89_478_485
 
 
 class ImageSteganography(SteganographyBase):
@@ -85,33 +81,8 @@ class ImageSteganography(SteganographyBase):
             raise CoverMediaError(f"Invalid image data: {e}")
 
     def _refuse_oversized_image(self, image: Image.Image) -> None:
-        """Refuse to extract from an image whose pixel count is over the limit (gitlab#419).
-
-        Extraction builds Python objects per pixel and per extracted bit, so
-        the memory it needs grows with the pixel count by a large factor: a
-        crafted or simply huge image could exhaust the machine. The limit is
-        the pixel count from which Pillow itself warns of a decompression
-        bomb; ``OPENSSL_ENCRYPT_STEGO_MAX_PIXELS`` raises it for media that
-        really are that large.
-
-        Args:
-            image: The opened image.
-
-        Raises:
-            CoverMediaError: If the image has more pixels than the limit.
-        """
-        limit = STEGO_EXTRACT_MAX_PIXELS
-        override = os.environ.get("OPENSSL_ENCRYPT_STEGO_MAX_PIXELS", "")
-        if override.isdigit() and int(override) > 0:
-            limit = int(override)
-        width, height = image.size
-        if width * height > limit:
-            raise CoverMediaError(
-                f"Image too large to extract from: {width}x{height} pixels "
-                f"({width * height}, limit {limit}). Extraction needs memory in "
-                "proportion to the pixel count; set OPENSSL_ENCRYPT_STEGO_MAX_PIXELS "
-                "to a higher number if this image really is the carrier."
-            )
+        """Refuse an image over the extraction pixel limit (gitlab#419, core.limits)."""
+        refuse_oversized_image(image)
 
     def _image_to_bytes(self, image: Image.Image, format: str = "PNG") -> bytes:
         """Convert PIL Image to bytes"""

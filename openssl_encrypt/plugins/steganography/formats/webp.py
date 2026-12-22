@@ -42,6 +42,7 @@ from ..core import (
     SteganographyError,
     SteganographyUtils,
 )
+from ..core.limits import refuse_oversized_image
 
 # Set up module logger
 logger = logging.getLogger(__name__)
@@ -225,6 +226,7 @@ class WEBPSteganography(SteganographyBase):
 
             # Load WEBP image
             image = Image.open(io.BytesIO(stego_data))
+            refuse_oversized_image(image)  # gitlab#419
 
             # Choose extraction method based on WEBP type
             if webp_info["is_lossless"] or self.force_lossless:

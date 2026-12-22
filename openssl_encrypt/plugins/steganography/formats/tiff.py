@@ -34,6 +34,7 @@ from ..core import (
     SteganographyConfig,
     SteganographyUtils,
 )
+from ..core.limits import refuse_oversized_image
 
 # Set up module logger
 logger = logging.getLogger(__name__)
@@ -224,6 +225,7 @@ class TIFFSteganography(SteganographyBase):
         try:
             # Load TIFF image
             image = Image.open(io.BytesIO(stego_data))
+            refuse_oversized_image(image)  # gitlab#419
 
             if image.format not in self.SUPPORTED_FORMATS:
                 raise CoverMediaError(f"Unsupported format: {image.format}")
