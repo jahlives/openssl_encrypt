@@ -226,6 +226,21 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-69: Recipient Mode Used Identities of Other Algorithms as ML-KEM-768 / ML-DSA-65 — a File Its Recipient Cannot Decrypt, and a Key of the Wrong Length Passed to the Native Library — Resolved
+
+**Severity:** Medium · **CWE-1287** (Improper Validation of Specified Type of Input), **CWE-130** (Improper Handling of Length Parameter Inconsistency)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `identity create` accepts ML-KEM-512/768/1024 and ML-DSA-44/65/87, but `encrypt --for-identity` used every recipient key as an ML-KEM-768 key and every signing key as an ML-DSA-65 key without checking. Measured on 1.4.9: with an ML-KEM-512 recipient the command exits 0 and the file cannot be decrypted by that recipient; with an ML-DSA-44 signer the file's signature never verifies; ML-KEM-1024 and ML-DSA-87 identities fail with an unrelated error and no file.
+
+**Impact:** a file encrypted only for ML-KEM-512 recipients is lost if the plaintext is not kept (for example with `--shred`). The 800-byte key was handed to an encapsulation routine that expects 1184 bytes; what the native library reads beyond the key was not examined. Confidentiality towards third parties was not found to be affected.
+
+**Fixed in 1.4.10 / 1.5.0:** a recipient that is not ML-KEM-768 or a signer that is not ML-DSA-65 is refused before anything is read or written; key, ciphertext and signature lengths are compared with the algorithm's before every call into the native library. Files written by earlier releases decrypt as before for their ML-KEM-768 recipients.
+
+**Mitigation for existing installs:** upgrade to 1.4.10. Use identities created with the default algorithms for file encryption; re-encrypt, from the plaintext, files that were written for an ML-KEM-512 recipient.
+
+**Disclosure:** tracked as gitlab#427 / GHSA-6m45-mw4r-hhcf, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while running the documentation examples.
+
 ### ADVISORY 2026-68: Encoding Errors Showed a Byte of the Password and Its Position — Resolved
 
 **Severity:** Low · **CWE-209** (Generation of Error Message Containing Sensitive Information)
