@@ -41,7 +41,7 @@ class TestPepperEndpoint(unittest.TestCase):
         self.assertEqual(pepper_plugin._pepper_endpoint("käse"), "/peppers/k%C3%A4se")
 
     def test_names_that_cannot_be_a_segment_are_refused_before_a_request(self):
-        for name in ("", ".", "..", "../profile", "a/b", "a\nb", "a\x00", "x" * 256, None, 7, b"n"):
+        for name in ("", ".", "..", "../profile", "a/b", "x" * 256, None, 7, b"n"):
             plugin, calls = _plugin({})
             for call in (
                 lambda: plugin.get_pepper(name),
@@ -87,7 +87,7 @@ class TestRequestFormOfEarlierReleases(unittest.TestCase):
 
     def test_the_fallback_never_leaves_the_one_segment(self):
         """An encoded separator or dot segment must not come back decoded."""
-        for name in ("%2e%2e", "..%2fprofile", "a%2Fb", "%2e", "x%00y", "?", "#x", "%2f?x"):
+        for name in ("%2e%2e", "..%2fprofile", "a%2Fb", "%2e", "?", "#x", "%2f?x"):
             with self.subTest(name=name):
                 plugin, calls = _plugin({})
                 with self.assertRaises(PepperError):
@@ -120,12 +120,51 @@ class TestRequestFormOfEarlierReleases(unittest.TestCase):
             plugin.get_pepper("50%")  # decodes to itself: nothing else to ask for
         self.assertEqual(len(calls), 1)
 
-    def test_c1_controls_are_refused(self):
-        for name in ("a\x85b", "a\x9bb", "a\x7fb"):
+    def test_control_characters_as_1_4_9_requested_them(self):
+        """Measured on v1.4.9: "db\\tkey" was requested as /peppers/db%09key, and
+        "a\\x85b" as /peppers/a%C2%85b - the same resource the encoded name gives."""
+        for name, endpoint in (
+            ("db\tkey", "/peppers/db%09key"),
+            ("a\x85b", "/peppers/a%C2%85b"),
+            ("a\nb", "/peppers/a%0Ab"),
+            ("a\x7fb", "/peppers/a%7Fb"),
+        ):
+            with self.subTest(name=name):
+                plugin, calls = _plugin({endpoint: BLOB})
+                if pepper_plugin.PEPPER_NAME_CONTROL_CHARACTERS_REFUSED:
+                    for call in (
+                        lambda: plugin.get_pepper(name),
+                        lambda: plugin.update_pepper(name, b"blob"),
+                        lambda: plugin.delete_pepper(name),
+                    ):
+                        with self.assertRaises(PepperError):
+                            call()
+                    self.assertEqual(calls, [])
+                else:
+                    self.assertEqual(plugin.get_pepper(name), b"sealed")
+                    plugin.update_pepper(name, b"new")
+                    plugin.delete_pepper(name)
+                    self.assertEqual({e for _m, e in calls}, {endpoint})
+
+    def test_a_separator_behind_the_cut_does_not_end_the_lookup(self):
+        """v1.4.9 requested /peppers/x for "x?a/b" (measured); the exact name is no
+        single segment, so on the 1.4 line only the rebuilt name is requested."""
+        for name in ("x?a/b", "x#a/b", "x?../y"):
+            with self.subTest(name=name):
+                plugin, calls = _plugin({"/peppers/x": BLOB})
+                if pepper_plugin.PRE_1410_PEPPER_URL_FALLBACK:
+                    self.assertEqual(plugin.get_pepper(name), b"sealed")
+                    self.assertEqual(calls, [("GET", "/peppers/x")])
+                else:
+                    with self.assertRaises(PepperError):
+                        plugin.get_pepper(name)
+                    self.assertEqual(calls, [])
+        # a separator in FRONT of the cut never was a pepper: refused, no request
+        for name in ("a/b?x", "../x?y", "/?x"):
             plugin, calls = _plugin({})
             with self.assertRaises(PepperError):
                 plugin.get_pepper(name)
-            self.assertEqual(calls, [])
+            self.assertEqual(calls, [], name)
 
     def test_a_404_is_a_not_found_error(self):
         plugin = PepperPlugin.__new__(PepperPlugin)

@@ -70,6 +70,14 @@ class TOTPRequiredError(PepperError):
 #: name is not found, the 1.5 line does not.
 PRE_1410_PEPPER_URL_FALLBACK = True
 
+#: gitlab#419: control characters in a pepper name. Releases up to 1.4.9 sent
+#: such a name percent-encoded (measured: "db\tkey" was requested as
+#: /peppers/db%09key) and the server stores any name, so a file written with
+#: one decrypts there. Encoded, the characters are harmless in the URL: the
+#: 1.4 line encodes them like every other character, the 1.5 line refuses
+#: such a name.
+PEPPER_NAME_CONTROL_CHARACTERS_REFUSED = False
+
 _PEPPER_NAME_MAX_CHARS = 255  # the server's limit for a pepper identifier
 
 
@@ -78,8 +86,8 @@ def _pepper_endpoint(name) -> str:
 
     The name is one path segment: it is percent-encoded completely, and a
     name that could never be one (empty, over the server's length limit,
-    with a path separator or a control character, or a dot segment) is
-    refused before any request is made.
+    with a path separator, a dot segment and - on the line that refuses them -
+    a control character) is refused before any request is made.
 
     Args:
         name: The pepper's name.
@@ -96,7 +104,10 @@ def _pepper_endpoint(name) -> str:
         or len(name) > _PEPPER_NAME_MAX_CHARS
         or name in (".", "..")
         or "/" in name
-        or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in name)
+        or (
+            PEPPER_NAME_CONTROL_CHARACTERS_REFUSED
+            and any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in name)
+        )
     ):
         raise PepperError("Invalid pepper name")
     return "/peppers/" + quote(name, safe="")
@@ -121,7 +132,11 @@ def _pre_1410_endpoint(name) -> Optional[str]:
     Raises:
         PepperError: If the rebuilt name cannot be a pepper name.
     """
-    if not PRE_1410_PEPPER_URL_FALLBACK or not any(char in name for char in "?#%"):
+    if (
+        not PRE_1410_PEPPER_URL_FALLBACK
+        or not isinstance(name, str)
+        or not any(char in name for char in "?#%")
+    ):
         return None
     return _pepper_endpoint(unquote(name.split("?")[0].split("#")[0]))
 
@@ -490,18 +505,28 @@ class PepperPlugin(BasePlugin):
         Raises:
             PepperError: If pepper not found
         """
-        endpoint = _pepper_endpoint(name)
         try:
-            response = self._make_request("GET", endpoint)
-        except PepperNotFoundError:
+            endpoint = _pepper_endpoint(name)
+        except PepperError:
+            # The exact name is no single path segment (a "/" behind a "?" or
+            # "#", say). Releases up to 1.4.9 asked for what stood in front;
+            # that name goes through the same rule, or the refusal stands.
+            endpoint = None
             legacy = _pre_1410_endpoint(name)
-            if legacy is None or legacy == endpoint:
+            if legacy is None:
                 raise
-            logger.warning(
-                "Pepper not found under its exact name; asking for the name releases "
-                "before 1.4.10 effectively requested for a name with '?', '#' or '%%'"
-            )
-            response = self._make_request("GET", legacy)
+        if endpoint is not None:
+            try:
+                return base64.b64decode(self._make_request("GET", endpoint)["pepper_encrypted"])
+            except PepperNotFoundError:
+                legacy = _pre_1410_endpoint(name)
+                if legacy is None or legacy == endpoint:
+                    raise
+        logger.warning(
+            "Pepper not available under its exact name; asking for the name releases "
+            "before 1.4.10 effectively requested for a name with '?', '#' or '%'"
+        )
+        response = self._make_request("GET", legacy)
         pepper_b64 = response["pepper_encrypted"]
         return base64.b64decode(pepper_b64)
 
