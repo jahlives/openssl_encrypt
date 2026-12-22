@@ -66,7 +66,6 @@ from .crypt_utils import (
     remember_output_claim,
     remember_reserved_output,
     remember_unreserved_output,
-    request_confirmation,
     sanitize_for_display,
     secure_shred_file,
     show_security_recommendations,
@@ -8474,7 +8473,8 @@ def _explicit_password_source(args) -> Optional[str]:
     """The option that names the password on the command line, if any (gitlab#419).
 
     A password that came from ``OPENSSL_ENCRYPT_PASSWORD`` is no explicit
-    source (``CRYPT_PASSWORD`` keeps its place before it).
+    source. The order is the one the sources are read in: ``-p`` before
+    ``--password-file`` before ``--password-fd`` before ``--keyring-load``.
 
     Args:
         args: The parsed command line, after the sources were read.
@@ -8485,6 +8485,8 @@ def _explicit_password_source(args) -> Optional[str]:
     """
     if not getattr(args, "password", None) or getattr(args, "_password_from_env", False):
         return None
+    if getattr(args, "_password_option_given", False):
+        return "--password"
     if getattr(args, "password_file", None):
         return "--password-file"
     if getattr(args, "password_fd", None) is not None:
@@ -8516,6 +8518,33 @@ def _prompt_password(prompt: str) -> str:
         sys.exit(1)
 
 
+def _report_output_after_failed_hide(output_file, ciphertext) -> None:
+    """Say what is at the output when ``--stego-hide`` failed (gitlab#420).
+
+    Without ``--overwrite`` the ciphertext is written to the output first and
+    the image is meant to replace it. A failed hide ends with status 1, but
+    the output is not empty - the user must know whether it is a usable
+    ciphertext.
+
+    Args:
+        output_file: The output path of the run.
+        ciphertext: The ciphertext that was read back before hiding, or None.
+    """
+    shown = sanitize_for_display(str(output_file))
+    try:
+        with open(output_file, "rb") as handle:
+            intact = ciphertext is None or handle.read() == ciphertext
+    except OSError:
+        intact = False
+    if intact:
+        eprint(f"Nothing was hidden. A complete ciphertext (not hidden in an image) is at {shown}.")
+    else:
+        eprint(
+            f"Nothing usable was hidden, and the output at {shown} is not the ciphertext "
+            "any more: do not rely on it."
+        )
+
+
 class _DispatchFailed(BaseException):
     """A dispatch branch failed after it reported why (gitlab#420).
 
@@ -8531,6 +8560,8 @@ def main_with_args(args=None):
     reset_emitted()
     # gitlab#423: no output claim of an earlier run in this process applies
     forget_all_output_claims()
+    # gitlab#419: nor its cleartext debug mode, whatever exit the last run took
+    set_show_secrets(False)
     if args is not None:
         # A reused namespace of an earlier run in this process: its password
         # file is not this run's (the signal handler below reads the flag).
@@ -10033,6 +10064,8 @@ def main_with_args(args=None):
 
     # gitlab#359: an existing explicit output is refused and a new one reserved
     # BEFORE password resolution, so a refused run consumes no credential.
+    # gitlab#419: noted before any source is read into args.password
+    args._password_option_given = bool(getattr(args, "password", None))
     _claimed_output = _claim_explicit_output(args, _hidden_second_password)
     if _claimed_output:
         _reserved_outputs.append(_claimed_output)
@@ -10040,18 +10073,35 @@ def main_with_args(args=None):
     # gitlab#423: a derived output name (no -o) that is a link is refused here,
     # before a credential is used; the writer refuses it again at the write.
     _refuse_linked_derived_encrypt_output(args)
-    # gitlab#419: hiding / extracting that cannot happen is refused up front.
-    # Without the plugin, --stego-hide wrote the plain ciphertext (with
-    # --overwrite over the input) and the run ended with status 0.
+    # gitlab#419: hiding that cannot happen is refused up front. Without the
+    # plugin, --stego-hide wrote the plain ciphertext (with --overwrite over
+    # the input) and the run ended with status 0.
     if (
-        (args.action == "encrypt" and getattr(args, "stego_hide", None))
-        or (args.action == "decrypt" and getattr(args, "stego_extract", None))
-    ) and _get_steganography_plugin(quiet=True) is None:
+        args.action == "encrypt"
+        and getattr(args, "stego_hide", None)
+        and _get_steganography_plugin(quiet=True) is None
+    ):
         _refuse_request(
             args,
-            "steganography was asked for (--stego-hide / --stego-extract) but its plugin "
-            "cannot be loaded (it needs Pillow and numpy); nothing was written.",
+            "steganography was asked for (--stego-hide) but its plugin cannot be loaded "
+            "(it needs Pillow and numpy); nothing was written.",
         )
+    if (
+        args.action == "decrypt"
+        and getattr(args, "stego_extract", None)
+        and _get_steganography_plugin(quiet=True) is None
+    ):
+        # Release 1.4.9 went on and decrypted the input as it is; a command
+        # line that worked there keeps working, but not silently.
+        _no_extract_note = (
+            "--stego-extract was asked for but the steganography plugin cannot be loaded "
+            "(it needs Pillow and numpy); the input is decrypted as it is"
+        )
+        eprint(f"Warning: {_no_extract_note}")  # not under --quiet either
+        if getattr(args, "json", False):
+            from .json_output import add_warning
+
+            add_warning(_no_extract_note)
 
     # Fail-closed for the monolithic global --json (gitlab#268): an action the
     # monolithic parser routes that has no JSON emitter must refuse the flag
@@ -12341,11 +12391,23 @@ def main_with_args(args=None):
                     if not args.quiet:
                         eprint("\nGenerated a random password for encryption.")
 
-                # Check for password from environment variable first
-                # (gitlab#419: unless the command line names a source of its own
-                # - an exported CRYPT_PASSWORD silently replaced the password of
-                # --password-file / --password-fd / -p / --keyring-load)
-                elif os.environ.get("CRYPT_PASSWORD") and not _explicit_password_source(args):
+                # Check for password from environment variable first. On the 1.4
+                # line it wins over -p, --password-file, --password-fd and
+                # --keyring-load, as in release 1.4.9: a command line that opened
+                # a file there must use the same secret here. It is no longer
+                # silent about it (gitlab#419); 1.5 lets the option win.
+                elif os.environ.get("CRYPT_PASSWORD"):
+                    _shadowed_source = _explicit_password_source(args)
+                    if _shadowed_source:
+                        _shadowed_note = (
+                            "CRYPT_PASSWORD is set and is used instead of "
+                            f"{_shadowed_source}; this changes in 1.5"
+                        )
+                        eprint(f"Warning: {_shadowed_note}")  # not under --quiet either
+                        if getattr(args, "json", False):
+                            from .json_output import add_warning
+
+                            add_warning(_shadowed_note)
                     # Get password from environment variable
                     env_password = os.environ.get("CRYPT_PASSWORD")
 
@@ -12381,18 +12443,6 @@ def main_with_args(args=None):
 
                 # If password provided as argument
                 elif args.password:
-                    if os.environ.get("CRYPT_PASSWORD"):
-                        # gitlab#419: not used, but consumed like a used one
-                        register_consumed_secret("CRYPT_PASSWORD", os.environ["CRYPT_PASSWORD"])
-                        try:
-                            del os.environ["CRYPT_PASSWORD"]
-                        except KeyError:
-                            pass
-                        if not args.quiet:
-                            eprint(
-                                "Note: CRYPT_PASSWORD is set but not used: the password given "
-                                f"with {_explicit_password_source(args)} is used."
-                            )
 
                     # Validate password strength if policy is enabled, not in force mode, and not in test mode
                     if (
@@ -13498,7 +13548,7 @@ def main_with_args(args=None):
                     except Exception as e:
                         error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(recipient_name))}'"
                         if str(e):
-                            error_msg += f": {e}"
+                            error_msg += f": {sanitize_for_display(str(e))}"
                         error_msg += " ❌"
                         eprint(error_msg, file=sys.stderr)
                         sys.exit(1)
@@ -13579,7 +13629,7 @@ def main_with_args(args=None):
                 except Exception as e:
                     error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(args.sign_with))}'"
                     if str(e):
-                        error_msg += f": {e}"
+                        error_msg += f": {sanitize_for_display(str(e))}"
                     error_msg += " ❌"
                     eprint(error_msg, file=sys.stderr)
                     sys.exit(1)
@@ -14865,10 +14915,12 @@ def main_with_args(args=None):
                                         _ciphertext_on_disk = True
                                         if not args.quiet:
                                             eprint(
-                                                f"Data successfully hidden in image: {output_file}"
+                                                f"Data successfully hidden in image: {sanitize_for_display(str(output_file))}"
                                             )
                                     else:
-                                        eprint(f"Steganography error: {result.message}")
+                                        eprint(
+                                            f"Steganography error: {sanitize_for_display(str(result.message))}"
+                                        )
                                         # Stego failed: no usable encrypted output
                                         # survives; the dispatch finally announces
                                         # the orphan (gitlab#223).
@@ -14878,7 +14930,7 @@ def main_with_args(args=None):
                                     os.replace(temp_output, output_file)
                                     _ciphertext_on_disk = True
                             except Exception as e:
-                                eprint(f"Steganography error: {e}")
+                                eprint(f"Steganography error: {sanitize_for_display(str(e))}")
                                 # Stego failed: the dispatch finally announces
                                 # the orphan (gitlab#223).
                                 raise _DispatchFailed()
@@ -15475,6 +15527,7 @@ def main_with_args(args=None):
 
                 # Handle steganography if requested
                 if success and hasattr(args, "stego_hide") and args.stego_hide:
+                    encrypted_data = None
                     try:
                         # Get steganography plugin
                         stego_plugin = _get_steganography_plugin(quiet=args.quiet)
@@ -15508,12 +15561,18 @@ def main_with_args(args=None):
 
                             if result.success:
                                 if not args.quiet:
-                                    eprint(f"Data successfully hidden in image: {output_file}")
+                                    eprint(
+                                        f"Data successfully hidden in image: {sanitize_for_display(str(output_file))}"
+                                    )
                             else:
-                                eprint(f"Steganography error: {result.message}")
+                                eprint(
+                                    f"Steganography error: {sanitize_for_display(str(result.message))}"
+                                )
+                                _report_output_after_failed_hide(output_file, encrypted_data)
                                 raise _DispatchFailed()
                     except Exception as e:
-                        eprint(f"Steganography error: {e}")
+                        eprint(f"Steganography error: {sanitize_for_display(str(e))}")
+                        _report_output_after_failed_hide(output_file, encrypted_data)
                         raise _DispatchFailed()
 
             if success:
@@ -15712,7 +15771,7 @@ def main_with_args(args=None):
                                     except Exception as e:
                                         error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(args.key_identity))}'"
                                         if str(e):
-                                            error_msg += f": {e}"
+                                            error_msg += f": {sanitize_for_display(str(e))}"
                                         error_msg += " ❌"
                                         eprint(error_msg, file=sys.stderr)
                                         sys.exit(1)
@@ -15909,7 +15968,7 @@ def main_with_args(args=None):
                             except Exception as e:
                                 error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(args.key_identity))}'"
                                 if str(e):
-                                    error_msg += f": {e}"
+                                    error_msg += f": {sanitize_for_display(str(e))}"
                                 error_msg += " ❌"
                                 eprint(error_msg, file=sys.stderr)
                                 sys.exit(1)
@@ -16279,10 +16338,14 @@ def main_with_args(args=None):
                                     if not args.quiet:
                                         eprint(f"Extracted {len(encrypted_data)} bytes from image")
                                 else:
-                                    eprint(f"Steganography extraction error: {result.message}")
+                                    eprint(
+                                        f"Steganography extraction error: {sanitize_for_display(str(result.message))}"
+                                    )
                                     raise _DispatchFailed()
                         except Exception as e:
-                            eprint(f"Steganography extraction error: {e}")
+                            eprint(
+                                f"Steganography extraction error: {sanitize_for_display(str(e))}"
+                            )
                             raise _DispatchFailed()
 
                     # Get original file permissions before doing anything
@@ -16643,10 +16706,12 @@ def main_with_args(args=None):
                                 if not args.quiet:
                                     eprint(f"Extracted {len(encrypted_data)} bytes from image")
                             else:
-                                eprint(f"Steganography extraction error: {result.message}")
+                                eprint(
+                                    f"Steganography extraction error: {sanitize_for_display(str(result.message))}"
+                                )
                                 raise _DispatchFailed()
                     except Exception as e:
-                        eprint(f"Steganography extraction error: {e}")
+                        eprint(f"Steganography extraction error: {sanitize_for_display(str(e))}")
                         raise _DispatchFailed()
 
                 # Check if we should use keystore integration
