@@ -11962,15 +11962,23 @@ def encrypt_file(
         # A successful run was always fine, so this protects the failure path
         # without refusing a working command (gitlab#195 review).
         _write_replacement_bytes(output_bytes, input_file, output_file)
+        _same_file_output = True
     else:
-        with safe_open_file(output_file, "wb", secure_mode=secure_mode) as file:
+        # gitlab#423: never through a link, an existing file only if it is the
+        # user's own single-named file (and the reserved one where the path
+        # was reserved); the owner-only mode is set through the descriptor.
+        # This was a plain open(path, "wb") followed by a chmod by path.
+        with _open_distinct_output(output_file) as file:
             file.write(output_bytes)
             # Add two newlines after encrypted data when writing to stdout/stderr
             if output_file in ("/dev/stdout", "/dev/stderr"):
                 file.write(b"\n\n")
+        _same_file_output = False
 
-    # Set secure permissions on the output file
-    set_secure_permissions(output_file)
+    # Set secure permissions on the output file (the same-file writer's result;
+    # a distinct output got its mode through the descriptor above)
+    if _same_file_output:
+        set_secure_permissions(output_file)
     if not quiet:
         eprint("✅")
 
@@ -14246,46 +14254,29 @@ def _write_replacement_bytes(new_payload: bytes, input_file, output_file) -> Non
 # target depends on how the process was started, so the O_NOFOLLOW rule below
 # cannot apply to them (the same names safe_open_file and the gitlab#359 gate
 # pass through).
-_PASSTHROUGH_OUTPUT_NAMES = frozenset({"/dev/stdout", "/dev/stderr", "/dev/null"})
-_PASSTHROUGH_OUTPUT_PREFIXES = ("/dev/fd/", "/proc/self/fd/")
+# gitlab#423: the writer lives in crypt_utils (the streaming writer uses it
+# too); the names stay here for the callers and tests that know them.
+from .crypt_utils import PASSTHROUGH_OUTPUT_NAMES as _PASSTHROUGH_OUTPUT_NAMES  # noqa: E402
+from .crypt_utils import PASSTHROUGH_OUTPUT_PREFIXES as _PASSTHROUGH_OUTPUT_PREFIXES  # noqa: E402
+from .crypt_utils import open_distinct_output as _open_distinct_output_impl  # noqa: E402
 
 
 def _open_distinct_output(output_file):
     """Open a distinct destination for writing, never through a symbolic link.
 
-    gitlab#350 review: the explicit ``-o`` reservation is not always available
-    (an armored or stdin payload cannot be classified before the claim), so
-    the write itself must not follow a symlink planted in a shared directory
-    -- and must not race on it either: there is no "follow if the target is a
-    stream" step, because the target can change between a check and the
-    open. The stream destinations a user legitimately names are the fixed
-    /dev and /proc pseudo-files, matched by NAME and opened as such.
+    See :func:`crypt_utils.open_distinct_output` (gitlab#350, gitlab#423).
+
+    Args:
+        output_file: The destination path.
+
+    Returns:
+        A binary file object opened for writing.
 
     Raises:
-        ValidationError: ``output_file`` is a symbolic link (to anything).
+        ValidationError: The destination is refused (link, foreign file, hard
+            link, not the reserved file).
     """
-    name = str(output_file)
-    if name in _PASSTHROUGH_OUTPUT_NAMES or name.startswith(_PASSTHROUGH_OUTPUT_PREFIXES):
-        return open(output_file, "wb")  # the stream the user named
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_TRUNC
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    try:
-        fd = os.open(output_file, flags, 0o600)
-    except OSError as exc:
-        if exc.errno != errno.ELOOP:
-            raise
-        eprint(
-            f"Refusing to write {sanitize_for_display(name)}: it is a symbolic link "
-            "(write to its target explicitly if that is intended)"
-        )
-        raise ValidationError("Refusing to write through a symbolic link") from exc
-    return os.fdopen(fd, "wb")
+    return _open_distinct_output_impl(output_file)
 
 
 def _write_envelope_header(meta: dict, payload: bytes, input_file, output_file):
@@ -17609,6 +17600,7 @@ def decrypt_file(
     # /dev/stdout and /dev/stderr are streams, not files to replace: the
     # shared writer would refuse them as non-regular same-file targets, and
     # there is nothing of the user's to protect there anyway.
+    _distinct_plaintext_output = False
     if output_file in ("/dev/stdout", "/dev/stderr"):
         with safe_open_file(output_file, "wb", secure_mode=secure_mode) as file:
             file.write(decrypted_data)
@@ -17621,11 +17613,17 @@ def decrypt_file(
         # gitlab#148 fixed the same shape in the envelope header writer).
         _write_replacement_bytes(decrypted_data, input_file, output_file)
     else:
-        with safe_open_file(output_file, "wb", secure_mode=secure_mode) as file:
+        # gitlab#423: as on the encrypt side - no link is followed, an
+        # existing file is taken only if it is the user's own (and the
+        # reserved one), and its mode is set through the descriptor.
+        with _open_distinct_output(output_file) as file:
             file.write(decrypted_data)
+        _distinct_plaintext_output = True
 
-    # Set secure permissions on the output file
-    set_secure_permissions(output_file)
+    # Set secure permissions on the output file (by path only where the writer
+    # above did not already do it through the descriptor)
+    if not _distinct_plaintext_output:
+        set_secure_permissions(output_file)
 
     # Execute post-processing plugins (work with decrypted file)
     if plugin_context and plugin_manager and output_file:

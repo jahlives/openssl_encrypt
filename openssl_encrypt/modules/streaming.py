@@ -942,7 +942,12 @@ class StreamingEncryptor:
         # Collect all chunk tags for the trailer HMAC
         chunk_tags: List[bytes] = []
 
-        with open(input_file, "rb") as fin, open(output_file, "wb") as fout:
+        # gitlab#423: the ciphertext destination is opened like every other
+        # distinct output (no link followed, an existing file only if it is
+        # the user's own, mode set through the descriptor)
+        from .crypt_utils import open_distinct_output
+
+        with open(input_file, "rb") as fin, open_distinct_output(output_file) as fout:
             # Write the header framing: hidden whitened header, or legacy
             # metadata + colon separator.
             if hidden_header:

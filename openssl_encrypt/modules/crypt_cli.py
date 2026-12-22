@@ -5227,9 +5227,19 @@ def _reserve_output_path(path: str) -> Optional[str]:
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        os.close(os.open(path, flags, 0o600))
+        fd = os.open(path, flags, 0o600)
     except OSError as exc:
         return os.strerror(exc.errno) if exc.errno else exc.__class__.__name__
+    try:
+        # gitlab#423: the writer accepts an existing file at this path only
+        # if it is still THIS file, compared through its descriptor
+        from .crypt_utils import remember_reserved_output
+
+        remember_reserved_output(path, os.fstat(fd))
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
     return None
 
 
@@ -5463,6 +5473,40 @@ def _claim_explicit_output(args, second_password=None) -> Optional[str]:
             eprint(f"Error: {message}")
         sys.exit(1)
     return out_s
+
+
+def _refuse_linked_derived_encrypt_output(args) -> None:
+    """Refuse an encrypt run whose DERIVED output name is a link (gitlab#423).
+
+    Without ``-o`` the ciphertext goes to ``<input>.encrypted`` (``<input>.enc``
+    with ``--for``). That name was never looked at: a link planted there, in a
+    directory another user can write to, sent the ciphertext over the file the
+    link pointed to and changed that file's mode. An existing regular file at
+    the name is replaced as before (the writer takes it only if it is the
+    user's own single-named file).
+
+    Args:
+        args: The parsed command line.
+    """
+    if getattr(args, "action", None) != "encrypt":
+        return
+    if getattr(args, "output", None) or getattr(args, "overwrite", False):
+        return
+    source = getattr(args, "input", None)
+    if not isinstance(source, str) or not source or source == "/dev/stdin":
+        return
+    derived = source + (".enc" if getattr(args, "for_identity", None) else ".encrypted")
+    try:
+        linked = os.path.islink(derived)
+    except (OSError, ValueError):
+        return
+    if not linked:
+        return
+    _refuse_request(
+        args,
+        f"the output name {sanitize_for_display(derived)} is a symbolic link; it is not "
+        "followed. Remove it or give the output with --output.",
+    )
 
 
 def _keystore_password_from_file(path: str, args=None, decrypting: bool = False) -> Optional[str]:
@@ -5797,6 +5841,12 @@ def _discard_reserved_output(path) -> None:
     """Remove a reserved-but-unused output file after a failed decryption."""
     if not path or not isinstance(path, str):
         return
+    try:
+        from .crypt_utils import forget_reserved_output
+
+        forget_reserved_output(path)  # gitlab#423: no longer a reservation
+    except Exception:
+        pass
     try:
         if os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) == 0:
             os.unlink(path)
@@ -9826,6 +9876,9 @@ def main_with_args(args=None):
     if _claimed_output:
         _reserved_outputs.append(_claimed_output)
         args._reserved_outputs = _reserved_outputs  # for helpers that exit before the dispatch
+    # gitlab#423: a derived output name (no -o) that is a link is refused here,
+    # before a credential is used; the writer refuses it again at the write.
+    _refuse_linked_derived_encrypt_output(args)
 
     # Fail-closed for the monolithic global --json (gitlab#268): an action the
     # monolithic parser routes that has no JSON emitter must refuse the flag

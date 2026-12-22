@@ -156,7 +156,7 @@ class TestRekeyToTheInputPath(_SameFileTestCase):
     def test_a_failure_mid_write_leaves_the_ciphertext_intact(self):
         """`rekey -i f -o f` is the shape users actually type.
 
-        Injected at `crypt_core.safe_open_file`, which is what encrypt_file
+        Injected at `crypt_core._open_distinct_output`, which is what encrypt_file
         writes the re-encrypted bytes through -- the os.fdopen injector used
         for the decrypt path never reaches it, and a test that cannot fail
         proves nothing.
@@ -168,22 +168,23 @@ class TestRekeyToTheInputPath(_SameFileTestCase):
 
         import contextlib
 
-        real_safe_open = cc.safe_open_file
+        # gitlab#423: encrypt_file writes a distinct destination through
+        # _open_distinct_output now (it was safe_open_file), so the failure
+        # is injected there.
+        real_open = cc._open_distinct_output
 
         @contextlib.contextmanager
-        def failing_safe_open(path, mode, *args, **kwargs):
-            with real_safe_open(path, mode, *args, **kwargs) as handle:
-                if "w" in str(mode):
-                    original_write = handle.write
+        def failing_open(path, *args, **kwargs):
+            with real_open(path, *args, **kwargs) as handle:
+                original_write = handle.write
 
-                    def partial_write(data):
-                        original_write(data[: max(1, len(data) // 2)])
-                        raise OSError(28, "No space left on device")
+                def partial_write(data):
+                    original_write(data[: max(1, len(data) // 2)])
+                    raise OSError(28, "No space left on device")
 
-                    handle.write = partial_write
-                yield handle
+                yield mock.Mock(wraps=handle, write=partial_write)
 
-        with mock.patch.object(cc, "safe_open_file", failing_safe_open):
+        with mock.patch.object(cc, "_open_distinct_output", failing_open):
             with self.assertRaises(Exception):
                 rekey_file(
                     encrypted, encrypted, PASSWORD, b"An0ther-Str0ng-Passphrase!", quiet=True

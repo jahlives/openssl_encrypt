@@ -405,6 +405,156 @@ def display_password_with_timeout(password, timeout_seconds=10):
         eprint("that captured this session. Clear those yourself if it matters.")
 
 
+#: Destinations that are streams by NAME: written as the stream the user named.
+PASSTHROUGH_OUTPUT_NAMES = frozenset({"/dev/stdout", "/dev/stderr", "/dev/null"})
+PASSTHROUGH_OUTPUT_PREFIXES = ("/dev/fd/", "/proc/self/fd/")
+
+#: Outputs the command line reserved (created exclusively, empty) before the
+#: work started: absolute path -> (st_dev, st_ino). The writer below accepts an
+#: existing file at such a path only if it is still that file (gitlab#423).
+_reserved_output_identities: dict = {}
+
+
+def remember_reserved_output(path, entry) -> None:
+    """Record the identity of an output reservation (gitlab#423).
+
+    Args:
+        path: The reserved path.
+        entry: ``os.fstat`` result of the descriptor that created it.
+    """
+    try:
+        _reserved_output_identities[os.path.abspath(str(path))] = (entry.st_dev, entry.st_ino)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def forget_reserved_output(path) -> None:
+    """Drop a recorded reservation (released or committed).
+
+    Args:
+        path: The path that was reserved.
+    """
+    try:
+        _reserved_output_identities.pop(os.path.abspath(str(path)), None)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _refuse_distinct_output(name: str, reason: str, cause=None):
+    """Report and raise the refusal of an output destination.
+
+    Args:
+        name: The destination as the user gave it.
+        reason: Why it is not written (no secret, no file content).
+        cause: The OS error behind it, if any.
+
+    Raises:
+        ValidationError: Always.
+    """
+    from .crypt_errors import ValidationError
+
+    eprint(f"Refusing to write {sanitize_for_display(name)}: {reason}")
+    error = ValidationError(f"Refusing to write the output: {reason}")
+    if cause is not None:
+        raise error from cause
+    raise error
+
+
+def open_distinct_output(output_file):
+    """Open a destination that is not the input for writing (gitlab#350, gitlab#423).
+
+    The destination is never reached through a symbolic link, and an entry
+    that already exists is only written when it is what the user can mean:
+
+    * a new file is created exclusively, owner-only;
+    * an existing regular file is taken through its descriptor - it has to
+      belong to the user, have a single name (no hard link to another file of
+      the user) and, where the command line reserved the path, still be the
+      reserved file - and is truncated and set owner-only through that
+      descriptor, never by path;
+    * a FIFO or device the user named is written as such;
+    * the fixed ``/dev`` and ``/proc`` stream names are opened by name.
+
+    There is no "follow if the target is fine" step: the target of a link can
+    change between a check and the open.
+
+    Args:
+        output_file: The destination path.
+
+    Returns:
+        A binary file object opened for writing.
+
+    Raises:
+        ValidationError: The destination is a symbolic link, belongs to
+            another user, has several names or is not the reserved file.
+        OSError: It cannot be opened for another reason.
+    """
+    name = str(output_file)
+    if name in PASSTHROUGH_OUTPUT_NAMES or name.startswith(PASSTHROUGH_OUTPUT_PREFIXES):
+        return open(output_file, "wb")  # the stream the user named
+    base = (
+        os.O_WRONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    link_reason = "it is a symbolic link (write to its target explicitly if that is intended)"
+    fd = None
+    for _attempt in range(3):
+        try:
+            # a new file: created by this call, so it is the user's, has one
+            # name and no earlier content
+            fd = os.open(output_file, base | os.O_CREAT | os.O_EXCL, 0o600)
+            return open(fd, "wb")
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                _refuse_distinct_output(name, link_reason, exc)
+            raise
+        try:
+            fd = os.open(output_file, base | getattr(os, "O_NONBLOCK", 0))
+            break
+        except FileNotFoundError:
+            continue  # removed in between: create it
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                _refuse_distinct_output(name, link_reason, exc)
+            if exc.errno == errno.ENXIO:
+                # a FIFO without a reader yet: wait for it as a plain open does
+                fd = os.open(output_file, base)
+                break
+            raise
+    if fd is None:
+        _refuse_distinct_output(name, "it keeps changing while it is opened")
+    try:
+        entry = os.fstat(fd)
+        if stat.S_ISREG(entry.st_mode):
+            if hasattr(os, "geteuid") and entry.st_uid != os.geteuid():
+                _refuse_distinct_output(name, "the existing file belongs to another user")
+            if entry.st_nlink > 1:
+                _refuse_distinct_output(
+                    name, "the existing file has more than one name (a hard link)"
+                )
+            reserved = _reserved_output_identities.get(os.path.abspath(name))
+            if reserved is not None and reserved != (entry.st_dev, entry.st_ino):
+                _refuse_distinct_output(
+                    name, "it is not the file that was reserved for this run any more"
+                )
+            os.ftruncate(fd, 0)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        elif hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)  # a stream the user named
+        return open(fd, "wb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def safe_open_file(file_path, mode, secure_mode=False, allow_special_files=True):
     """
     Safely open a file with optional symlink protection using O_NOFOLLOW.
