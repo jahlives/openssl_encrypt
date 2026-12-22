@@ -75,7 +75,8 @@ def find_whirlpool_modules():
             real_path = os.path.realpath(fpath)
             # Verify the resolved path is within a known site-packages directory
             in_known_path = any(
-                real_path.startswith(os.path.realpath(sp))
+                os.path.dirname(real_path) == os.path.realpath(sp)
+                or real_path.startswith(os.path.realpath(sp) + os.sep)
                 for sp in site_packages
                 if sp and os.path.exists(sp)
             )
@@ -288,11 +289,67 @@ def setup_whirlpool(make_link: bool = False):
     return create_whirlpool_symlink()
 
 
+def _import_directories() -> dict:
+    """Site-packages directories this interpreter itself imports from.
+
+    A file is only loaded from a directory an ``import`` would also have
+    searched: the interpreter's purelib / platlib (in a Flatpak also the
+    application's own site-packages), and the user's
+    site-packages only where the interpreter enabled it (not under ``-s`` /
+    ``-I`` / ``PYTHONNOUSERSITE``, not in a virtual environment without it).
+    Each has to be on ``sys.path``.
+
+    Returns:
+        dict: Resolved directory -> rank (0 interpreter, 1 user site).
+    """
+    on_path = {os.path.realpath(entry) for entry in sys.path if entry}
+    ranked = {}
+    for name in ("purelib", "platlib"):
+        directory = sysconfig.get_path(name)
+        if directory:
+            ranked.setdefault(os.path.realpath(directory), 0)
+    if is_flatpak_environment():
+        for minor in (11, 12, 13, 14):
+            ranked.setdefault(os.path.realpath(f"/app/lib/python3.{minor}/site-packages"), 0)
+    if site.ENABLE_USER_SITE is True:
+        user_site = site.getusersitepackages()
+        for directory in [user_site] if isinstance(user_site, str) else list(user_site or []):
+            ranked.setdefault(os.path.realpath(directory), 1)
+    return {directory: rank for directory, rank in ranked.items() if directory in on_path}
+
+
+def _owner_only_writable(path: str) -> bool:
+    """Whether only this user or the administrator can change ``path`` and its directory.
+
+    Args:
+        path: Resolved path of a regular file.
+
+    Returns:
+        bool: False when the file or its directory belongs to somebody else
+        or is writable by group or others. Where the platform has no numeric
+        owner the answer is True.
+    """
+    if not hasattr(os, "geteuid"):
+        return True
+    import stat as _stat
+
+    owners = {0, os.geteuid()}
+    try:
+        for entry in (path, os.path.dirname(path)):
+            status = os.stat(entry)
+            if status.st_uid not in owners or status.st_mode & (_stat.S_IWGRP | _stat.S_IWOTH):
+                return False
+        return _stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _load_installed_build() -> bool:
     """Load an installed Whirlpool build for this interpreter as ``whirlpool``.
 
-    Only a file inside a site-packages directory (see
-    :func:`find_whirlpool_modules`) whose name carries one of this
+    Only a file directly inside a site-packages directory this interpreter
+    imports from (see :func:`_import_directories`), changeable by nobody but
+    this user or the administrator, whose name carries one of this
     interpreter's own extension suffixes is loaded; a build for another
     interpreter is left alone. The file system is not changed.
 
@@ -304,7 +361,12 @@ def _load_installed_build() -> bool:
     # ".so" alone would accept a build for any interpreter
     own_suffixes = {suffix for suffix in EXTENSION_SUFFIXES if suffix.count(".") > 1}
     try:
-        candidates = sorted(set(find_whirlpool_modules()))
+        trusted = _import_directories()
+        candidates = sorted(
+            set(find_whirlpool_modules()),
+            # the interpreter's own directories before the user's
+            key=lambda found: (trusted.get(os.path.dirname(found), 2), found),
+        )
     except Exception as e:  # a broken site configuration must not stop the import
         logger.debug(f"Looking for an installed Whirlpool build failed: {e}")
         return False
@@ -312,6 +374,9 @@ def _load_installed_build() -> bool:
         base = os.path.basename(path)
         dot = base.find(".")
         if dot < 0 or base[dot:] not in own_suffixes:
+            continue
+        if os.path.dirname(path) not in trusted or not _owner_only_writable(path):
+            logger.debug(f"Whirlpool build {base} is not in a directory this interpreter imports")
             continue
         try:
             loader = ExtensionFileLoader("whirlpool", path)

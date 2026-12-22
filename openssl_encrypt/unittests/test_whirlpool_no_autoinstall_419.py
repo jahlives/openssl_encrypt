@@ -223,6 +223,8 @@ if __name__ == "__main__":
 class TestAnInstalledBuildIsLoadedWithoutALink(unittest.TestCase):
     """The pinned requirement's file name is not importable by itself: it is loaded in memory."""
 
+    trusted = True
+
     def _fake_site(self, tmp, suffix):
         import importlib.machinery
 
@@ -245,9 +247,14 @@ class TestAnInstalledBuildIsLoadedWithoutALink(unittest.TestCase):
         try:
             for name in saved:
                 sys.modules[name] = None
+            trusted = {os.path.dirname(path): 0} if self.trusted else {}
             with mock.patch.object(
                 setup_whirlpool, "find_whirlpool_modules", return_value=[path]
-            ), mock.patch.object(setup_whirlpool.os, "symlink") as link, mock.patch.object(
+            ), mock.patch.object(
+                setup_whirlpool, "_import_directories", return_value=trusted
+            ), mock.patch.object(
+                setup_whirlpool.os, "symlink"
+            ) as link, mock.patch.object(
                 setup_whirlpool, "create_whirlpool_symlink"
             ) as create:
                 result = setup_whirlpool.setup_whirlpool()
@@ -284,3 +291,50 @@ class TestAnInstalledBuildIsLoadedWithoutALink(unittest.TestCase):
             result, loaded = self._run(path)
             self.assertFalse(result)
             self.assertIsNone(loaded)
+
+    def test_a_build_outside_the_import_directories_is_not_loaded(self):
+        """A directory the interpreter does not import from (user site under -s) is no source."""
+        import importlib.machinery
+        import tempfile
+
+        own = [s for s in importlib.machinery.EXTENSION_SUFFIXES if s.count(".") > 1][0]
+        self.trusted = False
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._fake_site(tmp, own)
+            result, loaded = self._run(path)
+            self.assertFalse(result)
+            self.assertIsNone(loaded)
+
+    def test_a_build_others_can_write_is_not_loaded(self):
+        import importlib.machinery
+        import tempfile
+
+        own = [s for s in importlib.machinery.EXTENSION_SUFFIXES if s.count(".") > 1][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._fake_site(tmp, own)
+            os.chmod(path, 0o666)
+            result, loaded = self._run(path)
+            self.assertFalse(result)
+            self.assertIsNone(loaded)
+
+
+class TestTheImportDirectories(unittest.TestCase):
+    def test_user_site_counts_only_where_the_interpreter_enabled_it(self):
+        import site
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.realpath(tmp)
+            with mock.patch.object(
+                site, "getusersitepackages", return_value=tmp
+            ), mock.patch.object(sys, "path", sys.path + [tmp]):
+                with mock.patch.object(site, "ENABLE_USER_SITE", False):
+                    self.assertNotIn(real, setup_whirlpool._import_directories())
+                with mock.patch.object(site, "ENABLE_USER_SITE", None):
+                    self.assertNotIn(real, setup_whirlpool._import_directories())
+                with mock.patch.object(site, "ENABLE_USER_SITE", True):
+                    self.assertEqual(setup_whirlpool._import_directories().get(real), 1)
+            with mock.patch.object(
+                site, "getusersitepackages", return_value=tmp
+            ), mock.patch.object(site, "ENABLE_USER_SITE", True):
+                self.assertNotIn(real, setup_whirlpool._import_directories())
