@@ -361,19 +361,23 @@ class IntegrityPlugin:
 
         response = self._make_request("POST", "/verify", json_data=request_data)
 
-        # gitlab#419: only a literal true is a pass and only a literal false a
-        # mismatch. Anything else - an answer that is no object, a missing
-        # member, "false", 1, null - is no verdict; it used to be taken for a
-        # pass ("false", 1) or a mismatch by truthiness.
+        # gitlab#419: only a literal true is a pass. An answer that is no
+        # object, or whose "match" is truthy without being true ("false", 1),
+        # is no verdict - release 1.4.9 took the latter for a pass.
         if not isinstance(response, dict):
             raise IntegrityPluginError("The integrity server's answer is not a JSON object")
         match = response.get("match")
         if match is True:
             return True, response
-        if match is False:
+        if not match:
+            # 1.4 line: an object whose "match" is false, missing, null, 0 or
+            # empty is a MISMATCH, exactly as in release 1.4.9 (which tested
+            # the truth of the member). Taking those for "no verdict" - which
+            # only warns on this line - was weaker than 1.4.9 for them.
             if response.get("warning"):
                 logger.warning(f"INTEGRITY VIOLATION for {file_id}: {response['warning']}")
             return False, response
+        # truthy but not true ("false", "true", 1): release 1.4.9 passed these
         raise IntegrityPluginError("The integrity server's answer carries no verdict")
 
     def verify_batch(self, verifications: List[Dict[str, str]]) -> Dict[str, Any]:

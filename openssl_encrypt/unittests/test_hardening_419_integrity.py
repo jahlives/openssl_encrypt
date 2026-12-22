@@ -104,7 +104,8 @@ class TestNoVerdict(unittest.TestCase):
 
 
 class TestOnlyLiteralVerdictsCount(unittest.TestCase):
-    """gitlab#419: true is a pass, false a mismatch, everything else no verdict."""
+    """gitlab#419: true is a pass; on the 1.4 line a false, missing or falsy
+    verdict is a mismatch as in release 1.4.9; everything else is no verdict."""
 
     HASH = "ab" * 32
 
@@ -119,15 +120,41 @@ class TestOnlyLiteralVerdictsCount(unittest.TestCase):
         self.assertIs(match, False)
         self.assertEqual(details["warning"], "changed")
 
+    def test_a_missing_or_falsy_verdict_is_a_mismatch_as_in_release_1_4_9(self):
+        """1.4 line only. Release 1.4.9 tested the truth of "match": null, 0,
+        an empty value or no member at all was a mismatch (prompt, abort by
+        default). As "no verdict" those answers only warned here."""
+        for answer in (
+            {"match": None},
+            {"match": 0},
+            {"match": ""},
+            {"match": []},
+            {},
+            {"warning": "x"},
+        ):
+            with self.subTest(answer=answer):
+                match, details = self._verify(answer)
+                self.assertIs(match, False)
+                self.assertEqual(details, answer)
+
+    def test_a_falsy_verdict_aborts_a_decryption_that_is_not_confirmed(self):
+        import inspect
+
+        from openssl_encrypt.modules import crypt_core
+
+        source = inspect.getsource(inspect.unwrap(crypt_core.decrypt_file))
+        check = source.index("match, details = plugin.verify(file_id, current_hash)")
+        block = source[check : check + 1600]
+        self.assertIn("if match:", block)
+        self.assertIn("INTEGRITY VERIFICATION FAILED", block)
+        self.assertIn("raise IntegrityVerificationError", block)
+
     def test_everything_else_is_no_verdict(self):
         for answer in (
             {"match": "false"},
             {"match": "true"},
             {"match": 1},
-            {"match": 0},
-            {"match": None},
-            {},
-            {"warning": "x"},
+            {"match": [0]},
             ["match", True],
             [{"match": True}],
             "true",
