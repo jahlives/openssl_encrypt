@@ -5559,6 +5559,101 @@ def _keyfile_unwrap_failure_text(error: Exception) -> str:
     return f"Error decrypting private key: {sanitize_for_display(str(error))}. Wrong password?"
 
 
+#: gitlab#419: only the private key of a .pqc key file is inside its AES-GCM
+#: wrap; the public key beside it is plain JSON. When the private key cannot
+#: be unlocked (the key file was made under another password) the public key
+#: cannot be checked against it. The 1.5 line then refuses to encrypt; the 1.4
+#: line goes on as release 1.4.9 did and says so also under --quiet.
+PQC_KEYFILE_UNCHECKED_PUBLIC_KEY_REFUSED = False
+
+
+def _pqc_keyfile_keys_belong_together(algorithm, public_key, private_key) -> Optional[bool]:
+    """Whether a key file's public key is the one of its private key (gitlab#419).
+
+    A secret is encapsulated to the public key and decapsulated with the
+    private key; the two results are equal exactly when the keys are a pair.
+
+    Args:
+        algorithm: The algorithm of the run (for example ``ml-kem-768-hybrid``).
+        public_key: The public key read from the key file.
+        private_key: The unlocked private key of the key file.
+
+    Returns:
+        Optional[bool]: True / False, or None when it cannot be checked here
+        (no KEM for the algorithm, or the KEM library is not available).
+    """
+    try:
+        from .crypt_core import _kem_for_generation
+        from .pqc import PQCipher
+
+        kem = _kem_for_generation(getattr(algorithm, "value", algorithm))
+        if kem is None:
+            return None
+        cipher = PQCipher(kem, quiet=True)
+    except Exception:
+        return None
+    sent = received = None
+    try:
+        sent, encapsulated = cipher.encapsulate_only(bytes(public_key))
+        received = cipher.decapsulate_only(encapsulated, bytes(private_key))
+        import hmac
+
+        return bool(sent) and hmac.compare_digest(bytes(sent), bytes(received))
+    except Exception:
+        # a key of the wrong size or shape is no pair either
+        return False
+    finally:
+        for secret in (sent, received):
+            if isinstance(secret, bytearray):
+                try:
+                    from .secure_memory import secure_memzero
+
+                    secure_memzero(secret)
+                except Exception:  # nosec B110 - best-effort wipe
+                    pass
+
+
+def _check_pqc_keyfile_pair(args, public_key, private_key) -> None:
+    """Refuse to encrypt to a key file whose public key is not its own (gitlab#419).
+
+    Args:
+        args: The parsed command line.
+        public_key: The public key read from the key file.
+        private_key: The unlocked private key, or None when it could not be
+            unlocked.
+
+    Raises:
+        SystemExit: When the keys are no pair, or (1.5 line) when the public
+            key cannot be checked.
+    """
+    name = sanitize_for_display(str(getattr(args, "pqc_keyfile", "")))[:200]
+    if private_key is None:
+        message = (
+            f"the public key in the key file {name} could not be checked against its "
+            "private key, because the private key could not be unlocked with this "
+            "password. Somebody who can write the key file could have put another "
+            "public key there; a file encrypted to it could also not be decrypted with "
+            "this key file and this password."
+        )
+        if PQC_KEYFILE_UNCHECKED_PUBLIC_KEY_REFUSED:
+            _refuse_request(args, message + " Use the password the key file was created with.")
+        eprint(f"WARNING: {message}")
+        try:
+            from .json_output import add_warning
+
+            add_warning(message)
+        except Exception:  # nosec B110 - the stderr line above was printed
+            pass
+        return
+    if _pqc_keyfile_keys_belong_together(args.algorithm, public_key, private_key) is False:
+        _refuse_request(
+            args,
+            f"the public key in the key file {name} does not belong to its private key. "
+            "The key file was changed or is damaged; nothing was encrypted. Restore the "
+            "key file from a copy you trust, or create a new one with --pqc-gen-key.",
+        )
+
+
 def _keystore_keypair_for_encrypt(args, hash_config, password, pqc_keypair):
     """Pick the key pair an ``encrypt --keystore`` run must encrypt to.
 
@@ -13374,6 +13469,10 @@ def main_with_args(args=None):
                             private_key = encrypted_private_key
                             if not args.quiet:
                                 eprint("WARNING: Using legacy unencrypted private key from keyfile")
+
+                        # gitlab#419: the public key is outside the key file's
+                        # AES-GCM wrap - it has to be the private key's own
+                        _check_pqc_keyfile_pair(args, public_key, private_key or None)
 
                         pqc_keypair = (
                             (public_key, private_key) if private_key else (public_key, None)
