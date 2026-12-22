@@ -571,9 +571,11 @@ def _existing_output_refusal(entry, claim, via_link: bool) -> Optional[str]:
     # Not a regular file. It is written only where a stream was named.
     if kind in (OUTPUT_RESERVED, OUTPUT_ABSENT, OUTPUT_FILE):
         return "it was replaced by something that is not a regular file"
-    if stat.S_ISFIFO(entry.st_mode) or stat.S_ISSOCK(entry.st_mode):
+    if stat.S_ISSOCK(entry.st_mode):
+        return "it is a socket, which cannot be written like a file"
+    if stat.S_ISFIFO(entry.st_mode):
         if not _is_own(entry):
-            return "the FIFO or socket there belongs to another user"
+            return "the FIFO there belongs to another user"
     elif not (stat.S_ISCHR(entry.st_mode) or stat.S_ISBLK(entry.st_mode)):
         return "it is neither a regular file nor a stream"
     if kind == OUTPUT_STREAM and recorded is not None and recorded != identity:
@@ -581,22 +583,44 @@ def _existing_output_refusal(entry, claim, via_link: bool) -> Optional[str]:
     return None
 
 
-def _open_existing_output(name: str, base: int):
+#: What an open answers for a symbolic link under O_NOFOLLOW (EMLINK: FreeBSD).
+_LINK_ERRNOS = (errno.ELOOP, errno.EMLINK)
+
+
+def _may_follow_link(claim) -> bool:
+    """Whether a symbolic link at an output may be opened at all (gitlab#423).
+
+    Only where the path was a stream through that link when the command line
+    claimed it, or where nobody claimed it (a library caller naming a link to
+    a device). Where a regular file is expected - a reservation, a not yet
+    existing output, a derived name - a link that appeared is refused without
+    being opened: opening alone already touches its target (a terminal, a
+    watchdog device, a FIFO somebody reads).
+
+    Args:
+        claim: The recorded ``(kind, identity)`` of the path, or None.
+    """
+    return claim is None or claim[0] == OUTPUT_STREAM
+
+
+def _open_existing_output(name: str, base: int, claim=None):
     """Open what is at ``name`` for writing without creating or truncating.
 
-    A symbolic link is followed only here and only to be judged through the
-    descriptor afterwards (a device or the user's own FIFO is written, a
-    regular file never is).
+    A symbolic link is followed only where :func:`_may_follow_link` allows
+    it, and only to be judged through the descriptor afterwards (a device or
+    the user's own FIFO is written, a regular file never is).
 
     Args:
         name: The destination.
         base: The open flags, with ``O_NOFOLLOW`` where the platform has it.
+        claim: The recorded ``(kind, identity)`` of the path, or None.
 
     Returns:
         ``(fd, via_link)``; ``fd`` is None when the entry vanished meanwhile.
 
     Raises:
-        ValidationError: A FIFO without a reader that is not the user's own.
+        ValidationError: A link where a file is expected, or an entry that
+            cannot be written as a stream of the user.
         OSError: The entry cannot be opened.
     """
     nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -606,13 +630,17 @@ def _open_existing_output(name: str, base: int):
     except FileNotFoundError:
         return None, False
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno in _LINK_ERRNOS:
             via_link = True
         elif exc.errno == errno.ENXIO:
             via_link = False
         else:
             raise
     if via_link:
+        if not _may_follow_link(claim):
+            _refuse_distinct_output(
+                name, "a symbolic link was put there after the run began; it is not opened"
+            )
         try:
             return os.open(name, follow | nonblock), True
         except FileNotFoundError as exc:
@@ -620,15 +648,23 @@ def _open_existing_output(name: str, base: int):
         except OSError as exc:
             if exc.errno != errno.ENXIO:
                 raise
-    # ENXIO: a FIFO nobody reads yet. Waiting for the reader means a blocking
-    # open; only the user's own FIFO is waited for (the descriptor is judged
-    # again by the caller once it is open).
+    # ENXIO: a FIFO nobody reads yet, or a socket. Waiting for the reader
+    # means a blocking open; only the user's own FIFO is waited for (the
+    # descriptor is judged again by the caller once it is open).
     try:
         waiting = os.stat(name) if via_link else os.lstat(name)
     except OSError:
         return None, False
-    if not stat.S_ISFIFO(waiting.st_mode) or not _is_own(waiting):
-        _refuse_distinct_output(name, "the FIFO or socket there belongs to another user")
+    if stat.S_ISSOCK(waiting.st_mode):
+        _refuse_distinct_output(name, "it is a socket, which cannot be written like a file")
+    if not stat.S_ISFIFO(waiting.st_mode):
+        _refuse_distinct_output(name, "it cannot be opened for writing (no such device)")
+    if not _is_own(waiting):
+        _refuse_distinct_output(name, "the FIFO there belongs to another user")
+    if claim is not None and claim[0] != OUTPUT_STREAM:
+        # a FIFO where a regular file is expected: refused without waiting
+        # for its reader
+        _refuse_distinct_output(name, "it was replaced by something that is not a regular file")
     return os.open(name, follow if via_link else base), via_link
 
 
@@ -667,7 +703,13 @@ def open_distinct_output(output_file, owner_only: bool = True):
         return open(output_file, "wb")  # the stream the user named
     claim = output_claim(name)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    base = os.O_WRONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0) | nofollow
+    base = (
+        os.O_WRONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOCTTY", 0)  # a terminal named as output never becomes ours
+        | nofollow
+    )
     if not nofollow and os.path.islink(name):
         # no O_NOFOLLOW here (Windows): looked at before and compared after
         _refuse_distinct_output(name, _LINK_REASON)
@@ -681,13 +723,13 @@ def open_distinct_output(output_file, owner_only: bool = True):
         except FileExistsError:
             pass
         except OSError as exc:
-            if exc.errno != errno.ELOOP:
+            if exc.errno not in _LINK_ERRNOS:
                 raise
         else:
             if claim is not None:
                 remember_output_claim(name, OUTPUT_FILE)
             return open(fd, "wb")
-        fd, via_link = _open_existing_output(name, base)
+        fd, via_link = _open_existing_output(name, base, claim)
         if fd is not None:
             break
     if fd is None:

@@ -306,6 +306,108 @@ class TestDistinctOutputWriter(unittest.TestCase):
         with open(victim, "rb") as handle:
             self.assertEqual(handle.read(), b"victim data")
 
+    # -- review round 3 -------------------------------------------------
+
+    def _opens_of(self, name):
+        """Run the writer on ``name`` and return the flags of every os.open of it."""
+        seen = []
+        real = os.open
+
+        def spy(path, flags, *args, **kwargs):
+            if os.fspath(path) == name:
+                seen.append(flags)
+            return real(path, flags, *args, **kwargs)
+
+        return seen, mock.patch.object(crypt_utils.os, "open", spy)
+
+    def test_a_link_where_a_file_is_expected_is_refused_without_opening_its_target(self):
+        fifo = os.path.join(self.tmp, "fifo")  # nobody reads it: an open would block
+        os.mkfifo(fifo)
+        for kind in (
+            crypt_utils.OUTPUT_FILE,
+            crypt_utils.OUTPUT_ABSENT,
+            crypt_utils.OUTPUT_RESERVED,
+        ):
+            with self.subTest(kind=kind):
+                crypt_utils.remember_output_claim(self.target, kind)
+                os.symlink(fifo, self.target)  # raced in after the claim
+                seen, spying = self._opens_of(self.target)
+                with _quiet(), spying, self.assertRaises(ValidationError) as caught:
+                    self._write(data=b"plaintext")
+                self.assertIn("symbolic link", str(caught.exception))
+                self.assertTrue(seen)
+                for flags in seen:  # never without O_NOFOLLOW
+                    self.assertTrue(flags & os.O_NOFOLLOW)
+                os.unlink(self.target)
+
+    def test_a_link_to_a_device_where_a_file_is_expected_is_not_opened(self):
+        crypt_utils.remember_output_claim(self.target, crypt_utils.OUTPUT_FILE)
+        os.symlink("/dev/null", self.target)
+        seen, spying = self._opens_of(self.target)
+        with _quiet(), spying, self.assertRaises(ValidationError):
+            self._write(data=b"plaintext")
+        for flags in seen:
+            self.assertTrue(flags & os.O_NOFOLLOW)
+
+    def test_a_link_claimed_as_a_stream_is_still_followed(self):
+        os.symlink("/dev/null", self.target)
+        crypt_utils.remember_unreserved_output(self.target)
+        self.assertEqual(crypt_utils.output_claim(self.target)[0], crypt_utils.OUTPUT_STREAM)
+        self._write(data=b"gone")
+
+    def test_emlink_is_a_link_too(self):
+        """FreeBSD answers EMLINK, not ELOOP, for a link under O_NOFOLLOW."""
+        import errno
+
+        crypt_utils.remember_output_claim(self.target, crypt_utils.OUTPUT_FILE)
+        os.symlink("/dev/null", self.target)
+        real = os.open
+
+        def bsd(path, flags, *args, **kwargs):
+            try:
+                return real(path, flags, *args, **kwargs)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise OSError(errno.EMLINK, "Too many links") from None
+                raise
+
+        with _quiet(), mock.patch.object(crypt_utils.os, "open", bsd), self.assertRaises(
+            ValidationError
+        ) as caught:
+            self._write(data=b"plaintext")
+        self.assertIn("symbolic link", str(caught.exception))
+
+    def test_every_open_of_an_output_has_o_noctty(self):
+        with open(self.target, "wb") as handle:
+            handle.write(b"old")
+        seen, spying = self._opens_of(self.target)
+        with spying:
+            self._write()
+        self.assertTrue(seen)
+        for flags in seen:
+            self.assertTrue(flags & os.O_NOCTTY)
+
+    def test_an_own_socket_is_refused_for_what_it_is(self):
+        import socket
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(server.close)
+        try:
+            server.bind(self.target)
+        except OSError:
+            self.skipTest("no unix sockets here")
+        with _quiet(), self.assertRaises(ValidationError) as caught:
+            self._write(data=b"plaintext")
+        self.assertIn("socket", str(caught.exception))
+        self.assertNotIn("another user", str(caught.exception))
+
+    def test_an_own_fifo_where_a_file_is_expected_is_not_called_foreign(self):
+        crypt_utils.remember_output_claim(self.target, crypt_utils.OUTPUT_FILE)
+        os.mkfifo(self.target)  # no reader: must return, not wait
+        with _quiet(), self.assertRaises(ValidationError) as caught:
+            self._write(data=b"plaintext")
+        self.assertNotIn("another user", str(caught.exception))
+
     def test_the_stream_names_are_opened_by_name(self):
         with crypt_utils.open_distinct_output("/dev/null") as handle:
             handle.write(b"x")
@@ -328,8 +430,11 @@ class TestTheWriteSitesUseTheWriter(unittest.TestCase):
         self.assertIn("open_distinct_output(output_file)", source)
 
     def test_no_plain_open_of_a_user_named_output_is_left(self):
-        from openssl_encrypt.modules import file_signature, keystore_wrapper
+        from openssl_encrypt.modules import armor, file_signature, keystore_wrapper
 
+        self.assertNotIn('open(path, "wb")', inspect.getsource(armor))
+        self.assertNotIn('open(out_path, "wb")', inspect.getsource(armor))
+        self.assertEqual(inspect.getsource(armor).count("open_distinct_output("), 2)
         for module in (keystore_wrapper, file_signature):
             source = inspect.getsource(module)
             self.assertNotIn('open(output_file, "wb")', source, module.__name__)
@@ -622,6 +727,233 @@ class TestClaimsOfTheCommandLine(unittest.TestCase):
             with crypt_utils.open_distinct_output(self.path) as handle:
                 handle.write(b"new")
         fchmod.assert_not_called()
+
+
+@unittest.skipUnless(POSIX, "POSIX file semantics")
+class TestArmorOutputs(TestCommandLine):
+    """armor.py re-opened user-named outputs with a plain open(path, "wb")."""
+
+    # the inherited cases are not repeated here
+    locals().update({name: None for name in dir(TestCommandLine) if name.startswith("test_")})
+
+    def _armored(self):
+        enc = self._encrypted()
+        asc = enc + ".asc"
+        done = self._run("armor", "-i", enc)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        return enc, asc
+
+    def test_armor_and_dearmor_round_trip(self):
+        enc, asc = self._armored()
+        back = os.path.join(self.tmp, "back.bin")
+        done = self._run("dearmor", "-i", asc, "-o", back)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        with open(enc, "rb") as first, open(back, "rb") as second:
+            self.assertEqual(first.read(), second.read())
+
+    def test_force_replaces_an_own_file_and_keeps_its_mode(self):
+        enc = self._encrypted()
+        out = os.path.join(self.tmp, "existing.asc")
+        with open(out, "w", encoding="utf-8") as handle:
+            handle.write("old")
+        os.chmod(out, 0o644)
+        self.assertEqual(self._run("armor", "-i", enc, "-o", out).returncode, 1)  # as before
+        done = self._run("armor", "-i", enc, "-o", out, "--force")
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        with open(out, "rb") as handle:
+            self.assertTrue(handle.read().startswith(b"-----BEGIN"))
+        self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o644)
+
+    def test_force_does_not_write_through_a_link(self):
+        enc = self._encrypted()
+        out = os.path.join(self.tmp, "link.asc")
+        os.symlink(self.victim, out)
+        done = self._run("armor", "-i", enc, "-o", out, "--force")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("Refusing to write", done.stderr)
+        self._victim_untouched()
+
+    def test_dearmor_does_not_write_through_a_link(self):
+        _enc, asc = self._armored()
+        out = os.path.join(self.tmp, "link.bin")
+        os.symlink(self.victim, out)
+        done = self._run("dearmor", "-i", asc, "-o", out, "--force")
+        self.assertEqual(done.returncode, 1)
+        self._victim_untouched()
+
+    def test_encrypt_with_armor_still_writes_an_armored_owner_only_file(self):
+        for extra, out in ((("-o", os.path.join(self.tmp, "a.asc")), None), (("--overwrite",), 1)):
+            with self.subTest(extra=extra):
+                src = os.path.join(self.tmp, "plain-%d" % len(extra))
+                with open(src, "w", encoding="utf-8") as handle:
+                    handle.write("gitlab#423\n")
+                done = self._run(
+                    "encrypt",
+                    "-i",
+                    src,
+                    *extra,
+                    "--armor",
+                    *self.KDF,
+                    "--password-file",
+                    self.pw,
+                    "-q"
+                )
+                self.assertEqual(done.returncode, 0, done.stderr[-600:])
+                result = extra[1] if out is None else src
+                with open(result, "rb") as handle:
+                    self.assertTrue(handle.read().startswith(b"-----BEGIN"))
+                self.assertEqual(stat.S_IMODE(os.stat(result).st_mode), 0o600)
+                back = os.path.join(self.tmp, "back-%d" % len(extra))
+                done = self._run(
+                    "decrypt", "-i", result, "-o", back, "--password-file", self.pw, "-q"
+                )
+                self.assertEqual(done.returncode, 0, done.stderr[-600:])
+
+    def test_decrypt_of_an_armored_input_into_an_own_fifo(self):
+        """An armored input is not classified at the claim, so the output is
+        not reserved: the FIFO the user named is noted as the stream it is."""
+        import threading
+
+        _enc, asc = self._armored()
+        fifo = os.path.join(self.tmp, "p")
+        os.mkfifo(fifo)
+        received = []
+
+        def read():
+            with open(fifo, "rb") as handle:
+                received.append(handle.read())
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        done = self._run("decrypt", "-i", asc, "-o", fifo, "--password-file", self.pw, "-q")
+        reader.join(30)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        self.assertEqual(received, [b"gitlab#423\n"])
+        self.assertTrue(stat.S_ISFIFO(os.stat(fifo).st_mode))
+
+
+GOLDEN_RECIPIENT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "testfiles", "cli_149_compat", "recipient"
+)
+
+
+def _liboqs() -> bool:
+    try:
+        from openssl_encrypt.modules.pqc_signing import LIBOQS_AVAILABLE
+
+        return bool(LIBOQS_AVAILABLE)
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(
+    POSIX and REPLACES_ON_DECRYPT and os.path.isdir(GOLDEN_RECIPIENT) and _liboqs(),
+    "1.4 line with the release 1.4.9 recipient fixture and liboqs",
+)
+class TestDerivedDecryptNameOfRelease149(unittest.TestCase):
+    """``decrypt -i msg.txt.enc --with-key …`` without ``-o`` derives ``msg.txt``.
+    Release 1.4.9 wrote over a file of that name (measured); the reservation
+    of gitlab#349 refused the same command line with "File exists"."""
+
+    PASSPHRASE = "identity-pass-149-golden"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(crypt_utils.forget_all_output_claims)
+        self.store = os.path.join(self.tmp, "store")
+        shutil.copytree(os.path.join(GOLDEN_RECIPIENT, "store"), self.store)
+        for folder, _dirs, files in os.walk(self.store):
+            os.chmod(folder, 0o700)
+            for name in files:
+                os.chmod(os.path.join(folder, name), 0o600)
+        self.enc = os.path.join(self.tmp, "msg.txt.enc")
+        shutil.copyfile(os.path.join(GOLDEN_RECIPIENT, "msg.txt.enc"), self.enc)
+        self.derived = os.path.join(self.tmp, "msg.txt")
+        with open(os.path.join(GOLDEN_RECIPIENT, "expected_plaintext.txt"), "rb") as handle:
+            self.expected = handle.read()
+
+    def _decrypt(self, *extra, passphrase=None):
+        import contextlib
+        import getpass
+        import io
+
+        argv = [
+            "openssl-encrypt",
+            "decrypt",
+            "-i",
+            self.enc,
+            "--with-key",
+            "golden-recipient",
+            "--no-verify",
+            *extra,
+        ]
+        err = io.StringIO()
+        code = 0
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(
+            os.environ, {"OPENSSL_ENCRYPT_IDENTITY_STORE": self.store}
+        ), mock.patch.object(
+            getpass, "getpass", return_value=passphrase or self.PASSPHRASE
+        ), contextlib.redirect_stderr(
+            err
+        ), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            try:
+                code = crypt_cli.main() or 0
+            except SystemExit as leaving:
+                code = leaving.code if isinstance(leaving.code, int) else 1
+        return code, err.getvalue()
+
+    def _derived(self):
+        with open(self.derived, "rb") as handle:
+            return handle.read()
+
+    def test_the_name_is_new(self):
+        code, err = self._decrypt()
+        self.assertEqual(code, 0, err[-800:])
+        self.assertEqual(self._derived(), self.expected)
+
+    def test_an_own_file_at_the_name_is_replaced_as_in_release_1_4_9(self):
+        with open(self.derived, "wb") as handle:
+            handle.write(b"an older copy")
+        os.chmod(self.derived, 0o644)
+        code, err = self._decrypt()
+        self.assertEqual(code, 0, err[-800:])
+        self.assertIn("replacing existing output file", err)
+        self.assertEqual(self._derived(), self.expected)
+        self.assertEqual(stat.S_IMODE(os.stat(self.derived).st_mode), 0o600)
+
+    def test_it_is_quiet_about_it_under_quiet(self):
+        with open(self.derived, "wb") as handle:
+            handle.write(b"an older copy")
+        code, err = self._decrypt("--quiet")
+        self.assertEqual(code, 0, err[-800:])
+        self.assertNotIn("replacing existing", err)
+        self.assertEqual(self._derived(), self.expected)
+
+    def test_a_failed_run_leaves_the_existing_file_alone(self):
+        with open(self.derived, "wb") as handle:
+            handle.write(b"an older copy")
+        code, _err = self._decrypt(passphrase="not-the-passphrase")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self._derived(), b"an older copy")
+
+    def test_a_link_or_a_second_name_at_the_derived_name_stays_refused(self):
+        victim = os.path.join(self.tmp, "victim")
+        for put in ("link", "hard link"):
+            with self.subTest(put=put):
+                with open(victim, "wb") as handle:
+                    handle.write(b"victim data")
+                if put == "link":
+                    os.symlink(victim, self.derived)
+                else:
+                    os.link(victim, self.derived)
+                code, err = self._decrypt()
+                self.assertEqual(code, 1, err[-800:])
+                with open(victim, "rb") as handle:
+                    self.assertEqual(handle.read(), b"victim data")
+                os.unlink(self.derived)
 
 
 if __name__ == "__main__":

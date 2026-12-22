@@ -5566,6 +5566,31 @@ def _refuse_linked_derived_encrypt_output(args) -> None:
     )
 
 
+def _claim_replaceable_derived_output(args, path: str) -> bool:
+    """Claim an existing file at a DERIVED decrypt output name (1.4 line, gitlab#423).
+
+    ``decrypt -i msg.txt.enc`` in recipient mode derives ``msg.txt``. Release
+    1.4.9 wrote over a file of that name; a command line that worked there
+    keeps working for the user's own single-named regular file, with the note
+    of the explicit ``-o`` case. A link, a hard-linked file or a file of
+    another user is not claimed and the caller refuses it as before.
+
+    Args:
+        args: The parsed command line.
+        path: The derived output path.
+
+    Returns:
+        bool: True when the existing file is claimed for replacement (nothing
+        is reserved, and nothing must be removed if the run fails).
+    """
+    if not _replaceable_decrypt_output(path):
+        return False
+    remember_output_claim(path, OUTPUT_FILE)
+    if not getattr(args, "quiet", False):
+        eprint(f"Note: replacing existing output file {sanitize_for_display(str(path))}")
+    return True
+
+
 def _replaceable_decrypt_output(path: str) -> bool:
     """Whether ``decrypt -o path`` may replace what is at ``path`` (1.4 line).
 
@@ -8580,6 +8605,8 @@ def main_with_args(args=None):
     reset_emitted()
     # gitlab#423: no output claim of an earlier run in this process applies
     forget_all_output_claims()
+    if args is not None and getattr(args, "_rekey_committed", False):
+        args._rekey_committed = False  # gitlab#422: a namespace used again
     # gitlab#419: nor its cleartext debug mode, whatever exit the last run took
     set_show_secrets(False)
     if args is not None:
@@ -15732,18 +15759,29 @@ def main_with_args(args=None):
                                     reserved_output = _claimed_reservation_for(args, output_file)
                                 else:
                                     output_file = _asymmetric_derived_output(source_input)
-                                    reserve_error = _reserve_output_path(output_file)
+                                    # 1.4 line (gitlab#423): release 1.4.9 wrote over a file at the
+                                    # derived name; the user's own single-named regular file is
+                                    # replaced as there, everything else stays refused
+                                    _replaces_derived = _claim_replaceable_derived_output(
+                                        args, output_file
+                                    )
+                                    reserve_error = (
+                                        None
+                                        if _replaces_derived
+                                        else _reserve_output_path(output_file)
+                                    )
                                     if reserve_error:
                                         _report_asymmetric_output_error(
                                             args, output_file, reserve_error
                                         )
                                         sys.exit(1)
-                                    reserved_output = output_file
-                                    # Any exit before success (wrong passphrase,
-                                    # missing sender, Ctrl-C) must not leave the
-                                    # empty reservation behind, or the retry
-                                    # would be refused with "exists".
-                                    temp_files_to_cleanup.append(reserved_output)
+                                    if not _replaces_derived:
+                                        reserved_output = output_file
+                                        # Any exit before success (wrong passphrase,
+                                        # missing sender, Ctrl-C) must not leave the
+                                        # empty reservation behind, or the retry
+                                        # would be refused with "exists".
+                                        temp_files_to_cleanup.append(reserved_output)
 
                                 completed = False
                                 try:
@@ -16082,14 +16120,23 @@ def main_with_args(args=None):
                                 reserved_output = _claimed_reservation_for(args, output_file)
                             else:
                                 output_file = _asymmetric_derived_output(source_input)
-                                reserve_error = _reserve_output_path(output_file)
+                                # 1.4 line (gitlab#423): release 1.4.9 wrote over a file at the
+                                # derived name; the user's own single-named regular file is
+                                # replaced as there, everything else stays refused
+                                _replaces_derived = _claim_replaceable_derived_output(
+                                    args, output_file
+                                )
+                                reserve_error = (
+                                    None if _replaces_derived else _reserve_output_path(output_file)
+                                )
                                 if reserve_error:
                                     _report_asymmetric_output_error(
                                         args, output_file, reserve_error
                                     )
                                     sys.exit(1)
-                                temp_files_to_cleanup.append(output_file)
-                                reserved_output = output_file
+                                if not _replaces_derived:
+                                    temp_files_to_cleanup.append(output_file)
+                                    reserved_output = output_file
                                 temp_output = output_file
 
                             # gitlab#350: refuse a reservation swapped since it was made

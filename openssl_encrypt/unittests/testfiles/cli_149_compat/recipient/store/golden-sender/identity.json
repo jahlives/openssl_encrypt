@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "golden-sender",
+  "email": null,
+  "fingerprint": "73:e3:6c:d7:3a:5b:da:89:2c:a4:90:83:86:be:f3:a5:1b:1e:55:4a:d0:fd:e9:7f:e0:f9:94:4f:b7:1b:f8:db",
+  "created_at": "2026-12-22T10:35:14.627135Z",
+  "encryption_algorithm": "ML-KEM-768",
+  "signing_algorithm": "ML-DSA-65",
+  "key_encryption_kdf": "argon2id",
+  "is_own_identity": true
+}

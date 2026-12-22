@@ -144,16 +144,32 @@ class TestDecryptDerivedOutputName(_AsymBase):
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.isfile(os.path.join(self.case_dir, "v1.2", "report.pdf")))
 
-    def test_existing_derived_target_is_refused(self):
+    def test_existing_derived_target_that_is_not_the_users_plain_file_is_refused(self):
+        """1.4 line (gitlab#423 review): release 1.4.9 wrote over a file at the
+        derived name, so the user's own single-named regular file is replaced
+        again (next test). A file with a second name - or a link, or a file
+        of another user - stays refused, and nothing is written to it."""
         enc = self._copy_enc(name="copy.enc")
         target = os.path.join(self.case_dir, "copy")
         with open(target, "w") as f:
             f.write("KEEP")
+        os.link(target, os.path.join(self.case_dir, "second-name"))
         code, out, err = self._decrypt(enc)
         self.assertNotEqual(code, 0)
         with open(target) as f:
             self.assertEqual(f.read(), "KEEP")
         self.assertTrue(os.path.isfile(enc))
+
+    def test_existing_own_derived_target_is_replaced_as_1_4_9_did(self):
+        enc = self._copy_enc(name="copy.enc")
+        target = os.path.join(self.case_dir, "copy")
+        with open(target, "w") as f:
+            f.write("an older copy")
+        code, out, err = self._decrypt(enc)
+        self.assertEqual(code, 0, err)
+        self.assertIn("replacing existing output file", err)
+        with open(target) as f:
+            self.assertEqual(f.read(), PLAINTEXT)
 
 
 class TestEncryptShred(_AsymBase):
@@ -425,6 +441,8 @@ class TestResultIsCommittedBeforePostProcessing(_AsymBase):
         enc = self._copy_enc(name="taken.enc")
         with open(os.path.join(self.case_dir, "taken"), "w") as f:
             f.write("KEEP")
+        # a second name: not the plain own file the 1.4 line replaces (gitlab#423)
+        os.link(os.path.join(self.case_dir, "taken"), os.path.join(self.case_dir, "taken-too"))
         code, out, err = self._decrypt(enc)
         self.assertNotEqual(code, 0)
         self.assertIn("cannot create output file", err)

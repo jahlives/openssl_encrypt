@@ -255,7 +255,12 @@ def armor_file(path: str) -> None:
     with open(path, "rb") as f:
         data = f.read()
     wrapped = armor(data)
-    with open(path, "wb") as f:
+    # gitlab#423: the output the run just wrote is re-opened here; it goes
+    # through the writer of every other output (the user's own regular file,
+    # never through a link) instead of being opened by path again
+    from .crypt_utils import open_distinct_output
+
+    with open_distinct_output(path) as f:
         f.write(wrapped)
 
 
@@ -340,9 +345,18 @@ def run_armor_cli(args) -> int:
     if not is_stream and os.path.exists(out_path) and not getattr(args, "force", False):
         return _err(f"output {out_path!r} exists (use --force to overwrite)")
 
+    # gitlab#423: written like every other user-named output - never through
+    # a link, an existing file (with --force) only if it is the user's own
+    # single-named regular file. Armor is a transport form of a ciphertext,
+    # so the mode follows the umask as before.
+    from .crypt_errors import ValidationError
+    from .crypt_utils import open_distinct_output
+
     try:
-        with open(out_path, "wb") as f:
+        with open_distinct_output(out_path, owner_only=False) as f:
             f.write(out_data)
+    except ValidationError:
+        return 1  # the writer said why
     except OSError as exc:
         return _err(f"cannot write output {out_path!r}: {exc}")
 
