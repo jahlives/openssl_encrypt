@@ -6023,8 +6023,14 @@ published vectors pin it: §13.43 (`key` `18beca25…`, `envelope.wrap_key`
 
 - `pbkdf2` (any form): 1.5.x neither writes nor reads a sequential file with
   `pbkdf2` rounds > 0 (§12); on the independent path the member is inert.
-  1.4.x still records `{"pbkdf2": {"rounds": n}}` on v14 files when asked
-  (inert) and applies it on 13-sequential files (`kdf_flag_variant: "loud"`
+  Releases 1.4.0–1.4.9 recorded `{"pbkdf2": {"rounds": n}}` on
+  independent-path files (v11, v12, v14, and v13 with
+  `xor_mode: "independent"`) when asked, without applying it: such a header
+  claims PBKDF2 rounds its key never received. From 1.4.10 no writer emits
+  the member there (a request for it is refused or the count is dropped
+  with a warning), and a reader MUST ignore it on the independent path —
+  it MUST NOT run PBKDF2 for it and MUST NOT take it for key stretching.
+  1.4.x applies it on 13-sequential files (`kdf_flag_variant: "loud"`
   recorded); a canonical writer emits neither;
 - an empty derivation (`hash_config: {}`, `kdf_config: {}`): the reference
   writes and reads it (`key = SHA256(SHA256(seed))`-class derivations with no

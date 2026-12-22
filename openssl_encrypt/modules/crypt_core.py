@@ -1239,11 +1239,11 @@ def _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode) -> None:
         )
 
 
-#: gitlab#416: a PBKDF2 iteration count on the independent-XOR derivation.
-#: That derivation never runs PBKDF2 (``compute_kdf_independent`` has no such
-#: stage), yet releases up to 1.4.9 recorded a count from a template or an API
-#: ``hash_config`` in the header and let it pass as key stretching in the
-#: HKDF-only refusal. A writer on that topology never records a count and never
+#: gitlab#416: a PBKDF2 iteration count where no PBKDF2 runs. The
+#: independent-XOR derivation never runs it (``compute_kdf_independent`` has
+#: no such stage), yet releases up to 1.4.9 recorded a count from a template
+#: or an API ``hash_config`` in the header and let it pass as key stretching
+#: in the HKDF-only refusal. A writer never records such a count and never
 #: counts it; where nothing else stretches the key the request is refused.
 #: A legacy count next to real stretching is dropped and said. Setting this to
 #: True refuses that case as well (every count); it is off on both release
@@ -1251,14 +1251,156 @@ def _reject_unapplied_kdf_rounds(hash_config, format_version, xor_mode) -> None:
 #: configuration next to their real stages.
 UNAPPLIED_PBKDF2_COUNT_REFUSED = False
 
-#: The stages of the independent derivation that stretch a password. HKDF is
-#: not one (gitlab#99), and neither is a hash name the derivation records but
-#: does not run (UNAPPLIED_HASH_STAGES).
-_INDEPENDENT_STRETCHING_KDF_STAGES = ("argon2", "scrypt", "balloon", "randomx")
+#: Whether this release line has a PBKDF2 stage at all. The sequential chain
+#: of the 1.4 line runs it (and records it truthfully); the 1.5 line has no
+#: PBKDF2 stage on any topology.
+PBKDF2_CHAIN_STAGE = True
+
+#: The hash stages ``generate_key_independent_xor`` runs, in its order. One
+#: definition for the derivation and for every check that asks what stretches.
+_INDEPENDENT_HASH_STAGES = (
+    "sha256",
+    "sha512",
+    "sha3_256",
+    "sha3_512",
+    "blake2b",
+    "blake3",
+    "shake256",
+    "whirlpool",
+)
+
+#: The key-derivation stages that stretch a password. HKDF is not one
+#: (gitlab#99).
+_STRETCHING_KDF_STAGES = (
+    ("argon2", "Argon2"),
+    ("scrypt", "scrypt"),
+    ("balloon", "Balloon"),
+    ("randomx", "RandomX"),
+)
+
+
+def _independent_kdf_section(hash_config):
+    """The dict ``generate_key_independent_xor`` takes its KDF stages from.
+
+    The derivation calls this itself, so a check that uses it looks at
+    exactly what is run (gitlab#416): the nested ``kdf_config`` whenever the
+    configuration has a ``derivation_config``, otherwise the top level.
+
+    Args:
+        hash_config: The configuration handed to the derivation.
+
+    Returns:
+        The section holding the ``argon2`` / ``scrypt`` / ``balloon`` /
+        ``hkdf`` / ``randomx`` records.
+    """
+    if hash_config and "derivation_config" in hash_config:
+        return hash_config["derivation_config"].get("kdf_config", {})
+    return hash_config if hash_config else {}
+
+
+def _stage_names(hash_section, kdf_section, hash_names) -> list:
+    """Name the stages of two configuration sections that stretch a password.
+
+    Args:
+        hash_section: Where the derivation reads its hash rounds.
+        kdf_section: Where it reads its KDF records.
+        hash_names: The hash stages it runs.
+
+    Returns:
+        list: One text per stage, e.g. ``"sha256 (1000 rounds)"``, ``"Argon2"``.
+    """
+    names = []
+    for name in hash_names:
+        rounds = get_hash_rounds(hash_section, name)
+        if rounds > 0:  # the derivation's own test
+            names.append(f"{name} ({rounds} rounds)")
+    for name, label in _STRETCHING_KDF_STAGES:
+        # ... and its test for a KDF stage: any truthy ``enabled``
+        if kdf_section.get(name, {}).get("enabled", False):
+            names.append(label)
+    return names
+
+
+def _independent_stretching_stages(hash_config) -> list:
+    """What stretches the password on the independent-XOR derivation.
+
+    Read from exactly the sources ``generate_key_independent_xor`` reads:
+    the hash rounds at the top level of the configuration, the KDF records
+    from ``_independent_kdf_section``. A stage that is only written somewhere
+    else in the dict is not run and is not counted (gitlab#416).
+
+    Args:
+        hash_config: The configuration handed to the derivation.
+
+    Returns:
+        list: The stages by name; empty when nothing stretches (also for a
+        configuration the derivation could not read).
+    """
+    if not isinstance(hash_config, dict):
+        return []
+    try:
+        return _stage_names(
+            hash_config, _independent_kdf_section(hash_config), _INDEPENDENT_HASH_STAGES
+        )
+    except (AttributeError, TypeError):
+        return []
+
+
+def _independent_config_stretches(hash_config) -> bool:
+    """Whether the independent derivation would stretch the password at all.
+
+    Args:
+        hash_config: The configuration handed to the derivation.
+
+    Returns:
+        bool: True when ``_independent_stretching_stages`` names a stage.
+    """
+    return bool(_independent_stretching_stages(hash_config))
+
+
+def _pbkdf2_is_applied(format_version, xor_mode) -> bool:
+    """Whether a file written with this topology gets a PBKDF2 stage.
+
+    Args:
+        format_version: The resolved format version the file will carry.
+        xor_mode: Explicit ``"independent"`` / ``"sequential"`` or None.
+
+    Returns:
+        bool: True only on a release line that has the stage
+        (``PBKDF2_CHAIN_STAGE``) and only for its sequential chain.
+    """
+    return PBKDF2_CHAIN_STAGE and not _routes_independent_xor(format_version, xor_mode)
+
+
+def _stretching_stages(hash_config, format_version, xor_mode) -> list:
+    """What stretches the password for a file that gets no PBKDF2 stage.
+
+    Args:
+        hash_config: The writer's configuration.
+        format_version: The resolved format version the file will carry.
+        xor_mode: Explicit ``"independent"`` / ``"sequential"`` or None.
+
+    Returns:
+        list: The stages by name, read where the derivation of that topology
+        reads them.
+    """
+    return _independent_stretching_stages(hash_config)
+
+
+def _pbkdf2_free_derivation(format_version) -> str:
+    """Name the derivation that runs no PBKDF2, for the messages below.
+
+    Args:
+        format_version: The resolved format version the file will carry.
+
+    Returns:
+        str: The subject of "... does not run PBKDF2".
+    """
+    return f"the independent-XOR key derivation (format_version {format_version})"
 
 
 def _config_sections(hash_config) -> list:
-    """The places of a writer's configuration that can carry a stage.
+    """Every place of a writer's configuration that can carry a PBKDF2 member.
 
     Args:
         hash_config: The configuration, flat or with a ``derivation_config``.
@@ -1281,14 +1423,17 @@ def _config_sections(hash_config) -> list:
 def _pbkdf2_claims(hash_config) -> list:
     """Every PBKDF2 count a configuration asks for (gitlab#416).
 
+    Looked for in every section, whichever the derivation reads: any of them
+    could be copied into a header.
+
     Args:
         hash_config: The writer's configuration.
 
     Returns:
         list: The values found that are a request: the flat
         ``pbkdf2_iterations`` and the nested ``pbkdf2`` record (``rounds`` /
-        ``iterations``, or a bare number), in every section. 0, ``None`` and
-        ``False`` are no request.
+        ``iterations``, or a bare number), in every section. 0, a negative
+        number, ``None`` and ``False`` are no request.
     """
     claims = []
     for section in _config_sections(hash_config):
@@ -1307,41 +1452,16 @@ def _pbkdf2_claims(hash_config) -> list:
     return claims
 
 
-def _independent_config_stretches(hash_config) -> bool:
-    """Whether the independent derivation would stretch the password at all.
-
-    Args:
-        hash_config: The writer's configuration.
-
-    Returns:
-        bool: True when a hash stage the derivation runs has rounds, or
-        Argon2, scrypt, Balloon or RandomX is enabled - by the same reading
-        of ``enabled`` the derivation uses (any truthy value).
-    """
-    for section in _config_sections(hash_config):
-        for name in APPLIED_HASH_STAGES:
-            try:
-                if get_hash_rounds(section, name) > 0:
-                    return True
-            except (TypeError, ValueError):
-                continue
-        for name in _INDEPENDENT_STRETCHING_KDF_STAGES:
-            record = section.get(name)
-            if isinstance(record, dict) and record.get("enabled", False):
-                return True
-    return False
-
-
 def _reject_unapplied_pbkdf2(hash_config, format_version, xor_mode, strict: bool = False) -> None:
-    """Refuse a PBKDF2 count that the independent derivation would not apply.
+    """Refuse a PBKDF2 count that the derivation of the file would not apply.
 
     gitlab#416. Refused: a count that is no positive integer; a count next to
     which nothing stretches the key (it would be the only work the request
     asks for, and it does not happen); and every count where ``strict`` is
-    set or ``UNAPPLIED_PBKDF2_COUNT_REFUSED`` is switched on.
-    What is left - a legacy count next to real stretching - is dropped and
-    said by ``encrypt_file`` (``_without_unapplied_pbkdf2``). The sequential
-    chain is not looked at.
+    set or ``UNAPPLIED_PBKDF2_COUNT_REFUSED`` is switched on. What is left -
+    a legacy count next to real stretching - is dropped and said by
+    ``encrypt_file`` (``_drop_unapplied_pbkdf2_for_writing``). A topology on
+    which PBKDF2 really runs (``_pbkdf2_is_applied``) is not looked at.
 
     Args:
         hash_config: The writer's configuration.
@@ -1355,12 +1475,13 @@ def _reject_unapplied_pbkdf2(hash_config, format_version, xor_mode, strict: bool
     """
     if not isinstance(hash_config, dict):
         return
-    if not _routes_independent_xor(format_version, xor_mode):
+    if _pbkdf2_is_applied(format_version, xor_mode):
         return
     claims = _pbkdf2_claims(hash_config)
     if not claims:
         return
-    stages = (
+    derivation = _pbkdf2_free_derivation(format_version)
+    advice = (
         "Enable Argon2, scrypt, Balloon or RandomX (or hash rounds) for key "
         "stretching and set pbkdf2_iterations to 0."
     )
@@ -1368,33 +1489,33 @@ def _reject_unapplied_pbkdf2(hash_config, format_version, xor_mode, strict: bool
         if isinstance(value, bool) or not isinstance(value, int):
             raise UserFacingRefusal(
                 "Refusing to encrypt: the PBKDF2 iteration count (pbkdf2_iterations) "
-                f"must be an integer, not {type(value).__name__}; the independent-XOR "
-                f"derivation does not run PBKDF2 in any case. {stages}"
+                f"must be an integer, not {type(value).__name__}; {derivation} does "
+                f"not run PBKDF2 in any case. {advice}"
             )
     count = max(claims)
-    if not _independent_config_stretches(hash_config):
+    if not _stretching_stages(hash_config, format_version, xor_mode):
         raise UserFacingRefusal(
             f"Refusing to encrypt: the configuration asks for {count} PBKDF2 iterations "
-            "and for nothing else that stretches the password, but the independent-XOR "
-            f"key derivation (format_version {format_version}) does not run PBKDF2 - the "
-            f"key would be an unstretched hash of the password. {stages}"
+            f"and for nothing else that stretches the password, but {derivation} does "
+            "not run PBKDF2 - the key would be an unstretched hash of the password. "
+            f"{advice}"
         )
     if strict or UNAPPLIED_PBKDF2_COUNT_REFUSED:
         raise UserFacingRefusal(
-            f"Refusing to encrypt with pbkdf2_iterations={count}: the independent-XOR "
-            f"key derivation (format_version {format_version}) does not run PBKDF2, so "
-            "the count would describe work that is never done. Set "
+            f"Refusing to encrypt with pbkdf2_iterations={count}: {derivation} does not "
+            "run PBKDF2, so the count would describe work that is never done. Set "
             "pbkdf2_iterations to 0; the other stages of the configuration are what "
             "stretches the password."
         )
 
 
 def _without_unapplied_pbkdf2(hash_config, format_version, xor_mode) -> tuple:
-    """A writer's configuration without a PBKDF2 count the derivation ignores.
+    """A writer's configuration without the PBKDF2 members the derivation ignores.
 
-    gitlab#416: on the independent topology the count must not reach the
-    header (``create_metadata_v6`` / ``v8`` copy it) nor any check that asks
-    what stretches the key. The caller's dict is not changed.
+    gitlab#416: where no PBKDF2 runs, no PBKDF2 member may reach the header
+    (``create_metadata_v6`` / ``v8`` copy a nested record as it is, also one
+    with rounds 0) nor any check that asks what stretches the key. Every
+    member is taken out, whatever its value. The caller's dict is not changed.
 
     Args:
         hash_config: The writer's configuration.
@@ -1403,14 +1524,25 @@ def _without_unapplied_pbkdf2(hash_config, format_version, xor_mode) -> tuple:
 
     Returns:
         tuple: ``(configuration, count)`` - the same object and 0 when there
-        was nothing to take out, otherwise a copy without the count and the
-        largest count that was asked for.
+        was no member to take out, otherwise a copy without the members and
+        the largest count that was asked for (0 when none was a request).
     """
-    if not isinstance(hash_config, dict) or not _routes_independent_xor(format_version, xor_mode):
+    if not isinstance(hash_config, dict) or _pbkdf2_is_applied(format_version, xor_mode):
         return hash_config, 0
-    claims = [c for c in _pbkdf2_claims(hash_config) if isinstance(c, int)]
-    if not _pbkdf2_claims(hash_config):
+
+    def _carries(section: dict) -> bool:
+        if "pbkdf2" in section:
+            return True
+        flat = section.get("pbkdf2_iterations", 0)
+        return isinstance(flat, bool) or not isinstance(flat, int) or flat != 0
+
+    if not any(_carries(section) for section in _config_sections(hash_config)):
         return hash_config, 0
+    claims = [
+        claim
+        for claim in _pbkdf2_claims(hash_config)
+        if isinstance(claim, int) and not isinstance(claim, bool)
+    ]
 
     def _cleaned(section: dict) -> dict:
         section = dict(section)
@@ -1431,12 +1563,13 @@ def _without_unapplied_pbkdf2(hash_config, format_version, xor_mode) -> tuple:
 
 
 def _drop_unapplied_pbkdf2_for_writing(hash_config, format_version, xor_mode):
-    """Take an ignored PBKDF2 count out of a writer's configuration and say so.
+    """Take the ignored PBKDF2 members out of a writer's configuration and say so.
 
     Called by ``encrypt_file`` after the refusals: what arrives here with a
     count has real stretching next to it. The warning is not gated on
     ``quiet`` (it is about what the key is worth) and is carried in the
-    ``--json`` document.
+    ``--json`` document. A member that asks for nothing (0, ``None``, a
+    negative number) is taken out without a word.
 
     Args:
         hash_config: The writer's configuration.
@@ -1447,14 +1580,19 @@ def _drop_unapplied_pbkdf2_for_writing(hash_config, format_version, xor_mode):
         The configuration to derive and record with.
     """
     settled, count = _without_unapplied_pbkdf2(hash_config, format_version, xor_mode)
-    if settled is hash_config:
-        return hash_config
+    if settled is hash_config or count <= 0:
+        return settled
+    stages = _stretching_stages(settled, format_version, xor_mode)
     warning = (
-        f"pbkdf2_iterations={count} is not applied: the independent-XOR key derivation "
-        "does not run PBKDF2, so the count is dropped and not recorded in the file "
-        "(releases up to 1.4.9 recorded it although it was never applied). The other "
-        "stages of the configuration are what stretches the password. Set "
-        "pbkdf2_iterations to 0."
+        f"{count} PBKDF2 iterations were asked for (pbkdf2_iterations={count}) and NONE "
+        f"of them are applied: {_pbkdf2_free_derivation(format_version)} does not run "
+        "PBKDF2. The count is dropped and is not recorded in the file. "
+        + (
+            f"What stretches the password in this configuration: {', '.join(stages)}. "
+            if stages
+            else "Nothing in this configuration stretches the password. "
+        )
+        + "Set pbkdf2_iterations to 0."
     )
     eprint(f"WARNING: {warning}")
     from .json_output import add_warning
@@ -4561,6 +4699,14 @@ def _kdf_security_preflight_independent(hash_config, quiet):
     use_randomx = _kdf_cfg.get("randomx", {}).get("enabled", False)
 
     is_decryption = bool(hash_config and hash_config.get("_is_from_decryption_metadata", False))
+    if not is_decryption:
+        # gitlab#416: for a writer, count the hash rounds the derivation
+        # below reads (the top level of the configuration) - not rounds that
+        # are only written into a nested derivation_config. A configuration
+        # built from a file's metadata is not looked at again.
+        has_hash_iterations = any(
+            get_hash_rounds(hash_config or {}, algo) > 0 for algo in _INDEPENDENT_HASH_STAGES
+        )
 
     any_kdf_enabled = use_argon2 or use_randomx or use_balloon or use_hkdf or use_scrypt
     if any_kdf_enabled and not has_hash_iterations and not quiet and not is_decryption:
@@ -4813,16 +4959,8 @@ def generate_key_independent_xor(
         _cprog = progress and not parallel
 
         # 1. Process each enabled hash algorithm
-        hash_algorithms = [
-            "sha256",
-            "sha512",
-            "sha3_256",
-            "sha3_512",
-            "blake2b",
-            "blake3",
-            "shake256",
-            "whirlpool",
-        ]
+        # (one definition with the checks that ask what stretches: gitlab#416)
+        hash_algorithms = list(_INDEPENDENT_HASH_STAGES)
 
         for algo in hash_algorithms:
             rounds = get_hash_rounds(hash_config, algo)
@@ -4848,10 +4986,7 @@ def generate_key_independent_xor(
 
         # 2. Process each enabled KDF
         # Extract KDF config (handle both nested and flat formats)
-        if hash_config and "derivation_config" in hash_config:
-            kdf_config_section = hash_config["derivation_config"].get("kdf_config", {})
-        else:
-            kdf_config_section = hash_config if hash_config else {}
+        kdf_config_section = _independent_kdf_section(hash_config)
 
         # Check and process Argon2
         if kdf_config_section.get("argon2", {}).get("enabled", False):
@@ -9476,6 +9611,76 @@ def _kem_for_generation(name: str):
     return None
 
 
+def _default_writer_hash_config(format_version, xor_mode) -> dict:
+    """The key-derivation configuration of a writer that was given none.
+
+    The standard security template, flattened to what ``generate_key``
+    expects (a basic configuration when the template system cannot be
+    imported). One definition for ``encrypt_file`` and for the keystore
+    wrapper, which used to build a configuration of its own with every stage
+    off (gitlab#416).
+
+    Args:
+        format_version: The resolved format version the file will carry.
+        xor_mode: Explicit ``"independent"`` / ``"sequential"`` or None.
+
+    Returns:
+        dict: A new configuration.
+    """
+    try:
+        from .crypt_cli import SecurityTemplate, get_template_config
+
+        template_config = get_template_config(SecurityTemplate.STANDARD)
+        # Use flattened structure expected by generate_key
+        hash_config = {}
+        # Add hash algorithms
+        for hash_algo, rounds in template_config["hash_config"].items():
+            if hash_algo not in ["type", "algorithm"]:
+                hash_config[hash_algo] = rounds
+        # Add KDF configurations
+        if "scrypt" in template_config["hash_config"]:
+            hash_config["scrypt"] = template_config["hash_config"]["scrypt"]
+        if "argon2" in template_config["hash_config"]:
+            hash_config["argon2"] = template_config["hash_config"]["argon2"]
+        if "hkdf" in template_config["hash_config"]:
+            hash_config["hkdf"] = template_config["hash_config"]["hkdf"]
+        if "randomx" in template_config["hash_config"]:
+            hash_config["randomx"] = template_config["hash_config"]["randomx"]
+        # Set PBKDF2 iterations to 0 since we have other KDFs
+        hash_config["pbkdf2_iterations"] = 0
+    except ImportError:
+        # Fallback to basic configuration if template system not available
+        hash_config = {
+            "sha512": 0,
+            "sha256": 0,
+            "sha3_256": 10000,
+            "sha3_512": 10000,
+            "blake2b": 0,
+            "shake256": 0,
+            "whirlpool": 0,
+            # gitlab#337: one scrypt pass is what the independent path runs;
+            # the sequential chain keeps its 10-round loop
+            "scrypt": {
+                "enabled": True,
+                "n": 128,
+                "r": 8,
+                "p": 1,
+                "rounds": 1 if _routes_independent_xor(format_version, xor_mode) else 10,
+            },
+            "argon2": {
+                "enabled": True,
+                "time_cost": 3,
+                "memory_cost": 65536,
+                "parallelism": 4,
+                "hash_len": 32,
+                "type": 2,
+                "rounds": 10,
+            },
+            "pbkdf2_iterations": 0,
+        }
+    return hash_config
+
+
 def _reject_kem_without_key_pair(algorithm, pqc_keypair, keeps_private_key: bool) -> None:
     """Refuse a KEM encryption nobody could decrypt, before anything runs (gitlab#410).
 
@@ -9920,58 +10125,7 @@ def encrypt_file(
     # Only apply defaults during encryption, not decryption
     is_decryption = hash_config and hash_config.get("_is_from_decryption_metadata", False)
     if hash_config is None and not is_decryption:
-        # Apply standard security template as default
-        try:
-            from .crypt_cli import SecurityTemplate, get_template_config
-
-            template_config = get_template_config(SecurityTemplate.STANDARD)
-            # Use flattened structure expected by generate_key
-            hash_config = {}
-            # Add hash algorithms
-            for hash_algo, rounds in template_config["hash_config"].items():
-                if hash_algo not in ["type", "algorithm"]:
-                    hash_config[hash_algo] = rounds
-            # Add KDF configurations
-            if "scrypt" in template_config["hash_config"]:
-                hash_config["scrypt"] = template_config["hash_config"]["scrypt"]
-            if "argon2" in template_config["hash_config"]:
-                hash_config["argon2"] = template_config["hash_config"]["argon2"]
-            if "hkdf" in template_config["hash_config"]:
-                hash_config["hkdf"] = template_config["hash_config"]["hkdf"]
-            if "randomx" in template_config["hash_config"]:
-                hash_config["randomx"] = template_config["hash_config"]["randomx"]
-            # Set PBKDF2 iterations to 0 since we have other KDFs
-            hash_config["pbkdf2_iterations"] = 0
-        except ImportError:
-            # Fallback to basic configuration if template system not available
-            hash_config = {
-                "sha512": 0,
-                "sha256": 0,
-                "sha3_256": 10000,
-                "sha3_512": 10000,
-                "blake2b": 0,
-                "shake256": 0,
-                "whirlpool": 0,
-                # gitlab#337: one scrypt pass is what the independent path runs;
-                # the sequential chain keeps its 10-round loop
-                "scrypt": {
-                    "enabled": True,
-                    "n": 128,
-                    "r": 8,
-                    "p": 1,
-                    "rounds": 1 if _routes_independent_xor(format_version, xor_mode) else 10,
-                },
-                "argon2": {
-                    "enabled": True,
-                    "time_cost": 3,
-                    "memory_cost": 65536,
-                    "parallelism": 4,
-                    "hash_len": 32,
-                    "type": 2,
-                    "rounds": 10,
-                },
-                "pbkdf2_iterations": 0,
-            }
+        hash_config = _default_writer_hash_config(format_version, xor_mode)
 
     # M3: enforce a memory-hard Balloon space_cost for new files (encrypt-time
     # only; persisted into metadata so legacy files remain decryptable).
@@ -10359,12 +10513,13 @@ def encrypt_file(
         # independent topology after the pre-artifact gate ran. (On this line
         # the streaming decision sits after the remote-pepper step, so unlike
         # 1.5.x this refusal cannot precede it.)
-        if is_independent_xor:
-            # gitlab#416: also for a request that only now became independent
-            _reject_unapplied_pbkdf2(hash_config, format_version, "independent")
-            hash_config = _drop_unapplied_pbkdf2_for_writing(
-                hash_config, format_version, "independent"
-            )
+        # gitlab#416: once more at the final topology - the request may only now
+        # have become one that gets no PBKDF2 stage
+        _final_xor_mode = "independent" if is_independent_xor else "sequential"
+        _reject_unapplied_pbkdf2(hash_config, format_version, _final_xor_mode)
+        hash_config = _drop_unapplied_pbkdf2_for_writing(
+            hash_config, format_version, _final_xor_mode
+        )
         if is_independent_xor and not _test_only_allow_unapplied_kdf_params:
             _reject_unapplied_kdf_parameters(hash_config, format_version, "independent")
         elif not is_independent_xor:
@@ -12215,10 +12370,69 @@ def _hash_rounds_from_metadata(metadata: dict, name: str) -> int:
 _UNAPPLIED_PBKDF2_NOTE = (
     "the header records {rounds} PBKDF2 rounds, but they were not applied: the "
     "independent-XOR key derivation of this file does not run PBKDF2, so the key was "
-    "not stretched by PBKDF2. Its protection rests on the other recorded hash rounds "
-    "and key-derivation stages alone; if there are none that stretch the password, "
-    "encrypt the data again"
+    "not stretched by PBKDF2. "
 )
+
+
+def _unapplied_pbkdf2_note(metadata, rounds: int) -> str:
+    """What ``info`` says about PBKDF2 rounds a header records but no key received.
+
+    Args:
+        metadata: The parsed public header.
+        rounds: The recorded count (``_unapplied_pbkdf2_rounds``).
+
+    Returns:
+        str: The note; it names what does stretch the password, or says
+        plainly that nothing does.
+    """
+    try:
+        stages = _independent_stretching_stages(
+            _flatten_derivation_config(metadata["derivation_config"])
+        )
+    except Exception:
+        stages = None
+    text = _UNAPPLIED_PBKDF2_NOTE.format(rounds=rounds)
+    if stages:
+        return text + f"What stretches the password of this file: {', '.join(stages)}"
+    if stages is None:
+        return text + "Its protection rests on the other recorded stages alone"
+    return (
+        text + "Nothing else in the header stretches the password: the key is an "
+        "unstretched hash of it, and a weak password can be guessed fast. Encrypt the "
+        "data again"
+    )
+
+
+def _unapplied_pbkdf2_rounds(metadata) -> int:
+    """PBKDF2 rounds a header records on a file whose derivation never ran them.
+
+    gitlab#416: releases 1.4.0 to 1.4.9 wrote the ``pbkdf2`` entry also into
+    independent-XOR files. Header-only: for ``info`` and for the envelope
+    fast-path rekey, which must not re-emit the claim. No decrypt path uses
+    it. The topology is the one a reader derives on
+    (``_envelope_routes_independent``; a header without ``xor_mode`` is
+    sequential unless its format version says otherwise).
+
+    Args:
+        metadata: The parsed public header.
+
+    Returns:
+        int: The recorded count for an independent-routed file, else 0.
+    """
+    if not isinstance(metadata, dict):
+        return 0
+    try:
+        independent = _envelope_routes_independent(
+            metadata.get("format_version", 1), metadata.get("xor_mode", "sequential")
+        )
+    except TypeError:
+        return 0
+    if not independent:
+        return 0
+    rounds = _hash_rounds_from_metadata(metadata, "pbkdf2")
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds <= 0:
+        return 0
+    return rounds
 
 
 def assess_decrypt_compatibility(metadata) -> dict:
@@ -12303,15 +12517,9 @@ def assess_decrypt_compatibility(metadata) -> dict:
         # gitlab#416: releases up to 1.4.9 recorded a PBKDF2 count on files
         # whose derivation never runs PBKDF2. Reading is unchanged; the
         # header's claim is put right here.
-        _unapplied_pbkdf2 = (
-            _hash_rounds_from_metadata(metadata, "pbkdf2") if routes_independent else 0
-        )
-        if (
-            isinstance(_unapplied_pbkdf2, int)
-            and not isinstance(_unapplied_pbkdf2, bool)
-            and _unapplied_pbkdf2 > 0
-        ):
-            notes.append(_UNAPPLIED_PBKDF2_NOTE.format(rounds=_unapplied_pbkdf2))
+        _unapplied_pbkdf2 = _unapplied_pbkdf2_rounds(metadata)
+        if _unapplied_pbkdf2:
+            notes.append(_unapplied_pbkdf2_note(metadata, _unapplied_pbkdf2))
 
         encryption = metadata.get("encryption")
         encryption = encryption if isinstance(encryption, dict) else {}
@@ -12733,7 +12941,7 @@ def _reconstruct_cli_from_metadata(
     )
     if not _routes_independent and (_fv == 13 or _claims_loop):
         lines.append("  --use-xor-composition")
-    _append_pbkdf2_flags(lines, kdf_config.get("pbkdf2") or {})
+    _append_pbkdf2_flags(lines, kdf_config.get("pbkdf2") or {}, independent=_routes_independent)
 
     hash_config = derivation.get("hash_config") or {}
     _append_hash_rounds_flags(lines, hash_config)
@@ -12917,15 +13125,21 @@ def _append_hkdf_flags(lines: list, cfg: dict, independent: bool = False) -> Non
         lines.append(f"  --hkdf-info {_shq(cfg['info'])}")
 
 
-def _append_pbkdf2_flags(lines: list, cfg: dict) -> None:
+def _append_pbkdf2_flags(lines: list, cfg: dict, independent: bool = False) -> None:
     """
-    Append --pbkdf2-iterations N when PBKDF2 is configured.
+    Append a commented ``--pbkdf2-iterations N`` hint when PBKDF2 is recorded.
 
-    PBKDF2 is a legacy KDF that v1.5 removes from the CLI entirely.
-    On v1.4 we still emit the flag normally (the CLI accepts it).
-    The v1.5 port re-routes this to a commented migration hint
-    (``# --pbkdf2-iterations N  (removed in v1.5.0 — use Argon2id)``)
-    since the flag no longer exists there.
+    The line is a comment, never a live option (gitlab#416): ``encrypt``
+    refuses ``--pbkdf2-iterations`` on every topology, so a reconstructed
+    command that carried it would not run. For a file of the
+    independent-XOR derivation the recorded rounds were never applied at
+    all, and the hint says that. (The 1.5 line prints its own hint: the
+    option does not exist there.)
+
+    Args:
+        lines: The reconstructed command, one option per entry.
+        cfg: The recorded ``pbkdf2`` member.
+        independent: Whether the file derives on the independent-XOR path.
     """
     if not cfg:
         return
@@ -12933,8 +13147,19 @@ def _append_pbkdf2_flags(lines: list, cfg: dict) -> None:
         rounds = cfg.get("rounds", 0)
     else:
         rounds = cfg
-    if rounds and rounds > 0:
-        lines.append(f"  --pbkdf2-iterations {_shq(rounds)}")
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds <= 0:
+        return
+    if independent:
+        lines.append(
+            f"  # metadata recorded {rounds} PBKDF2 rounds that were never applied "
+            "(the independent-XOR derivation does not run PBKDF2); no option needed"
+        )
+    else:
+        lines.append(
+            f"  # --pbkdf2-iterations {_shq(rounds)}  (applied to this file by the "
+            "sequential chain; `encrypt` refuses the option - use Argon2id, e.g. "
+            "--enable-argon2)"
+        )
 
 
 def _append_whirlpool_flags(lines: list, cfg) -> None:
@@ -13367,6 +13592,35 @@ def _rekey_envelope_fast(
                         "uses the default key derivation."
                     )
                 return False
+
+    # gitlab#416: this path copies the source's derivation into the new header
+    # and derives the key for the NEW password with it, as a reader would -
+    # the HKDF-only refusal does not apply there. A source that records PBKDF2
+    # rounds its independent-XOR derivation never applied, or whose derivation
+    # stretches the password with nothing, would get a new password-derived
+    # key that is no better, under the same header. The full path decrypts
+    # the file as it is and writes the default key derivation.
+    if _envelope_routes_independent(format_version, xor_mode):
+        _unapplied_pbkdf2 = _unapplied_pbkdf2_rounds(meta)
+        try:
+            _stretched = _independent_config_stretches(
+                _flatten_derivation_config(derivation_config)
+            )
+        except Exception:
+            _stretched = True  # a record nothing can read: the derivation below says so
+        if _unapplied_pbkdf2 or not _stretched:
+            if not quiet:
+                eprint(
+                    "Note: the source "
+                    + (
+                        f"records {_unapplied_pbkdf2} PBKDF2 rounds that were never applied"
+                        if _unapplied_pbkdf2
+                        else "has a key derivation that does not stretch the password"
+                    )
+                    + " (gitlab#416); it is re-encrypted in full and the new file uses "
+                    "the default key derivation."
+                )
+            return False
 
     old_salt_len = len(base64.b64decode(derivation_config["salt"]))
 

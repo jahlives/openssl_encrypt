@@ -58,7 +58,8 @@ def encrypt_file_with_keystore(
         output_file: Path to output file
         password: Password for encryption
         hash_config: Hash configuration
-        pbkdf2_iterations: Number of PBKDF2 iterations
+        pbkdf2_iterations: PBKDF2 iterations of the sequential chain (xor_mode="sequential"); the
+            default independent-XOR derivation never runs PBKDF2 and ignores it
         quiet: Whether to suppress output
         algorithm: Encryption algorithm
         pqc_keypair: PQC key pair (public_key, private_key)
@@ -100,22 +101,35 @@ def encrypt_file_with_keystore(
             "and its private key stored in the file."
         )
 
-    # gitlab#416: the PBKDF2 count of this function's signature (default
-    # 100000) is a setting of the sequential chain. The independent-XOR
-    # derivation - what a keystore encryption writes unless the caller asks
-    # for the sequential one - never runs PBKDF2, and the count must not be
-    # recorded there as if it had stretched the key.
-    from .crypt_core import LATEST_STABLE_FORMAT_VERSION, _routes_independent_xor
+    # gitlab#416: this function used to build a configuration of its own when
+    # it was given none - every stage off, plus the PBKDF2 count of its
+    # signature (default 100000). The independent-XOR derivation, which is
+    # what a keystore encryption writes unless the caller asks for the
+    # sequential chain, never runs PBKDF2: the file got an unstretched key
+    # under a header that recorded 100000 PBKDF2 rounds. Now no configuration
+    # means the default of encrypt_file, and a configuration the caller gives
+    # reaches encrypt_file as it is - with the checks a direct call gets. The
+    # caller's dict is never changed.
+    from .crypt_core import (
+        LATEST_STABLE_FORMAT_VERSION,
+        _default_writer_hash_config,
+        _routes_independent_xor,
+    )
 
     _xor_mode = kwargs.get("xor_mode")
     _format_version = kwargs.get("format_version")
     if _format_version is None:
         _format_version = 13 if _xor_mode == "sequential" else LATEST_STABLE_FORMAT_VERSION
-    _chain_pbkdf2 = 0 if _routes_independent_xor(_format_version, _xor_mode) else pbkdf2_iterations
+    # The sequential chain really runs PBKDF2: there the count of the
+    # signature keeps the meaning it always had.
+    _chain_runs_pbkdf2 = not _routes_independent_xor(_format_version, _xor_mode)
 
-    # Create a copy of hash_config or initialize it with required fields
-    if hash_config is None:
-        hash_config = {
+    if hash_config is not None:
+        hash_config_copy = dict(hash_config)
+        if _chain_runs_pbkdf2 and "pbkdf2_iterations" not in hash_config_copy:
+            hash_config_copy["pbkdf2_iterations"] = pbkdf2_iterations
+    elif _chain_runs_pbkdf2 and pbkdf2_iterations > 0:
+        hash_config_copy = {
             "sha256": 0,
             "sha512": 0,
             "sha3_256": 0,
@@ -125,12 +139,13 @@ def encrypt_file_with_keystore(
             "whirlpool": 0,
             "scrypt": {"enabled": False},
             "argon2": {"enabled": False},
-            "pbkdf2_iterations": _chain_pbkdf2,
+            "pbkdf2_iterations": pbkdf2_iterations,
         }
-    elif "pbkdf2_iterations" not in hash_config:
-        hash_config["pbkdf2_iterations"] = _chain_pbkdf2
-
-    hash_config_copy = hash_config.copy()
+    elif key_id is not None:
+        # the key ID travels in the configuration: the default, spelled out
+        hash_config_copy = _default_writer_hash_config(_format_version, _xor_mode)
+    else:
+        hash_config_copy = None  # encrypt_file applies its default
 
     # If we're using a keystore key, ensure the key ID is in hash_config
     if key_id is not None:

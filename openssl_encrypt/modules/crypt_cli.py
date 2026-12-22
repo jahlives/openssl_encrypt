@@ -8983,8 +8983,9 @@ def main_with_args(args=None):
         "--pbkdf2-iterations",
         type=int,
         default=0,
-        help="PBKDF2 iterations of the sequential chain (--use-xor-composition). Deprecated: "
-        "encrypt refuses it, and the default key derivation never runs PBKDF2.",
+        help="PBKDF2 iterations of the sequential chain. Deprecated: 'encrypt' refuses the "
+        "option; 'rekey --use-xor-composition' still applies it. The default key "
+        "derivation never runs PBKDF2, and 'rekey' refuses the option there.",
     )
 
     # Scrypt parameters group - updated to match the template naming
