@@ -4220,11 +4220,20 @@ def handle_create_usb_command(args):
                 return 1
             eprint("Using custom hash chaining configuration")
         else:
-            # gitlab#399: say what really runs (no hash configuration means
-            # PBKDF2-HMAC-SHA256, iterations by security profile)
+            # gitlab#419: without a hash option this tool passed no
+            # configuration at all, so the drive key came from the
+            # PBKDF2-HMAC-SHA256 fallback at 100 000 iterations, while the
+            # main CLI records default_usb_hash_config() since gitlab#205.
+            # The configuration is stored on the drive and read back by
+            # verify-usb and by the drive's own script, so a new drive
+            # carries its parameters; existing drives are not affected.
+            from .portable_media.usb_creator import default_usb_hash_config
+
+            hash_config = default_usb_hash_config()
             eprint(
-                "Using default key derivation (PBKDF2-HMAC-SHA256; iterations by "
-                "--security-profile)"
+                "Using the default key derivation for a new drive: "
+                + ", ".join(f"{name} x {rounds}" for name, rounds in sorted(hash_config.items()))
+                + " rounds (give hash or KDF options to choose another one)"
             )
 
         # Prepare options
@@ -4275,7 +4284,11 @@ def handle_create_usb_command(args):
                 )
 
             eprint("\n🔒 Security Notes:")
-            eprint("   - All workspace files are automatically encrypted")
+            # gitlab#263 / gitlab#419: what a drive really protects
+            eprint(
+                "   - Workspace files are protected only inside the sealed vault: files "
+                "left loose in data/ are NOT encrypted until 'python crypt.py seal' is run"
+            )
             eprint("   - USB integrity is protected with tamper detection")
             eprint("   - Use the same master password to access the USB")
             eprint("   - Auto-run files enable easy launching on different platforms")

@@ -442,8 +442,11 @@ class TestKeystoreCommand(unittest.TestCase):
     def test_the_default_message_names_what_runs(self):
         code, text = self._run()
         self.assertIn(code, (0, None), text)
-        self.assertIn("PBKDF2", text)
-        self.assertNotIn("Argon2 with PBKDF2 fallback", text)
+        # gitlab#419: without a hash option the keystore tool records the
+        # drive default of the main CLI (it used to run - and, since
+        # gitlab#399, name - the PBKDF2 fallback).
+        self.assertIn("sha512 x 600000", text)
+        self.assertNotIn("PBKDF2", text)
 
 
 if __name__ == "__main__":
