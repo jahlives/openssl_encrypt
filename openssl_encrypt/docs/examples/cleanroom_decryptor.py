@@ -70,6 +70,24 @@ def payload_decode(region):
     return base64.b64decode(kept, validate=True)
 
 
+def signed_payload_digest(meta):
+    """§9.2 step 2a: the usable payload digest of recipient-mode metadata.
+
+    Only a string of 64 hexadecimal characters is a digest (compared in lower
+    case); anything else - absent, another type, another length, 64 characters
+    that are not hex - is "no usable digest", exactly as for a file that
+    records none.
+    """
+    hashes_ = meta.get("hashes") if isinstance(meta, dict) else None
+    recorded = hashes_.get("encrypted_hash") if isinstance(hashes_, dict) else None
+    if not isinstance(recorded, str) or len(recorded) != 64:
+        return None
+    recorded = recorded.lower()
+    if any(c not in "0123456789abcdef" for c in recorded):
+        return None
+    return recorded
+
+
 def check(cond, msg):
     if not cond:
         raise FormatError(msg)
@@ -1028,10 +1046,10 @@ def decrypt_recipient(meta, payload, rcpt, allow_unsigned=False):
     # bulk AEAD has no associated data and every recipient can derive its key.
     body = payload_decode(payload)
     hashes_ = meta.get("hashes") if isinstance(meta.get("hashes"), dict) else {}
-    recorded = hashes_.get("encrypted_hash")
-    if isinstance(recorded, str) and len(recorded) == 64:
+    recorded = signed_payload_digest(meta)
+    if recorded is not None:
         check(
-            hmac.compare_digest(sha256(body).hex(), recorded.lower()),
+            hmac.compare_digest(sha256(body).hex(), recorded),
             "payload digest (hashes.encrypted_hash)",
         )
     else:

@@ -710,5 +710,49 @@ class TestAFileOfAReleaseBefore149(unittest.TestCase):
         self.assertNotIn("does not cover", stderr.getvalue())
 
 
+class TestCleanRoomReaderAgrees(unittest.TestCase):
+    """docs/examples/cleanroom_decryptor.py takes the same things for a digest."""
+
+    def test_what_counts_as_a_usable_digest(self):
+        import importlib.util
+
+        from openssl_encrypt.modules import crypt_core
+
+        path = pathlib.Path(__file__).parent.parent / "docs" / "examples" / "cleanroom_decryptor.py"
+        spec = importlib.util.spec_from_file_location("cleanroom_decryptor_413", path)
+        cleanroom = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cleanroom)
+        digest = hashlib.sha256(b"payload").hexdigest()
+        cases = [
+            digest,
+            digest.upper(),
+            "z" * 64,  # 64 characters, not hex: no usable digest
+            "g" + digest[1:],
+            digest[:63] + " ",
+            "ab" * 16,
+            digest + "00",
+            "",
+            None,
+            7,
+            [digest],
+            {"sha256": digest},
+        ]
+        for recorded in cases:
+            with self.subTest(recorded=recorded):
+                metadata = {"hashes": {"encrypted_hash": recorded}}
+                self.assertEqual(
+                    cleanroom.signed_payload_digest(metadata),
+                    crypt_core._signed_payload_digest(metadata),
+                )
+        self.assertEqual(
+            cleanroom.signed_payload_digest({"hashes": {"encrypted_hash": digest}}), digest
+        )
+        self.assertIsNone(cleanroom.signed_payload_digest({"hashes": {"encrypted_hash": "z" * 64}}))
+        for metadata in ({}, {"hashes": None}, {"hashes": []}, None, "x"):
+            with self.subTest(metadata=metadata):
+                self.assertIsNone(cleanroom.signed_payload_digest(metadata))
+                self.assertIsNone(crypt_core._signed_payload_digest(metadata))
+
+
 if __name__ == "__main__":
     unittest.main()
