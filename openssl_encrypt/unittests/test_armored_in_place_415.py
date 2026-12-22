@@ -399,7 +399,10 @@ class TestDecryptOverwrite(_Case):
         self.assertEqual(code, 0, err)
         with open(self.asc, "rb") as handle:
             self.assertEqual(handle.read(), PLAINTEXT, "the file the user named stayed encrypted")
-        self.assertEqual(stat.S_IMODE(os.stat(self.asc).st_mode), 0o640)
+        # gitlab#415 closing review: the plaintext takes the owner bits of the
+        # ciphertext's mode only (it took the full mode: readable by the group
+        # or by everybody)
+        self.assertEqual(stat.S_IMODE(os.stat(self.asc).st_mode), 0o600)
         # no plaintext was ever written into the temp directory
         self.assertTrue(written)
         self.assertEqual(self.reserved, [(True, 0o600, 0)] * len(written))
@@ -436,7 +439,10 @@ class TestDecryptOverwrite(_Case):
         self.assertEqual(code, 0, err)
         with open(self.asc, "rb") as handle:
             self.assertEqual(handle.read(), PLAINTEXT)
-        self.assertEqual(stat.S_IMODE(os.stat(self.asc).st_mode), 0o644)
+        # gitlab#415 closing review: the plaintext takes the owner bits of the
+        # ciphertext's mode only (it took the full mode: readable by the group
+        # or by everybody)
+        self.assertEqual(stat.S_IMODE(os.stat(self.asc).st_mode), 0o600)
         self.assertEqual(self.reserved, [(True, 0o600, 0)] * len(written))
         self._assert_nothing_left()
 
