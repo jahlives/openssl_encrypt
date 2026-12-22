@@ -188,9 +188,12 @@ def validate_identity_name(name: str, stored: bool = False) -> None:
         raise IdentityError("Identity name cannot be empty")
     if len(name) > 255:
         raise IdentityError("Identity name too long (max 255 characters)")
-    if stored and _stored_value_of_1_4_9(name, _IDENTITY_NAME_RE, "name"):
-        return
-    if not _IDENTITY_NAME_RE.match(name):
+    # A stored name that only differs from a valid one by the one trailing
+    # line break release 1.4.9 let through skips the pattern - and nothing
+    # else: the checks below are applied to it exactly as 1.4.9 applied them.
+    if not (stored and _stored_value_of_1_4_9(name, _IDENTITY_NAME_RE, "name")) and not (
+        _IDENTITY_NAME_RE.match(name)
+    ):
         # The rejected value is echoed in error output; a name carrying ANSI
         # escapes must not reach the terminal verbatim (gitlab#172).
         raise IdentityError(
@@ -490,6 +493,58 @@ def _shown_names(paths) -> str:
     return ", ".join(sanitize_for_display(Path(path).name) for path in paths)
 
 
+def _refuse_save_over_unresolved_backups(directory) -> None:
+    """Refuse a save that would delete the only copy of previous private keys (gitlab#419).
+
+    A ``.bak`` leftover is harmless when the save it belongs to went through:
+    every sibling was renamed, so no ``.tmp`` leftover exists, and the
+    identity in the directory is whole. Then the backups are stale copies of
+    the previous keys and the caller sweeps them.
+
+    After a rollback that failed - or a save that was killed between its
+    renames - the directory can hold new files beside old ones, and the
+    backups are the previous files that have to be put back. Sweeping them
+    would destroy those. That state is recognised by ``.tmp`` leftovers
+    beside the backups, by a missing identity file, or by an identity that
+    does not load with a fingerprint consistent with its keys.
+
+    Args:
+        directory: The identity directory about to be saved into.
+
+    Raises:
+        IdentityError: When backups exist and the identity is not known to be whole.
+    """
+    leftovers = _leftover_identity_entries(directory)
+    backups = [entry for entry in leftovers if entry.name.endswith(".bak")]
+    if not backups:
+        return
+    whole = not any(entry.name.endswith(".tmp") for entry in leftovers)
+    if whole:
+        present = {name for name in _IDENTITY_FILE_NAMES if (Path(directory) / name).is_file()}
+        whole = {"identity.json", "encryption_public.pem", "signing_public.pem"} <= present
+        # a backup of a file that is gone: the save it belongs to did not finish
+        whole = whole and all(
+            _IDENTITY_LEFTOVER_RE.match(entry.name).group("target") in present for entry in backups
+        )
+    if whole:
+        try:
+            # recomputes the fingerprint from the stored public keys
+            Identity.load(Path(directory), None, load_private_keys=False)
+        except Exception:
+            whole = False
+    if whole:
+        return
+    shown = sanitize_for_display(str(directory))
+    raise IdentityError(
+        f"The identity in {shown} was left unfinished by an earlier save, and backups of "
+        f"its previous files are still there: {_shown_names(backups)}. Saving now would "
+        "delete them. To go back to the previous identity, rename each '.<file>.<hex>.bak' "
+        "to '<file>' in that directory and remove the '.<file>.<hex>.tmp' entries; if the "
+        "identity as it is now loads with your passphrase, remove the '.bak' and '.tmp' "
+        "entries instead. Then run the command again."
+    )
+
+
 def _replace_identity_files(files, create_secure_file) -> None:
     """Replace the files of an identity so that a failure loses nothing (gitlab#419).
 
@@ -523,6 +578,7 @@ def _replace_identity_files(files, create_secure_file) -> None:
         return
     directory = files[0][0].parent
     stale = _leftover_identity_entries(directory, {target.name for target, _d, _l in files})
+    _refuse_save_over_unresolved_backups(directory)
     swept = []
     for entry in stale:
         try:
@@ -593,7 +649,8 @@ def _replace_identity_files(files, create_secure_file) -> None:
             raise OSError(
                 f"Saving the identity failed ({failure}) and the previous files could "
                 f"not be put back ({rollback_failure}). Nothing more was removed in "
-                f"{directory}: previous files: {_shown_names(left) or 'none'}; new files: "
+                f"{sanitize_for_display(str(directory))}: previous files: "
+                f"{_shown_names(left) or 'none'}; new files: "
                 f"{_shown_names(new) or 'none'}."
             ) from failure
         for sibling, _target, _level in staged:
@@ -628,10 +685,14 @@ def _copy_identity_file(target, backup, level, create_secure_file) -> None:
     Raises:
         OSError: If the source is no regular file or the copy fails.
     """
-    source = os.open(str(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    # O_NONBLOCK: a FIFO planted at the name must not block the save in open()
+    source = os.open(
+        str(target),
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+    )
     try:
         if not stat.S_ISREG(os.fstat(source).st_mode):
-            raise OSError(f"{target} is not a regular file")
+            raise OSError("an identity file to back up is not a regular file")
         fd = create_secure_file(backup, level, exclusive=True)
         with os.fdopen(fd, "wb") as handle:
             while True:

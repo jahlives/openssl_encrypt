@@ -16452,7 +16452,10 @@ def decrypt_file(
                         if not quiet:
                             eprint("✓ Integrity verification passed")
                     else:
-                        warning_msg = details.get("warning", "Hash mismatch or not found")
+                        # the server's text: escaped and bounded before it is shown
+                        warning_msg = sanitize_for_display(
+                            str(details.get("warning") or "Hash mismatch or not found")
+                        )[:300]
                         eprint("\n⚠️  INTEGRITY VERIFICATION FAILED!")
                         eprint(f"    Reason: {warning_msg}")
                         eprint("\n    This file's metadata may have been tampered with.")

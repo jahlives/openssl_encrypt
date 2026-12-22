@@ -4304,7 +4304,11 @@ def handle_verify_usb_command(args):
         result = verify_usb_integrity(args.usb_path, usb_password, hash_config=hash_config)
 
         eprint("📊 Verification Results:")
-        eprint(f"   Overall integrity: {'✅ PASSED' if result['integrity_ok'] else '❌ FAILED'}")
+        _partly = len(result.get("partially_covered_files") or [])
+        eprint(
+            f"   Overall integrity: {'✅ PASSED' if result['integrity_ok'] else '❌ FAILED'}"
+            + (f" (but {_partly} file(s) checked only in part, see below)" if _partly else "")
+        )
         eprint(f"   Files verified: {result['verified_files']}")
         eprint(f"   Files failed: {result['failed_files']}")
         eprint(f"   Files missing: {result['missing_files']}")
@@ -4328,7 +4332,13 @@ def handle_verify_usb_command(args):
                 eprint(f"      - {sanitize_for_display(str(file_path))}")
 
         if result["integrity_ok"]:
-            eprint("\n✅ USB drive integrity verified successfully!")
+            if _partly:
+                eprint(
+                    "\n✅ USB drive integrity check passed for the parts that are covered "
+                    f"({_partly} file(s) only in part)."
+                )
+            else:
+                eprint("\n✅ USB drive integrity verified successfully!")
             eprint(f"   Created: {time.ctime(result['created_at'])}")
             _report_partially_covered(result)
             return 0

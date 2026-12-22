@@ -182,5 +182,18 @@ class TestRequestFormOfEarlierReleases(unittest.TestCase):
             self.assertIs(type(caught.exception), kind)
 
 
+class TestNotFoundStaysNotFound(unittest.TestCase):
+    def test_exact_name_missing_and_nothing_valid_to_fall_back_to(self):
+        """ "%2e%2e" is a legal single segment; it is not found; what 1.4.9 would
+        have requested ("..") is no pepper name - the answer is "not found"."""
+        for name in ("%2e%2e", "a%2Fb", "%2e"):
+            with self.subTest(name=name):
+                plugin, calls = _plugin({})
+                with self.assertRaises(pepper_plugin.PepperNotFoundError) as caught:
+                    plugin.get_pepper(name)
+                self.assertNotIn("Invalid pepper name", str(caught.exception))
+                self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3192,7 +3192,9 @@ class USBDriveCreator:
         if cls._is_link_like(above) or not stat.S_ISDIR(above.st_mode):
             raise cls._unlock_link_refusal(parent)
         try:
-            os.mkdir(dest_dir)  # never follows a link in the final component
+            # owner-only: it will hold decrypted files (an existing directory
+            # keeps the mode it has)
+            os.mkdir(dest_dir, 0o700)  # never follows a link in the final component
         except FileExistsError:
             pass  # a directory - or a link, also a dangling one: examined next
         except OSError as error:
@@ -3305,7 +3307,7 @@ class USBDriveCreator:
         try:
             for part in parts[:-1]:
                 try:
-                    os.mkdir(part, dir_fd=current)
+                    os.mkdir(part, 0o700, dir_fd=current)  # for decrypted data
                 except FileExistsError:
                     pass
                 try:
@@ -3388,7 +3390,7 @@ class USBDriveCreator:
         for part in parts[:-1]:
             current = current / part
             try:
-                os.mkdir(current)
+                os.mkdir(current, 0o700)  # for decrypted data
             except FileExistsError:
                 pass
             levels.append((current, examined(current)))
@@ -4214,6 +4216,14 @@ fi
                 and verification_results["missing_files"] == 0
                 and verification_results["added_files"] == 0  # F13
             )
+            # gitlab#419: the verdict above stays what it was; this says in
+            # one member whether it speaks for the whole of every file. False
+            # when a listed file is larger than the part a digest covers
+            # (see partially_covered_files): a reader of the document must
+            # not take integrity_ok for "fully verified" then.
+            verification_results["fully_covered"] = not verification_results[
+                "partially_covered_files"
+            ]
 
             verification_results["created_at"] = integrity_data["created_at"]
             verification_results["original_file_count"] = integrity_data["file_count"]
@@ -4565,7 +4575,8 @@ def _claim_workspace_dir(path):
 
     path = Path(path)
     try:
-        os.mkdir(str(path))  # never follows a link in the final component
+        # owner-only; an existing directory keeps the mode it has
+        os.mkdir(str(path), 0o700)  # never follows a link in the final component
     except FileExistsError:
         pass
     try:

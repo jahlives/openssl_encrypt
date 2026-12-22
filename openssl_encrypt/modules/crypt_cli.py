@@ -10552,7 +10552,15 @@ def main_with_args(args=None):
                 return 0 if result.get("integrity_ok") else 1
 
             if result.get("integrity_ok"):
-                eprint("✓ USB integrity verification PASSED")
+                _partly = len(result.get("partially_covered_files") or [])
+                eprint(
+                    "✓ USB integrity verification PASSED"
+                    + (
+                        f" - but {_partly} file(s) are checked only in part, see below"
+                        if _partly
+                        else ""
+                    )
+                )
                 eprint(f"  Files verified: {result['verified_files']}")
                 eprint(
                     f"  Created at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(result['created_at']))}"

@@ -361,11 +361,20 @@ class IntegrityPlugin:
 
         response = self._make_request("POST", "/verify", json_data=request_data)
 
-        match = response.get("match", False)
-        if not match and response.get("warning"):
-            logger.warning(f"INTEGRITY VIOLATION for {file_id}: {response['warning']}")
-
-        return match, response
+        # gitlab#419: only a literal true is a pass and only a literal false a
+        # mismatch. Anything else - an answer that is no object, a missing
+        # member, "false", 1, null - is no verdict; it used to be taken for a
+        # pass ("false", 1) or a mismatch by truthiness.
+        if not isinstance(response, dict):
+            raise IntegrityPluginError("The integrity server's answer is not a JSON object")
+        match = response.get("match")
+        if match is True:
+            return True, response
+        if match is False:
+            if response.get("warning"):
+                logger.warning(f"INTEGRITY VIOLATION for {file_id}: {response['warning']}")
+            return False, response
+        raise IntegrityPluginError("The integrity server's answer carries no verdict")
 
     def verify_batch(self, verifications: List[Dict[str, str]]) -> Dict[str, Any]:
         """

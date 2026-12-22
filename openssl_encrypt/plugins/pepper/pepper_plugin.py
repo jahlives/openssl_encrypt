@@ -519,9 +519,12 @@ class PepperPlugin(BasePlugin):
             try:
                 return base64.b64decode(self._make_request("GET", endpoint)["pepper_encrypted"])
             except PepperNotFoundError:
-                legacy = _pre_1410_endpoint(name)
+                try:
+                    legacy = _pre_1410_endpoint(name)
+                except PepperError:
+                    legacy = None  # nothing else a release could have asked for
                 if legacy is None or legacy == endpoint:
-                    raise
+                    raise  # the exact name was not found: that is the answer
         logger.warning(
             "Pepper not available under its exact name; asking for the name releases "
             "before 1.4.10 effectively requested for a name with '?', '#' or '%'"

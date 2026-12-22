@@ -211,6 +211,27 @@ class TestStoredNameWithALineBreak(unittest.TestCase):
             self.assertIsNotNone(error)
             self.assertIsNotNone(lookup_error)
 
+    def test_the_other_name_checks_apply_as_in_1_4_9(self):
+        """v1.4.9 (read in its identity.py): pattern with "$", then ".." anywhere,
+        then the reserved name compared with the WHOLE value. So "a..b\\n" was
+        refused there and stays refused; "contacts\\n" is not the reserved name
+        "contacts" and was accepted there."""
+        for name in ("a..b\n", "..\n", "x..\n"):
+            with self.assertRaises(Exception, msg=repr(name)):
+                validate_identity_name(name, stored=True)
+        for name in ("contacts", "Contacts", "a..b", ".hidden\n"):
+            with self.assertRaises(Exception, msg=repr(name)):
+                validate_identity_name(name, stored=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            if identity_module.STORED_TRAILING_LINE_BREAK_ACCEPTED:
+                validate_identity_name("contacts\n", stored=True)  # as 1.4.9
+                validate_identity_name("alice\n", stored=True)
+            else:
+                for name in ("contacts\n", "alice\n"):
+                    with self.assertRaises(Exception):
+                        validate_identity_name(name, stored=True)
+
     def test_the_name_without_the_line_break_is_another_identity(self):
         found, error, _err = self._quietly(
             lambda: self.store.get_by_name("alice", load_private_keys=False)
@@ -283,18 +304,136 @@ class TestLeftoversOfAnInterruptedSave(unittest.TestCase):
         _loaded, err = self._captured(lambda: Identity.load(self.path, None, False))
         self.assertEqual(err, "")
 
-    def test_the_next_save_sweeps_them_and_says_so(self):
+    def test_whole_identity_with_stale_backups_is_swept_with_a_note(self):
+        """The save a .bak belongs to went through: no .tmp is left, the identity is whole."""
         stale, keep, outside = self._plant()
+        stale[1].unlink()  # the .tmp leftover
         _none, err = self._captured(
             lambda: self.identity.save(self.path, "leftover passphrase 419", overwrite=True)
         )
-        self.assertIn("removed 2 file(s)", err)
-        for entry in stale:
-            self.assertFalse(entry.exists())
+        self.assertIn("removed 1 file(s)", err)
+        self.assertFalse(stale[0].exists())
         for entry in keep:
             self.assertTrue(os.path.lexists(entry), entry)
         self.assertEqual(outside.read_bytes(), b"untouched")
         Identity.load(self.path, "leftover passphrase 419")
+
+    def test_tmp_leftovers_alone_are_swept(self):
+        stale, _keep, _outside = self._plant()
+        stale[0].unlink()  # the .bak leftover
+        _none, err = self._captured(
+            lambda: self.identity.save(self.path, "leftover passphrase 419", overwrite=True)
+        )
+        self.assertIn("removed 1 file(s)", err)
+        self.assertFalse(stale[1].exists())
+
+    def test_backups_beside_tmp_leftovers_stop_the_save(self):
+        """New files beside old ones: the backups are what has to be put back."""
+        stale, _keep, _outside = self._plant()
+        before = {
+            n: (self.path / n).read_bytes()
+            for n in os.listdir(self.path)
+            if (self.path / n).is_file()
+        }
+        with self.assertRaises(identity_module.IdentityError) as caught:
+            self._captured(
+                lambda: self.identity.save(self.path, "another passphrase 419", overwrite=True)
+            )
+        message = str(caught.exception)
+        self.assertIn(stale[0].name, message)
+        self.assertIn("rename each", message)
+        after = {
+            n: (self.path / n).read_bytes()
+            for n in os.listdir(self.path)
+            if (self.path / n).is_file()
+        }
+        self.assertEqual(after, before)
+
+    def test_after_a_failed_rollback_the_next_save_keeps_the_backups(self):
+        real = os.replace
+        calls = []
+
+        def replace(src, dst, *args, **kwargs):
+            calls.append(dst)
+            if len(calls) >= 2:
+                raise OSError(28, "No space left on device")
+            return real(src, dst, *args, **kwargs)
+
+        with mock.patch.object(os, "replace", replace):
+            with self.assertRaises(OSError):
+                self._captured(
+                    lambda: self.identity.save(self.path, "second passphrase 419", overwrite=True)
+                )
+        backups = sorted(n for n in os.listdir(self.path) if n.endswith(".bak"))
+        self.assertTrue(backups)
+        contents = {n: (self.path / n).read_bytes() for n in backups}
+        with self.assertRaises(identity_module.IdentityError) as caught:
+            self._captured(
+                lambda: self.identity.save(self.path, "third passphrase 419", overwrite=True)
+            )
+        for name in backups:
+            self.assertIn(name, str(caught.exception))
+            self.assertEqual((self.path / name).read_bytes(), contents[name])
+        # put back as the message says: the previous identity is there again
+        for name in backups:
+            target = name[1:].rsplit(".", 2)[0]
+            real(self.path / name, self.path / target)
+        for name in [n for n in os.listdir(self.path) if n.endswith(".tmp")]:
+            os.unlink(self.path / name)
+        Identity.load(self.path, "leftover passphrase 419")
+
+    def test_a_backup_of_a_missing_file_or_a_broken_identity_stops_the_save(self):
+        backup = self.path / ".signing_private.pem.0123456789abcdef.bak"
+        backup.write_bytes(b"previous key")
+        os.unlink(self.path / "signing_private.pem")
+        with self.assertRaises(identity_module.IdentityError):
+            self._captured(
+                lambda: self.identity.save(self.path, "leftover passphrase 419", overwrite=True)
+            )
+        self.assertTrue(backup.exists())
+
+        shutil.rmtree(self.path)
+        self.identity.save(self.path, "leftover passphrase 419")
+        backup = self.path / ".identity.json.0123456789abcdef.bak"
+        backup.write_bytes(b"{}")
+        (self.path / "encryption_public.pem").write_bytes(b"not the key of this identity")
+        with self.assertRaises(identity_module.IdentityError):
+            self._captured(
+                lambda: self.identity.save(self.path, "leftover passphrase 419", overwrite=True)
+            )
+        self.assertTrue(backup.exists())
+
+    def test_a_fifo_at_an_identity_file_does_not_block_the_backup_copy(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("no FIFOs here")
+        from openssl_encrypt.modules.file_permissions import PermissionLevel, create_secure_file
+
+        fifo = Path(self.tmp) / "fifo"
+        os.mkfifo(fifo)
+        backup = Path(self.tmp) / "fifo.bak"
+        with self.assertRaises(OSError):  # returns at once instead of waiting for a writer
+            identity_module._copy_identity_file(
+                fifo, backup, PermissionLevel.OWNER_ONLY, create_secure_file
+            )
+        self.assertFalse(backup.exists())
+
+    def test_rollback_failure_text_shows_the_directory_escaped(self):
+        odd = Path(self.tmp) / "odd\x1b[31mdir"
+        self.identity.save(odd, "leftover passphrase 419")
+        real = os.replace
+        calls = []
+
+        def replace(src, dst, *args, **kwargs):
+            calls.append(dst)
+            if len(calls) >= 2:
+                raise OSError(28, "No space left on device")
+            return real(src, dst, *args, **kwargs)
+
+        with mock.patch.object(os, "replace", replace):
+            with self.assertRaises(OSError) as caught:
+                self._captured(lambda: self.identity.save(odd, "second 419 phrase", overwrite=True))
+        self.assertIn("could not be put back", str(caught.exception))
+        self.assertNotIn("\x1b", str(caught.exception))
 
     def test_a_backup_that_cannot_be_removed_is_named(self):
         real = os.unlink

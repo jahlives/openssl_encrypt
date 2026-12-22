@@ -103,5 +103,52 @@ class TestNoVerdict(unittest.TestCase):
         self.assertNotIn("integrity plugin not configured", source)
 
 
+class TestOnlyLiteralVerdictsCount(unittest.TestCase):
+    """gitlab#419: true is a pass, false a mismatch, everything else no verdict."""
+
+    HASH = "ab" * 32
+
+    def _verify(self, answer):
+        plugin = integrity_plugin.IntegrityPlugin.__new__(integrity_plugin.IntegrityPlugin)
+        with mock.patch.object(plugin, "_make_request", return_value=answer, create=True):
+            return plugin.verify("file-id", self.HASH)
+
+    def test_literal_true_and_false(self):
+        self.assertEqual(self._verify({"match": True}), (True, {"match": True}))
+        match, details = self._verify({"match": False, "warning": "changed"})
+        self.assertIs(match, False)
+        self.assertEqual(details["warning"], "changed")
+
+    def test_everything_else_is_no_verdict(self):
+        for answer in (
+            {"match": "false"},
+            {"match": "true"},
+            {"match": 1},
+            {"match": 0},
+            {"match": None},
+            {},
+            {"warning": "x"},
+            ["match", True],
+            [{"match": True}],
+            "true",
+            None,
+            7,
+        ):
+            with self.subTest(answer=answer):
+                with self.assertRaises(integrity_plugin.IntegrityPluginError):
+                    self._verify(answer)
+
+    def test_decrypt_sends_an_error_of_the_plugin_to_the_no_verdict_handling(self):
+        source = inspect.getsource(crypt_core.decrypt_file)
+        verify = source.index("plugin.verify(file_id, current_hash)")
+        handler = source.index("except Exception as e:", verify)
+        self.assertIn("_integrity_no_verdict = ", source[handler : handler + 200])
+
+    def test_the_servers_warning_is_escaped_before_it_is_shown(self):
+        source = inspect.getsource(crypt_core.decrypt_file)
+        start = source.index("warning_msg = ")
+        self.assertIn("sanitize_for_display(", source[start : start + 200])
+
+
 if __name__ == "__main__":
     unittest.main()
