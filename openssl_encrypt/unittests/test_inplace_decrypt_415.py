@@ -253,6 +253,66 @@ class TestArmoredRecipientFileInPlace(_Recipient):
         self.assertFalse(os.path.islink(link))
         self.assertEqual(self._text(link), b"gitlab#415\n")
 
+    def _in_a_directory_that_takes_no_new_file(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root creates files anywhere")
+        folder = os.path.join(self.tmp, "readonly")
+        os.mkdir(folder)
+        asc = self._for_alice(os.path.join("readonly", "msg.enc.asc"), "--armor")
+        os.chmod(folder, 0o555)
+        self.addCleanup(os.chmod, folder, 0o755)
+        return folder, asc
+
+    def test_a_directory_that_takes_no_sibling(self):
+        """A file of the user in a directory they cannot create files in.
+        The 1.4 line writes it through as release 1.4.9 ran there (with a
+        warning that --quiet does not silence); 1.5 refuses and says why."""
+        folder, asc = self._in_a_directory_that_takes_no_new_file()
+        before = self._text(asc)
+        code, err = self._open_in_place(asc, "--quiet")
+        if hasattr(crypt_cli, "_DIRECTORY_NOT_WRITABLE"):
+            self.assertEqual(code, 0, err[-800:])
+            self.assertIn("rewritten in place because its directory is not writable", err)
+            self.assertEqual(self._text(asc), b"gitlab#415\n")
+            self.assertEqual(stat.S_IMODE(os.stat(asc).st_mode) & 0o077, 0)
+        else:
+            self.assertEqual(code, 1)
+            self.assertIn("could not be created beside the input", err)
+            self.assertIn("not rewritten in place", err)
+            self.assertEqual(self._text(asc), before)
+        self.assertEqual(os.listdir(folder), ["msg.enc.asc"])
+
+    def test_a_wrong_passphrase_there_leaves_the_file(self):
+        folder, asc = self._in_a_directory_that_takes_no_new_file()
+        before = self._text(asc)
+        code, _err = self._open_in_place(asc, "--quiet", prompt="not-the-passphrase")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self._text(asc), before)
+
+    def test_an_interrupt_after_the_write_leaves_no_plaintext_copy(self):
+        """Ctrl-C between the write and the rename: the complete staged
+        plaintext is overwritten and removed, not left and not just unlinked."""
+        asc = self._for_alice("msg.asc", "--armor")
+        before = self._text(asc)
+        shredded = []
+        real = crypt_cli.secure_shred_file
+
+        def spy(path, *args, **kwargs):
+            shredded.append(os.path.basename(str(path)))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(
+            crypt_cli, "_install_in_place_plaintext", side_effect=KeyboardInterrupt
+        ), mock.patch.object(crypt_cli, "secure_shred_file", spy):
+            try:
+                code, _err = self._open_in_place(asc, "--quiet")
+            except KeyboardInterrupt:
+                code = 130
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self._text(asc), before)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["msg.asc", "plain.txt"])
+        self.assertTrue(any(name.startswith(".msg.asc.") for name in shredded), shredded)
+
     def test_a_binary_recipient_file_in_place_still_works(self):
         enc = self._for_alice("msg.enc")
         code, err = self._open_in_place(enc, "--quiet")

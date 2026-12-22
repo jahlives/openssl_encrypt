@@ -8665,7 +8665,13 @@ def _report_output_after_failed_hide(output_file, ciphertext) -> None:
         )
 
 
-def _stage_in_place_plaintext(target: str) -> str:
+#: What the creation of a sibling answers when the directory cannot take one.
+_DIRECTORY_NOT_WRITABLE = frozenset(
+    os.strerror(code) for code in (errno.EACCES, errno.EPERM, errno.EROFS)
+)
+
+
+def _stage_in_place_plaintext(target: str) -> Optional[str]:
     """Create the file an in-place decryption is written to first (gitlab#415).
 
     A sibling of ``target`` with a random name, created exclusively, without
@@ -8676,12 +8682,24 @@ def _stage_in_place_plaintext(target: str) -> str:
         target: The file the user named, which the plaintext will replace.
 
     Returns:
-        str: The path of the empty staging file.
+        Optional[str]: The path of the empty staging file; None when the
+        directory takes no new file and the target is written through.
     """
     directory = os.path.dirname(os.path.abspath(target))
     stage = os.path.join(directory, f".{os.path.basename(target)}.{uuid.uuid4().hex[:12]}.tmp")
     error = _reserve_output_path(stage)
     if error:
+        if error in _DIRECTORY_NOT_WRITABLE:
+            # 1.4 line: release 1.4.9 did not stage, so the command line ran in
+            # a directory the user cannot create files in (a file of the user
+            # in a root-owned directory). It runs again - written through, as
+            # there - but says what that means. 1.5 refuses.
+            eprint(
+                f"Warning: {sanitize_for_display(str(target))} is rewritten in place because "
+                f"its directory is not writable ({error}); a failure during the write "
+                "can leave neither the ciphertext nor the complete plaintext."
+            )
+            return None
         eprint(
             "Error: the temporary file for --overwrite could not be created beside "
             f"the input: {error}"
@@ -16126,7 +16144,8 @@ def main_with_args(args=None):
                                     _in_place_stage = None
                                     if args.overwrite and source_input != args.input:
                                         _in_place_stage = _stage_in_place_plaintext(output_file)
-                                        temp_files_to_cleanup.append(_in_place_stage)
+                                        if _in_place_stage:
+                                            temp_files_to_cleanup.append(_in_place_stage)
                                     # Decrypt
                                     try:
                                         # gitlab#321: the return value (a bytes copy of the
@@ -16154,11 +16173,15 @@ def main_with_args(args=None):
                                                 _in_place_stage, output_file
                                             )
                                             temp_files_to_cleanup.remove(_in_place_stage)
-                                    except Exception as e:
-                                        # partial plaintext is not left beside the user's file until exit
+                                    except BaseException as e:
+                                        # Neither a part nor - after an interrupt between the write and
+                                        # the rename - a complete copy of the plaintext is left beside
+                                        # the user's file, or plainly unlinked: it is overwritten first.
                                         _discard_in_place_stage(
                                             _in_place_stage, temp_files_to_cleanup
                                         )
+                                        if not isinstance(e, Exception):
+                                            raise  # an interrupt or an exit keeps its meaning
                                         _report_asymmetric_decrypt_failure(args, e)
                                         sys.exit(1)
                                     # gitlab#349: the reservation IS the result now.
