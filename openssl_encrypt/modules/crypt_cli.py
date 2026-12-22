@@ -9,10 +9,10 @@ functionality from the core and utils modules.
 import argparse
 import atexit
 import base64
+import errno
 import getpass
 import json
 import logging
-import errno
 import os
 import re
 import secrets
@@ -8360,6 +8360,14 @@ def _store_password_in_keyring(args, secret) -> bool:
     return True
 
 
+#: gitlab#424: said instead of a decoding / encoding error, whose text names a
+#: byte or character of the password and where it stands.
+_PASSWORD_NOT_TEXT = (
+    "Error: the password could not be read as text in the encoding of this "
+    "environment. Give it in a file or descriptor, or fix the locale."
+)
+
+
 class _DispatchFailed(BaseException):
     """A dispatch branch failed after it reported why (gitlab#420).
 
@@ -11221,15 +11229,25 @@ def main_with_args(args=None):
                     if password_file == "-":
                         args.password = sys.stdin.readline().rstrip("\n")
                     else:
-                        with open(password_file, "r") as f:
+                        with open(password_file, "r", errors="surrogateescape") as f:
                             args.password = f.readline().rstrip("\n")
+                except UnicodeError:
+                    # gitlab#424: the error text names a byte of the password and its
+                    # position; a fixed message instead
+                    eprint(_PASSWORD_NOT_TEXT)
+                    sys.exit(1)
                 except OSError as e:
                     eprint(f"Error reading password file: {sanitize_for_display(str(e))}")
                     sys.exit(1)
             elif password_fd is not None:
                 try:
-                    with os.fdopen(password_fd, "r", closefd=False) as f:
+                    with os.fdopen(password_fd, "r", closefd=False, errors="surrogateescape") as f:
                         args.password = f.readline().rstrip("\n")
+                except UnicodeError:
+                    # gitlab#424: the error text names a byte of the password and its
+                    # position; a fixed message instead
+                    eprint(_PASSWORD_NOT_TEXT)
+                    sys.exit(1)
                 except OSError as e:
                     eprint(f"Error reading from fd {password_fd}: {e}")
                     sys.exit(1)
@@ -11506,6 +11524,18 @@ def main_with_args(args=None):
         pbkdf2_iters = getattr(args, "pbkdf2_iterations", 0) or 0
 
         derived: bytearray = None
+        # gitlab#424: encoded as everywhere else on the command line. A strict
+        # encode raised an error whose text shows the character and its
+        # position, and the handler below printed it.
+        try:
+            _derive_password_bytes = (
+                password_to_bytes(derive_password)
+                if isinstance(derive_password, str)
+                else derive_password
+            )
+        except ValueError as error:
+            eprint(f"Error: {error}")
+            sys.exit(1)
         # gitlab#289: derive-password's output is externally consumed and must
         # stay byte-stable. It historically derived with the quiet-variant
         # stretch flag (quiet=True, pre-fix); pin that explicitly so the
@@ -11520,11 +11550,7 @@ def main_with_args(args=None):
                 # dropped again, with a warning (see the context manager)
                 with derive_password_149_stage_drop():
                     key, _, _ = generate_key(
-                        password=(
-                            derive_password.encode("utf-8")
-                            if isinstance(derive_password, str)
-                            else derive_password
-                        ),
+                        password=_derive_password_bytes,
                         salt=salt,
                         hash_config=hash_config,
                         pbkdf2_iterations=pbkdf2_iters,
@@ -11535,6 +11561,9 @@ def main_with_args(args=None):
                         hsm_pepper=hsm_pepper,
                         format_version=9,
                     )
+            except UnicodeError:
+                eprint(f"Error during key derivation: {_PASSWORD_NOT_TEXT}")
+                sys.exit(1)
             except Exception as e:
                 eprint(f"Error during key derivation: {e}")
                 sys.exit(1)
@@ -11852,8 +11881,13 @@ def main_with_args(args=None):
                         if password_file == "-":
                             args.password = sys.stdin.readline().rstrip("\n")
                         else:
-                            with open(password_file, "r") as f:
+                            with open(password_file, "r", errors="surrogateescape") as f:
                                 args.password = f.readline().rstrip("\n")
+                    except UnicodeError:
+                        # gitlab#424: the error text names a byte of the password and its
+                        # position; a fixed message instead
+                        eprint(_PASSWORD_NOT_TEXT)
+                        sys.exit(1)
                     except OSError as e:
                         eprint(
                             f"Error reading password file: {sanitize_for_display(str(e))}",
@@ -11862,8 +11896,15 @@ def main_with_args(args=None):
                         sys.exit(1)
                 elif password_fd is not None:
                     try:
-                        with os.fdopen(password_fd, "r", closefd=False) as f:
+                        with os.fdopen(
+                            password_fd, "r", closefd=False, errors="surrogateescape"
+                        ) as f:
                             args.password = f.readline().rstrip("\n")
+                    except UnicodeError:
+                        # gitlab#424: the error text names a byte of the password and its
+                        # position; a fixed message instead
+                        eprint(_PASSWORD_NOT_TEXT)
+                        sys.exit(1)
                     except OSError as e:
                         eprint(f"Error reading from fd {password_fd}: {e}", file=sys.stderr)
                         sys.exit(1)
@@ -12313,8 +12354,13 @@ def main_with_args(args=None):
                             if rekey_pw_file == "-":
                                 rekey_pw_arg = sys.stdin.readline().rstrip("\n")
                             else:
-                                with open(rekey_pw_file, "r") as f:
+                                with open(rekey_pw_file, "r", errors="surrogateescape") as f:
                                     rekey_pw_arg = f.readline().rstrip("\n")
+                        except UnicodeError:
+                            # gitlab#424: the error text names a byte of the password and its
+                            # position; a fixed message instead
+                            eprint(_PASSWORD_NOT_TEXT)
+                            sys.exit(1)
                         except OSError as e:
                             eprint(
                                 f"Error reading rekey password file: {sanitize_for_display(str(e))}",
@@ -12323,8 +12369,15 @@ def main_with_args(args=None):
                             sys.exit(1)
                     elif rekey_pw_fd is not None:
                         try:
-                            with os.fdopen(rekey_pw_fd, "r", closefd=False) as f:
+                            with os.fdopen(
+                                rekey_pw_fd, "r", closefd=False, errors="surrogateescape"
+                            ) as f:
                                 rekey_pw_arg = f.readline().rstrip("\n")
+                        except UnicodeError:
+                            # gitlab#424: the error text names a byte of the password and its
+                            # position; a fixed message instead
+                            eprint(_PASSWORD_NOT_TEXT)
+                            sys.exit(1)
                         except OSError as e:
                             eprint(
                                 f"Error reading from rekey fd {rekey_pw_fd}: {e}",
