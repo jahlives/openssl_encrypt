@@ -4592,7 +4592,7 @@ def handle_keyserver_command(args):
                     sys.exit(1)
                 import getpass
 
-                password = getpass.getpass("Keyserver account password: ")
+                password = _prompt_password("Keyserver account password: ")
                 if not password:
                     eprint("\n✗ Login failed: no password entered")
                     sys.exit(1)
@@ -4739,7 +4739,7 @@ def handle_keyserver_command(args):
         # Prompt for passphrase
         import getpass
 
-        passphrase = getpass.getpass(f"Enter passphrase for '{identity_name}': ")
+        passphrase = _prompt_password(f"Enter passphrase for '{identity_name}': ")
 
         try:
             identity = store.get_by_name(
@@ -5650,7 +5650,7 @@ def _keystore_password_from_file(path: str, args=None, decrypting: bool = False)
             eprint(f"Error: {error}")
             sys.exit(1)
         eprint(f"Warning: {error}")
-        return getpass.getpass("Enter keystore password: ")
+        return _prompt_password("Enter keystore password: ")
 
 
 def _abort_keystore_encrypt(error: Exception) -> None:
@@ -7302,7 +7302,7 @@ def _resolve_second_password(args):
         import getpass
 
         return _second_password_bytes(
-            getpass.getpass("Enter second password (hidden keyed mode): ")
+            _prompt_password("Enter second password (hidden keyed mode): ")
         )
     return None
 
@@ -7421,7 +7421,7 @@ def _resolve_second_password_with_fallback(args, explicit_second_password):
     except OSError:
         return None
 
-    entered = getpass.getpass("Enter second password (blank to abort): ")
+    entered = _prompt_password("Enter second password (blank to abort): ")
     return _second_password_bytes(entered) if entered else None
 
 
@@ -10257,7 +10257,7 @@ def main_with_args(args=None):
                 return 1
 
             if not args.password:
-                args.password = getpass.getpass("Enter master password for USB encryption: ")
+                args.password = _prompt_password("Enter master password for USB encryption: ")
 
             # gitlab#351: a NEW master password is checked against the policy.
             # On a drive whose keystore.encrypted is kept, the password is the
@@ -10482,7 +10482,7 @@ def main_with_args(args=None):
                 return 1
 
             if not args.password:
-                args.password = getpass.getpass("Enter master password for USB verification: ")
+                args.password = _prompt_password("Enter master password for USB verification: ")
 
             # Build hash config from current args (using correct key format for verify)
             hash_config = {}
@@ -14138,7 +14138,7 @@ def main_with_args(args=None):
                         keyfile_password = password
                     else:
                         # Get a separate password for the keyfile
-                        keyfile_password = getpass.getpass(
+                        keyfile_password = _prompt_password(
                             "Enter password to encrypt the private key in keyfile: "
                         ).encode()
 
@@ -14274,7 +14274,7 @@ def main_with_args(args=None):
                                 keyfile_password = password
                             else:
                                 # Ask for the keyfile password
-                                keyfile_password = getpass.getpass(
+                                keyfile_password = _prompt_password(
                                     "Enter password to decrypt the private key in keyfile: "
                                 ).encode()
 
@@ -14639,10 +14639,10 @@ def main_with_args(args=None):
                                         args.keystore_password_file, args
                                     )
                                 else:
-                                    keystore_password = getpass.getpass(
+                                    keystore_password = _prompt_password(
                                         "Enter new keystore password: "
                                     )
-                                    confirm = getpass.getpass("Confirm new keystore password: ")
+                                    confirm = _prompt_password("Confirm new keystore password: ")
                                     if keystore_password != confirm:
                                         if not args.quiet:
                                             eprint("Passwords do not match")
@@ -14682,7 +14682,7 @@ def main_with_args(args=None):
                                 args.keystore_password_file, args
                             )
                         else:
-                            keystore_password = getpass.getpass("Enter keystore password: ")
+                            keystore_password = _prompt_password("Enter keystore password: ")
 
                         _remember_keystore_password(args, keystore_password)
 
@@ -15297,8 +15297,10 @@ def main_with_args(args=None):
                                     args.keystore_password_file, args
                                 )
                             else:
-                                keystore_password = getpass.getpass("Enter new keystore password: ")
-                                confirm = getpass.getpass("Confirm new keystore password: ")
+                                keystore_password = _prompt_password(
+                                    "Enter new keystore password: "
+                                )
+                                confirm = _prompt_password("Confirm new keystore password: ")
                                 if keystore_password != confirm:
                                     if not args.quiet:
                                         eprint("Passwords do not match")
@@ -15336,7 +15338,7 @@ def main_with_args(args=None):
                             args.keystore_password_file, args
                         )
                     else:
-                        keystore_password = getpass.getpass("Enter keystore password: ")
+                        keystore_password = _prompt_password("Enter keystore password: ")
 
                     _remember_keystore_password(args, keystore_password)
 
@@ -15805,7 +15807,7 @@ def main_with_args(args=None):
                                         or recipient_metadata.protection.level
                                         != ProtectionLevel.HSM_ONLY
                                     ):
-                                        recipient_passphrase = getpass.getpass(
+                                        recipient_passphrase = _prompt_password(
                                             f"Passphrase for identity '{sanitize_for_display(str(args.key_identity))}': "
                                         )
 
@@ -16002,7 +16004,7 @@ def main_with_args(args=None):
                                 not recipient_metadata.protection
                                 or recipient_metadata.protection.level != ProtectionLevel.HSM_ONLY
                             ):
-                                recipient_passphrase = getpass.getpass(
+                                recipient_passphrase = _prompt_password(
                                     f"Passphrase for identity '{sanitize_for_display(str(args.key_identity))}': "
                                 )
 
@@ -16465,7 +16467,7 @@ def main_with_args(args=None):
                                         keyfile_password = password
                                     else:
                                         # Ask for the keyfile password
-                                        keyfile_password = getpass.getpass(
+                                        keyfile_password = _prompt_password(
                                             "Enter password to decrypt the private key in keyfile: "
                                         ).encode()
 
@@ -16534,7 +16536,7 @@ def main_with_args(args=None):
                                 args.keystore_password_file, args, decrypting=True
                             )
                         else:
-                            keystore_password = getpass.getpass("Enter keystore password: ")
+                            keystore_password = _prompt_password("Enter keystore password: ")
 
                         # Determine key ID if not provided
                         key_id = getattr(args, "key_id", None)
@@ -16670,7 +16672,7 @@ def main_with_args(args=None):
                                     keyfile_password = password
                                 else:
                                     # Ask for the keyfile password
-                                    keyfile_password = getpass.getpass(
+                                    keyfile_password = _prompt_password(
                                         "Enter password to decrypt the private key in keyfile: "
                                     ).encode()
 
@@ -16793,7 +16795,7 @@ def main_with_args(args=None):
                             args.keystore_password_file, args, decrypting=True
                         )
                     else:
-                        keystore_password = getpass.getpass("Enter keystore password: ")
+                        keystore_password = _prompt_password("Enter keystore password: ")
 
                     # Determine key ID if not provided
                     key_id = getattr(args, "key_id", None)
@@ -16918,7 +16920,7 @@ def main_with_args(args=None):
                                     keyfile_password = password
                                 else:
                                     # Ask for the keyfile password
-                                    keyfile_password = getpass.getpass(
+                                    keyfile_password = _prompt_password(
                                         "Enter password to decrypt the private key in keyfile: "
                                     ).encode()
 
@@ -16984,7 +16986,7 @@ def main_with_args(args=None):
                             args.keystore_password_file, args, decrypting=True
                         )
                     else:
-                        keystore_password = getpass.getpass("Enter keystore password: ")
+                        keystore_password = _prompt_password("Enter keystore password: ")
 
                     # Determine key ID if not provided
                     key_id = getattr(args, "key_id", None)

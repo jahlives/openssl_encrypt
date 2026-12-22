@@ -249,6 +249,35 @@ class TestSource(unittest.TestCase):
         for prompt in ("Enter password: ", "Confirm password: ", "Enter new password: "):
             self.assertNotIn('getpass.getpass("%s")' % prompt, source)
 
+    def test_every_prompt_of_the_command_line_goes_through_the_wrapper(self):
+        """Keystore password, identity passphrase, second password, USB master
+        password: the same strict read, the same fixed message."""
+        source = inspect.getsource(crypt_cli)
+        self.assertEqual(source.count("getpass.getpass("), 1)  # the wrapper itself
+
+    def test_the_wrapper_says_nothing_of_the_bytes(self):
+        import getpass
+        from unittest import mock
+
+        error = UnicodeDecodeError("utf-8", b"ab\xe4cd", 2, 3, "invalid continuation byte")
+        with mock.patch.object(getpass, "getpass", side_effect=error), mock.patch.object(
+            crypt_cli, "eprint"
+        ) as said, self.assertRaises(SystemExit) as leaving:
+            crypt_cli._prompt_password("Enter keystore password: ")
+        self.assertEqual(leaving.exception.code, 1)
+        text = " ".join(str(call.args) for call in said.call_args_list)
+        for leak in ("0xe4", "position", "ab", "cd-"):
+            self.assertNotIn(leak, text.replace("could not be read as text", ""))
+        self.assertIn("could not be read as text", text)
+
+    def test_the_wrapper_passes_what_was_entered(self):
+        import getpass
+        from unittest import mock
+
+        with mock.patch.object(getpass, "getpass", return_value="Pässwörd") as asked:
+            self.assertEqual(crypt_cli._prompt_password("Passphrase: "), "Pässwörd")
+        asked.assert_called_once_with("Passphrase: ")
+
     def test_the_fixed_message_names_nothing_of_the_password(self):
         self.assertNotIn("{", crypt_cli._PASSWORD_NOT_TEXT)
         self.assertIn("could not be read as text", crypt_cli._PASSWORD_NOT_TEXT)
