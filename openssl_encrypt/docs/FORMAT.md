@@ -6027,8 +6027,10 @@ published vectors pin it: §13.43 (`key` `18beca25…`, `envelope.wrap_key`
   independent-path files (v11, v12, v14, and v13 with
   `xor_mode: "independent"`) when asked, without applying it: such a header
   claims PBKDF2 rounds its key never received. From 1.4.10 no writer emits
-  the member there (a request for it is refused or the count is dropped
-  with a warning), and a reader MUST ignore it on the independent path —
+  the member for a new derivation (a request for it is refused or the
+  count is dropped with a warning; adding or removing a recovery slot
+  re-wraps under the existing derivation and keeps the header's record
+  as it is), and a reader MUST ignore it on the independent path —
   it MUST NOT run PBKDF2 for it and MUST NOT take it for key stretching.
   1.4.x applies it on 13-sequential files (`kdf_flag_variant: "loud"`
   recorded); a canonical writer emits neither;
