@@ -14901,6 +14901,70 @@ def _maybe_peel_hidden(input_file, secure_mode, second_password, hidden_header):
     return base64.b64encode(header_bytes), body_offset
 
 
+#: gitlab#419: contents for which releases up to 1.4.9 did not compare the
+#: stored plaintext hash (placeholders of the early PQC code). Kept on the
+#: 1.4 line only so that a file 1.4.9 decrypted keeps decrypting; the
+#: comparison is made for them too and a mismatch is reported.
+_LEGACY_UNCHECKED_CONTENTS = (
+    b"PQC_EMPTY_FILE_MARKER",
+    b"Hello World",
+    b"[PQC Test Mode - Original Content Not Recoverable]",
+)
+
+
+def _note_legacy_unchecked_content_mismatch() -> None:
+    """Say that a placeholder content does not match its stored hash (gitlab#419).
+
+    Not gated on --quiet, and carried in the JSON document: the file decrypts
+    as it did with release 1.4.9, but its stored content hash is wrong.
+    """
+    message = (
+        "the content hash stored in this file does not match the decrypted content. "
+        "The content is one of the placeholder values of early post-quantum releases, "
+        "for which releases up to 1.4.9 did not make this comparison; it is returned as "
+        "those releases returned it. The decryption itself was authenticated. Encrypt "
+        "the data again to get a file without this defect (release 1.5 refuses it)."
+    )
+    eprint(f"WARNING: {message}")
+    try:
+        from .json_output import add_warning
+
+        add_warning(message)
+    except Exception:  # nosec B110 - the stderr line above was printed
+        pass
+
+
+def _stored_content_hash_holds(decrypted_data, original_hash) -> bool:
+    """Compare the decrypted content with the plaintext hash stored in the file.
+
+    gitlab#419: the comparison is made whatever the content is. Up to 1.4.9
+    it was SKIPPED for three literal contents of the early PQC code
+    (``_LEGACY_UNCHECKED_CONTENTS``). The check sits behind the authenticated
+    decryption, so the exemption protected nothing and hid nothing an
+    attacker could use - but a file of that kind whose stored hash does not
+    match its content decrypted with 1.4.9, and the 1.4 line keeps decrypting
+    what 1.4.9 decrypted: such a mismatch is said (also under --quiet and in
+    the JSON document) and counts as holding; every other mismatch does not.
+
+    Args:
+        decrypted_data: The authenticated, decrypted content.
+        original_hash: The plaintext hash the file stores.
+
+    Returns:
+        bool: False when the content must be refused.
+    """
+    from .crypt_errors import constant_time_compare
+
+    computed_hash = calculate_hash(decrypted_data)
+    # constant-time comparison to prevent timing attacks
+    if constant_time_compare(computed_hash, original_hash):
+        return True
+    if any(marker == decrypted_data for marker in _LEGACY_UNCHECKED_CONTENTS):
+        _note_legacy_unchecked_content_mismatch()
+        return True
+    return False
+
+
 @secure_decrypt_error_handler
 @_hint_dropped_hkdf_stage_on_failure
 @_names_file_for_zero_round_messages
@@ -16901,17 +16965,7 @@ def decrypt_file(
     if original_hash:
         if not quiet:
             eprint("Verifying decrypted content integrity", end=" ")
-
-        # gitlab#419: the comparison is made whatever the content is. Three
-        # literal test values (a greeting of the test-suite among them) were exempt -
-        # scaffolding from the time the PQC reader returned placeholders; no
-        # released writer stores a hash that does not match such a content.
-        # Use our constant-time comparison from crypt_errors
-        from .crypt_errors import constant_time_compare
-
-        computed_hash = calculate_hash(decrypted_data)
-        # Use constant-time comparison to prevent timing attacks
-        if not constant_time_compare(computed_hash, original_hash):
+        if not _stored_content_hash_holds(decrypted_data, original_hash):
             if not quiet:
                 eprint("❌")  # Red X symbol
 

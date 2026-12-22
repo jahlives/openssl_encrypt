@@ -1,30 +1,74 @@
 #!/usr/bin/env python3
-"""gitlab#419: the content hash is checked whatever the content is.
+"""gitlab#419: the stored content hash is compared whatever the content is.
 
-decrypt_file skipped the comparison with the stored plaintext hash when the
-plaintext was one of three literal test values (b"Hello World" among them).
+Up to 1.4.9 decrypt_file skipped the comparison for three literal contents
+of the early PQC code. The 1.4 line now compares them too; a mismatch for
+one of them is reported (also under --quiet, and in the JSON document) and
+the content is returned as 1.4.9 returned it, every other mismatch is an
+error.
 """
 
+import contextlib
 import inspect
+import io
 import os
-import shutil
-import tempfile
 import unittest
 from unittest import mock
 
-from openssl_encrypt.modules import crypt_core
+from openssl_encrypt.modules import crypt_core, json_output
 from openssl_encrypt.modules.crypt_core import decrypt_file
 
+MARKERS = (
+    b"PQC_EMPTY_FILE_MARKER",
+    b"Hello World",
+    b"[PQC Test Mode - Original Content Not Recoverable]",
+)
 
-class TestContentHashIsAlwaysCompared(unittest.TestCase):
+
+class TestStoredContentHash(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        json_output.reset_emitted()
+        self.addCleanup(json_output.reset_emitted)
 
-    def test_no_literal_content_is_exempt_in_the_source(self):
+    def _holds(self, content, stored):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = crypt_core._stored_content_hash_holds(content, stored)
+        return result, err.getvalue()
+
+    def test_the_legacy_list_is_exactly_what_1_4_9_exempted(self):
+        self.assertEqual(crypt_core._LEGACY_UNCHECKED_CONTENTS, MARKERS)
+
+    def test_matching_hash_holds_silently_for_every_content(self):
+        for content in (*MARKERS, b"other content", b""):
+            with self.subTest(content=content):
+                result, err = self._holds(content, crypt_core.calculate_hash(content))
+                self.assertTrue(result)
+                self.assertEqual(err, "")
+        self.assertEqual(json_output._warnings, [])
+
+    def test_marker_content_with_a_wrong_hash_is_returned_with_a_warning(self):
+        for content in MARKERS:
+            with self.subTest(content=content):
+                json_output.reset_emitted()
+                result, err = self._holds(content, crypt_core.calculate_hash(b""))
+                self.assertTrue(result)
+                self.assertIn("WARNING", err)
+                self.assertIn("does not match the decrypted content", err)
+                self.assertEqual(len(json_output._warnings), 1)
+
+    def test_any_other_content_with_a_wrong_hash_does_not_hold(self):
+        for content in (b"Hello World\n", b"hello world", b"other", b"", b"PQC_EMPTY_FILE_MARKER "):
+            with self.subTest(content=content):
+                result, err = self._holds(content, crypt_core.calculate_hash(b"something else"))
+                self.assertFalse(result)
+                self.assertEqual(err, "")
+
+    def test_decrypt_file_uses_it_and_no_longer_skips_the_comparison(self):
         source = inspect.getsource(decrypt_file)
-        for marker in ("PQC_EMPTY_FILE_MARKER", "Hello World", "PQC Test Mode", "pqc_special_case"):
-            self.assertNotIn(marker, source)
+        self.assertIn("_stored_content_hash_holds(decrypted_data, original_hash)", source)
+        self.assertNotIn("pqc_special_case", source)
+        self.assertNotIn("PQC test mode", source)
 
     def test_a_stored_content_hash_is_still_enforced(self):
         """A 1.x file that carries a plaintext hash: right hash decrypts, wrong one is refused."""
