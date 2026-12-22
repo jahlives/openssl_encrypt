@@ -347,6 +347,107 @@ _STAGED_DIR_FD_SUPPORTED = (
 )
 
 
+def _output_is_a_stream(output_file) -> bool:
+    """Whether a streamed decryption writes INTO its output instead of replacing it.
+
+    True for the fixed stream names, for a path the command line claimed as a
+    stream, and for an existing entry that is neither a regular file nor a
+    directory (a FIFO, a device - also behind a link; whether it may be
+    written is decided by the output writer when the data is delivered).
+
+    Args:
+        output_file: The destination of the plaintext.
+    """
+    from .crypt_utils import (
+        OUTPUT_STREAM,
+        PASSTHROUGH_OUTPUT_NAMES,
+        PASSTHROUGH_OUTPUT_PREFIXES,
+        output_claim,
+    )
+
+    name = os.fspath(output_file)
+    if name in PASSTHROUGH_OUTPUT_NAMES or name.startswith(PASSTHROUGH_OUTPUT_PREFIXES):
+        return True
+    claim = output_claim(name)
+    if claim is not None and claim[0] == OUTPUT_STREAM:
+        return True
+    try:
+        entry = os.stat(name)
+    except OSError:
+        return False
+    return not (stat.S_ISREG(entry.st_mode) or stat.S_ISDIR(entry.st_mode))
+
+
+def _stream_staging_place(output_file):
+    """Where the plaintext for a stream output is staged until it is verified.
+
+    Beside the stream when its directory is the user's to write in (a FIFO in
+    a working directory); otherwise - ``/dev``, ``/proc``, a directory without
+    write permission - in a private directory (0700) of the temporary area.
+
+    Args:
+        output_file: The stream the plaintext goes to.
+
+    Returns:
+        ``(private_dir, staging_name)``: ``private_dir`` is None when the
+        stream's own directory is used; ``staging_name`` is what the staging
+        file is named after (it is never created itself).
+    """
+    name = os.fspath(output_file)
+    directory = os.path.dirname(os.path.abspath(name))
+    beside = (
+        not name.startswith(("/dev/", "/proc/"))
+        and not directory.startswith(("/dev", "/proc"))
+        and os.access(directory, os.W_OK | os.X_OK)
+    )
+    if beside:
+        return None, name
+    private_dir = tempfile.mkdtemp(prefix="openssl_encrypt_stream_")
+    return private_dir, os.path.join(private_dir, "plaintext")
+
+
+def _remove_private_staging_dir(private_dir) -> None:
+    """Remove the private staging directory of a stream output, if there is one."""
+    if not private_dir:
+        return
+    try:
+        os.rmdir(private_dir)
+    except OSError:
+        pass
+
+
+def _deliver_staged_to_stream(staged, output_file) -> None:
+    """Copy verified, staged plaintext into the stream it is meant for (gitlab#423).
+
+    The stream is opened through the output writer - a device, or a FIFO of
+    the user, under the claim of the run - and only now, after every check of
+    the data has passed. ``/dev/stdout`` and ``/dev/stderr`` get the two
+    newlines the buffered path writes there.
+
+    Args:
+        staged: The staging file, complete and closed for writing.
+        output_file: The stream.
+
+    Raises:
+        DecryptionError: The staged data can no longer be read back.
+        ValidationError: The writer refuses the destination.
+    """
+    from .crypt_utils import open_distinct_output
+
+    source = staged.open_for_reading()
+    try:
+        with open_distinct_output(output_file) as out:
+            while True:
+                block = os.read(source, _STAGED_OVERWRITE_CHUNK)
+                if not block:
+                    break
+                out.write(block)
+            if os.fspath(output_file) in ("/dev/stdout", "/dev/stderr"):
+                out.write(b"\n\n")
+    finally:
+        os.close(source)
+
+
 class _StagedPlaintext:
     """The ``.part`` a streamed decryption writes before its data is verified.
 
@@ -420,6 +521,26 @@ class _StagedPlaintext:
         except OSError:
             self._kept_fd = None
         return os.fdopen(fd, "wb")
+
+    def open_for_reading(self) -> int:
+        """A read descriptor of the very file that was written (gitlab#423).
+
+        Taken from the descriptor kept since creation, never from the name:
+        the name sits in a directory where it could have been replaced.
+
+        Returns:
+            int: A descriptor positioned at the start; the caller closes it.
+
+        Raises:
+            DecryptionError: No descriptor of the staged file is left.
+        """
+        if self._kept_fd is None:
+            raise DecryptionError(
+                "The staged output can no longer be read back; nothing was written"
+            )
+        source = os.dup(self._kept_fd)
+        os.lseek(source, 0, os.SEEK_SET)
+        return source
 
     def _lstat_name(self) -> Optional[os.stat_result]:
         """``lstat`` of the staged name, or None when the name is gone."""
@@ -1233,6 +1354,8 @@ class StreamingDecryptor:
             decrypted_chunks: Optional[List[bytes]] = [] if output_file is None else None
             fout = None
             staged: Optional[_StagedPlaintext] = None
+            stream_output = False
+            private_dir: Optional[str] = None
             try:
                 if output_file is not None:
                     # Stage plaintext to a temp file in the destination
@@ -1242,7 +1365,15 @@ class StreamingDecryptor:
                     # plaintext, left partial output behind on mid-stream
                     # failures, and destroyed any pre-existing file at the
                     # destination even when verification failed.
-                    staged = _StagedPlaintext(output_file)
+                    # gitlab#423: a FIFO, a device or a stream name is not
+                    # replaced by a file - the verified plaintext is copied
+                    # into it afterwards (see _stream_staging_place).
+                    stream_output = _output_is_a_stream(output_file)
+                    if stream_output:
+                        private_dir, staging_name = _stream_staging_place(output_file)
+                        staged = _StagedPlaintext(staging_name)
+                    else:
+                        staged = _StagedPlaintext(output_file)
                     fout = staged.open()
 
                 while fin.tell() < chunks_end:
@@ -1390,12 +1521,23 @@ class StreamingDecryptor:
             if output_file is None:
                 return b"".join(decrypted_chunks) if decrypted_chunks else b""
 
-            # All verifications passed: move the staged output into place
-            # atomically (same directory, so same filesystem)
-            staged.commit()
+            # All verifications passed.
+            if stream_output:
+                # The output is a stream: the verified plaintext is copied into
+                # it and the staging file is overwritten and removed. Renaming
+                # the staging file onto the name put a regular plaintext file
+                # on disk where the user's FIFO had been (gitlab#423).
+                _deliver_staged_to_stream(staged, output_file)
+                staged.discard()
+                _remove_private_staging_dir(private_dir)
+            else:
+                # Move the staged output into place atomically (same
+                # directory, so same filesystem)
+                staged.commit()
         except BaseException:
             if staged is not None and staged.path is not None:
                 staged.discard()
+            _remove_private_staging_dir(private_dir)
             raise
         return True
 

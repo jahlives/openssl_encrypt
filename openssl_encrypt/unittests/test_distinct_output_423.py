@@ -796,7 +796,7 @@ class TestArmorOutputs(TestCommandLine):
                     *self.KDF,
                     "--password-file",
                     self.pw,
-                    "-q"
+                    "-q",
                 )
                 self.assertEqual(done.returncode, 0, done.stderr[-600:])
                 result = extra[1] if out is None else src
@@ -830,6 +830,135 @@ class TestArmorOutputs(TestCommandLine):
         self.assertEqual(done.returncode, 0, done.stderr[-600:])
         self.assertEqual(received, [b"gitlab#423\n"])
         self.assertTrue(stat.S_ISFIFO(os.stat(fifo).st_mode))
+
+
+@unittest.skipUnless(POSIX, "POSIX file semantics")
+class TestStreamedDecryptionIntoAStream(TestCommandLine):
+    """A streamed decryption stages its plaintext and renamed the staging
+    file onto the output: the user's FIFO was replaced by a regular plaintext
+    file on disk, and /dev/stdout failed (nothing can be staged in /dev)."""
+
+    locals().update({name: None for name in dir(TestCommandLine) if name.startswith("test_")})
+
+    def setUp(self):
+        super().setUp()
+        self.big = os.path.join(self.tmp, "big.bin")
+        self.data = os.urandom(1024) * 1500  # 1.5 MB: above the threshold below
+        with open(self.big, "wb") as handle:
+            handle.write(self.data)
+        self.enc = os.path.join(self.tmp, "big.enc")
+        done = self._run(
+            "encrypt",
+            "-i",
+            self.big,
+            "-o",
+            self.enc,
+            *self.KDF,
+            "--streaming-threshold",
+            "1M",
+            "--chunk-size",
+            "256K",
+            "--password-file",
+            self.pw,
+            "-q",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        self.assertLess(os.path.getsize(self.enc), len(self.data) * 1.2, "not a streamed file")
+
+    def _into_fifo(self, enc):
+        import threading
+
+        fifo = os.path.join(self.tmp, "p")
+        os.mkfifo(fifo)
+        received = []
+
+        def read():
+            # O_RDWR: this reader never blocks the writer's open and never
+            # sees end-of-file by itself; it reads what arrives in 5 seconds
+            fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                import select
+
+                data = b""
+                while select.select([fd], [], [], 5)[0]:
+                    block = os.read(fd, 1 << 20)
+                    if not block:
+                        break
+                    data += block
+                    if len(data) >= len(self.data):
+                        break
+                received.append(data)
+            finally:
+                os.close(fd)
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        import time
+
+        time.sleep(0.3)
+        done = self._run("decrypt", "-i", enc, "-o", fifo, "--password-file", self.pw, "-q")
+        reader.join(60)
+        return fifo, done, (received or [b""])[0]
+
+    def test_the_fifo_gets_the_plaintext_and_stays_a_fifo(self):
+        fifo, done, received = self._into_fifo(self.enc)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        self.assertEqual(received, self.data)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(fifo).st_mode), "the FIFO was replaced")
+        leftovers = [name for name in os.listdir(self.tmp) if name.endswith(".part")]
+        self.assertEqual(leftovers, [])
+
+    def test_data_that_does_not_verify_never_reaches_the_fifo(self):
+        with open(self.enc, "rb") as handle:
+            content = bytearray(handle.read())
+        content[len(content) // 2] ^= 0x01
+        damaged = os.path.join(self.tmp, "damaged.enc")
+        with open(damaged, "wb") as handle:
+            handle.write(bytes(content))
+        fifo, done, received = self._into_fifo(damaged)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(received, b"")
+        self.assertTrue(stat.S_ISFIFO(os.lstat(fifo).st_mode))
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.endswith(".part")], [])
+
+    def test_standard_output(self):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        env.pop("CRYPT_PASSWORD", None)
+        private = os.path.join(self.tmp, "tmp")
+        os.mkdir(private)
+        env["TMPDIR"] = private
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "openssl_encrypt",
+                "decrypt",
+                "-i",
+                self.enc,
+                "-o",
+                "/dev/stdout",
+                "--password-file",
+                self.pw,
+                "-q",
+            ],
+            capture_output=True,
+            env=env,
+            timeout=300,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        self.assertEqual(done.stdout[: len(self.data)], self.data)
+        self.assertEqual(done.stdout[len(self.data) :], b"\n\n")  # as the buffered path
+        # the staging file and its private directory are gone
+        self.assertEqual(os.listdir(private), [])
+
+    def test_a_regular_output_is_still_renamed_into_place(self):
+        out = os.path.join(self.tmp, "plain.out")
+        done = self._run("decrypt", "-i", self.enc, "-o", out, "--password-file", self.pw, "-q")
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        with open(out, "rb") as handle:
+            self.assertEqual(handle.read(), self.data)
+        self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
 
 
 GOLDEN_RECIPIENT = os.path.join(
