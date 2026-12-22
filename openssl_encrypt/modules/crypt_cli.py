@@ -5613,7 +5613,56 @@ def _pqc_keyfile_keys_belong_together(algorithm, public_key, private_key) -> Opt
                     pass
 
 
-def _check_pqc_keyfile_pair(args, public_key, private_key) -> None:
+#: gitlab#419: a key file of the earliest kind holds its private key without
+#: any wrap ("key_encrypted" absent or false). Nothing in it is protected, so
+#: somebody who can write it can replace the WHOLE pair by their own, and the
+#: pair check cannot notice. The 1.5 line refuses to encrypt with such a key
+#: file; the 1.4 line goes on as release 1.4.9 did and says so also under
+#: --quiet. Decrypting with such a key file is not affected.
+UNWRAPPED_PQC_KEYFILE_REFUSED_ON_ENCRYPT = False
+
+
+def _unwrapped_pqc_keyfile_on_encrypt(args) -> None:
+    """Handle an encryption with a key file whose private key is not wrapped (gitlab#419).
+
+    Args:
+        args: The parsed command line.
+
+    Raises:
+        SystemExit: On the line that refuses.
+    """
+    name = sanitize_for_display(str(getattr(args, "pqc_keyfile", "")))[:200]
+    message = (
+        f"the key file {name} holds its private key without a password wrap (a key "
+        "file of an early release). Nothing in it is protected: anyone who can read it "
+        "has the private key, and anyone who can write it can replace the key pair, so "
+        "that new files are encrypted to them."
+    )
+    if UNWRAPPED_PQC_KEYFILE_REFUSED_ON_ENCRYPT:
+        _refuse_request(
+            args,
+            message + " Create a new key file with --pqc-gen-key and encrypt to that one; "
+            "existing files still decrypt with the old key file.",
+        )
+    eprint(f"WARNING: {message} Create a new key file with --pqc-gen-key.")
+    try:
+        from .json_output import add_warning
+
+        add_warning(message)
+    except Exception:  # nosec B110 - the stderr line above was printed
+        pass
+
+
+def _kem_family(algorithm) -> Optional[str]:
+    """The KEM parameter set an algorithm name stands for (``"768"`` ...), or None."""
+    text = str(getattr(algorithm, "value", algorithm)).lower()
+    for size in ("512", "768", "1024", "128", "192", "256"):
+        if size in text:
+            return ("hqc-" if "hqc" in text else "kem-") + size
+    return None
+
+
+def _check_pqc_keyfile_pair(args, public_key, private_key, stored_algorithm=None) -> None:
     """Refuse to encrypt to a key file whose public key is not its own (gitlab#419).
 
     Args:
@@ -5621,6 +5670,8 @@ def _check_pqc_keyfile_pair(args, public_key, private_key) -> None:
         public_key: The public key read from the key file.
         private_key: The unlocked private key, or None when it could not be
             unlocked.
+        stored_algorithm: The algorithm the key file names (unauthenticated;
+            only used to say why a pair does not fit this run).
 
     Raises:
         SystemExit: When the keys are no pair, or (1.5 line) when the public
@@ -5646,6 +5697,19 @@ def _check_pqc_keyfile_pair(args, public_key, private_key) -> None:
             pass
         return
     if _pqc_keyfile_keys_belong_together(args.algorithm, public_key, private_key) is False:
+        requested = sanitize_for_display(str(getattr(args.algorithm, "value", args.algorithm)))
+        if isinstance(stored_algorithm, str) and _kem_family(stored_algorithm) not in (
+            None,
+            _kem_family(requested),
+        ):
+            made_for = sanitize_for_display(stored_algorithm)[:60]
+            _refuse_request(
+                args,
+                f"the key file {name} says it was made for {made_for}, and its keys are "
+                f"no key pair of {requested}, the algorithm of this run. Nothing was "
+                "encrypted. Use the algorithm the key file was made for, or create a key "
+                "file for this one with --pqc-gen-key.",
+            )
         _refuse_request(
             args,
             f"the public key in the key file {name} does not belong to its private key. "
@@ -13637,12 +13701,13 @@ def main_with_args(args=None):
                         else:
                             # Legacy support for non-encrypted keys (created before our fix)
                             private_key = encrypted_private_key
-                            if not args.quiet:
-                                eprint("WARNING: Using legacy unencrypted private key from keyfile")
+                            _unwrapped_pqc_keyfile_on_encrypt(args)
 
                         # gitlab#419: the public key is outside the key file's
                         # AES-GCM wrap - it has to be the private key's own
-                        _check_pqc_keyfile_pair(args, public_key, private_key or None)
+                        _check_pqc_keyfile_pair(
+                            args, public_key, private_key or None, key_data.get("algorithm")
+                        )
 
                         pqc_keypair = (
                             (public_key, private_key) if private_key else (public_key, None)

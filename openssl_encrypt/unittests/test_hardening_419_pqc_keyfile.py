@@ -123,7 +123,7 @@ class TestThroughTheCommandLine(unittest.TestCase):
             handle.write(PASSWORD)
         self.keyfile = os.path.join(self.tmp, "key.pqc")
 
-    def _encrypt(self, target, *extra, password_file=None):
+    def _encrypt(self, target, *extra, password_file=None, algorithm=ALGORITHM):
         return _run_cli(
             [
                 "encrypt",
@@ -132,7 +132,7 @@ class TestThroughTheCommandLine(unittest.TestCase):
                 "-o",
                 target,
                 "--algorithm",
-                ALGORITHM,
+                algorithm,
                 "--sha256-rounds",
                 "1000",
                 "--password-file",
@@ -180,6 +180,69 @@ class TestThroughTheCommandLine(unittest.TestCase):
             self.assertFalse(os.path.exists(second))
         else:
             self.assertEqual(code, 0, err)
+
+    def test_key_file_made_for_another_parameter_set_says_so(self):
+        first = os.path.join(self.tmp, "first.enc")
+        code, _out, err = self._encrypt(first, "--pqc-gen-key")
+        self.assertEqual(code, 0, err)
+        second = os.path.join(self.tmp, "second.enc")
+        code, _out, err = self._encrypt(second, algorithm="ml-kem-1024-hybrid")
+        self.assertEqual(code, 1, err)
+        self.assertIn("was made for ml-kem-768-hybrid", err)
+        self.assertNotIn("changed or is damaged", err)
+        self.assertFalse(os.path.exists(second))
+
+    def test_key_file_without_a_wrap(self):
+        """A whole pair can be swapped in such a file; the pair check cannot notice."""
+        public, private = _pair()
+        with open(self.keyfile, "w") as handle:
+            json.dump(
+                {
+                    "algorithm": ALGORITHM,
+                    "public_key": base64.b64encode(public).decode("ascii"),
+                    "private_key": base64.b64encode(private).decode("ascii"),
+                },
+                handle,
+            )
+        target = os.path.join(self.tmp, "legacy.enc")
+        code, _out, err = self._encrypt(target, "--quiet")
+        self.assertIn("without a password wrap", err)
+        if crypt_cli.UNWRAPPED_PQC_KEYFILE_REFUSED_ON_ENCRYPT:
+            self.assertEqual(code, 1, err)
+            self.assertFalse(os.path.exists(target))
+        else:
+            self.assertEqual(code, 0, err)
+            self.assertTrue(os.path.exists(target))
+
+
+@unittest.skipUnless(LIBOQS_AVAILABLE, "liboqs not available")
+class TestUnwrappedKeyFileNote(unittest.TestCase):
+    def test_said_under_quiet_and_in_the_json_document(self):
+        json_output.reset_emitted()
+        self.addCleanup(json_output.reset_emitted)
+        args = argparse.Namespace(algorithm=ALGORITHM, quiet=True, json=False, pqc_keyfile="k")
+        err, code = io.StringIO(), None
+        with contextlib.redirect_stderr(err):
+            try:
+                crypt_cli._unwrapped_pqc_keyfile_on_encrypt(args)
+            except SystemExit as exc:
+                code = exc.code
+        self.assertIn("without a password wrap", err.getvalue())
+        if crypt_cli.UNWRAPPED_PQC_KEYFILE_REFUSED_ON_ENCRYPT:
+            self.assertEqual(code, 1)
+        else:
+            self.assertIsNone(code)
+            self.assertTrue(any("password wrap" in w for w in json_output._warnings))
+
+    def test_only_the_encrypt_loader_calls_it(self):
+        import inspect
+
+        source = inspect.getsource(crypt_cli.main_with_args)
+        self.assertEqual(source.count("_unwrapped_pqc_keyfile_on_encrypt(args)"), 1)
+        # the three decrypt-side loaders keep their legacy branch as it was
+        self.assertEqual(
+            source.count("WARNING: Using legacy unencrypted private key from keyfile"), 3
+        )
 
 
 if __name__ == "__main__":
