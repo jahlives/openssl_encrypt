@@ -200,6 +200,45 @@ def _read_detection_prefix(input_file: str) -> bytes:
         return f.read(_DETECT_PREFIX_CAP)
 
 
+def _peeled_detection_prefix(input_file: str, content, second_password):
+    """Give format detection the plain header of a hidden-format file (gitlab#427).
+
+    Args:
+        input_file: Path of the file ``content`` was read from.
+        content: What the detection read from the start of the file.
+        second_password: The second password of the run, or None.
+
+    Returns:
+        ``content`` unchanged for a plain container, or for a hidden one whose
+        header cannot be peeled (keyed without the right second password,
+        damaged); otherwise ``base64(header) + b":"``, which the detection
+        parses like the start of a plain container. Only the header of the
+        file is read, never the payload.
+    """
+    from .hidden_header import is_hidden_format
+
+    if (
+        input_file == "/dev/stdin"
+        or input_file.startswith("/proc/")
+        or input_file.startswith("/dev/")
+    ):
+        return content
+    try:
+        with open(input_file, "rb") as handle:
+            prefix = handle.read(65536)
+    except OSError:
+        return content
+    if not is_hidden_format(prefix):
+        return content
+    from .crypt_core import _maybe_peel_hidden
+
+    try:
+        peeled = _maybe_peel_hidden(input_file, False, second_password, None)
+    except Exception:
+        return content
+    return content if peeled is None else peeled[0] + b":"
+
+
 def _read_header_for_asymmetric_probe(handle) -> bytearray:
     """Read a file's header (through its first colon) for the asymmetric probe.
 
@@ -275,6 +314,10 @@ def detect_encryption_type(input_file: str) -> dict:
 
     try:
         content = _read_detection_prefix(input_file)
+        # gitlab#427: a keyless hidden-header file is peeled so that the
+        # detection below works unchanged (a keyed one stays undetected here
+        # and is settled by the decrypt step, which has the second password)
+        content = _peeled_detection_prefix(input_file, content, None)
 
         metadata = None
 
@@ -15747,6 +15790,13 @@ def main_with_args(args=None):
                     # gitlab#339: only the header is needed here, never the
                     # payload; the header itself has no size limit on this line.
                     content = _read_header_for_asymmetric_probe(f)
+                    # gitlab#427: a recipient-mode file written with
+                    # --hidden-header has no plain header to look at. Its
+                    # header is peeled here - with the second password for a
+                    # keyed one - so that the file takes the recipient-mode
+                    # route below; it used to fall through to the password
+                    # path, which has no password for it.
+                    content = _peeled_detection_prefix(args.input, content, _hidden_second_password)
                     # Check if it's the new format: base64(metadata):base64(data)
                     if b":" in content:
                         colon_pos = content.index(b":")

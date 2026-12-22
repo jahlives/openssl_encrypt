@@ -325,5 +325,150 @@ class TestIdentityCreateSaysWhatTheIdentityIsFor(unittest.TestCase):
                 self.assertNotIn("\n", text)
 
 
+def _run_cli(argv):
+    import sys
+
+    from openssl_encrypt.modules import crypt_cli, json_output
+
+    out, err = io.StringIO(), io.StringIO()
+    old_argv = sys.argv
+    sys.argv = ["crypt.py", *argv]
+    try:
+        json_output.reset_emitted()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                crypt_cli.main()
+                code = 0
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        sys.argv = old_argv
+    return code, out.getvalue(), err.getvalue()
+
+
+@unittest.skipIf(not LIBOQS_AVAILABLE, "liboqs not available")
+class TestHiddenRecipientFilesThroughTheCommandLine(unittest.TestCase):
+    """Part 2: ``encrypt --for-identity`` writes the hidden-header container
+    (the default of the 1.5 line, ``--hidden-header`` on the 1.4 line); the
+    decrypt command looked for the plain container only and fell through to
+    the password path (``cannot access local variable 'password'``)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from openssl_encrypt.modules.identity import IdentityStore
+
+        cls.tmp = tempfile.mkdtemp()
+        cls.store_dir = os.path.join(cls.tmp, "store")
+        store = IdentityStore(base_path=pathlib.Path(cls.store_dir))
+        for name in ("alice427", "bob427"):
+            store.add_identity(Identity.generate(name, None, PASS), PASS)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        import getpass
+
+        self.dir = tempfile.mkdtemp(dir=self.tmp)
+        env = unittest.mock.patch.dict(
+            os.environ, {"OPENSSL_ENCRYPT_IDENTITY_STORE": self.store_dir}
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        prompt = unittest.mock.patch.object(getpass, "getpass", return_value=PASS)
+        prompt.start()
+        self.addCleanup(prompt.stop)
+        self.src = os.path.join(self.dir, "m.txt")
+        with open(self.src, "wb") as handle:
+            handle.write(CONTENT)
+        self.enc = os.path.join(self.dir, "m.enc")
+        self.out = os.path.join(self.dir, "m.out")
+
+    def _encrypt(self, *extra):
+        code, _, err = _run_cli(
+            [
+                "encrypt",
+                "-i",
+                self.src,
+                "-o",
+                self.enc,
+                "--for-identity",
+                "bob427",
+                "--sign-with",
+                "alice427",
+                "--sha256-rounds",
+                "2",
+                *extra,
+            ]
+        )
+        self.assertEqual(code, 0, err)
+
+    def _is_hidden(self):
+        from openssl_encrypt.modules.hidden_header import is_hidden_format
+
+        with open(self.enc, "rb") as handle:
+            return is_hidden_format(handle.read())
+
+    def _round_trips(self, *decrypt_options):
+        if os.path.exists(self.out):
+            os.remove(self.out)
+        code, _, err = _run_cli(["decrypt", "-i", self.enc, "-o", self.out, *decrypt_options])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("local variable", err)
+        with open(self.out, "rb") as handle:
+            self.assertEqual(handle.read(), CONTENT)
+        return err
+
+    DECRYPTS = (
+        ("--with-key", "bob427", "--verify-from", "alice427"),
+        ("--with-key", "bob427"),
+        ("--with-key", "bob427", "--no-verify"),
+        (),  # the identity is found by the file's recipient list
+    )
+
+    def test_a_hidden_container(self):
+        self._encrypt("--hidden-header")
+        self.assertTrue(self._is_hidden())
+        for options in self.DECRYPTS:
+            with self.subTest(options=options):
+                err = self._round_trips(*options)
+                if "--no-verify" not in options:
+                    self.assertIn("Signature verified from: alice427", err)
+
+    def test_the_default_options_of_this_line(self):
+        self._encrypt()
+        for options in self.DECRYPTS:
+            with self.subTest(options=options, hidden=self._is_hidden()):
+                self._round_trips(*options)
+
+    def test_the_plain_container(self):
+        self._encrypt("--legacy-format")
+        self.assertFalse(self._is_hidden())
+        for options in self.DECRYPTS:
+            with self.subTest(options=options):
+                self._round_trips(*options)
+
+    def test_a_keyed_hidden_container(self):
+        second = "sEcond#Pw9!xWz7@Rb5$Mn"
+        self._encrypt("--hidden-header", "--second-password", second)
+        self.assertTrue(self._is_hidden())
+        for options in self.DECRYPTS[:3]:  # with --with-key
+            with self.subTest(options=options):
+                self._round_trips(*options, "--second-password", second)
+
+    def test_a_replaced_payload_under_a_hidden_header_is_still_refused(self):
+        self._encrypt("--hidden-header")
+        with open(self.enc, "rb") as handle:
+            content = bytearray(handle.read())
+        content[-1] ^= 1
+        with open(self.enc, "wb") as handle:
+            handle.write(bytes(content))
+        code, _, err = _run_cli(["decrypt", "-i", self.enc, "-o", self.out, "--with-key", "bob427"])
+        self.assertEqual(code, 1)
+        self.assertIn("does not match", err)
+        self.assertFalse(os.path.exists(self.out) and os.path.getsize(self.out))
+
+
 if __name__ == "__main__":
     unittest.main()
