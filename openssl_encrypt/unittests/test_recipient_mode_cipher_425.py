@@ -287,5 +287,122 @@ class TestTheCommandLine(_Base):
         self.assertNotIn("It is chosen with", source)
 
 
+class TestAnAliasNextToARecipient(unittest.TestCase):
+    """A security level or use case stands for a template and a default cipher.
+    Next to a recipient its template applies and its cipher is no request for
+    another one: the user typed no cipher option. (The command line cannot
+    combine the two - see the last test - so this is the settlement as a
+    program reaches it with a namespace of its own.)"""
+
+    REFUSED = crypt_cli.EXPLICIT_ALGORITHM_WITH_FOR_REFUSED
+
+    def _settle(self, **given):
+        import types
+
+        json_output.reset_emitted()
+        self.addCleanup(json_output.reset_emitted)
+        values = dict(
+            action="encrypt",
+            for_identity=["bob"],
+            algorithm="fernet",
+            cascade=None,
+            encryption_data=None,
+            json=False,
+            quiet=False,
+        )
+        values.update(given)
+        args = types.SimpleNamespace(**values)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                crypt_cli._settle_requested_algorithm(args)
+                code = 0
+            except SystemExit as exc:
+                code = exc.code
+        return code, err.getvalue(), json_output.pending_warnings()
+
+    @staticmethod
+    def _alias(algorithm, **flags):
+        return dict(
+            algorithm=algorithm, algorithm_explicit=True, algorithm_from_alias=True, **flags
+        )
+
+    def test_a_level_or_use_case_is_no_request_for_a_cipher(self):
+        for flag, shown, given in (
+            ("max_security", "--max-security", self._alias("xchacha20-poly1305")),
+            ("for_business", "--for-business", self._alias("xchacha20-poly1305")),
+            (
+                "for_business",
+                "--for-business",
+                # a data cipher the alias filled in is none the user typed
+                self._alias("xchacha20-poly1305", encryption_data="xchacha20-poly1305"),
+            ),
+        ):
+            with self.subTest(flag=flag, given=given):
+                code, err, warnings = self._settle(**{flag: True}, **given)
+                self.assertEqual(code, 0, err)
+                self.assertIn(f"Note: {shown}: its key-derivation settings apply", err)
+                self.assertIn("encrypted with AES-256-GCM", err)
+                self.assertNotIn("--algorithm", err)
+                self.assertNotIn("cannot be honoured", err)
+                self.assertEqual(err.count("\n"), 1, err)
+                self.assertTrue(any(shown in text for text in warnings))
+
+    def test_an_alias_whose_cipher_is_aes_gcm_needs_no_word(self):
+        for flag in ("secure", "fast", "for_personal"):
+            with self.subTest(flag=flag):
+                code, err, warnings = self._settle(**{flag: True}, **self._alias("aes-gcm"))
+                self.assertEqual((code, err, warnings), (0, "", []))
+
+    def test_quiet_keeps_the_note_off_the_terminal(self):
+        code, err, warnings = self._settle(
+            max_security=True, quiet=True, **self._alias("xchacha20-poly1305")
+        )
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(any("--max-security" in text for text in warnings))
+
+    def test_an_alias_that_only_names_a_cipher_is_a_request(self):
+        code, err, warnings = self._settle(
+            crypto_family="chacha", **self._alias("chacha20-poly1305")
+        )
+        self.assertIn("--crypto-family chacha cannot be honoured", err)
+        self.assertIn(SAYS, err)
+        self.assertNotIn("--algorithm", err)
+        self.assertEqual(code, 1 if self.REFUSED else 0, err)
+
+    def test_a_typed_algorithm_decides_next_to_an_alias(self):
+        # typed: the alias leaves the algorithm alone and records nothing
+        code, err, _ = self._settle(
+            max_security=True, algorithm="chacha20-poly1305", algorithm_explicit=True
+        )
+        self.assertIn("--algorithm chacha20-poly1305 cannot be honoured", err)
+        self.assertNotIn("--max-security", err)
+        self.assertEqual(code, 1 if self.REFUSED else 0, err)
+
+    def test_a_typed_data_cipher_decides_next_to_an_alias(self):
+        code, err, _ = self._settle(
+            max_security=True,
+            encryption_data="chacha20-poly1305",
+            encryption_data_explicit=True,
+            **self._alias("xchacha20-poly1305"),
+        )
+        self.assertIn("--encryption-data chacha20-poly1305 cannot be honoured", err)
+        self.assertEqual(code, 1 if self.REFUSED else 0, err)
+
+    @unittest.skipIf(not LIBOQS_AVAILABLE, "liboqs not available")
+    def test_the_command_line_cannot_combine_them(self):
+        # as on release 1.4.9: the parser that knows the aliases has no
+        # --for-identity, and the encrypt sub-command has no aliases
+        for argv in (
+            ["--max-security", "encrypt", "-i", "x", "--for-identity", "bob"],
+            ["encrypt", "-i", "x", "--for-identity", "bob", "--max-security"],
+            ["--for-business", "encrypt", "-i", "x", "--for-identity", "bob"],
+        ):
+            with self.subTest(argv=argv):
+                code, _, err = _run_cli(argv)
+                self.assertEqual(code, 2, err)
+                self.assertIn("unrecognized arguments", err)
+
+
 if __name__ == "__main__":
     unittest.main()

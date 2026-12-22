@@ -6281,10 +6281,42 @@ def _settle_requested_algorithm(args) -> None:
         # well). The sub-command has no default for --encryption-data, and the
         # legacy parser's default is the cipher that is used anyway.
         asked = []
+        from_alias = bool(getattr(args, "algorithm_from_alias", False))
+        family = getattr(args, "crypto_family", None)
+        quantum = getattr(args, "quantum_safe", None)
         if requested and requested != "aes-gcm":
-            asked.append(f"--algorithm {shown}")
+            if not from_alias:
+                asked.append(f"--algorithm {shown}")
+            elif isinstance(family, str) and family:
+                # an alias that names a cipher and nothing else: a request
+                asked.append(f"--crypto-family {sanitize_for_display(family)[:40]}")
+            elif isinstance(quantum, str) and quantum:
+                asked.append(f"--quantum-safe {sanitize_for_display(quantum)[:40]}")
+            else:
+                # A security level or use case (--max-security, --for-business
+                # ...) stands for a template AND a default cipher. Its template
+                # applies here; its cipher is no request for another one - the
+                # user typed no cipher option.
+                _alias = _alias_flags_given(args) or "the alias"
+                text = (
+                    f"{_alias}: its key-derivation settings apply; the content is "
+                    "encrypted with AES-256-GCM, as always for a recipient "
+                    "(--for-identity)."
+                )
+                if not getattr(args, "quiet", False):
+                    eprint(f"Note: {text}")
+                from .json_output import add_warning
+
+                add_warning(text)
         data = getattr(args, "encryption_data", None)
-        if data is not None and data != "aes-gcm":
+        data_typed = getattr(args, "encryption_data_explicit", None)
+        if (
+            data is not None
+            and data != "aes-gcm"
+            # typed, or a caller's namespace without the parser's record; a
+            # data cipher an alias filled in is no request either
+            and (data_typed is True or (data_typed is None and not from_alias))
+        ):
             asked.append(f"--encryption-data {sanitize_for_display(str(data))[:60]}")
         if asked:
             text = (
@@ -8505,7 +8537,8 @@ def main_with_args(args=None):
 
     data_algorithms = list(PQC_CLI_DATA_CIPHERS)
     data_algo_help = (
-        "Symmetric encryption algorithm to use for data encryption when using Kyber/ML-KEM:\n"
+        "Symmetric encryption algorithm to use for data encryption when using Kyber/ML-KEM "
+        "(encryption to a recipient, --for-identity, always uses AES-256-GCM):\n"
     )
 
     for algo in data_algorithms:

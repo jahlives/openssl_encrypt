@@ -999,7 +999,20 @@ def decrypt_recipient(meta, payload, rcpt, allow_unsigned=False):
         # §9.2: the on-disk "ML-DSA-*" names denote liboqs "Dilithium2/3/5" (round-3
         # CRYSTALS-Dilithium), not FIPS 204 ML-DSA. Verified against v7_recipient_wrap3.
         SIG = {"ML-DSA-44": "Dilithium2", "ML-DSA-65": "Dilithium3", "ML-DSA-87": "Dilithium5"}
-        sig = oqs.Signature(SIG[rcpt["sender_sig_algorithm"]])
+
+        # The sender identity says which algorithm its key belongs to; legacy
+        # spellings, letter case and surrounding white space of the stored
+        # value do not matter (§9.2 step 2).
+        def _sig_name(name):
+            known = {n.lower(): n for n in SIG}
+            known.update(
+                {"dilithium2": "ML-DSA-44", "dilithium3": "ML-DSA-65", "dilithium5": "ML-DSA-87"}
+            )
+            return known.get(name.strip().lower()) if isinstance(name, str) else None
+
+        senders = _sig_name(rcpt["sender_sig_algorithm"])
+        check(senders is not None, "sender identity names no known signature algorithm")
+        sig = oqs.Signature(SIG[senders])
         check(
             sig.verify(
                 canon, base64.b64decode(meta["signature"]["value"]), rcpt["sender_sig_public"]
@@ -1008,7 +1021,7 @@ def decrypt_recipient(meta, payload, rcpt, allow_unsigned=False):
         )
         # §9.2 step 2: signature.algorithm is not signature-covered
         check(
-            meta["signature"].get("algorithm") == rcpt["sender_sig_algorithm"],
+            _sig_name(meta["signature"].get("algorithm")) == senders,
             "signature algorithm is not the sender identity's",
         )
     # §9.2 step 2a: the payload against the digest in the signed metadata. The
