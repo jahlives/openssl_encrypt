@@ -11,6 +11,8 @@ import atexit
 import base64
 import errno
 import getpass
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -8742,6 +8744,94 @@ def _stage_in_place_plaintext(target: str) -> Optional[str]:
     return stage
 
 
+def _replacement_was_written(error: BaseException) -> bool:
+    """Whether a failed write left the COMPLETE new content in place (gitlab#415).
+
+    True when the error, or one it was raised from, is the replacement
+    writer's "written, but the mode could not be set".
+
+    Args:
+        error: What ended the write.
+    """
+    from .crypt_core import ReplacementWrittenError
+
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, ReplacementWrittenError):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def _still_the_armored_file(args, target) -> bool:
+    """Whether ``target`` still holds the armored bytes the run read (gitlab#415)."""
+    expected = getattr(args, "_armored_input_sha256", None)
+    if not expected:
+        return False
+    try:
+        digest = hashlib.sha256()
+        with open(target, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+    except OSError:
+        return False
+    return hmac.compare_digest(digest.digest(), expected)
+
+
+def _settle_fallback_ciphertext_copy(args, target, copy, completed: bool) -> None:
+    """Decide about the de-armored copy of a file that is rewritten in place (gitlab#415).
+
+    Where no sibling can be created the armored file is written through
+    (1.4 line). From the first byte of that write until its end the user's
+    file is neither the ciphertext nor the plaintext, and the de-armored copy
+    in the temporary area is the only complete ciphertext. It is removed when
+    the write completed, or when the user's file was never touched; when the
+    write did not complete it is KEPT, owner-only, and its path is named.
+
+    Args:
+        args: The parsed command line.
+        target: The file the user named.
+        copy: The de-armored copy, or None when the run did not fall back.
+        completed: True when the user's file holds the complete plaintext.
+    """
+    if not copy:
+        return
+    if completed or _still_the_armored_file(args, target):
+        try:
+            os.remove(copy)
+        except OSError:
+            pass
+        return
+    shown = sanitize_for_display(str(target))
+    kept = False
+    try:
+        fd = os.open(copy, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        try:
+            kept = stat.S_ISREG(os.fstat(fd).st_mode)
+            if kept and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    except OSError:
+        kept = False
+    if kept:
+        where = sanitize_for_display(str(copy))
+        eprint(
+            f"ERROR: {shown} was being rewritten in place and is INCOMPLETE - it is "
+            "neither the ciphertext nor the complete plaintext any more.\n"
+            f"A complete copy of the ciphertext (binary, not armored) was kept at:\n  {where}\n"
+            f"It opens with: decrypt -i {where} --with-key NAME -o NEWFILE\n"
+            "Remove that copy once you have the plaintext."
+        )
+    else:
+        eprint(
+            f"ERROR: {shown} was being rewritten in place and is INCOMPLETE, and the "
+            "temporary copy of the ciphertext could not be kept (it is gone). Restore "
+            "the file from another copy of the ciphertext."
+        )
+
+
 def _discard_in_place_stage(stage, pending: list) -> None:
     """Remove the staging file of a failed in-place decryption (gitlab#415).
 
@@ -8875,6 +8965,10 @@ def main_with_args(args=None):
     # Original main function continues below...
     # Global variable to track temporary files that need cleanup
     temp_files_to_cleanup = []
+    # gitlab#415: (target, de-armored copy) while an armored file is rewritten
+    # in place without a sibling - the copy is then the only complete
+    # ciphertext until the write is done (see _settle_fallback_ciphertext_copy)
+    _in_place_fallback = [None]
     # gitlab#359: explicit -o/--output reservations not yet committed by a
     # success site; released on every exit (finally, atexit, signal).
     _reserved_outputs = []
@@ -8911,6 +9005,11 @@ def main_with_args(args=None):
 
     # Register signal handlers for common termination signals
     def signal_handler(signum, frame):
+        try:
+            if _in_place_fallback[0]:
+                _settle_fallback_ciphertext_copy(args, *_in_place_fallback[0], completed=False)
+        except Exception:
+            pass
         cleanup_temp_files()
         # gitlab#359: Ctrl-C during the KDF must not leave the empty output
         # reservation behind (the SIG_DFL re-kill below skips atexit).
@@ -16198,10 +16297,21 @@ def main_with_args(args=None):
                                     # owner-only), synced and renamed over it; a failed run leaves the
                                     # armored file as it was.
                                     _in_place_stage = None
+                                    _fallback_copy = None
                                     if args.overwrite and source_input != args.input:
                                         _in_place_stage = _stage_in_place_plaintext(output_file)
                                         if _in_place_stage:
                                             temp_files_to_cleanup.append(_in_place_stage)
+                                        else:
+                                            # Written through: until the write is done the
+                                            # de-armored copy is the only complete ciphertext.
+                                            # It leaves the cleanup list now, so that no exit -
+                                            # an error, a signal - removes it while the user's
+                                            # file is half written.
+                                            _fallback_copy = args.input
+                                            if _fallback_copy in temp_files_to_cleanup:
+                                                temp_files_to_cleanup.remove(_fallback_copy)
+                                            _in_place_fallback[0] = (output_file, _fallback_copy)
                                     # Decrypt
                                     try:
                                         # gitlab#321: the return value (a bytes copy of the
@@ -16229,6 +16339,10 @@ def main_with_args(args=None):
                                                 _in_place_stage, output_file
                                             )
                                             temp_files_to_cleanup.remove(_in_place_stage)
+                                        _settle_fallback_ciphertext_copy(
+                                            args, output_file, _fallback_copy, completed=True
+                                        )
+                                        _in_place_fallback[0] = None
                                     except BaseException as e:
                                         # Neither a part nor - after an interrupt between the write and
                                         # the rename - a complete copy of the plaintext is left beside
@@ -16236,10 +16350,26 @@ def main_with_args(args=None):
                                         _discard_in_place_stage(
                                             _in_place_stage, temp_files_to_cleanup
                                         )
-                                        if not isinstance(e, Exception):
-                                            raise  # an interrupt or an exit keeps its meaning
-                                        _report_asymmetric_decrypt_failure(args, e)
-                                        sys.exit(1)
+                                        _written = (
+                                            _fallback_copy is not None
+                                            and _replacement_was_written(e)
+                                        )
+                                        _settle_fallback_ciphertext_copy(
+                                            args, output_file, _fallback_copy, completed=_written
+                                        )
+                                        _in_place_fallback[0] = None
+                                        if _written:
+                                            # Only the mode change after the write failed: the file holds
+                                            # the complete plaintext, so the run succeeded (as rekey says).
+                                            eprint(
+                                                f"Warning: {sanitize_for_display(str(output_file))} was decrypted in "
+                                                "place, but its permissions could not be set; check the mode of the file."
+                                            )
+                                        else:
+                                            if not isinstance(e, Exception):
+                                                raise  # an interrupt or an exit keeps its meaning
+                                            _report_asymmetric_decrypt_failure(args, e)
+                                            sys.exit(1)
                                     # gitlab#349: the reservation IS the result now.
                                     # Commit it before anything else can fail, so no
                                     # exit cleanup or discard can ever touch it.

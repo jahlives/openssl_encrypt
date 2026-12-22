@@ -289,6 +289,129 @@ class TestArmoredRecipientFileInPlace(_Recipient):
         self.assertNotEqual(code, 0)
         self.assertEqual(self._text(asc), before)
 
+    # -- the fallback write itself fails (1.4 line) ------------------------
+
+    def _fallback_run(self, failing=None, **patches):
+        """Decrypt in place where no sibling can be created; returns
+        (code, stderr, de-armored copies the run made, the armored bytes)."""
+        if not hasattr(crypt_cli, "_settle_fallback_ciphertext_copy"):
+            self.skipTest("1.5 refuses instead of writing through")
+        from openssl_encrypt.modules import crypt_core
+
+        folder, asc = self._in_a_directory_that_takes_no_new_file()
+        before = self._text(asc)
+        private = os.path.join(self.tmp, "tmpdir")
+        os.mkdir(private)
+        stack = [mock.patch.object(tempfile, "tempdir", private)]
+        if failing is not None:
+            stack.append(mock.patch.object(crypt_core, "_open_distinct_output", failing))
+        for name, value in patches.items():
+            stack.append(mock.patch.object(crypt_core, name, value))
+        with contextlib.ExitStack() as entered:
+            for patch in stack:
+                entered.enter_context(patch)
+            code, err = self._open_in_place(asc, "--quiet")
+        copies = [os.path.join(private, n) for n in os.listdir(private) if n.endswith(".dearmored")]
+        return code, err, copies, asc, before
+
+    def _failing_writer(self):
+        from openssl_encrypt.modules import crypt_core
+
+        real = crypt_core._open_distinct_output
+
+        def failing(path, *args, **kwargs):
+            handle = real(path, *args, **kwargs)
+
+            def partial(data):
+                handle.write(data[: max(1, len(data) // 2)])
+                handle.flush()
+                raise OSError(5, "Input/output error")
+
+            wrapper = mock.MagicMock(wraps=handle)
+            wrapper.write = partial
+            wrapper.__enter__.return_value = wrapper
+            wrapper.__exit__.side_effect = lambda *exc: handle.close()
+            return wrapper
+
+        return failing
+
+    def test_a_failed_write_through_keeps_the_complete_ciphertext_and_names_it(self):
+        code, err, copies, asc, before = self._fallback_run(self._failing_writer())
+        self.assertEqual(code, 1, err[-800:])
+        self.assertNotEqual(self._text(asc), before, "the failure was not injected")
+        # the copy outlives the run's own cleanup, owner-only, and is named
+        self.assertEqual(len(copies), 1, copies)
+        crypt_cli_cleanup = [c for c in copies if os.path.exists(c)]
+        self.assertEqual(crypt_cli_cleanup, copies)
+        self.assertEqual(stat.S_IMODE(os.stat(copies[0]).st_mode), 0o600)
+        self.assertIn(copies[0], err)
+        self.assertIn("INCOMPLETE", err)
+        self.assertIn("--with-key", err)
+        # ... and it is a ciphertext that opens
+        out = os.path.join(self.tmp, "recovered.txt")
+        code, err = _run(
+            ["decrypt", "-i", copies[0], "--with-key", "alice415", "--no-verify", "-o", out, "-q"],
+            password=None,
+            prompt=PASSPHRASE,
+        )
+        self.assertEqual(code, 0, err[-800:])
+        self.assertEqual(self._text(out), b"gitlab#415\n")
+
+    def test_a_completed_write_through_removes_the_copy(self):
+        code, err, copies, asc, _before = self._fallback_run()
+        self.assertEqual(code, 0, err[-800:])
+        self.assertEqual(self._text(asc), b"gitlab#415\n")
+        self.assertEqual(copies, [])
+        self.assertNotIn("INCOMPLETE", err)
+
+    def test_a_failure_before_the_first_byte_removes_the_copy(self):
+        """The user's file is still the armored one: nothing to keep a copy for."""
+
+        def refuses(payload, input_file, output_file):
+            raise OSError(5, "Input/output error")
+
+        code, err, copies, asc, before = self._fallback_run(_write_replacement_bytes=refuses)
+        self.assertEqual(code, 1, err[-800:])
+        self.assertEqual(self._text(asc), before)
+        self.assertEqual(copies, [])
+        self.assertNotIn("INCOMPLETE", err)
+
+    def test_only_the_mode_change_failing_is_a_success_with_a_warning(self):
+        from openssl_encrypt.modules import crypt_core
+
+        real = crypt_core._write_replacement_bytes
+
+        def written_then_mode_fails(payload, input_file, output_file):
+            real(payload, input_file, output_file)
+            raise crypt_core.ReplacementWrittenError("the file was written, but ...")
+
+        code, err, copies, asc, _before = self._fallback_run(
+            _write_replacement_bytes=written_then_mode_fails
+        )
+        self.assertEqual(code, 0, err[-800:])
+        self.assertIn("its permissions could not be set", err)
+        self.assertEqual(self._text(asc), b"gitlab#415\n")
+        self.assertEqual(copies, [])
+        self.assertNotIn("INCOMPLETE", err)
+
+    def test_a_copy_that_is_gone_is_said_to_be_gone(self):
+        if not hasattr(crypt_cli, "_settle_fallback_ciphertext_copy"):
+            self.skipTest("1.5 refuses instead of writing through")
+        import argparse
+
+        target = os.path.join(self.tmp, "half-written")
+        with open(target, "wb") as handle:
+            handle.write(b"part of the plaint")
+        with mock.patch.object(crypt_cli, "eprint") as said:
+            crypt_cli._settle_fallback_ciphertext_copy(
+                argparse.Namespace(_armored_input_sha256=b"\x00" * 32),
+                target,
+                os.path.join(self.tmp, "no-such-copy"),
+                completed=False,
+            )
+        text = " ".join(str(call.args) for call in said.call_args_list)
+        self.assertIn("could not be kept", text)
+
     def test_an_interrupt_after_the_write_leaves_no_plaintext_copy(self):
         """Ctrl-C between the write and the rename: the complete staged
         plaintext is overwritten and removed, not left and not just unlinked."""
