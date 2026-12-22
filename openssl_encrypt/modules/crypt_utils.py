@@ -1336,6 +1336,48 @@ def show_security_recommendations():
         eprint("    pip install argon2-cffi")
 
 
+#: Said instead of a decoding error of a prompt, whose text names a byte of
+#: the password and where it stands (gitlab#424).
+PASSWORD_NOT_TEXT = (
+    "the password could not be read as text in the encoding of this "
+    "environment. Give it in a file or descriptor, or fix the locale."
+)
+
+
+class PasswordNotTextError(ValueError):
+    """What was entered at a prompt is no text in the environment's encoding.
+
+    The message is fixed: it never carries a byte or a position of the input.
+    """
+
+
+def prompt_password(prompt: str) -> str:
+    """Ask for a secret without echo - the one ``getpass`` call of the package.
+
+    ``getpass`` reads through a strict text wrapper - the terminal, or stdin
+    when there is none. A byte that is no text in the encoding of the
+    environment raised a ``UnicodeDecodeError`` whose text names the byte and
+    its position in the secret, and callers print what they catch. Which
+    secrets are accepted is unchanged; only that error is replaced (and not
+    chained) by one with a fixed message (gitlab#424).
+
+    Args:
+        prompt: The prompt text.
+
+    Returns:
+        str: What was entered.
+
+    Raises:
+        PasswordNotTextError: The input could not be decoded.
+    """
+    import getpass
+
+    try:
+        return getpass.getpass(prompt)
+    except UnicodeError:
+        raise PasswordNotTextError(PASSWORD_NOT_TEXT) from None
+
+
 def prompt_and_read(prompt: str) -> str:
     """Write a prompt where the user will see it, then read one line.
 

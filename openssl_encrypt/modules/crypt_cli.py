@@ -54,6 +54,7 @@ from .crypt_utils import (
     OUTPUT_RESERVED,
     ExplicitAlgorithmAction,
     ExplicitValueAction,
+    PasswordNotTextError,
     display_password_with_timeout,
     eprint,
     expand_glob_patterns,
@@ -63,6 +64,7 @@ from .crypt_utils import (
     output_claim,
     password_to_bytes,
     prompt_and_read,
+    prompt_password,
     remember_output_claim,
     remember_reserved_output,
     remember_unreserved_output,
@@ -8621,8 +8623,8 @@ def _prompt_password(prompt: str) -> str:
         str: What was entered.
     """
     try:
-        return getpass.getpass(prompt)
-    except UnicodeError:
+        return prompt_password(prompt)
+    except PasswordNotTextError:
         eprint(_PASSWORD_NOT_TEXT)
         sys.exit(1)
 

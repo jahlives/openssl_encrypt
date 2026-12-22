@@ -35,7 +35,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .credential_env import consume_env as _shared_consume_env
-from .crypt_utils import eprint
+from .crypt_utils import eprint, prompt_password
 from .json_output import mark_emitted
 from .secure_memory import secure_memzero
 from .secure_ops import constant_time_compare
@@ -728,7 +728,7 @@ def _read_password(args, env_pw, prompt="Password: "):
         # supplied" here; only the new recovery channels treat blank as an error.
         pw = env_pw
     if pw is None:
-        pw = getpass.getpass(prompt)
+        pw = prompt_password(prompt)
     # surrogateescape round-trips bytes that os.environ decoded the same way, so
     # a non-UTF-8 password neither crashes nor echoes its bytes in the traceback.
     # A lone HIGH surrogate is still outside that range; refuse it value-free
@@ -800,7 +800,7 @@ def _read_recovery_passphrase(env_name, env_value, prompt):
         validated = _validated_passphrase(env_value, f"${env_name}")
         eprint(f"Using recovery passphrase from ${env_name}.")
         return validated
-    return _validated_passphrase(getpass.getpass(prompt), "interactive prompt")
+    return _validated_passphrase(prompt_password(prompt), "interactive prompt")
 
 
 def _capped(value, limit=256):
@@ -1405,8 +1405,8 @@ def add_recovery_cli(args) -> None:
             phrase = _policy_checked_passphrase(env_phrase, f"${ADD_RECOVERY_PASSPHRASE_ENV}", args)
             slot_source = f"passphrase from ${ADD_RECOVERY_PASSPHRASE_ENV}"
         else:
-            p1 = getpass.getpass("New recovery passphrase: ")
-            p2 = getpass.getpass("Confirm recovery passphrase: ")
+            p1 = prompt_password("New recovery passphrase: ")
+            p2 = prompt_password("Confirm recovery passphrase: ")
             if p1 != p2:
                 raise ValueError("Recovery passphrases do not match")
             # Same validation as the env path: two Enter presses would otherwise

@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from .crypt_utils import eprint, prompt_and_read, sanitize_for_display
+from .crypt_utils import eprint, prompt_and_read, prompt_password, sanitize_for_display
 from .identity import (
     Identity,
     IdentityError,
@@ -136,10 +136,10 @@ def prompt_passphrase(prompt: str = "Passphrase: ", confirm: bool = False) -> st
     Raises:
         ValueError: If passphrases don't match
     """
-    passphrase = getpass.getpass(prompt)
+    passphrase = prompt_password(prompt)
 
     if confirm:
-        confirm_passphrase = getpass.getpass("Confirm passphrase: ")
+        confirm_passphrase = prompt_password("Confirm passphrase: ")
         if passphrase != confirm_passphrase:
             raise ValueError("Passphrases do not match")
 

@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 
 from .crypt_core import decrypt_file as original_decrypt_file
 from .crypt_core import encrypt_file as original_encrypt_file
-from .crypt_utils import eprint, sanitize_for_display
+from .crypt_utils import eprint, prompt_password, sanitize_for_display
 from .keystore_utils import (
     _coerce_format_version,
     extract_key_id_from_metadata,
@@ -822,7 +822,7 @@ def decrypt_file_with_keystore(
 
                 # If no keystore password provided, prompt for it
                 if keystore_password is None:
-                    keystore_password = getpass.getpass("Enter keystore password: ")
+                    keystore_password = prompt_password("Enter keystore password: ")
 
                 keystore.load_keystore(keystore_password)
 

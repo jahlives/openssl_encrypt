@@ -12,7 +12,7 @@ import os
 from typing import Any, Dict, Optional, Tuple
 
 from .crypt_errors import KeystoreError, ValidationError
-from .crypt_utils import eprint, sanitize_for_display
+from .crypt_utils import eprint, prompt_password, sanitize_for_display
 
 # Set up module-level logger
 logger = logging.getLogger(__name__)
@@ -410,7 +410,7 @@ def get_keystore_password(args) -> str:
     # rather than reusing the file password, as they could be different
 
     # Prompt user for password (always prompt for keystore operations to ensure we get the right password)
-    return getpass.getpass("Enter keystore password: ")
+    return prompt_password("Enter keystore password: ")
 
 
 def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
@@ -589,7 +589,7 @@ def get_pqc_key_for_decryption(args, hash_config=None, metadata=None):
                 # the ciphertext back as the private key).
                 if key_data.get("key_encrypted", False):
                     # Get password for decryption
-                    keyfile_password = getpass.getpass(
+                    keyfile_password = prompt_password(
                         "Enter password to decrypt the private key in keyfile: "
                     ).encode()
 

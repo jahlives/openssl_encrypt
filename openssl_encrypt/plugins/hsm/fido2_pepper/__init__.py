@@ -39,6 +39,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ....modules.crypt_utils import prompt_password
+
 try:
     from fido2.client import DefaultClientDataCollector, Fido2Client, UserInteraction
     from fido2.ctap2 import Ctap2
@@ -66,7 +68,7 @@ try:
         def request_pin(self, permissions, rd_id):
             """Request PIN from user."""
             eprint("🔑 Your security key requires a PIN.")
-            return getpass.getpass("Enter PIN: ")
+            return prompt_password("Enter PIN: ")
 
         def request_uv(self, permissions, rd_id):
             """Request user verification."""

@@ -253,7 +253,100 @@ class TestSource(unittest.TestCase):
         """Keystore password, identity passphrase, second password, USB master
         password: the same strict read, the same fixed message."""
         source = inspect.getsource(crypt_cli)
-        self.assertEqual(source.count("getpass.getpass("), 1)  # the wrapper itself
+        self.assertEqual(source.count("getpass.getpass("), 0)  # all through the wrapper
+
+    def test_the_package_has_exactly_one_raw_getpass_call(self):
+        """Keystore, identity, recovery, USB, signing, interop, HSM PIN prompts:
+        every module asks through ``crypt_utils.prompt_password``."""
+        import ast
+
+        package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        calls = []
+        for folder, _dirs, files in os.walk(package):
+            if "unittests" in folder or "__pycache__" in folder:
+                continue
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(folder, name)
+                with open(path, encoding="utf-8") as handle:
+                    tree = ast.parse(handle.read())
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    called = node.func
+                    raw = (
+                        isinstance(called, ast.Attribute)
+                        and called.attr in ("getpass", "fallback_getpass", "unix_getpass")
+                    ) or (isinstance(called, ast.Name) and called.id == "getpass")
+                    if raw:
+                        calls.append(os.path.relpath(path, package))
+        self.assertEqual(calls, [os.path.join("modules", "crypt_utils.py")])
+
+    def test_the_shared_wrapper_raises_a_fixed_message_and_no_chain(self):
+        import getpass
+        from unittest import mock
+
+        from openssl_encrypt.modules import crypt_utils
+
+        error = UnicodeDecodeError("utf-8", b"ab\xe4cd", 2, 3, "invalid continuation byte")
+        with mock.patch.object(getpass, "getpass", side_effect=error), self.assertRaises(
+            crypt_utils.PasswordNotTextError
+        ) as caught:
+            crypt_utils.prompt_password("Enter keystore password: ")
+        self.assertEqual(str(caught.exception), crypt_utils.PASSWORD_NOT_TEXT)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
+        for leak in ("0xe4", "position", "\\xe4"):
+            self.assertNotIn(leak, repr(caught.exception))
+        self.assertIsInstance(caught.exception, ValueError)
+
+    def test_the_modules_that_prompt_use_the_shared_wrapper(self):
+        import importlib
+
+        from openssl_encrypt.modules import crypt_utils
+
+        for name in (
+            "keystore_cli",
+            "keystore_utils",
+            "keystore_wrapper",
+            "identity_cli",
+            "recovery_slots",
+            "secure_memory",
+            "portable_media.usb_creator",
+        ):
+            module = importlib.import_module("openssl_encrypt.modules." + name)
+            self.assertIs(module.prompt_password, crypt_utils.prompt_password, name)
+
+    def test_a_module_prompt_ends_in_the_fixed_text(self):
+        import getpass
+        from unittest import mock
+
+        from openssl_encrypt.modules import crypt_utils, keystore_utils
+
+        error = UnicodeDecodeError("utf-8", b"ab\xe4cd", 2, 3, "invalid continuation byte")
+        asking = [
+            getattr(keystore_utils, name)
+            for name in dir(keystore_utils)
+            if name in ("get_keystore_password", "_prompt_keystore_password")
+        ]
+        with mock.patch.object(getpass, "getpass", side_effect=error):
+            with self.assertRaises(crypt_utils.PasswordNotTextError) as caught:
+                crypt_utils.prompt_password("Enter keystore password: ")
+            for function in asking:
+                import argparse
+
+                try:
+                    function(
+                        argparse.Namespace(
+                            keystore_password=None, keystore_password_file=None, quiet=True
+                        )
+                    )
+                except crypt_utils.PasswordNotTextError as raised:
+                    self.assertEqual(str(raised), crypt_utils.PASSWORD_NOT_TEXT)
+                except (SystemExit, Exception) as raised:  # its own handling: no bytes
+                    self.assertNotIn("0xe4", str(raised))
+        self.assertNotIn("0xe4", str(caught.exception))
 
     def test_the_wrapper_says_nothing_of_the_bytes(self):
         import getpass

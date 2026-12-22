@@ -18,7 +18,7 @@ import secrets
 import sys
 import time
 
-from .crypt_utils import eprint, prompt_and_read
+from .crypt_utils import eprint, prompt_and_read, prompt_password
 
 
 def get_memory_page_size():
@@ -1200,7 +1200,7 @@ def secure_input(prompt="Enter sensitive data: ", echo=False):
         if echo:
             user_input = prompt_and_read(prompt)
         else:
-            user_input = getpass.getpass(prompt)
+            user_input = prompt_password(prompt)
 
         # Copy the input to our secure buffer
         buffer.extend(user_input.encode())

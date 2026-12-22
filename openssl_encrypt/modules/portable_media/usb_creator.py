@@ -36,6 +36,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from ...modules.crypt_utils import prompt_password
 from ..crypt_utils import eprint, password_to_bytes, sanitize_for_display
 
 try:
@@ -4434,7 +4435,7 @@ def _load_workspace_key(script_dir):
 
     password = os.environ.get("CRYPT_PASSWORD")
     if not password:
-        password = getpass.getpass("USB master password: ")
+        password = prompt_password("USB master password: ")
     if not password:
         eprint("No password provided.")
         sys.exit(1)

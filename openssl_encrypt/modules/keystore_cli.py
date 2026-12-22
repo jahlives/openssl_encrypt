@@ -24,6 +24,8 @@ import uuid
 from enum import Enum
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from .crypt_utils import prompt_password
+
 try:
     import fcntl
 except ImportError:  # no advisory file locks on this platform (Windows)
@@ -3266,8 +3268,8 @@ def main():
 
             # Prompt for password if not provided
             if not keystore_password:
-                keystore_password = getpass.getpass("Enter keystore password: ")
-                confirm = getpass.getpass("Confirm password: ")
+                keystore_password = prompt_password("Enter keystore password: ")
+                confirm = prompt_password("Confirm password: ")
                 if keystore_password != confirm:
                     eprint("Passwords do not match")
                     return 1
@@ -3289,7 +3291,7 @@ def main():
         elif args.command == "list-keys":
             # Prompt for password if not provided
             if not keystore_password:
-                keystore_password = getpass.getpass("Enter keystore password: ")
+                keystore_password = prompt_password("Enter keystore password: ")
 
             # Load keystore
             keystore = PQCKeystore(args.keystore)
@@ -3326,7 +3328,7 @@ def main():
         elif args.command == "remove-key":
             # Prompt for password if not provided
             if not keystore_password:
-                keystore_password = getpass.getpass("Enter keystore password: ")
+                keystore_password = prompt_password("Enter keystore password: ")
 
             # Load keystore
             keystore = PQCKeystore(args.keystore)
@@ -3344,7 +3346,7 @@ def main():
         elif args.command == "set-default":
             # Prompt for password if not provided
             if not keystore_password:
-                keystore_password = getpass.getpass("Enter keystore password: ")
+                keystore_password = prompt_password("Enter keystore password: ")
 
             # Load keystore
             keystore = PQCKeystore(args.keystore)
@@ -3366,10 +3368,10 @@ def main():
         elif args.command == "change-master-password":
             # Prompt for passwords
             if not keystore_password:
-                keystore_password = getpass.getpass("Enter current keystore password: ")
+                keystore_password = prompt_password("Enter current keystore password: ")
 
-            new_password = getpass.getpass("Enter new keystore password: ")
-            confirm = getpass.getpass("Confirm new password: ")
+            new_password = prompt_password("Enter new keystore password: ")
+            confirm = prompt_password("Confirm new password: ")
 
             if new_password != confirm:
                 eprint("New passwords do not match")
@@ -3408,7 +3410,7 @@ def main():
 
             # Prompt for keystore password
             if not keystore_password:
-                keystore_password = getpass.getpass("Enter keystore password: ")
+                keystore_password = prompt_password("Enter keystore password: ")
 
             # Load keystore
             keystore = PQCKeystore(args.keystore)
@@ -3435,7 +3437,7 @@ def main():
                         eprint(f"Error: {error}")
                         return 1
                 else:
-                    old_password = getpass.getpass("Enter current key password: ")
+                    old_password = prompt_password("Enter current key password: ")
 
             # Get new key password if needed
             new_password = None
@@ -3444,8 +3446,8 @@ def main():
             )
 
             if not new_uses_master:
-                new_password = getpass.getpass("Enter new key password: ")
-                confirm = getpass.getpass("Confirm new key password: ")
+                new_password = prompt_password("Enter new key password: ")
+                confirm = prompt_password("Confirm new key password: ")
 
                 if new_password != confirm:
                     eprint("New passwords do not match")
@@ -3468,7 +3470,7 @@ def main():
         elif args.command == "info":
             # Prompt for password if not provided
             if not keystore_password:
-                keystore_password = getpass.getpass("Enter keystore password: ")
+                keystore_password = prompt_password("Enter keystore password: ")
 
             # Load keystore
             keystore = PQCKeystore(args.keystore)
@@ -3506,7 +3508,7 @@ def main():
         elif args.command == "migrate":
             # Explicit opt-in upgrade of a legacy/unauthenticated keystore.
             if not keystore_password:
-                keystore_password = getpass.getpass("Enter keystore password: ")
+                keystore_password = prompt_password("Enter keystore password: ")
 
             eprint(
                 "WARNING: a legacy v1 keystore cannot be cryptographically "
@@ -3643,7 +3645,7 @@ def handle_add_key_command(args, keystore_password) -> int:
         return 1
 
     if not keystore_password:
-        keystore_password = getpass.getpass("Enter keystore password: ")
+        keystore_password = prompt_password("Enter keystore password: ")
 
     tags = [tag.strip() for tag in (args.key_tags or "").split(",") if tag.strip()]
 
@@ -3762,7 +3764,7 @@ def handle_export_qr_command(args, keystore_password):
 
         # Prompt for password if not provided
         if not keystore_password:
-            keystore_password = getpass.getpass("Enter keystore password: ")
+            keystore_password = prompt_password("Enter keystore password: ")
 
         # Load keystore
         keystore = PQCKeystore(args.keystore)
@@ -3827,7 +3829,7 @@ def handle_import_qr_command(args, keystore_password):
     try:
         # Prompt for password if not provided
         if not keystore_password:
-            keystore_password = getpass.getpass("Enter keystore password: ")
+            keystore_password = prompt_password("Enter keystore password: ")
 
         # Load keystore
         keystore = PQCKeystore(args.keystore)
@@ -3853,7 +3855,7 @@ def handle_import_qr_command(args, keystore_password):
         # Get key password if needed
         key_password = None
         if args.prompt_key_password:
-            key_password = getpass.getpass(
+            key_password = prompt_password(
                 f"Enter password for key '{sanitize_for_display(str(original_key_name))[:120]}': "
             )
         elif args.key_password_file:
@@ -4114,7 +4116,7 @@ def handle_create_usb_command(args):
         elif args.password_file:
             usb_password = password_file_text(args.password_file, "USB password")
         else:
-            usb_password = getpass.getpass("Enter master password for USB encryption: ")
+            usb_password = prompt_password("Enter master password for USB encryption: ")
 
         if not usb_password:
             eprint("USB master password is required")
@@ -4287,7 +4289,7 @@ def handle_verify_usb_command(args):
         elif args.password_file:
             usb_password = password_file_text(args.password_file, "USB password")
         else:
-            usb_password = getpass.getpass("Enter master password for USB verification: ")
+            usb_password = prompt_password("Enter master password for USB verification: ")
 
         if not usb_password:
             eprint("USB master password is required")
