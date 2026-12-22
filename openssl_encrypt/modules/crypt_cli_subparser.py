@@ -149,10 +149,9 @@ def _add_keyring_arguments(subparser):
     keyring_group.add_argument(
         "--keyring-store",
         metavar="LABEL",
-        help="Store the password in the OS keyring under LABEL. It is stored once the "
-        "options of the run are settled and before the operation itself: a run that is "
-        "refused while its options are settled stores nothing, a run that is refused or "
-        "fails after that has stored it.",
+        help="Store the password in the OS keyring under LABEL once the operation has "
+        "succeeded: a run that is refused or fails stores nothing, a decryption stores "
+        "only a password that opened the file, and rekey stores the new password.",
     )
     keyring_group.add_argument(
         "--keyring-load",

@@ -1485,11 +1485,15 @@ class TestALateRefusalLeavesNothingBehind(unittest.TestCase):
     def test_the_keyring_is_written_after_the_configuration_step(self):
         import inspect
 
+        # gitlab#422 moved the write further: it happens in the dispatch
+        # finally, for a run that succeeded, through one helper.
         source = inspect.getsource(crypt_cli.main_with_args)
-        store = source.index("_keyring.set_password(")
-        self.assertEqual(source.count("_keyring.set_password("), 1)
+        self.assertNotIn("_keyring.set_password(", source)
+        store = source.index("_store_password_in_keyring(args, _keyring_secret)")
+        self.assertEqual(source.count("_store_password_in_keyring("), 1)
         self.assertGreater(store, source.index("get_template_config(SecurityTemplate.PARANOID)"))
         self.assertGreater(store, source.index("all_hash_rounds_zero and all_kdfs_disabled"))
+        self.assertGreater(store, source.index("except _DispatchFailed:"))
         self.assertLess(source.index("args._keyring_store_pending = True"), store)
 
     def test_a_refusal_announces_only_a_password_file_this_run_wrote(self):
@@ -1837,8 +1841,9 @@ class TestSmallThings(_Case):
         parser = argparse.ArgumentParser()
         setup_encrypt_parser(parser)
         action = next(a for a in parser._actions if "--keyring-store" in a.option_strings)
-        self.assertNotIn("after successful operation", action.help)
-        self.assertIn("before the operation itself", action.help)
+        # gitlab#422: stored once the operation has succeeded
+        self.assertIn("once the operation has succeeded", action.help)
+        self.assertIn("rekey stores the new password", action.help)
 
 
 class TestTemplateNotUsedIsNotLoaded(unittest.TestCase):

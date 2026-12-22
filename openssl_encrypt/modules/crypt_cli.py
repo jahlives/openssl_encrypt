@@ -8266,6 +8266,50 @@ def _remove_empty_directory_only(path, quiet: bool) -> bool:
     return True
 
 
+def _store_password_in_keyring(args, secret) -> bool:
+    """Write the password of a completed run to the OS keyring (gitlab#422).
+
+    Called once the operation has succeeded. Nothing derived from the
+    password is printed: neither a decoding error (it names a byte and its
+    position, gitlab#424) nor the text of a backend error.
+
+    Args:
+        args: The parsed command line (``keyring_store`` is the label).
+        secret: The password as bytes - for ``rekey`` the new one.
+
+    Returns:
+        bool: True when the entry is written.
+    """
+    label = getattr(args, "keyring_store", None)
+    if not label or not secret:
+        return False
+    try:
+        import keyring as _keyring
+    except ImportError:
+        return False  # reported where the option is read
+    try:
+        text = bytes(secret).decode("utf-8")
+    except UnicodeError:
+        eprint(
+            "Error: the password is not valid UTF-8 text and cannot be stored in the "
+            "keyring. Do not discard your only copy of it."
+        )
+        return False
+    try:
+        _keyring.set_password("openssl_encrypt", label, text)
+    except Exception as error:
+        eprint(
+            "Error: could not store the password in the keyring "
+            f"({type(error).__name__}). Do not discard your only copy of it."
+        )
+        return False
+    finally:
+        del text
+    if not getattr(args, "quiet", False):
+        eprint(f"Password stored in keyring as '{sanitize_for_display(str(label))[:120]}'")
+    return True
+
+
 class _DispatchFailed(BaseException):
     """A dispatch branch failed after it reported why (gitlab#420).
 
@@ -8453,10 +8497,9 @@ def main_with_args(args=None):
     keyring_group.add_argument(
         "--keyring-store",
         metavar="LABEL",
-        help="Store the password in the OS keyring under LABEL. It is stored once the "
-        "options of the run are settled and before the operation itself: a run that is "
-        "refused while its options are settled stores nothing, a run that is refused or "
-        "fails after that has stored it.",
+        help="Store the password in the OS keyring under LABEL once the operation has "
+        "succeeded: a run that is refused or fails stores nothing, a decryption stores "
+        "only a password that opened the file, and rekey stores the new password.",
     )
     keyring_group.add_argument(
         "--keyring-load",
@@ -12194,8 +12237,10 @@ def main_with_args(args=None):
                 # or prompt (gitlab#156). A user who believes the password is
                 # now recoverable from the keyring may discard their only
                 # copy of it, so this must never fail silently.
-                # gitlab#411: ... but only after the configuration step below,
-                # so a run that is refused there has not overwritten an entry.
+                # gitlab#422: ... and only once the operation has succeeded (the
+                # dispatch finally): a refused or failed run has overwritten
+                # no entry, a decryption stores only a password that opened
+                # the file, and a rekey stores the NEW password.
                 if getattr(args, "keyring_store", None) and password:
                     args._keyring_store_pending = True
 
@@ -12777,19 +12822,8 @@ def main_with_args(args=None):
                 "pbkdf2_iterations": getattr(args, "pbkdf2_iterations", 0),
             }
 
-    if getattr(args, "_keyring_store_pending", False) and getattr(args, "keyring_store", None):
-        # (moved here from the password resolution, see there)
-        try:
-            import keyring as _keyring
-
-            _keyring.set_password("openssl_encrypt", args.keyring_store, password.decode("utf-8"))
-            if not args.quiet:
-                eprint(f"Password stored in keyring as '{args.keyring_store}'")
-        except ImportError:
-            pass  # already reported above
-        except Exception as error:
-            eprint(f"Error: could not store the password in the keyring: {error}")
-            eprint("  Do not discard your only copy of it.")
+    # gitlab#422: --keyring-store is honoured in the dispatch finally below,
+    # once the operation has succeeded (it was done here, before it ran).
 
     # gitlab#337: surface the independent-path KDF-rounds refusal WITH its
     # reason. encrypt_file raises the same refusal (its pre-artifact gate), but
@@ -16807,6 +16841,41 @@ def main_with_args(args=None):
                 _warn_orphan_random_password(args, ciphertext_maybe_written=_ciphertext_on_disk)
             except Exception:
                 pass
+        # gitlab#422: the keyring entry is written only for a run that succeeded.
+        if getattr(args, "_keyring_store_pending", False):
+            _leaving = sys.exc_info()[1]
+            _succeeded = (
+                not _dispatch_failed
+                and exit_code in (0, None)
+                and (
+                    _leaving is None
+                    or (isinstance(_leaving, SystemExit) and _leaving.code in (0, None))
+                )
+            )
+            if _succeeded:
+                try:
+                    _keyring_secret = password
+                    if args.action == "rekey":
+                        # the password the file opens with from now on
+                        _keyring_secret = rekey_password or password
+                    _store_password_in_keyring(args, _keyring_secret)
+                except Exception:
+                    # never replace the outcome of the run (see the note above)
+                    try:
+                        eprint(
+                            "Error: could not store the password in the keyring. "
+                            "Do not discard your only copy of it."
+                        )
+                    except Exception:
+                        pass
+            elif getattr(args, "keyring_store", None):
+                try:
+                    eprint(
+                        "Note: the password was not stored in the keyring: the run did "
+                        "not complete."
+                    )
+                except Exception:
+                    pass
         # gitlab#359: a reserved explicit output that a FAILED run never filled is
         # removed (still empty), so the retry is not blocked; a completed run
         # keeps its output even when the plaintext is legitimately empty.
