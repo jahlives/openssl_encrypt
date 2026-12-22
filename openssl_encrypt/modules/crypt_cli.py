@@ -15236,6 +15236,7 @@ def main_with_args(args=None):
 
                                     # Load sender public key for verification
                                     sender_public_key = None
+                                    sender_signing_algorithm = None  # gitlab#413
                                     skip_verification = getattr(args, "skip_verification", False)
 
                                     if not skip_verification:
@@ -15252,6 +15253,9 @@ def main_with_args(args=None):
                                                 )
                                                 sys.exit(1)
                                             sender_public_key = sender.signing_public_key
+                                            sender_signing_algorithm = getattr(
+                                                sender, "signing_algorithm", None
+                                            )
                                         else:
                                             # Try to load sender from metadata
                                             sender_key_id = (
@@ -15267,6 +15271,9 @@ def main_with_args(args=None):
                                                 )
                                                 if sender:
                                                     sender_public_key = sender.signing_public_key
+                                                    sender_signing_algorithm = getattr(
+                                                        sender, "signing_algorithm", None
+                                                    )
 
                                     # Determine output file
                                     # gitlab#349: the output path is settled above
@@ -15294,6 +15301,7 @@ def main_with_args(args=None):
                                             output_file=output_file,
                                             recipient=recipient,
                                             sender_public_key=sender_public_key,
+                                            sender_signing_algorithm=sender_signing_algorithm,
                                             skip_verification=skip_verification,
                                             quiet=args.quiet,
                                             progress=args.progress,
@@ -15416,6 +15424,7 @@ def main_with_args(args=None):
 
                             # Load sender public key for verification
                             sender_public_key = None
+                            sender_signing_algorithm = None  # gitlab#413
                             skip_verification = getattr(args, "skip_verification", False)
 
                             if not skip_verification:
@@ -15432,6 +15441,9 @@ def main_with_args(args=None):
                                         )
                                         sys.exit(1)
                                     sender_public_key = sender.signing_public_key
+                                    sender_signing_algorithm = getattr(
+                                        sender, "signing_algorithm", None
+                                    )
                                 else:
                                     # Try to load sender from metadata
                                     sender_key_id = (
@@ -15447,6 +15459,9 @@ def main_with_args(args=None):
                                         )
                                         if sender:
                                             sender_public_key = sender.signing_public_key
+                                            sender_signing_algorithm = getattr(
+                                                sender, "signing_algorithm", None
+                                            )
                                         else:
                                             eprint(
                                                 f"WARNING: Sender with fingerprint {sender_key_id} not found in store",
@@ -15502,6 +15517,7 @@ def main_with_args(args=None):
                                     output_file=temp_output,
                                     recipient=recipient,
                                     sender_public_key=sender_public_key,
+                                    sender_signing_algorithm=sender_signing_algorithm,
                                     skip_verification=skip_verification,
                                     quiet=args.quiet,
                                     progress=args.progress,

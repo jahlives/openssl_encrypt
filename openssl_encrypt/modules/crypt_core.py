@@ -7936,6 +7936,105 @@ def create_metadata_v4(
     return convert_metadata_v5_to_v4(v5_metadata)
 
 
+# gitlab#413: a recipient-mode file whose signed metadata carries no usable
+# digest of the payload. No release wrote one, but the signature of such a file
+# says nothing about its content. The 1.5 line refuses it when the signature is
+# being verified; the 1.4 line keeps decrypting what release 1.4.9 decrypted and
+# says what the signature is worth.
+SIGNED_FILE_WITHOUT_PAYLOAD_DIGEST_REFUSED = False
+
+_SIGNATURE_DOES_NOT_COVER_CONTENT = (
+    "the signature of this file does not cover the content: its signed metadata "
+    "carries no usable digest of the encrypted data, so anyone the file was "
+    "encrypted for could have replaced what it contains"
+)
+
+
+def _signed_payload_digest(metadata) -> Optional[str]:
+    """Return the payload digest recorded in recipient-mode metadata (gitlab#413).
+
+    Args:
+        metadata: The parsed metadata of the file.
+
+    Returns:
+        Optional[str]: The lower-case SHA-256 hex digest, or None when the
+        metadata records none or something that is no SHA-256 hex digest.
+    """
+    hashes = metadata.get("hashes") if isinstance(metadata, dict) else None
+    recorded = hashes.get("encrypted_hash") if isinstance(hashes, dict) else None
+    if not isinstance(recorded, str) or len(recorded) != 64:
+        return None
+    recorded = recorded.lower()
+    if any(character not in "0123456789abcdef" for character in recorded):
+        return None
+    return recorded
+
+
+def _check_signed_payload_digest(metadata, payload: bytes, signature_verified: bool) -> None:
+    """Bind the payload of a recipient-mode file to its signed metadata (gitlab#413).
+
+    The writer signs the metadata, and the metadata carries SHA-256 over nonce
+    and ciphertext. The payload itself is encrypted without associated data
+    under a key every recipient of the file can derive, so without this
+    comparison a co-recipient could replace the payload and leave the signature
+    valid. Runs before the password is unwrapped and the key derived.
+
+    Args:
+        metadata: The parsed metadata of the file.
+        payload: Nonce and ciphertext exactly as the writer hashed them.
+        signature_verified: Whether the signature over ``metadata`` was
+            verified in this run.
+
+    Raises:
+        ValueError: If the payload does not match the recorded digest, or (on
+            the line that refuses it) the verified metadata records none.
+    """
+    recorded = _signed_payload_digest(metadata)
+    if recorded is not None:
+        computed = hashlib.sha256(payload).hexdigest()
+        if not hmac.compare_digest(computed.encode("ascii"), recorded.encode("ascii")):
+            raise ValueError(
+                "Integrity check failed: the encrypted content does not match the digest "
+                "in the file's metadata. The file was changed after it was written; "
+                "nothing was decrypted."
+            )
+        return
+    if not signature_verified:
+        # nothing is claimed about the sender in this run
+        return
+    if SIGNED_FILE_WITHOUT_PAYLOAD_DIGEST_REFUSED:
+        raise ValueError(
+            f"Refusing to decrypt: {_SIGNATURE_DOES_NOT_COVER_CONTENT}. Nothing was decrypted."
+        )
+    from .json_output import add_warning
+
+    # not gated on quiet: it says what "Signature verified" is worth here
+    eprint(f"WARNING: {_SIGNATURE_DOES_NOT_COVER_CONTENT}.")
+    add_warning(_SIGNATURE_DOES_NOT_COVER_CONTENT)
+
+
+def _signature_algorithm_is_the_senders(recorded, sender_algorithm) -> bool:
+    """Whether a file names the signature algorithm of the sender's key (gitlab#413).
+
+    ``signature.algorithm`` is the one metadata field the signature does not
+    cover. The identity records which algorithm its signing key belongs to.
+
+    Args:
+        recorded: ``signature.algorithm`` of the file.
+        sender_algorithm: ``signing_algorithm`` of the sender's identity.
+
+    Returns:
+        bool: True when both name the same algorithm (legacy names included).
+    """
+    from .pqc_signing import LEGACY_TO_STANDARD_SIG
+
+    if not isinstance(recorded, str) or not isinstance(sender_algorithm, str):
+        return False
+    return LEGACY_TO_STANDARD_SIG.get(recorded, recorded) == LEGACY_TO_STANDARD_SIG.get(
+        sender_algorithm, sender_algorithm
+    )
+
+
 @_hint_dropped_hkdf_stage_on_failure
 def decrypt_file_asymmetric(
     input_file: str,
@@ -7949,6 +8048,7 @@ def decrypt_file_asymmetric(
     second_password=None,
     hidden_header=None,
     allow_high_kdf_cost: bool = False,
+    sender_signing_algorithm: str = None,
 ):
     """
     Decrypt a file asymmetrically encrypted with Format V7.
@@ -7973,12 +8073,16 @@ def decrypt_file_asymmetric(
         quiet: Suppress output
         progress: Show progress bar
         verbose: Verbose output
+        sender_signing_algorithm: The signature algorithm of the sender's
+            identity. When given, a file that names another algorithm for its
+            signature is refused (gitlab#413); None keeps the file's own.
 
     Returns:
-        bytes: Original file hash
+        bytes: The decrypted content.
 
     Raises:
-        ValueError: If format invalid or signature verification fails
+        ValueError: If format invalid, signature verification fails or the
+            payload does not match the digest in the metadata
         DecryptionError: If decryption fails
     """
     from .asymmetric_core import MetadataCanonicalizer, PasswordWrapper
@@ -8065,6 +8169,15 @@ def decrypt_file_asymmetric(
         signature_data = metadata["signature"]
         signature_algo = signature_data["algorithm"]
         signature_b64 = signature_data["value"]
+        # gitlab#413: the algorithm field is not signature-covered; the
+        # sender's identity says which algorithm its key belongs to
+        if sender_signing_algorithm is not None and not _signature_algorithm_is_the_senders(
+            signature_algo, sender_signing_algorithm
+        ):
+            raise ValueError(
+                "The file names a signature algorithm that is not the one of the "
+                "sender's identity. Decryption ABORTED for security."
+            )
 
         try:
             signature = base64.b64decode(signature_b64)
@@ -8108,6 +8221,13 @@ def decrypt_file_asymmetric(
     else:
         if not quiet:
             eprint("⚠️ WARNING: Signature verification SKIPPED!")
+
+    # gitlab#413: the payload against the digest in the (signed) metadata,
+    # before the password is unwrapped and the key derived. FORMAT.md section
+    # 3.3 payload_decode, RF-1: recipient-mode payloads use the same decoder
+    # line (gitlab#346).
+    encrypted_data = payload_decode(encrypted_data_b64)
+    _check_signed_payload_digest(metadata, encrypted_data, signature_verified=not skip_verification)
 
     # Step 4: Unwrap password (fast)
     try:
@@ -8230,9 +8350,8 @@ def decrypt_file_asymmetric(
             if not quiet:
                 eprint("Key derived successfully ✅")
 
-            # Step 6: Decrypt data (FORMAT.md section 3.3 payload_decode, RF-1:
-            # recipient-mode payloads use the same decoder line; gitlab#346)
-            encrypted_data = payload_decode(encrypted_data_b64)
+            # Step 6: Decrypt data (decoded and compared with the signed
+            # digest above, gitlab#413)
             nonce = encrypted_data[:12]
             ciphertext = encrypted_data[12:]
 
