@@ -9890,7 +9890,8 @@ def main_with_args(args=None):
     if (
         args.action == "decrypt"
         and getattr(args, "overwrite", False)
-        and getattr(args, "input", None) in ("/dev/stdin", "-")
+        # only this spelling is standard input for decrypt; "-" names a file
+        and getattr(args, "input", None) == "/dev/stdin"
     ):
         _stdin_overwrite = (
             "--overwrite replaces the input file with the plaintext, and standard input "
@@ -15871,6 +15872,18 @@ def main_with_args(args=None):
                                 temp_output = os.path.join(
                                     temp_dir, os.path.basename(source_input) + temp_suffix
                                 )
+                                # gitlab#415: created here - exclusively, without
+                                # following a link, owner-only - instead of by the
+                                # writer's plain open; re-checked below like every
+                                # other reservation, removed on any failed exit.
+                                reserve_error = _reserve_output_path(temp_output)
+                                if reserve_error:
+                                    _report_asymmetric_output_error(
+                                        args, temp_output, reserve_error
+                                    )
+                                    sys.exit(1)
+                                temp_files_to_cleanup.append(temp_output)
+                                reserved_output = temp_output
                             elif args.output:
                                 output_file = args.output
                                 temp_output = output_file
@@ -15920,6 +15933,8 @@ def main_with_args(args=None):
                                     import shutil
 
                                     shutil.move(temp_output, output_file)
+                                    if temp_output in temp_files_to_cleanup:
+                                        temp_files_to_cleanup.remove(temp_output)
                             except Exception as e:
                                 _report_asymmetric_decrypt_failure(args, e)
                                 if args.debug:
@@ -16291,6 +16306,12 @@ def main_with_args(args=None):
                                 "If decryption fails, please specify the key ID with --key-id parameter."
                             )
 
+                        # gitlab#415: prompts sat between the reservation and
+                        # this write; the reservation must still be ours.
+                        _temp_swap_error = _check_reserved_output(temp_output)
+                        if _temp_swap_error:
+                            _refuse_swapped_reserved_output(args, temp_output, _temp_swap_error)
+                            sys.exit(1)
                         # Decrypt using keystore integration
                         success = decrypt_file_with_keystore(
                             actual_input_file,
@@ -16308,6 +16329,12 @@ def main_with_args(args=None):
                             second_password=_hidden_second_password,
                         )
                     else:
+                        # gitlab#415: prompts sat between the reservation and
+                        # this write; the reservation must still be ours.
+                        _temp_swap_error = _check_reserved_output(temp_output)
+                        if _temp_swap_error:
+                            _refuse_swapped_reserved_output(args, temp_output, _temp_swap_error)
+                            sys.exit(1)
                         # Use standard decryption
                         success = decrypt_file(
                             actual_input_file,
@@ -16833,11 +16860,11 @@ def main_with_args(args=None):
                     not _rekey_output or _same_existing_file(_rekey_output, _armored_original)
                 )
                 _rekey_problem = None
+                _rekey_outcome = {}
 
                 success = _rekey_file(
                     input_file=args.input,
                     output_file=None if _rearmor_in_place else _rekey_output,
-                    announce_completion=not _rearmor_in_place,
                     old_password=password,
                     new_password=rekey_password,
                     quiet=args.quiet,
@@ -16864,6 +16891,8 @@ def main_with_args(args=None):
                     expect_independent=_cli_single_pass_kdf_rounds(args),
                     allow_drop_recovery=getattr(args, "allow_drop_recovery", False),
                     allow_drop_second_factor=getattr(args, "allow_drop_second_factor", False),
+                    announce_completion=not _rearmor_in_place,
+                    outcome=_rekey_outcome,
                     cascade=rekey_cascade_mode,
                     cipher_names=rekey_cipher_names,
                     cascade_hash=rekey_cascade_hash,
@@ -16877,9 +16906,35 @@ def main_with_args(args=None):
                 if success and _rearmor_in_place:
                     _rekey_problem = _install_rearmored_rekey(args)
                     if _rekey_problem is None:
+                        # what rekey_file left to the caller that installs
+                        if _rekey_outcome.get("previous_pepper") is not None:
+                            from .crypt_core import rekey_previous_pepper_note
+                            from .json_output import add_warning
+
+                            _pepper_note = rekey_previous_pepper_note(
+                                _rekey_outcome["previous_pepper"]
+                            )
+                            add_warning(_pepper_note)
+                            if not args.quiet:
+                                eprint(f"Note: {_pepper_note}")
                         if not args.quiet:
                             eprint("Rekey completed successfully.")
                     else:
+                        # gitlab#414: the pepper stored for the file that was
+                        # not installed belongs to nothing
+                        if _rekey_outcome.get("created_peppers"):
+                            from .crypt_core import (
+                                rekey_delete_created_peppers,
+                                rekey_undeleted_pepper_text,
+                            )
+
+                            _undeleted = rekey_undeleted_pepper_text(
+                                rekey_delete_created_peppers(
+                                    pepper_plugin_instance, _rekey_outcome["created_peppers"]
+                                )
+                            )
+                            if _undeleted:
+                                _rekey_problem = f"{_rekey_problem} {_undeleted}"
                         success = False
                         # said under --quiet as well: the file still opens
                         # with the password the user meant to retire
@@ -16907,13 +16962,22 @@ def main_with_args(args=None):
 
             except Exception as e:
                 exit_code = 1
-                if not args.quiet:
-                    if args.debug:
+                # gitlab#414: a refusal is the reason the user has to act on
+                # (gitlab#403) - shown under --quiet as well, and it is the
+                # --json error document.
+                _refused = crypt_errors.is_refusal(e)
+                if not args.quiet or _refused:
+                    if args.debug and not args.quiet:
                         import traceback
 
                         traceback.print_exc()
                     else:
                         eprint(f"Rekey failed: {e}", file=sys.stderr)
+                if getattr(args, "json", False):
+                    from .json_output import document_emitted, emit_json_error
+
+                    if not document_emitted():
+                        emit_json_error(str(e) if _refused else "Rekey operation failed")
 
         elif args.action == "shred":
             # Direct shredding of files or directories without

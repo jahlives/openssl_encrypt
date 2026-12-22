@@ -67,6 +67,8 @@ class _PepperServer:
 
     def __init__(self):
         self.blobs = {}
+        self.deleted = []
+        self.refuse_delete = False
 
     def store_pepper(self, name, pepper_encrypted, description=""):
         self.blobs[name] = pepper_encrypted
@@ -76,6 +78,12 @@ class _PepperServer:
 
     def update_pepper(self, name, pepper_encrypted, **_):
         self.blobs[name] = pepper_encrypted
+
+    def delete_pepper(self, name):
+        if self.refuse_delete:
+            raise RuntimeError("server said no")
+        del self.blobs[name]
+        self.deleted.append(name)
 
 
 def _header(path):
@@ -347,6 +355,242 @@ class TestPepperBoundFile(_Case):
         self.assertIn("--pepper", str(ctx.exception))
         with open(self.enc, "rb") as handle:
             self.assertEqual(handle.read(), before)
+
+
+class TestPepperOfAFailedRekey(_Case):
+    """A pepper this run stored for a file that was never installed is deleted
+    again - that one, never the pepper the source uses."""
+
+    def _fail_after_the_write(self):
+        return mock.patch.object(crypt_core, "_rekey_factors_missing_in", return_value=["pepper"])
+
+    def test_the_new_pepper_is_deleted_and_the_old_one_stays(self):
+        before = self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        with self._factors_load_on_their_own(), self._fail_after_the_write():
+            with self.assertRaises(RekeyRefusal):
+                self._rekey(pepper_plugin=self.server)
+        self.assertEqual(list(self.server.blobs), [old_name])
+        self.assertEqual(len(self.server.deleted), 1)
+        self.assertNotEqual(self.server.deleted[0], old_name)
+        with open(self.enc, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_a_failed_delete_names_the_pepper(self):
+        self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        self.server.refuse_delete = True
+        err = io.StringIO()
+        with self._factors_load_on_their_own(), self._fail_after_the_write():
+            with contextlib.redirect_stderr(err), self.assertRaises(RekeyRefusal):
+                rekey_file(
+                    self.enc,
+                    None,
+                    OLD,
+                    NEW,
+                    quiet=True,
+                    hash_config=dict(HASH_CONFIG),
+                    pepper_plugin=self.server,
+                )
+        left = [name for name in self.server.blobs if name != old_name]
+        self.assertEqual(len(left), 1)
+        self.assertIn(left[0], err.getvalue())
+        self.assertIn("could not be deleted", err.getvalue())
+        self.assertNotIn(old_name, err.getvalue())
+
+    def test_a_failure_before_anything_was_stored_deletes_nothing(self):
+        self._pepper_file()
+        with self._factors_load_on_their_own(), mock.patch.object(
+            crypt_core, "encrypt_file", side_effect=RuntimeError("before the pepper")
+        ):
+            with self.assertRaises(Exception):
+                self._rekey(pepper_plugin=self.server)
+        self.assertEqual(self.server.deleted, [])
+
+    def test_only_stored_names_are_recorded(self):
+        recorder = crypt_core._CreatedPepperRecorder(self.server)
+        self.assertTrue(recorder)
+        recorder.store_pepper(name="new-one", pepper_encrypted=b"x", description="")
+        recorder.update_pepper("old-one", b"y")
+        self.assertEqual(recorder.get_pepper("old-one"), b"y")
+        self.assertEqual(recorder.created, ["new-one"])
+        failing = mock.MagicMock()
+        failing.store_pepper.side_effect = RuntimeError("no")
+        recorder = crypt_core._CreatedPepperRecorder(failing)
+        with self.assertRaises(RuntimeError):
+            recorder.store_pepper(name="never", pepper_encrypted=b"x")
+        self.assertEqual(recorder.created, [])
+
+
+class TestThePreviousPepperIsNamed(_Case):
+    def test_a_note_and_a_json_warning_after_a_rekey_onto_a_new_pepper(self):
+        from openssl_encrypt.modules import json_output
+
+        self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        json_output.reset_emitted()
+        outcome = {}
+        with self._factors_load_on_their_own():
+            result, err = self._rekey(pepper_plugin=self.server, outcome=outcome)
+        self.assertTrue(result)
+        self.assertIn(old_name, err)
+        self.assertIn("still on the pepper server", err)
+        self.assertTrue(any(old_name in text for text in json_output.pending_warnings()))
+        self.assertEqual(outcome["previous_pepper"], old_name)
+        self.assertEqual(
+            outcome["created_peppers"], [_header(self.enc)["encryption"]["pepper_name"]]
+        )
+        self.assertIn(old_name, self.server.blobs, "nothing is deleted automatically")
+        self.assertEqual(self.server.deleted, [])
+
+    def test_quiet_keeps_it_off_stderr_but_in_the_document(self):
+        from openssl_encrypt.modules import json_output
+
+        self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        json_output.reset_emitted()
+        err = io.StringIO()
+        with self._factors_load_on_their_own(), contextlib.redirect_stderr(err):
+            rekey_file(
+                self.enc,
+                None,
+                OLD,
+                NEW,
+                quiet=True,
+                hash_config=dict(HASH_CONFIG),
+                pepper_plugin=self.server,
+            )
+        self.assertNotIn(old_name, err.getvalue())
+        self.assertTrue(any(old_name in text for text in json_output.pending_warnings()))
+
+    def test_a_caller_that_installs_the_result_gets_it_handed(self):
+        self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        outcome = {}
+        with self._factors_load_on_their_own():
+            result, err = self._rekey(
+                pepper_plugin=self.server, outcome=outcome, announce_completion=False
+            )
+        self.assertNotIn("still on the pepper server", err)
+        self.assertEqual(outcome["previous_pepper"], old_name)
+        self.assertEqual(len(outcome["created_peppers"]), 1)
+
+    def test_no_note_without_a_previous_pepper(self):
+        self._write()
+        outcome = {}
+        result, err = self._rekey(outcome=outcome)
+        self.assertNotIn("pepper", err)
+        self.assertEqual(outcome, {"created_peppers": [], "previous_pepper": None})
+
+
+class TestArmoredSourceWithAPepper(_Case):
+    """The command line installs the re-armored result itself."""
+
+    FAST = ["--algorithm", "aes-gcm", "--enable-argon2", "--argon2-rounds", "1"]
+    ENV = {"CRYPT_PASSWORD": OLD.decode(), "OPENSSL_ENCRYPT_REKEY_PASSWORD": NEW.decode()}
+
+    def _armored_pepper_file(self):
+        from openssl_encrypt.modules.armor import armor_file
+
+        self._pepper_file()
+        name = _header(self.enc)["encryption"]["pepper_name"]
+        armor_file(self.enc)
+        return name
+
+    def test_a_failed_write_back_deletes_the_new_pepper(self):
+        old_name = self._armored_pepper_file()
+        with open(self.enc, "rb") as handle:
+            before = handle.read()
+        with self._factors_load_on_their_own(), mock.patch.object(
+            crypt_core, "_write_replacement_bytes", side_effect=OSError("disk full")
+        ):
+            code, out, err = _run_cli(["rekey", "-i", self.enc, "--pepper", *self.FAST], self.ENV)
+        self.assertEqual(code, 1, err)
+        self.assertEqual(list(self.server.blobs), [old_name])
+        self.assertEqual(len(self.server.deleted), 1)
+        with open(self.enc, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_the_note_comes_after_the_file_was_installed(self):
+        old_name = self._armored_pepper_file()
+        with self._factors_load_on_their_own():
+            code, out, err = _run_cli(
+                ["rekey", "-i", self.enc, "--pepper", *self.FAST, "--json"], self.ENV
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn(old_name, err)
+        self.assertLess(err.index("still on the pepper server"), err.index("Rekey completed"))
+        document = json.loads(out.strip().splitlines()[-1])
+        self.assertTrue(any(old_name in text for text in document.get("warnings", [])), out)
+        self.assertEqual(len(self.server.blobs), 2)
+        self.assertEqual(self.server.deleted, [])
+
+
+class TestSmallThings(_Case):
+    def test_a_stored_plugin_value_that_is_no_string_matches_nothing(self):
+        compatible = crypt_core._hsm_plugins_compatible
+        for stored in (["yubikey_hsm"], {"a": 1}, None, 7, True):
+            with self.subTest(stored=stored):
+                self.assertFalse(compatible("yubikey_hsm", stored))
+        self.assertFalse(compatible(None, "yubikey_hsm"))
+        self.assertTrue(compatible("onlykey_hsm", "yubikey_hsm"))
+        header = {"metadata": {"encryption": {"hsm_plugin": ["yubikey_hsm"]}}}
+        text = crypt_core.rekey_second_factor_refusal(
+            header,
+            hardware_token=True,
+            pepper=False,
+            allow_drop=False,
+            token_plugin_id="yubikey_hsm",
+        )
+        self.assertIn("cannot open it", text)
+
+    def test_passwords_are_compared_whatever_their_type(self):
+        same = crypt_core._same_secret
+        self.assertTrue(same(b"abc", bytearray(b"abc")))
+        self.assertTrue(same("abc", b"abc"))
+        self.assertTrue(same("abc", "abc"))
+        self.assertFalse(same(b"abc", b"abd"))
+        self.assertFalse(same(None, b"abc"))
+        self.assertFalse(same(b"abc", 7))
+
+    def test_the_own_pepper_by_name_is_refused_for_text_passwords_too(self):
+        self._pepper_file()
+        name = _header(self.enc)["encryption"]["pepper_name"]
+        with mock.patch.object(
+            crypt_core, "decrypt_file", side_effect=AssertionError("old password used")
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(RekeyRefusal):
+                rekey_file(
+                    self.enc,
+                    None,
+                    OLD.decode(),
+                    bytearray(NEW),
+                    quiet=True,
+                    hash_config=dict(HASH_CONFIG),
+                    pepper_plugin=self.server,
+                    pepper_name=name,
+                )
+
+    def test_the_copy_for_the_check_is_put_beside_the_file(self):
+        self._token_file()
+        other = os.path.join(self.tmp, "other-name.enc")
+        try:
+            os.link(self.enc, other)  # written through: the result is in memory
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest("no hard links here")
+        real = crypt_core.tempfile.mkstemp
+        probes = []
+
+        def spy(*args, **kwargs):
+            if kwargs.get("prefix") == ".rekey_check_":
+                probes.append(kwargs.get("dir"))
+            return real(*args, **kwargs)
+
+        with mock.patch.object(crypt_core.tempfile, "mkstemp", side_effect=spy):
+            result, _ = self._rekey(hsm_plugin=self.token)
+        self.assertTrue(result)
+        self.assertEqual(probes, [os.path.dirname(os.path.realpath(self.enc))])
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["file.enc", "other-name.enc", "plain"])
 
 
 class TestWhatWasWrittenIsChecked(_Case):

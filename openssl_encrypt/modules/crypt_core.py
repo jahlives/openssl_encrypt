@@ -14784,7 +14784,113 @@ def rekey_second_factor_refusal(
 _REKEY_FACTOR_NAMES = {"hsm": "hardware token", "pepper": "remote pepper"}
 
 
-def _rekey_factors_missing_in(written, kept) -> list:
+def _same_secret(first, second) -> bool:
+    """Whether two passwords are equal, compared in constant time and without copies.
+
+    Args:
+        first: A password (bytes-like or str).
+        second: Another one.
+
+    Returns:
+        True when both are the same bytes; False for anything not comparable.
+    """
+    if isinstance(first, str):
+        first = first.encode("utf-8")
+    if isinstance(second, str):
+        second = second.encode("utf-8")
+    try:
+        return hmac.compare_digest(first, second)
+    except TypeError:
+        return False
+
+
+class _CreatedPepperRecorder:
+    """A pepper plugin that remembers which peppers this run stored (gitlab#414).
+
+    ``rekey --pepper`` seals a NEW pepper on the server before the new file
+    exists. When the rekey fails after that, the pepper belongs to no file;
+    the names recorded here - and only those - are deleted again.
+    """
+
+    def __init__(self, plugin):
+        self._plugin = plugin
+        self.created = []
+
+    def store_pepper(self, *args, **kwargs):
+        """Store a pepper through the wrapped plugin and remember its name."""
+        result = self._plugin.store_pepper(*args, **kwargs)
+        name = kwargs.get("name", args[0] if args else None)
+        if isinstance(name, str):
+            self.created.append(name)
+        return result
+
+    def __getattr__(self, attribute):
+        return getattr(self._plugin, attribute)
+
+    def __bool__(self):
+        return bool(self._plugin)
+
+
+def rekey_delete_created_peppers(pepper_plugin, names) -> list:
+    """Delete the remote peppers a failed rekey created (gitlab#414).
+
+    Only names this run stored are passed here; a pepper that existed before
+    is never touched.
+
+    Args:
+        pepper_plugin: The pepper plugin of the run.
+        names: The names stored by this run.
+
+    Returns:
+        ``(name, reason)`` pairs for peppers that could not be deleted.
+    """
+    failed = []
+    for name in list(names or []):
+        try:
+            pepper_plugin.delete_pepper(name)
+        except Exception as error:
+            failed.append((name, type(error).__name__))
+    return failed
+
+
+def rekey_undeleted_pepper_text(failed) -> str:
+    """What to say about peppers of a failed rekey that are still on the server.
+
+    Args:
+        failed: Result of :func:`rekey_delete_created_peppers`.
+
+    Returns:
+        One sentence naming each pepper, or an empty string.
+    """
+    if not failed:
+        return ""
+    return (
+        "The remote pepper this rekey created could not be deleted from the pepper "
+        "server and is used by no file - delete it there: "
+        + ", ".join(
+            f"'{sanitize_for_display(str(name))[:64]}' ({reason})" for name, reason in failed
+        )
+        + "."
+    )
+
+
+def rekey_previous_pepper_note(name) -> str:
+    """The note about the pepper a rekeyed file no longer uses (gitlab#414).
+
+    Args:
+        name: The pepper name the source file recorded.
+
+    Returns:
+        The text (nothing is deleted automatically: another file may use it).
+    """
+    return (
+        f"the file's previous remote pepper '{sanitize_for_display(str(name))[:64]}' is "
+        "still on the pepper server; the rekeyed file uses another one. Delete the "
+        "previous pepper there once no other file uses it."
+    )
+
+
+def _rekey_factors_missing_in(written, kept, probe_dir=None) -> list:
     """Which second factors a freshly written rekey result does NOT record (gitlab#414).
 
     The check on what a rekey is given decides what the new file is meant to
@@ -14795,6 +14901,9 @@ def _rekey_factors_missing_in(written, kept) -> list:
     Args:
         written: Path of the new file, or its bytes (in-memory result).
         kept: The factors (``"hsm"`` / ``"pepper"``) the new file has to carry.
+        probe_dir: Where the copy of an in-memory result is put while its
+            header is read (created exclusively, owner-only, removed again):
+            the directory of the file being rekeyed, not the temp directory.
 
     Returns:
         The names from ``kept`` the new header does not record.
@@ -14804,7 +14913,7 @@ def _rekey_factors_missing_in(written, kept) -> list:
     probe = None
     try:
         if isinstance(written, (bytes, bytearray)):
-            fd, probe = tempfile.mkstemp(prefix=".rekey_check_")
+            fd, probe = tempfile.mkstemp(prefix=".rekey_check_", dir=probe_dir)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(written)
             recorded = _rekey_source_second_factors(extract_file_metadata(probe))
@@ -14854,6 +14963,7 @@ def rekey_file(
     allow_drop_recovery: bool = False,
     allow_drop_second_factor: bool = False,
     announce_completion: bool = True,
+    outcome: Optional[dict] = None,
 ) -> bool:
     """
     Re-encrypt a file with a new password in a single operation.
@@ -14907,6 +15017,12 @@ def rekey_file(
             completed successfully" line back: the caller still has to install
             the result (an ASCII-armored source is rekeyed as a de-armored
             copy) and says it itself once the user's file has changed.
+        outcome: gitlab#414. A dict that receives what a caller needs when it
+            installs the result itself (``announce_completion=False``):
+            ``"created_peppers"`` - names of remote peppers this run stored -
+            and ``"previous_pepper"`` - the pepper name the source recorded
+            when the new file uses another one. With announce_completion the
+            note about the previous pepper is printed here.
         pepper_plugin: Pepper plugin instance for re-encryption.
         pepper_name: Pepper name for re-encryption.
         cascade: Enable cascade encryption for re-encryption.
@@ -14928,6 +15044,9 @@ def rekey_file(
     """
     temp_output_path = None
     plaintext_data = None
+    # gitlab#414: peppers this run stores, and whether the rekey got through
+    _pepper_recorder = None
+    _rekey_done = False
     # Set after the input has been validated below -- deriving it needs to
     # stat the input.
     in_place = output_file is None
@@ -15033,9 +15152,7 @@ def rekey_file(
             and pepper_name is not None
             and _source_pepper_name is not None
             and pepper_name == _source_pepper_name
-            and isinstance(old_password, (bytes, bytearray))
-            and isinstance(new_password, (bytes, bytearray))
-            and not hmac.compare_digest(bytes(old_password), bytes(new_password))
+            and not _same_secret(old_password, new_password)
         ):
             raise RekeyRefusal(
                 "Refusing to rekey: the pepper the file names is sealed under the old "
@@ -15054,6 +15171,8 @@ def rekey_file(
         # (algorithm, KDF costs, plugin names) where the source looked like
         # random bytes. A keyed hidden source cannot be read here at all.
         _keep_hidden = bool(file_metadata.get("hidden")) and not file_metadata.get("keyed")
+        if _pepper_given:
+            _pepper_recorder = _CreatedPepperRecorder(pepper_plugin)
         _dropped_factors = [
             text
             for name, given, text in (
@@ -15290,7 +15409,7 @@ def rekey_file(
             cipher_names=cipher_names,
             cascade_hash=cascade_hash,
             integrity=integrity,
-            pepper_plugin=pepper_plugin,
+            pepper_plugin=_pepper_recorder if _pepper_recorder is not None else pepper_plugin,
             pepper_name=pepper_name,
             format_version=format_version,
             xor_mode=target_xor_mode,
@@ -15317,7 +15436,7 @@ def rekey_file(
             _written = success
         else:
             _written = output_file
-        _unbound = _rekey_factors_missing_in(_written, _kept_factors)
+        _unbound = _rekey_factors_missing_in(_written, _kept_factors, probe_dir=input_dir)
         if _unbound:
             if not in_place and not write_through:
                 _remove_quietly(output_file)
@@ -15348,6 +15467,24 @@ def rekey_file(
             # no output path.
             _write_replacement_bytes(success, input_file, rewrite_target)
 
+        _rekey_done = True
+        _previous_pepper = None
+        if _pepper_given and _source_pepper_name is not None:
+            # the new file is bound to another pepper (a new one, or one named)
+            _previous_pepper = _source_pepper_name
+        if isinstance(outcome, dict):
+            outcome["created_peppers"] = (
+                list(_pepper_recorder.created) if _pepper_recorder is not None else []
+            )
+            outcome["previous_pepper"] = _previous_pepper
+        if _previous_pepper is not None and announce_completion:
+            _pepper_note = rekey_previous_pepper_note(_previous_pepper)
+            from .json_output import add_warning
+
+            add_warning(_pepper_note)
+            if not quiet:
+                eprint(f"Note: {_pepper_note}")
+
         if not quiet and announce_completion:
             eprint("Rekey completed successfully.")
 
@@ -15362,6 +15499,18 @@ def rekey_file(
         raise RekeyError(f"Rekey operation failed: {e}", original_exception=e)
 
     finally:
+        # gitlab#414: a pepper this run stored for a file that was never
+        # installed belongs to nothing. Only names recorded by this run; the
+        # source's pepper is not touched.
+        if not _rekey_done and _pepper_recorder is not None and _pepper_recorder.created:
+            _undeleted = rekey_undeleted_pepper_text(
+                rekey_delete_created_peppers(pepper_plugin, _pepper_recorder.created)
+            )
+            if _undeleted:
+                # an exception is already on its way; the name has to reach
+                # the user all the same (also under quiet)
+                eprint(f"WARNING: {_undeleted}")
+
         # Clean up temp output file (used for in-place rekey atomicity)
         if temp_output_path and os.path.exists(temp_output_path):
             try:
@@ -15429,6 +15578,10 @@ def _hsm_plugins_compatible(provided_id: str, stored_id: str) -> bool:
         True if the plugins are identical or belong to the same
         protocol-compatible family in HSM_COMPATIBLE_FAMILIES.
     """
+    # the stored id comes from an unauthenticated header: anything but a
+    # string names no plugin (and a list or dict cannot be looked up below)
+    if not isinstance(provided_id, str) or not isinstance(stored_id, str):
+        return False
     if provided_id == stored_id:
         return True
     return any(provided_id in family and stored_id in family for family in HSM_COMPATIBLE_FAMILIES)

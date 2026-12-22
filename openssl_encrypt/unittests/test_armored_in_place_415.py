@@ -312,6 +312,40 @@ class TestRekeyInPlace(_Case):
         self.assertNotIn("armored", err)
 
 
+class TestARefusedRekeyIsSaid(_Case):
+    """A refusal from rekey_file reaches the user under --quiet and in --json."""
+
+    def _run(self, error, *options):
+        path = os.path.join(self.home, "plain.enc")
+        self._make(armored=False, path=path)
+        with mock.patch.object(crypt_core, "rekey_file", side_effect=error):
+            return _run_cli(["rekey", "-i", path, *FAST, *options], ENV)
+
+    def test_under_quiet_and_as_the_error_document(self):
+        from openssl_encrypt.modules.crypt_errors import RekeyRefusal
+
+        code, out, err = self._run(
+            RekeyRefusal("Refusing to rekey: reason-415"), "--quiet", "--json"
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("reason-415", err)
+        documents = [json.loads(line) for line in out.splitlines() if line.strip()]
+        self.assertEqual(len(documents), 1, out)
+        self.assertEqual(documents[0]["status"], "error")
+        self.assertIn("reason-415", json.dumps(documents[0]))
+
+    def test_another_failure_keeps_quiet_and_gets_a_document(self):
+        from openssl_encrypt.modules.crypt_errors import RekeyError
+
+        code, out, err = self._run(RekeyError("detail-415"), "--quiet", "--json")
+        self.assertEqual(code, 1)
+        self.assertNotIn("Rekey failed", err)
+        documents = [json.loads(line) for line in out.splitlines() if line.strip()]
+        self.assertEqual(len(documents), 1, out)
+        self.assertEqual(documents[0]["status"], "error")
+        self.assertNotIn("detail-415", out)
+
+
 class TestCompletionLine(_Case):
     def test_rekey_file_keeps_the_line_back_when_asked(self):
         path = os.path.join(self.home, "plain.enc")
@@ -424,6 +458,59 @@ class TestDecryptOverwrite(_Case):
             self.assertEqual(handle.read(), b"untouched")
         with open(self.asc, "rb") as handle:
             self.assertEqual(handle.read(), before)
+
+    def test_a_file_named_dash_is_a_file(self):
+        """Only /dev/stdin is standard input for decrypt; "-" names a file
+        (v1.4.9 decrypted and overwrote it)."""
+        self._make(armored=False, path=os.path.join(self.home, "-"))
+        here = os.getcwd()
+        os.chdir(self.home)
+        try:
+            code, out, err = _run_cli(
+                ["decrypt", "-i", "-", "--overwrite"], {"CRYPT_PASSWORD": OLD}
+            )
+        finally:
+            os.chdir(here)
+        self.assertEqual(code, 0, err)
+        with open(os.path.join(self.home, "-"), "rb") as handle:
+            self.assertEqual(handle.read(), PLAINTEXT)
+
+    def test_a_reservation_that_was_swapped_is_not_written(self):
+        for armored in (True, False):
+            with self.subTest(armored=armored):
+                before = self._make(armored=armored)
+                with mock.patch.object(
+                    crypt_cli, "_check_reserved_output", return_value="Too many levels of links"
+                ), mock.patch.object(
+                    crypt_cli, "decrypt_file", side_effect=AssertionError("plaintext written")
+                ):
+                    code, out, err = _run_cli(
+                        ["decrypt", "-i", self.asc, "--overwrite"], {"CRYPT_PASSWORD": OLD}
+                    )
+                self.assertEqual(code, 1, err)
+                self.assertIn("swapped between reservation and write", err)
+                with open(self.asc, "rb") as handle:
+                    self.assertEqual(handle.read(), before)
+
+    def test_the_recipient_branch_reserves_its_temporary_file_too(self):
+        # that branch reads a container form no writer produces any more, so
+        # it is pinned by its text: reservation, registration for clean-up and
+        # the re-check that every reservation gets
+        import inspect
+
+        source = inspect.getsource(crypt_cli.main_with_args)
+        start = source.index("temp_dir, os.path.basename(source_input) + temp_suffix")
+        block = source[start : start + 1400]
+        reserve = block.index("_reserve_output_path(temp_output)")
+        cleanup = block.index("temp_files_to_cleanup.append(temp_output)")
+        mark = block.index("reserved_output = temp_output")
+        self.assertLess(reserve, cleanup)
+        self.assertLess(cleanup, mark)
+        after = source[start + mark :]
+        self.assertLess(
+            after.index("_check_reserved_output(reserved_output)"),
+            after.index("decrypt_file_asymmetric("),
+        )
 
     def test_standard_input_has_no_file_to_overwrite(self):
         class _Unread:
