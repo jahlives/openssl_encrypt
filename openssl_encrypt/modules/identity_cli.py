@@ -712,7 +712,7 @@ def cmd_export(args) -> int:
         with open(output_file, "w", encoding="utf-8") as f:
             json.dump(public_data, f, indent=2)
 
-        eprint(f"Public identity exported to: {output_file}")
+        eprint(f"Public identity exported to: {sanitize_for_display(str(output_file))}")
         eprint(f"Fingerprint: {sanitize_for_display(identity.fingerprint)}")
 
         return 0

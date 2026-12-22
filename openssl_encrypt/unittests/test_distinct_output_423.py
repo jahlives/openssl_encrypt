@@ -643,6 +643,41 @@ class TestClosingReviewNits(TestCommandLine):
         self.assertEqual(done.returncode, 0, done.stderr[-600:])
         self.assertNotIn("\x1b[31m", done.stderr)
 
+    def test_no_path_is_printed_as_it_was_given(self):
+        """Final review: the remaining messages that echoed a path unescaped."""
+        from openssl_encrypt.modules import identity_cli, recovery_slots
+        from openssl_encrypt.modules.portable_media import usb_creator
+
+        for module, raw in (
+            (crypt_core, '"Decrypting {input_file} for'),
+            (crypt_core, '"Encrypting {input_file} for'),
+            (identity_cli, "exported to: {output_file}"),
+            (recovery_slots, "Recovered to: {args.output}"),
+            (recovery_slots, "wrote: {args.output}"),
+            (usb_creator, "USB workspace: {input_file}"),
+        ):
+            self.assertNotIn(raw, inspect.getsource(module), module.__name__)
+
+    def test_the_recipient_mode_lines_show_the_name_escaped(self):
+        import io
+        from contextlib import redirect_stderr
+
+        odd = os.path.join(self.tmp, "odd\x1b[31m.txt")
+        shutil.copyfile(self.src, odd)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            try:
+                crypt_core.encrypt_file_asymmetric(
+                    input_file=odd,
+                    output_file=odd + ".enc",
+                    recipients=[],
+                    sender=None,
+                    quiet=False,
+                )
+            except Exception:
+                pass  # no recipients: only the first line matters here
+        self.assertNotIn("\x1b[31m", err.getvalue())
+
     def test_a_failed_hide_in_place_leaves_no_temporary_file(self):
         """The branch ends with _DispatchFailed, which is no Exception: the
         local cleanup of the --overwrite block was skipped."""

@@ -8502,7 +8502,10 @@ def decrypt_file_asymmetric(
         raise ValueError("Recipient identity must have encryption private key")
 
     if not quiet:
-        eprint(f"Decrypting {input_file} for {recipient.name}...")
+        eprint(
+            f"Decrypting {sanitize_for_display(str(input_file))} for "
+            f"{sanitize_for_display(str(recipient.name))}..."
+        )
 
     # Step 1: Parse file and metadata
     with open(input_file, "rb") as f:
@@ -9068,7 +9071,10 @@ def encrypt_file_asymmetric(
         }
 
     if not quiet:
-        eprint(f"Encrypting {input_file} for {len(recipients)} recipient(s)...")
+        eprint(
+            f"Encrypting {sanitize_for_display(str(input_file))} for "
+            f"{len(recipients)} recipient(s)..."
+        )
 
     # Step 1: Generate random password (32 bytes)
     random_password = secrets.token_bytes(32)

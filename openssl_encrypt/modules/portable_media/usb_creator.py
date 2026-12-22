@@ -4789,7 +4789,10 @@ def main():
                         workspace_file = workspace_dir / input_file
                         if workspace_file.exists():
                             input_file = str(workspace_file)
-                            eprint(f"📁 Using file from USB workspace: {input_file}")
+                            eprint(
+                                f"📁 Using file from USB workspace: "
+                                f"{sanitize_for_display(str(input_file))}"
+                            )
 
                     modified_args.extend([args[i], input_file])
                     i += 2

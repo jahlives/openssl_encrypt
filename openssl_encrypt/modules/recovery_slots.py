@@ -35,7 +35,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .credential_env import consume_env as _shared_consume_env
-from .crypt_utils import eprint, prompt_password
+from .crypt_utils import eprint, prompt_password, sanitize_for_display
 from .json_output import mark_emitted
 from .secure_memory import secure_memzero
 from .secure_ops import constant_time_compare
@@ -1310,7 +1310,7 @@ def recover_cli(args) -> None:
         mark_emitted()
         sys.stdout.flush()
     else:
-        eprint(f"Recovered to: {args.output}")
+        eprint(f"Recovered to: {sanitize_for_display(str(args.output))}")
 
 
 def add_recovery_cli(args) -> None:
@@ -1467,7 +1467,7 @@ def add_recovery_cli(args) -> None:
 
     # Name the credential source: an unintended env-driven path must be visible
     # rather than reported as a bare "slot added".
-    eprint(f"Recovery slot added ({slot_source}); wrote: {args.output}")
+    eprint(f"Recovery slot added ({slot_source}); wrote: {sanitize_for_display(str(args.output))}")
     if generated_code is not None:
         if code_out:
             # The caller named a private destination, which is the strongest
@@ -1512,4 +1512,7 @@ def remove_recovery_cli(args) -> None:
         mark_emitted()
         sys.stdout.flush()
     else:
-        eprint(f"Removed recovery slot {args.slot_id!r}; wrote: {args.output}")
+        eprint(
+            f"Removed recovery slot {args.slot_id!r}; wrote: "
+            f"{sanitize_for_display(str(args.output))}"
+        )
