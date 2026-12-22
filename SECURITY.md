@@ -226,6 +226,177 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-68: Encoding Errors Showed a Byte of the Password and Its Position — Resolved
+
+**Severity:** Low · **CWE-209** (Generation of Error Message Containing Sensitive Information)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** a password containing a byte that is not valid in the locale's encoding — read from `--password-file`, `--password-fd`, the environment or the prompt — ended in an error text or traceback of the form "can't decode byte 0xe4 in position 4".
+
+**Impact:** one byte of the password and its position reach the terminal, a log or a wrapper's captured output.
+
+**Fixed in 1.4.10 / 1.5.0:** password files and descriptors accept such bytes (the same bytes are used on encryption and decryption); prompts and standard input answer with a fixed message. Passwords that were accepted before produce the same key.
+
+**Mitigation for existing installs:** upgrade to 1.4.10; treat a password as partly disclosed if such an error text was logged somewhere others can read.
+
+**Disclosure:** tracked as gitlab#424, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-67: Output Files Were Written Through a Link Planted at the Output Name — Resolved
+
+**Severity:** Medium · **CWE-59** (Improper Link Resolution Before File Access), **CWE-367** (Time-of-check Time-of-use Race Condition)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** an output file other than the input was opened like any file. A link at the output name was followed, and the name `encrypt` derives when no `-o` is given (`<input>.encrypted`) was not reserved beforehand. A new output existed with the mode the umask leaves until its mode was set.
+
+**Impact:** in a directory that somebody else can write to, a planted link made `encrypt` or `decrypt` overwrite the file the link points to (any file the user may write) and set it to mode 0600; the plaintext of a decryption could be redirected the same way.
+
+**Fixed in 1.4.10 / 1.5.0:** outputs are created exclusively and owner-only; an existing output has to be the user's own, single-named file; a link to a regular file, a hard-linked file, another user's file and a pipe that appears after the output was claimed are refused, before the password is asked. Devices are written as before. On the 1.4 line `decrypt -o` still replaces an existing own file, as 1.4.9 did.
+
+**Mitigation for existing installs:** upgrade to 1.4.10. Until then: do not encrypt or decrypt into directories that other users can write to.
+
+**Disclosure:** tracked as gitlab#423, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-66: `--keyring-store` Stored the Old Password on `rekey` and a Wrong Password After a Failed `decrypt` — Resolved
+
+**Severity:** Low · **CWE-684** (Incorrect Provision of Specified Functionality), **CWE-522** (Insufficiently Protected Credentials)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `rekey --keyring-store LABEL` wrote the old password to the system keyring under the label. `decrypt --keyring-store LABEL` wrote the password it was given even when the decryption failed.
+
+**Impact:** after a rekey the keyring entry does not open the file, and a password that was retired — possibly because it had leaked — stays in the keyring where the user believes the new one is. A mistyped password is stored as if it were valid.
+
+**Fixed in 1.4.10 / 1.5.0:** the entry is written only after the operation succeeded and holds the password that protects the file (the new one for `rekey`).
+
+**Mitigation for existing installs:** upgrade to 1.4.10 and store the current password again for files that were rekeyed with `--keyring-store`; delete keyring entries that hold retired passwords.
+
+**Disclosure:** tracked as gitlab#422, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-65: `shred` of a Directory Without `--recursive` Destroyed the Whole Tree — Resolved
+
+**Severity:** Medium · **CWE-684** (Incorrect Provision of Specified Functionality)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `shred -i DIR` without `--recursive` asked one yes/no question and then overwrote and deleted everything below the directory. A link to a directory written with a trailing slash (`link/`) was followed.
+
+**Impact:** irreversible loss of data that the command line did not ask to destroy — a habitual or piped "y", or a wildcard that matched a directory, was enough.
+
+**Fixed in 1.4.10 / 1.5.0:** without `--recursive` an empty directory is removed and a populated one is refused with nothing touched; there is no question. A link to a directory is refused with and without `--recursive`.
+
+**Mitigation for existing installs:** upgrade to 1.4.10. Until then: never name a directory to `shred` unless the whole tree is meant.
+
+**Disclosure:** tracked as gitlab#421, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-64: Several Failures Ended With Exit Status 0 and No Output File — Resolved
+
+**Severity:** Medium · **CWE-394** (Unexpected Status Code or Return Value), **CWE-252** (Unchecked Return Value)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** some failures inside the command dispatch returned a value that the entry points did not turn into the process exit status: an unknown or unavailable cipher in a `--cascade` chain, a chain that fails the diversity rule, an unknown cascade preset, a failed steganography step, and `verify-usb` / `create-usb` without their path. The process exited 0; under `--quiet` it printed nothing, and under `--json` it produced no document.
+
+**Impact:** a script that checks the exit status treats a file that was never written as encrypted — and may go on to delete the plaintext — or treats a drive that was never verified as verified.
+
+**Fixed in 1.4.10 / 1.5.0:** all of these exit 1, print the reason also under `--quiet`, leave no empty output file and produce the `--json` error document.
+
+**Mitigation for existing installs:** upgrade to 1.4.10. Until then: check that the output file exists and is not empty instead of relying on the exit status, in particular with `--cascade`.
+
+**Disclosure:** tracked as gitlab#420, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-63: A PBKDF2 Count Was Recorded and Counted as Key Stretching on a Derivation That Never Runs PBKDF2 — Files With an Unstretched Key — Resolved
+
+**Severity:** Medium · **CWE-916** (Use of Password Hash With Insufficient Computational Effort), **CWE-684** (Incorrect Provision of Specified Functionality)
+**Affected versions:** **1.4.0** up to and including **1.4.9** where the independent-XOR derivation was chosen, by default from **1.4.8** (file format 14) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** the independent-XOR key derivation does not contain a PBKDF2 stage. A PBKDF2 count that reached it — from a template (`encrypt -t`), from `rekey --pbkdf2-iterations`, or from the `hash_config` of an API caller — was nevertheless written into the header, and the check that refuses a configuration without key stretching counted it as stretching. A configuration whose only stretching was PBKDF2 (alone, or next to HKDF, which does not stretch) was accepted and the key was derived from the password without any stretching. Measured on 1.4.9: a template with HKDF and 1,000,000 PBKDF2 iterations encrypts in 0.2 seconds and the header records the iterations. Two API routes gave the same result without a count from the caller: `encrypt_file_with_keystore` without a configuration, and the fast rekey of an envelope file whose derivation stretches nothing.
+
+**Impact:** for such a file every password guess costs an attacker about one hash, so a password that would withstand a stretched derivation can be found by offline guessing. Files whose configuration also had hash rounds, Argon2, Scrypt, Balloon or RandomX keep that stretching; only the PBKDF2 part is missing. The plain command line without a template is not affected: `--quick`, `--standard`, `--paranoid` and the shipped templates carry no PBKDF2 count, and `encrypt --pbkdf2-iterations` was already refused.
+
+**How to recognise an affected file:** `info` of 1.4.10 shows the note "recorded, not applied" for the PBKDF2 rounds of such a file and says what else stretches its key, or that nothing does.
+
+**Fixed in 1.4.10 / 1.5.0:** on that derivation the command line refuses a template with a count and `rekey --pbkdf2-iterations`; the API refuses a count when nothing else stretches the key and otherwise drops it with a warning; a count is never recorded there. The two API routes use a stretching derivation. With `--use-xor-composition` on the 1.4 line PBKDF2 runs and is recorded as before. Decryption is unchanged.
+
+**Mitigation for existing installs:** upgrade to 1.4.10, check files written with a custom template or through the API with `info`, and encrypt again those whose key nothing stretches (and change the password if the file may have been copied).
+
+**Disclosure:** tracked as gitlab#416, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-62: In-Place `rekey` and `decrypt --overwrite` of an ASCII-Armored File Worked on a Temporary Copy — the File Kept Its Old Password, Plaintext Landed in the Temporary Directory — Resolved
+
+**Severity:** High · **CWE-684** (Incorrect Provision of Specified Functionality), **CWE-377** (Insecure Temporary File)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** ASCII-armored input is de-armored into a temporary copy before it is processed. The in-place operations then acted on that copy instead of the user's file. `rekey -i secret.asc` exited 0 and reported success (`--json` named the temporary path) while `secret.asc` was unchanged. `decrypt -i secret.asc --overwrite` wrote the plaintext to a file in the temporary directory and left `secret.asc` encrypted.
+
+**Impact:** a password that was rotated because it had leaked kept opening the file, and the owner had no indication. The plaintext of a `decrypt --overwrite` existed in `$TMPDIR` under the process umask until the temporary file was cleaned up.
+
+**How to recognise an affected file:** an armored file that was rekeyed in place with an affected release still opens with the old password.
+
+**Fixed in 1.4.10 / 1.5.0:** both operations act on the user's file. A rekeyed file is armored again and installed only if the file still holds the bytes that were read. The plaintext of `decrypt --overwrite` is written to an exclusively created, owner-only file beside the target and never to the temporary directory. `decrypt -i /dev/stdin --overwrite` is refused.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 and repeat the rekey of armored files that were rekeyed in place. Until the upgrade: rekey armored files with `-o` to a new file, or de-armor first.
+
+**Disclosure:** tracked as gitlab#415, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-61: `rekey` Silently Dropped a File's Hardware Token or Remote Pepper — Resolved
+
+**Severity:** Medium · **CWE-308** (Use of Single-factor Authentication), **CWE-684** (Incorrect Provision of Specified Functionality)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** a file encrypted with a hardware token (`--hsm`) or a remote pepper needs that second factor in addition to the password. `rekey` used the factor to decrypt and, unless the same option was given again for the new file, wrote the result without it. The command exited 0 and said nothing.
+
+**Impact:** after such a rekey the password alone opens the file. An owner who relies on the token or the pepper server as a second factor has lost it without notice.
+
+**How to recognise an affected file:** `info` shows no hardware-token or pepper entry for a file that had one before it was rekeyed.
+
+**Fixed in 1.4.10 / 1.5.0:** `rekey` refuses, before the old password or the token is used, unless the same kind of second factor is given again or `--allow-drop-second-factor` states that dropping it is intended; the written header is checked before the file is installed. `rekey --pepper` seals a new pepper under the new password. Existing files decrypt as before.
+
+**Mitigation for existing installs:** upgrade to 1.4.10, check rekeyed files with `info`, and rekey the affected ones again with the token or pepper option. Until the upgrade: always repeat `--hsm ...` / the pepper options on `rekey`.
+
+**Disclosure:** tracked as gitlab#414, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-60: Signed Recipient-Mode Files Did Not Bind the Encrypted Content to the Signature — a Co-Recipient Could Replace the Content — Resolved
+
+**Severity:** High · **CWE-345** (Insufficient Verification of Data Authenticity), **CWE-347** (Improper Verification of Cryptographic Signature)
+**Affected versions:** **1.4.9** (files written and read by 1.4.9; files written by 1.4.0 to 1.4.8 carry a second signed digest that was checked) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** in a file written with `encrypt --for-identity ... --sign-with ...` the sender's ML-DSA signature covers the metadata. The metadata holds a SHA-256 digest of the encrypted content, but decryption did not compare the content with it. Every recipient of the file can derive the content key. One of them could therefore keep the signed metadata byte for byte, encrypt other content under the same key and pass the file on; the other recipients saw "Signature verified" for content the sender never wrote.
+
+**Impact:** forgery of signed content by somebody who is a legitimate recipient of the original file. Confidentiality is not affected, and somebody who is not a recipient cannot do this.
+
+**Fixed in 1.4.10 / 1.5.0:** decryption compares the content with the signed digest, in constant time and before any key is unwrapped or derived, and refuses a mismatch. A signed file without a usable digest is refused on the 1.5 line and decrypts with a warning on the 1.4 line (no release wrote such a file). The signature algorithm named by the file has to be the sender identity's, and the "verified" line shows the sender's local identity name. `docs/FORMAT.md` 1.5.1 makes the comparison mandatory for other implementations.
+
+**Mitigation for existing installs:** upgrade to 1.4.10. Signed files received through another recipient while 1.4.9 was in use can be checked by decrypting them again with 1.4.10: a replaced content is refused.
+
+**Disclosure:** tracked as gitlab#413, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-59: Unlocking a Portable Drive Wrote the Decrypted Data Through a Link Planted on the Drive — Resolved
+
+**Severity:** Low · **CWE-59** (Improper Link Resolution Before File Access)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `unlock` created `data/unlocked` on the drive with "exists is fine" and then resolved it; the drive's own script did the same with `data/decrypted`. Somebody with write access to the drive while it was out of the owner's hands could plant a link under that name. The next unlock wrote the vault's cleartext wherever the link pointed — off the drive — while reporting the drive directory. `verify-usb` does not look below `data/`.
+
+**Impact:** cleartext of the vault is written to a place of the attacker's choosing on the owner's machine (for example a synchronised or shared folder). The attacker needs write access to the drive and a place on the owner's machine that they can read.
+
+**Fixed in 1.4.10 / 1.5.0:** the destination and `data/` itself are claimed as real directories and written without following a link; a link, junction or non-directory is refused. `verify-usb` reports a link at `data/unlocked` or `data/decrypted`. The drive's own script is part of the drive: drives created with an earlier release get the fixed script when the drive is created again with 1.4.10.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 and re-create portable drives. Until then: check that `data/unlocked` and `data/decrypted` are not links before unlocking a drive that was out of your hands.
+
+**Disclosure:** tracked as gitlab#418, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-58: `keystore export-qr` Wrote the Key Image With the Umask's Mode, Through a Link and Over an Existing File — Resolved
+
+**Severity:** Medium · **CWE-732** (Incorrect Permission Assignment for Critical Resource), **CWE-59** (Improper Link Resolution Before File Access)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `keystore export-qr` exports the private key unless `--public-only` is given, and the image holds it decrypted. The image was written by the image library like any file: with the mode the umask leaves (world-readable as a rule), through a link at the output name, and over an existing file.
+
+**Impact:** an image of a private export was readable by other local users, and for every export a link planted at the output name redirected the write and an existing file was overwritten. In the project's own test a private export of an ML-KEM key stopped with an error before anything was written (the key is larger than the QR path accepted), so the exposure of a private key depends on the key type; which key types exported successfully on released versions was not measured.
+
+**Fixed in 1.4.10 / 1.5.0:** every image is created exclusively and without following a link, owner-only (0600) when it holds a private key; an existing name is refused, and a failed export removes what it created. New option `--include-private`: the 1.5 line refuses an export that names neither `--public-only` nor `--include-private`; the 1.4 line keeps the previous default and warns.
+
+**Mitigation for existing installs:** upgrade to 1.4.10; set the mode of existing key images to owner-only or delete them, and consider a key whose private image was readable by others as disclosed.
+
+**Disclosure:** tracked as gitlab#417, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
 ### ADVISORY 2026-57: `--algorithm` Without a Hash or KDF Option Was Silently Replaced by the Default Cascade — an ML-KEM Request Produced a File Without Post-Quantum Protection — Resolved
 
 **Severity:** Medium · **CWE-757** (Selection of Less-Secure Algorithm During Negotiation), **CWE-684** (Incorrect Provision of Specified Functionality)
