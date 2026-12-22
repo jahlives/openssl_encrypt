@@ -146,6 +146,45 @@ def prompt_passphrase(prompt: str = "Passphrase: ", confirm: bool = False) -> st
     return passphrase
 
 
+def recipient_mode_note(kem_algorithm, sig_algorithm):
+    """What to say when a new identity cannot be used for file encryption (gitlab#427).
+
+    Args:
+        kem_algorithm: The key-encapsulation algorithm of the new identity.
+        sig_algorithm: Its signature algorithm.
+
+    Returns:
+        Optional[str]: One line, or None for an ML-KEM-768 / ML-DSA-65 identity.
+    """
+    from .crypt_core import (
+        RECIPIENT_MODE_KEM,
+        RECIPIENT_MODE_SIGNATURE,
+        _known_kem_algorithm,
+        _known_signature_algorithm,
+    )
+    from .crypt_utils import sanitize_for_display
+
+    limits = []
+    if _known_kem_algorithm(kem_algorithm) != RECIPIENT_MODE_KEM:
+        limits.append(
+            f"files cannot be encrypted to it (--for-identity needs {RECIPIENT_MODE_KEM}, "
+            f"not {sanitize_for_display(str(kem_algorithm).strip())[:40]})"
+        )
+    if _known_signature_algorithm(sig_algorithm) != RECIPIENT_MODE_SIGNATURE:
+        limits.append(
+            f"it cannot sign encrypted files (--sign-with needs {RECIPIENT_MODE_SIGNATURE}, "
+            f"not {sanitize_for_display(str(sig_algorithm).strip())[:40]})"
+        )
+    if not limits:
+        return None
+    return (
+        "this identity will be of limited use for file encryption: "
+        + " and ".join(limits)
+        + f". Use {RECIPIENT_MODE_KEM} and {RECIPIENT_MODE_SIGNATURE} (the defaults) for "
+        "identities that exchange encrypted files."
+    )
+
+
 def cmd_create(args) -> int:
     """
     Create a new identity.
@@ -285,6 +324,11 @@ def cmd_create(args) -> int:
 
         hsm_slot_arg = getattr(args, "hsm_slot", None)
         require_touch = not getattr(args, "no_touch", False)
+
+        _note = recipient_mode_note(kem_algo, sig_algo)
+        if _note:
+            # gitlab#427: said before the keys are generated; not an error
+            eprint(f"Note: {_note}")
 
         identity = Identity.generate(
             name=args.name,

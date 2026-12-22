@@ -8599,6 +8599,13 @@ def decrypt_file_asymmetric(
                 "Use --verify-from <identity> or --no-verify to skip (dangerous!)"
             )
 
+        # gitlab#427: a key of another algorithm never reaches the native call
+        if not signer.public_key_fits(sender_public_key):
+            raise ValueError(
+                f"The sender's public key is not an {signer.algorithm} key "
+                f"({len(sender_public_key)} bytes, {signer.key_lengths()[0]} expected): "
+                "the signature cannot be verified with it. Decryption ABORTED for security."
+            )
         is_valid = signer.verify(canonical_metadata, signature, sender_public_key)
 
         if not is_valid:
@@ -8648,6 +8655,17 @@ def decrypt_file_asymmetric(
     wrap_version = recipient_entry.get("wrap_version")
 
     wrapper = PasswordWrapper(recipient_entry["kem_algorithm"])
+    # gitlab#427: releases up to 1.4.9 wrote an ML-KEM-768 entry for a
+    # recipient of another KEM; its key cannot open that entry. Said here,
+    # before the native call.
+    _own_kem = _known_kem_algorithm(getattr(recipient, "encryption_algorithm", None))
+    if _own_kem is not None and _own_kem != _known_kem_algorithm(recipient_entry["kem_algorithm"]):
+        raise ValueError(
+            f"This file's entry for identity {_identity_label(recipient)} was made for "
+            f"{_algorithm_label(recipient_entry['kem_algorithm'])}, but the identity has an "
+            f"{_own_kem} key: it cannot open the entry. Ask the sender to encrypt the file "
+            f"again for an {RECIPIENT_MODE_KEM} identity."
+        )
 
     # Unwrap password (store in password_unwrapped temporarily)
     password_unwrapped = None
@@ -8846,6 +8864,97 @@ RECIPIENT_MODE_CIPHER_NOTE = (
 )
 
 
+# gitlab#427: recipient mode wraps the bulk password with ML-KEM-768 and signs
+# with ML-DSA-65 - what every release wrote. An identity of another algorithm
+# (identity create accepts them) cannot be addressed or cannot sign here.
+RECIPIENT_MODE_KEM = "ML-KEM-768"
+RECIPIENT_MODE_SIGNATURE = "ML-DSA-65"
+
+
+def _known_kem_algorithm(name) -> Optional[str]:
+    """Map a KEM name of an identity to its standard spelling (gitlab#427).
+
+    Args:
+        name: ``encryption_algorithm`` of an identity (letter case, white
+            space and the Kyber spellings make no difference).
+
+    Returns:
+        Optional[str]: "ML-KEM-512" / "ML-KEM-768" / "ML-KEM-1024", or None.
+    """
+    if not isinstance(name, str):
+        return None
+    known = {}
+    for level in ("512", "768", "1024"):
+        for spelling in (f"ml-kem-{level}", f"kyber{level}", f"kyber-{level}"):
+            known[spelling] = f"ML-KEM-{level}"
+    return known.get(name.strip().lower())
+
+
+def _identity_label(identity) -> str:
+    """An identity's name for a message: sanitised, quoted, bounded."""
+    return "'" + sanitize_for_display(str(getattr(identity, "name", "?")))[:80] + "'"
+
+
+def _algorithm_label(name) -> str:
+    """An algorithm name of an identity for a message."""
+    return sanitize_for_display(str(name).strip())[:40] if isinstance(name, str) else "an unknown"
+
+
+def _check_recipient_mode_identities(recipients, sender) -> None:
+    """Refuse identities recipient mode cannot encrypt to or sign with (gitlab#427).
+
+    Runs before any native call and before anything is read or written: the
+    ML-KEM-768 encapsulation reads 1184 bytes from whatever key it is handed.
+
+    Args:
+        recipients: The recipient identities.
+        sender: The signing identity.
+
+    Raises:
+        UserFacingRefusal: Naming the identity, its algorithm and the supported one.
+    """
+    from .asymmetric_core import PasswordWrapper
+    from .pqc_signing import PQCSigner
+
+    supported = (
+        f"encryption to a recipient supports {RECIPIENT_MODE_KEM} recipients and an "
+        f"{RECIPIENT_MODE_SIGNATURE} signer"
+    )
+    kem_public = PasswordWrapper(RECIPIENT_MODE_KEM, quiet=True).key_lengths()[0]
+    for recipient in recipients:
+        algorithm = getattr(recipient, "encryption_algorithm", None)
+        if _known_kem_algorithm(algorithm) != RECIPIENT_MODE_KEM:
+            raise UserFacingRefusal(
+                f"Refusing to encrypt: identity {_identity_label(recipient)} uses "
+                f"{_algorithm_label(algorithm)} key encapsulation; {supported}. Nothing "
+                "was written."
+            )
+        key = getattr(recipient, "encryption_public_key", None)
+        if not isinstance(key, (bytes, bytearray)) or len(key) != kem_public:
+            raise UserFacingRefusal(
+                f"Refusing to encrypt: the public key of identity {_identity_label(recipient)} "
+                f"has {len(key) if isinstance(key, (bytes, bytearray)) else 0} bytes; an "
+                f"{RECIPIENT_MODE_KEM} key has {kem_public}. Nothing was written."
+            )
+    algorithm = getattr(sender, "signing_algorithm", None)
+    if _known_signature_algorithm(algorithm) != RECIPIENT_MODE_SIGNATURE:
+        raise UserFacingRefusal(
+            f"Refusing to encrypt: identity {_identity_label(sender)} signs with "
+            f"{_algorithm_label(algorithm)}; {supported}. Nothing was written."
+        )
+    signer = PQCSigner(RECIPIENT_MODE_SIGNATURE, quiet=True)
+    key = getattr(sender, "signing_public_key", None)
+    # The private key is a wiped-after-use buffer: its length is checked by
+    # the signer itself, before the native call. The public key of the same
+    # identity tells an ML-DSA-44 / -87 identity under a wrong label apart.
+    if isinstance(key, (bytes, bytearray)) and key and not signer.public_key_fits(key):
+        raise UserFacingRefusal(
+            f"Refusing to encrypt: the signing key of identity {_identity_label(sender)} "
+            f"has {len(key)} bytes; an {RECIPIENT_MODE_SIGNATURE} key has "
+            f"{signer.key_lengths()[0]}. Nothing was written."
+        )
+
+
 def _recipient_mode_cipher_request(algorithm, encryption_data) -> None:
     """Answer a request for a data cipher recipient mode does not have (gitlab#425).
 
@@ -8947,6 +9056,8 @@ def encrypt_file_asymmetric(
             raise TypeError(f"Recipient {i} must be Identity object")
         if not recipient.encryption_public_key:
             raise ValueError(f"Recipient {i} ({recipient.name}) missing encryption_public_key")
+    # gitlab#427: before any native call and before the input is read
+    _check_recipient_mode_identities(recipients, sender)
 
     # Default hash config
     if hash_config is None:

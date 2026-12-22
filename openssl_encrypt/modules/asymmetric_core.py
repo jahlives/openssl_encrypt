@@ -100,6 +100,50 @@ class PasswordWrapper:
         if not quiet:
             logger.debug(f"Initialized PasswordWrapper with {kem_algorithm}")
 
+    # per algorithm, read once per process (a probe object, no key involved)
+    _KEY_LENGTHS: Dict[str, Tuple[int, int, int]] = {}
+
+    def key_lengths(self) -> Tuple[int, int, int]:
+        """Lengths the native KEM reads and writes (gitlab#427).
+
+        Returns:
+            Tuple[int, int, int]: Public key, private key and encapsulated key
+            length in bytes, as the loaded liboqs build reports them.
+        """
+        name = self.cipher.algorithm_name
+        if name not in PasswordWrapper._KEY_LENGTHS:
+            import oqs
+
+            with oqs.KeyEncapsulation(name) as kem:
+                details = kem.details
+            PasswordWrapper._KEY_LENGTHS[name] = (
+                int(details["length_public_key"]),
+                int(details["length_secret_key"]),
+                int(details["length_ciphertext"]),
+            )
+        return PasswordWrapper._KEY_LENGTHS[name]
+
+    def _require_length(self, what: str, value, expected: int) -> None:
+        """Refuse a value the native call would read past or reject (gitlab#427).
+
+        The native functions read exactly the algorithm's key size from the
+        pointer they are given: a shorter key from an identity of another
+        algorithm must never reach them.
+
+        Args:
+            what: What the value is, for the message.
+            value: The bytes about to be handed to liboqs.
+            expected: The length the algorithm defines.
+
+        Raises:
+            PasswordWrapperError: If the length differs.
+        """
+        if len(value) != expected:
+            raise PasswordWrapperError(
+                f"The {what} is not an {self.kem_algorithm} one: {len(value)} bytes, "
+                f"{expected} expected"
+            )
+
     def encapsulate(self, recipient_public_key: bytes) -> Tuple[bytes, bytearray]:
         """
         Perform KEM encapsulation to generate shared secret.
@@ -121,6 +165,7 @@ class PasswordWrapper:
         """
         if not isinstance(recipient_public_key, bytes):
             raise TypeError("Recipient public key must be bytes")
+        self._require_length("recipient's public key", recipient_public_key, self.key_lengths()[0])
 
         try:
             # Use PQCipher's encapsulate_only method
@@ -162,6 +207,9 @@ class PasswordWrapper:
             raise TypeError("Encapsulated key must be bytes")
         if not isinstance(recipient_private_key, bytes):
             raise TypeError("Recipient private key must be bytes")
+        _public, _private, _ciphertext = self.key_lengths()
+        self._require_length("encapsulated key", encapsulated_key, _ciphertext)
+        self._require_length("recipient's private key", recipient_private_key, _private)
 
         try:
             # Use PQCipher's decapsulate_only method

@@ -136,6 +136,35 @@ class PQCSigner:
         if not quiet:
             logger.debug(f"Initialized PQCSigner with {self.algorithm}")
 
+    # per algorithm, read once per process (a probe object, no key involved)
+    _KEY_LENGTHS: dict = {}
+
+    def key_lengths(self) -> Tuple[int, int, int]:
+        """Lengths the native signature scheme reads and writes (gitlab#427).
+
+        Returns:
+            Tuple[int, int, int]: Public key, private key and (maximum)
+            signature length in bytes, as the loaded liboqs build reports them.
+        """
+        if self.liboqs_name not in PQCSigner._KEY_LENGTHS:
+            probe = oqs.Signature(self.liboqs_name, secret_key=None)
+            try:
+                details = probe.details
+            finally:
+                probe.free()
+            PQCSigner._KEY_LENGTHS[self.liboqs_name] = (
+                int(details["length_public_key"]),
+                int(details["length_secret_key"]),
+                int(details["length_signature"]),
+            )
+        return PQCSigner._KEY_LENGTHS[self.liboqs_name]
+
+    def public_key_fits(self, public_key) -> bool:
+        """Whether ``public_key`` has this algorithm's public-key length (gitlab#427)."""
+        return isinstance(public_key, (bytes, bytearray)) and len(public_key) == (
+            self.key_lengths()[0]
+        )
+
     def generate_keypair(self) -> Tuple[bytes, bytes]:
         """
         Generate a new signature keypair.
@@ -192,6 +221,13 @@ class PQCSigner:
             raise TypeError("Message must be bytes")
         if not isinstance(private_key, bytes):
             raise TypeError("Private key must be bytes")
+        # gitlab#427: the native call reads exactly this algorithm's key size
+        _expected = self.key_lengths()[1]
+        if len(private_key) != _expected:
+            raise SignatureError(
+                f"The signing key is not an {self.algorithm} one: {len(private_key)} bytes, "
+                f"{_expected} expected"
+            )
 
         try:
             signer = oqs.Signature(self.liboqs_name, private_key)
@@ -233,6 +269,12 @@ class PQCSigner:
             raise TypeError("Signature must be bytes")
         if not isinstance(public_key, bytes):
             raise TypeError("Public key must be bytes")
+
+        # gitlab#427: a key or signature of another algorithm never reaches the
+        # native call (it zero-padded a shorter public key and read on)
+        _public, _private, _signature = self.key_lengths()
+        if len(public_key) != _public or len(signature) > _signature:
+            return False
 
         try:
             verifier = oqs.Signature(self.liboqs_name, secret_key=None)
