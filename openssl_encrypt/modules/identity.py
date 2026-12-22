@@ -127,7 +127,48 @@ _IDENTITY_NAME_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9._-]*\Z")
 _CONTACTS_DIR_NAME = "contacts"
 
 
-def validate_identity_name(name: str) -> None:
+#: gitlab#419: until 1.4.10 the name and algorithm patterns ended in "$",
+#: which also matches before ONE trailing line break, so release 1.4.9 could
+#: store (and load) an identity called "alice\n". Nothing new of that kind
+#: can be created, imported or added. An identity that is already stored is
+#: still loaded and found on the 1.4 line, with a warning that names it; the
+#: 1.5 line refuses it.
+STORED_TRAILING_LINE_BREAK_ACCEPTED = True
+
+_warned_trailing_line_break = set()
+
+
+def _stored_value_of_1_4_9(value, pattern, what: str) -> bool:
+    """Whether ``value`` is what 1.4.9 accepted beyond the pattern (gitlab#419).
+
+    Args:
+        value: The stored value.
+        pattern: The compiled pattern the value has to match.
+        what: What the value is, for the warning.
+
+    Returns:
+        bool: True when the value is a valid one followed by exactly one
+        line break and this line still accepts that for stored identities.
+    """
+    if (
+        not STORED_TRAILING_LINE_BREAK_ACCEPTED
+        or not isinstance(value, str)
+        or not value.endswith("\n")
+        or not pattern.match(value[:-1])
+    ):
+        return False
+    if (what, value) not in _warned_trailing_line_break:
+        _warned_trailing_line_break.add((what, value))
+        eprint(
+            f"WARNING: stored identity {what} '{sanitize_for_display(value)}' ends with a "
+            "line break. Releases up to 1.4.9 accepted that; it is still read, but it "
+            "can be mistaken for the name without the line break. Remove or re-create "
+            "this identity (release 1.5 refuses it)."
+        )
+    return True
+
+
+def validate_identity_name(name: str, stored: bool = False) -> None:
     """Validate that an identity name is safe for use as a directory name.
 
     Rejects path traversal attempts (e.g., "../../etc"), absolute paths,
@@ -135,6 +176,9 @@ def validate_identity_name(name: str) -> None:
 
     Args:
         name: Identity name to validate.
+        stored: The name is read from, or looks up, an identity that is
+            already stored (see ``STORED_TRAILING_LINE_BREAK_ACCEPTED``);
+            never set for a name that is being created, imported or added.
 
     Raises:
         IdentityError: If the name is invalid or potentially malicious.
@@ -143,6 +187,8 @@ def validate_identity_name(name: str) -> None:
         raise IdentityError("Identity name cannot be empty")
     if len(name) > 255:
         raise IdentityError("Identity name too long (max 255 characters)")
+    if stored and _stored_value_of_1_4_9(name, _IDENTITY_NAME_RE, "name"):
+        return
     if not _IDENTITY_NAME_RE.match(name):
         # The rejected value is echoed in error output; a name carrying ANSI
         # escapes must not reach the terminal verbatim (gitlab#172).
@@ -321,17 +367,21 @@ def read_key_file(path) -> bytes:
     return data
 
 
-def validate_identity_algorithm(algorithm) -> None:
+def validate_identity_algorithm(algorithm, stored: bool = False) -> None:
     """Validate an algorithm identifier from an untrusted source.
 
     Args:
         algorithm: Value of an ``encryption_algorithm`` /
             ``signing_algorithm`` field.
+        stored: The value is read from an identity that is already stored
+            (see ``STORED_TRAILING_LINE_BREAK_ACCEPTED``).
 
     Raises:
         IdentityError: If the value is not a plausible algorithm name. The
             offending value is never interpolated into the message.
     """
+    if stored and _stored_value_of_1_4_9(algorithm, _IDENTITY_ALGORITHM_RE, "algorithm"):
+        return
     if not isinstance(algorithm, str) or not _IDENTITY_ALGORITHM_RE.match(algorithm):
         raise IdentityError("Identity algorithm is not a valid algorithm name")
 
@@ -372,15 +422,37 @@ def validate_identity_fingerprint(fingerprint) -> None:
         raise IdentityError("Identity fingerprint is not a colon-separated hex fingerprint")
 
 
-def _replace_identity_files(files, create_secure_file) -> None:
-    """Write the files of an identity so that an interruption loses nothing (gitlab#419).
+def _sync_directory(directory) -> None:
+    """Flush a directory's entries to the medium where the platform can."""
+    try:
+        descriptor = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
 
-    Every file is first written completely to a sibling that is created
-    exclusively and without following a link, and synced; only when all of
-    them exist are they renamed over their targets, in the order given. A
-    failure before the first rename removes the siblings and leaves every
-    target untouched. A rename replaces a link at the target instead of
-    writing through it.
+
+def _replace_identity_files(files, create_secure_file) -> None:
+    """Replace the files of an identity so that a failure loses nothing (gitlab#419).
+
+    1. Every file is written completely to a sibling that is created
+       exclusively and without following a link, and synced.
+    2. Every target that exists gets a backup sibling (a hard link; a copy
+       where links are not available).
+    3. The siblings are renamed over their targets in the order given.
+
+    A failure in step 1 or 2 removes what was created and leaves every target
+    untouched. A failure in step 3 puts the backups back, so the identity is
+    the old one again - all files of it, including identity.json, whose
+    protection block the old private keys belong to - and only then removes
+    the new siblings. If putting the backups back fails as well, nothing more
+    is removed: backups and siblings stay beside the targets and the error
+    says so. A rename replaces a link at the target instead of writing
+    through it.
 
     Args:
         files: ``(target, data, level)`` triples in the order to rename.
@@ -389,12 +461,18 @@ def _replace_identity_files(files, create_secure_file) -> None:
     Raises:
         OSError: If a file cannot be written or renamed.
     """
-    staged = []
+    if not files:
+        return
+    directory = files[0][0].parent
+    tag = secrets.token_hex(8)
+    staged = []  # (sibling, target, level) not yet renamed
+    backups = []  # (backup, target) of targets that existed
+    renamed = []  # targets already replaced
     try:
         for target, data, level in files:
-            sibling = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+            sibling = target.with_name(f".{target.name}.{tag}.tmp")
             fd = create_secure_file(sibling, level, exclusive=True)
-            staged.append((sibling, target))
+            staged.append((sibling, target, level))
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
                 handle.flush()
@@ -402,26 +480,66 @@ def _replace_identity_files(files, create_secure_file) -> None:
                     os.fsync(handle.fileno())
                 except OSError:
                     pass  # a file system without fsync: the rename still is atomic
-        while staged:
-            sibling, target = staged[0]
+        for _sibling, target, level in staged:
+            if not os.path.lexists(target):
+                continue
+            backup = target.with_name(f".{target.name}.{tag}.bak")
+            try:
+                os.link(target, backup, follow_symlinks=False)
+            except (OSError, NotImplementedError, TypeError):
+                fd = create_secure_file(backup, level, exclusive=True)
+                with os.fdopen(fd, "wb") as handle, open(target, "rb") as source:
+                    handle.write(source.read())
+                    handle.flush()
+            backups.append((backup, target))
+    except BaseException:
+        # nothing was renamed: the targets are untouched
+        for path in [sibling for sibling, _t, _l in staged] + [b for b, _t in backups]:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
+
+    try:
+        private = sum(1 for _s, target, _l in staged if target.name.endswith("_private.pem"))
+        for position, (sibling, target, _level) in enumerate(list(staged), start=1):
             os.replace(sibling, target)
+            renamed.append(target)
             staged.pop(0)
-    finally:
-        for sibling, _target in staged:
+            if position == private:
+                _sync_directory(directory)
+    except BaseException as failure:
+        try:
+            had_backup = {target for _backup, target in backups}
+            for backup, target in backups:
+                if target in renamed:
+                    os.replace(backup, target)
+                else:
+                    os.unlink(backup)  # its target was never replaced
+            for target in renamed:
+                if target not in had_backup:
+                    os.unlink(target)  # a file the old identity did not have
+        except OSError as rollback_failure:
+            raise OSError(
+                f"Saving the identity failed ({failure}) and the previous files could "
+                f"not be put back ({rollback_failure}). Nothing more was removed: the "
+                f"previous files are the '.*.{tag}.bak' entries and the new ones the "
+                f"'.*.{tag}.tmp' entries in {directory}."
+            ) from failure
+        for sibling, _target, _level in staged:
             try:
                 os.unlink(sibling)
             except OSError:
                 pass
-    try:
-        directory = os.open(str(files[0][0].parent), os.O_RDONLY)
-    except (OSError, IndexError):
-        return
-    try:
-        os.fsync(directory)
-    except OSError:
-        pass
-    finally:
-        os.close(directory)
+        _sync_directory(directory)
+        raise
+    for backup, _target in backups:
+        try:
+            os.unlink(backup)
+        except OSError:
+            pass
+    _sync_directory(directory)
 
 
 @dataclass
@@ -637,12 +755,12 @@ class Identity:
         # these fields feed list/show and the TOFU key-change warning without
         # ever having passed an import-time check (gitlab#172). Validated
         # before the private-key KDF below, so a crafted file fails cheap.
-        validate_identity_name(data["name"])
+        validate_identity_name(data["name"], stored=True)
         validate_identity_email(data.get("email"))
         validate_identity_fingerprint(data["fingerprint"])
         validate_identity_created_at(data["created_at"])
-        validate_identity_algorithm(data["encryption_algorithm"])
-        validate_identity_algorithm(data["signing_algorithm"])
+        validate_identity_algorithm(data["encryption_algorithm"], stored=True)
+        validate_identity_algorithm(data["signing_algorithm"], stored=True)
 
         name = data["name"]
         logger.debug(f"Loading identity '{name}' from {path}")
@@ -777,7 +895,6 @@ class Identity:
             PermissionLevel,
             create_secure_directory,
             create_secure_file,
-            set_permissions,
         )
 
         if overwrite and path.exists():
@@ -808,11 +925,12 @@ class Identity:
         # gitlab#419: everything that can fail - the key derivation and any
         # hardware-token work for BOTH private keys - happens before a single
         # file of the identity is touched; then every file is written to an
-        # exclusively created sibling and renamed into place, private keys
-        # first and identity.json last. An interruption therefore leaves the
-        # old identity as it was (or, between the renames, private keys that
-        # the old identity.json still describes: same passphrase rules only
-        # change with identity.json's protection block, which goes last).
+        # exclusively created sibling and the siblings are renamed into
+        # place, private keys first and identity.json last. The new private
+        # keys belong to the NEW identity.json (its protection block carries
+        # their salts), so a failure between the renames is rolled back from
+        # backups of the previous files: the identity is either the old one
+        # or the new one, never a mix (_replace_identity_files).
         files = []  # (target, bytes, level) in the order they are renamed
         if self.encryption_private_key or self.signing_private_key:
             # Allow None passphrase for HSM_ONLY protection
@@ -1133,7 +1251,7 @@ class IdentityStore:
         Returns:
             Identity or None if not found
         """
-        validate_identity_name(name)
+        validate_identity_name(name, stored=True)
 
         # is_dir(), not exists(): a stray file or dangling symlink at this
         # path must not shadow a real contact behind it (gitlab#173).
@@ -1336,7 +1454,7 @@ class IdentityStore:
             List of ``{"kind": "own"|"contact", "fingerprint": str}``, own
             first; empty if the name is not present.
         """
-        validate_identity_name(name)
+        validate_identity_name(name, stored=True)
         entries: List[Dict] = []
         for kind, path in (
             ("own", self.base_path / name),
@@ -1370,7 +1488,7 @@ class IdentityStore:
         """
         import shutil
 
-        validate_identity_name(name)
+        validate_identity_name(name, stored=True)
 
         if kind not in ("own", "contact", "both"):
             raise ValueError(f"kind must be 'own', 'contact' or 'both', not {kind!r}")
@@ -1413,7 +1531,7 @@ class IdentityStore:
         Returns:
             True if identity exists
         """
-        validate_identity_name(name)
+        validate_identity_name(name, stored=True)
         path = self.base_path / name
         contact_path = self.contacts_path / name
         return path.exists() or contact_path.exists()

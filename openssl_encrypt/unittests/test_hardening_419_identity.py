@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """gitlab#419: identity names, identity files and the atomic identity save."""
 
+import contextlib
+import io
+import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,7 +42,7 @@ class TestIdentitySave(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        self.addCleanup(__import__("shutil").rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.path = Path(self.tmp) / "alice"
 
     def _contents(self):
@@ -82,20 +86,56 @@ class TestIdentitySave(unittest.TestCase):
         loaded = Identity.load(self.path, "first passphrase 419")
         self.assertEqual(loaded.fingerprint, self.identity.fingerprint)
 
-    def test_a_failed_write_leaves_the_old_identity_and_no_siblings(self):
-        self.identity.save(self.path, "first passphrase 419")
-        before = self._contents()
+    def _fail_rename(self, number, also_later=False):
+        """os.replace that fails at its ``number``-th call (and, optionally, ever after)."""
         real = os.replace
+        calls = []
 
-        def no_rename(src, dst, *args, **kwargs):
-            raise OSError(28, "No space left on device")
+        def replace(src, dst, *args, **kwargs):
+            calls.append(os.path.basename(str(dst)))
+            if len(calls) == number or (also_later and len(calls) > number):
+                raise OSError(28, "No space left on device")
+            return real(src, dst, *args, **kwargs)
 
-        with mock.patch.object(os, "replace", no_rename):
-            with self.assertRaises(OSError):
+        return mock.patch.object(os, "replace", replace), calls
+
+    def test_a_failure_at_any_rename_leaves_the_old_identity_loadable(self):
+        """The new private keys belong to the new identity.json: a failure between
+        the renames must give back ALL previous files, not a mix."""
+        for number in (1, 2, 3, 4, 5):
+            with self.subTest(failing_rename=number):
+                shutil.rmtree(self.path, ignore_errors=True)
+                self.identity.save(self.path, "first passphrase 419")
+                before = self._contents()
+                patcher, calls = self._fail_rename(number)
+                with patcher:
+                    with self.assertRaises(OSError):
+                        self.identity.save(self.path, "second passphrase 419", overwrite=True)
+                self.assertEqual(calls[0], "encryption_private.pem")
+                self.assertEqual(self._contents(), before)
+                self.assertEqual([n for n in os.listdir(self.path) if n.startswith(".")], [])
+                loaded = Identity.load(self.path, "first passphrase 419")
+                self.assertEqual(loaded.fingerprint, self.identity.fingerprint)
+                with self.assertRaises(Exception):
+                    Identity.load(self.path, "second passphrase 419")
+
+    def test_when_the_previous_files_cannot_be_put_back_nothing_is_removed(self):
+        self.identity.save(self.path, "first passphrase 419")
+        patcher, _calls = self._fail_rename(2, also_later=True)
+        with patcher:
+            with self.assertRaises(OSError) as caught:
                 self.identity.save(self.path, "second passphrase 419", overwrite=True)
-        self.assertIs(os.replace, real)
-        self.assertEqual(self._contents(), before)
-        self.assertEqual([n for n in os.listdir(self.path) if n.startswith(".")], [])
+        self.assertIn("could not be put back", str(caught.exception))
+        names = os.listdir(self.path)
+        self.assertTrue(any(n.endswith(".bak") for n in names), names)
+        self.assertTrue(any(n.endswith(".tmp") for n in names), names)
+
+    def test_a_first_save_that_fails_leaves_nothing_half_written(self):
+        patcher, _calls = self._fail_rename(3)
+        with patcher:
+            with self.assertRaises(OSError):
+                self.identity.save(self.path, "first passphrase 419")
+        self.assertEqual(os.listdir(self.path), [])
 
     def test_change_of_passphrase_round_trip_and_modes(self):
         self.identity.save(self.path, "first passphrase 419")
@@ -111,6 +151,71 @@ class TestIdentitySave(unittest.TestCase):
             self.assertEqual(mode("identity.json"), 0o600)
             self.assertEqual(mode("encryption_public.pem"), 0o644)
             self.assertEqual(mode("signing_public.pem"), 0o644)
+
+
+class TestStoredNameWithALineBreak(unittest.TestCase):
+    """What release 1.4.9 could store keeps loading on the 1.4 line (with a warning)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.identity = Identity.generate("alice", None, "stored name passphrase 419")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.store = identity_module.IdentityStore(base_path=Path(self.tmp) / "store")
+        identity_module._warned_trailing_line_break.clear()
+        # an identity as 1.4.9 would have stored it under the name "alice\n"
+        self.path = self.store.base_path / "alice\n"
+        self.identity.save(self.path, "stored name passphrase 419")
+        document = json.loads((self.path / "identity.json").read_text())
+        document["name"] = "alice\n"
+        (self.path / "identity.json").write_text(json.dumps(document))
+
+    def _quietly(self, call):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                return call(), None, err.getvalue()
+            except Exception as exc:  # noqa: BLE001 - asserted by the caller
+                return None, exc, err.getvalue()
+
+    def test_nothing_new_of_that_kind_can_be_made(self):
+        for call in (
+            lambda: validate_identity_name("alice\n"),
+            lambda: Identity.generate("alice\n", None, "x" * 20),
+        ):
+            with self.assertRaises(Exception):
+                call()
+        with self.assertRaises(Exception):
+            validate_identity_name("alice\n\n", stored=True)
+        with self.assertRaises(Exception):
+            validate_identity_name("ali ce\n", stored=True)
+
+    def test_load_and_lookup_of_the_stored_identity(self):
+        loaded, error, err = self._quietly(lambda: Identity.load(self.path, None, False))
+        found, lookup_error, lookup_err = self._quietly(
+            lambda: self.store.get_by_name("alice\n", load_private_keys=False)
+        )
+        if identity_module.STORED_TRAILING_LINE_BREAK_ACCEPTED:
+            self.assertIsNone(error)
+            self.assertEqual(loaded.fingerprint, self.identity.fingerprint)
+            self.assertIn("ends with a line break", err)
+            self.assertNotIn("alice\n'", err)  # shown escaped, not as a line break
+            self.assertIsNone(lookup_error)
+            self.assertEqual(found.fingerprint, self.identity.fingerprint)
+            self.assertTrue(self.store.identity_exists("alice\n"))
+            self.assertEqual(self.store.delete_identity("alice\n"), ["own"])
+        else:
+            self.assertIsNotNone(error)
+            self.assertIsNotNone(lookup_error)
+
+    def test_the_name_without_the_line_break_is_another_identity(self):
+        found, error, _err = self._quietly(
+            lambda: self.store.get_by_name("alice", load_private_keys=False)
+        )
+        self.assertIsNone(error)
+        self.assertIsNone(found)
 
 
 if __name__ == "__main__":
