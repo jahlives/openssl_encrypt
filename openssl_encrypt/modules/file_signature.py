@@ -430,7 +430,13 @@ def sign_file_cli(args) -> None:
     sig = build_signature(file_hash, signer, signed_at)
 
     blob = serialize_signature(sig, armored=armored)
-    with open(output_file, "wb") as f:
+    # gitlab#423: the signature file is named by the user (or derived from
+    # the input name); written like every other output - never through a
+    # link, an existing file only if it is the user's own. A signature is
+    # public, so its mode follows the umask.
+    from .crypt_utils import open_distinct_output
+
+    with open_distinct_output(output_file, owner_only=False) as f:
         f.write(blob)
 
     if not getattr(args, "quiet", False):

@@ -409,10 +409,42 @@ def display_password_with_timeout(password, timeout_seconds=10):
 PASSTHROUGH_OUTPUT_NAMES = frozenset({"/dev/stdout", "/dev/stderr", "/dev/null"})
 PASSTHROUGH_OUTPUT_PREFIXES = ("/dev/fd/", "/proc/self/fd/")
 
-#: Outputs the command line reserved (created exclusively, empty) before the
-#: work started: absolute path -> (st_dev, st_ino). The writer below accepts an
-#: existing file at such a path only if it is still that file (gitlab#423).
-_reserved_output_identities: dict = {}
+#: False where the mode of an output cannot be set through its descriptor
+#: (Windows): the caller then sets it by path after the write, as it did
+#: before gitlab#423.
+DESCRIPTOR_MODE_SUPPORTED = hasattr(os, "fchmod") and os.name != "nt"
+
+#: What the command line found at an output path when it claimed it, before
+#: any credential was used. The writer accepts at the write only what agrees
+#: with that (gitlab#423): absolute path -> (kind, (st_dev, st_ino) or None).
+OUTPUT_RESERVED = "reserved"  # created exclusively, empty, by this run
+OUTPUT_ABSENT = "absent"  # nothing was there, and nothing was reserved
+OUTPUT_STREAM = "stream"  # a device or the user's own FIFO was there
+OUTPUT_FILE = "file"  # a new file, or the user's own regular file, is expected
+_output_claims: dict = {}
+
+
+def _claim_key(path) -> Optional[str]:
+    """The registry key of an output path, or None when it has no usable form."""
+    try:
+        return os.path.abspath(os.fspath(path))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def remember_output_claim(path, kind: str, entry=None) -> None:
+    """Record what an output path was when the run claimed it (gitlab#423).
+
+    Args:
+        path: The output path.
+        kind: One of the ``OUTPUT_*`` kinds.
+        entry: ``os.stat`` result of what was found, where an identity matters.
+    """
+    key = _claim_key(path)
+    if key is None:
+        return
+    identity = None if entry is None else (entry.st_dev, entry.st_ino)
+    _output_claims[key] = (kind, identity)
 
 
 def remember_reserved_output(path, entry) -> None:
@@ -422,22 +454,55 @@ def remember_reserved_output(path, entry) -> None:
         path: The reserved path.
         entry: ``os.fstat`` result of the descriptor that created it.
     """
+    remember_output_claim(path, OUTPUT_RESERVED, entry)
+
+
+def remember_unreserved_output(path) -> None:
+    """Record an output that is claimed without creating it (gitlab#423).
+
+    For the destinations the command line cannot reserve (a stream the user
+    named, or a payload that is not classified yet): what is there now is
+    noted, and the writer refuses anything else at the write. A FIFO put at
+    the path in between would otherwise receive the plaintext.
+
+    Args:
+        path: The output path.
+    """
     try:
-        _reserved_output_identities[os.path.abspath(str(path))] = (entry.st_dev, entry.st_ino)
-    except (OSError, ValueError, TypeError):
-        pass
+        entry = os.stat(path)  # a link is judged by its target, as at the claim
+    except OSError:
+        remember_output_claim(path, OUTPUT_ABSENT)
+        return
+    if stat.S_ISREG(entry.st_mode) or stat.S_ISDIR(entry.st_mode):
+        return  # not a case this records; the caller decides about files
+    remember_output_claim(path, OUTPUT_STREAM, entry)
+
+
+def output_claim(path):
+    """The recorded claim of ``path``: ``(kind, identity)`` or None.
+
+    Args:
+        path: The output path.
+    """
+    return _output_claims.get(_claim_key(path))
 
 
 def forget_reserved_output(path) -> None:
-    """Drop a recorded reservation (released or committed).
+    """Drop the recorded claim of a path (released or committed).
 
     Args:
-        path: The path that was reserved.
+        path: The path that was claimed.
     """
-    try:
-        _reserved_output_identities.pop(os.path.abspath(str(path)), None)
-    except (OSError, ValueError, TypeError):
-        pass
+    _output_claims.pop(_claim_key(path), None)
+
+
+def forget_all_output_claims() -> None:
+    """Drop every recorded claim: a run begins or has ended (gitlab#423).
+
+    A long-lived process would otherwise judge a later run by the files of an
+    earlier one.
+    """
+    _output_claims.clear()
 
 
 def _refuse_distinct_output(name: str, reason: str, cause=None):
@@ -460,90 +525,193 @@ def _refuse_distinct_output(name: str, reason: str, cause=None):
     raise error
 
 
-def open_distinct_output(output_file):
+_LINK_REASON = (
+    "it is a symbolic link to something that is not a device or a FIFO of yours "
+    "(write to its target explicitly if that is intended)"
+)
+
+
+def _is_own(entry) -> bool:
+    """Whether a file belongs to the effective user (always true without uids)."""
+    return not hasattr(os, "geteuid") or entry.st_uid == os.geteuid()
+
+
+def _existing_output_refusal(entry, claim, via_link: bool) -> Optional[str]:
+    """Why an EXISTING entry, seen through its descriptor, is not written.
+
+    Args:
+        entry: ``os.fstat`` of the opened destination (nothing truncated yet).
+        claim: The recorded ``(kind, identity)`` of the path, or None.
+        via_link: True when the path is a symbolic link that was followed.
+
+    Returns:
+        Optional[str]: The reason, or None when it may be written.
+    """
+    kind, recorded = claim if claim else (None, None)
+    identity = (entry.st_dev, entry.st_ino)
+    if stat.S_ISREG(entry.st_mode):
+        if via_link:
+            return _LINK_REASON
+        if not _is_own(entry):
+            return "the existing file belongs to another user"
+        if entry.st_nlink > 1:
+            return "the existing file has more than one name (a hard link)"
+        if kind == OUTPUT_RESERVED and recorded is not None and recorded != identity:
+            # Some file systems (FUSE) give a file another number once its
+            # descriptor is closed; the empty file of the user is then taken
+            # for the reservation, as before the identity was recorded
+            # (gitlab#350). Anything with content is not the reservation.
+            if entry.st_size != 0:
+                return "it is not the file that was reserved for this run any more"
+        elif kind == OUTPUT_ABSENT and entry.st_size != 0:
+            return "a file appeared there after the run began"
+        elif kind == OUTPUT_STREAM:
+            return "it was a stream when the run began and is a file now"
+        return None
+    # Not a regular file. It is written only where a stream was named.
+    if kind in (OUTPUT_RESERVED, OUTPUT_ABSENT, OUTPUT_FILE):
+        return "it was replaced by something that is not a regular file"
+    if stat.S_ISFIFO(entry.st_mode) or stat.S_ISSOCK(entry.st_mode):
+        if not _is_own(entry):
+            return "the FIFO or socket there belongs to another user"
+    elif not (stat.S_ISCHR(entry.st_mode) or stat.S_ISBLK(entry.st_mode)):
+        return "it is neither a regular file nor a stream"
+    if kind == OUTPUT_STREAM and recorded is not None and recorded != identity:
+        return "it is not the stream that was there when the run began"
+    return None
+
+
+def _open_existing_output(name: str, base: int):
+    """Open what is at ``name`` for writing without creating or truncating.
+
+    A symbolic link is followed only here and only to be judged through the
+    descriptor afterwards (a device or the user's own FIFO is written, a
+    regular file never is).
+
+    Args:
+        name: The destination.
+        base: The open flags, with ``O_NOFOLLOW`` where the platform has it.
+
+    Returns:
+        ``(fd, via_link)``; ``fd`` is None when the entry vanished meanwhile.
+
+    Raises:
+        ValidationError: A FIFO without a reader that is not the user's own.
+        OSError: The entry cannot be opened.
+    """
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    follow = base & ~getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(name, base | nonblock), False
+    except FileNotFoundError:
+        return None, False
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            via_link = True
+        elif exc.errno == errno.ENXIO:
+            via_link = False
+        else:
+            raise
+    if via_link:
+        try:
+            return os.open(name, follow | nonblock), True
+        except FileNotFoundError as exc:
+            _refuse_distinct_output(name, "it is a symbolic link that leads nowhere", exc)
+        except OSError as exc:
+            if exc.errno != errno.ENXIO:
+                raise
+    # ENXIO: a FIFO nobody reads yet. Waiting for the reader means a blocking
+    # open; only the user's own FIFO is waited for (the descriptor is judged
+    # again by the caller once it is open).
+    try:
+        waiting = os.stat(name) if via_link else os.lstat(name)
+    except OSError:
+        return None, False
+    if not stat.S_ISFIFO(waiting.st_mode) or not _is_own(waiting):
+        _refuse_distinct_output(name, "the FIFO or socket there belongs to another user")
+    return os.open(name, follow if via_link else base), via_link
+
+
+def open_distinct_output(output_file, owner_only: bool = True):
     """Open a destination that is not the input for writing (gitlab#350, gitlab#423).
 
-    The destination is never reached through a symbolic link, and an entry
-    that already exists is only written when it is what the user can mean:
+    What is written is decided on the descriptor, after the open and before
+    anything is truncated:
 
-    * a new file is created exclusively, owner-only;
-    * an existing regular file is taken through its descriptor - it has to
-      belong to the user, have a single name (no hard link to another file of
-      the user) and, where the command line reserved the path, still be the
-      reserved file - and is truncated and set owner-only through that
-      descriptor, never by path;
-    * a FIFO or device the user named is written as such;
+    * a new file is created exclusively (owner-only unless ``owner_only`` is
+      False);
+    * an existing regular file is taken only if it belongs to the user, has a
+      single name and is not reached through a link - and, where the command
+      line reserved the path, is the reserved file (or, on file systems that
+      renumber files, the user's empty file);
+    * a device, or a FIFO of the user, is written as the stream it is - also
+      through a symbolic link - but only where a stream was there when the
+      command line claimed the output: a FIFO put in place of a reservation,
+      of a not yet existing output or of a derived output name is refused;
     * the fixed ``/dev`` and ``/proc`` stream names are opened by name.
-
-    There is no "follow if the target is fine" step: the target of a link can
-    change between a check and the open.
 
     Args:
         output_file: The destination path.
+        owner_only: False for an output that is not secret (a signature): its
+            mode then follows the umask and is left as it is.
 
     Returns:
         A binary file object opened for writing.
 
     Raises:
-        ValidationError: The destination is a symbolic link, belongs to
-            another user, has several names or is not the reserved file.
+        ValidationError: The destination is refused.
         OSError: It cannot be opened for another reason.
     """
     name = str(output_file)
     if name in PASSTHROUGH_OUTPUT_NAMES or name.startswith(PASSTHROUGH_OUTPUT_PREFIXES):
         return open(output_file, "wb")  # the stream the user named
-    base = (
-        os.O_WRONLY
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    link_reason = "it is a symbolic link (write to its target explicitly if that is intended)"
+    claim = output_claim(name)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    base = os.O_WRONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0) | nofollow
+    if not nofollow and os.path.islink(name):
+        # no O_NOFOLLOW here (Windows): looked at before and compared after
+        _refuse_distinct_output(name, _LINK_REASON)
     fd = None
+    via_link = False
     for _attempt in range(3):
         try:
             # a new file: created by this call, so it is the user's, has one
             # name and no earlier content
-            fd = os.open(output_file, base | os.O_CREAT | os.O_EXCL, 0o600)
-            return open(fd, "wb")
+            fd = os.open(name, base | os.O_CREAT | os.O_EXCL, 0o600 if owner_only else 0o666)
         except FileExistsError:
             pass
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                _refuse_distinct_output(name, link_reason, exc)
-            raise
-        try:
-            fd = os.open(output_file, base | getattr(os, "O_NONBLOCK", 0))
+            if exc.errno != errno.ELOOP:
+                raise
+        else:
+            if claim is not None:
+                remember_output_claim(name, OUTPUT_FILE)
+            return open(fd, "wb")
+        fd, via_link = _open_existing_output(name, base)
+        if fd is not None:
             break
-        except FileNotFoundError:
-            continue  # removed in between: create it
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                _refuse_distinct_output(name, link_reason, exc)
-            if exc.errno == errno.ENXIO:
-                # a FIFO without a reader yet: wait for it as a plain open does
-                fd = os.open(output_file, base)
-                break
-            raise
     if fd is None:
         _refuse_distinct_output(name, "it keeps changing while it is opened")
     try:
         entry = os.fstat(fd)
+        reason = _existing_output_refusal(entry, claim, via_link)
+        if reason is None and not nofollow:
+            named = os.lstat(name)
+            if stat.S_ISLNK(named.st_mode) or (named.st_dev, named.st_ino) != (
+                entry.st_dev,
+                entry.st_ino,
+            ):
+                reason = "it changed while it was opened"
+        if reason is not None:
+            _refuse_distinct_output(name, reason)
         if stat.S_ISREG(entry.st_mode):
-            if hasattr(os, "geteuid") and entry.st_uid != os.geteuid():
-                _refuse_distinct_output(name, "the existing file belongs to another user")
-            if entry.st_nlink > 1:
-                _refuse_distinct_output(
-                    name, "the existing file has more than one name (a hard link)"
-                )
-            reserved = _reserved_output_identities.get(os.path.abspath(name))
-            if reserved is not None and reserved != (entry.st_dev, entry.st_ino):
-                _refuse_distinct_output(
-                    name, "it is not the file that was reserved for this run any more"
-                )
             os.ftruncate(fd, 0)
-            if hasattr(os, "fchmod"):
+            if owner_only and DESCRIPTOR_MODE_SUPPORTED:
                 os.fchmod(fd, 0o600)
+            if claim is not None:
+                # written by this run: a later rewrite of the same output
+                # (the keystore key id) finds the user's own file there
+                remember_output_claim(name, OUTPUT_FILE)
         elif hasattr(os, "set_blocking"):
             os.set_blocking(fd, True)  # a stream the user named
         return open(fd, "wb")

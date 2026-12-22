@@ -97,9 +97,23 @@ class TestExplicitOutputIsNeverSilentlyReplaced(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(os.path.getsize(enc) > 0)
 
-    def test_decrypt_refuses_an_existing_output(self):
+    def test_decrypt_replaces_an_existing_own_output_as_1_4_9_did(self):
+        """1.4 line only (gitlab#423 review): release 1.4.9 replaced an
+        existing output on decrypt, and a 1.4.9 command line must not newly
+        fail. The refusal stays for encrypt and rekey, and for a link, a
+        hard-linked file or a file of another user."""
         enc = os.path.join(self.tmp, "data.enc")
         self.assertEqual(self._enc(self.plain, enc)[0], 0)
+        code, _, err = self._run(["decrypt", "-i", enc, "-o", self.other])
+        self.assertEqual(code, 0, err)
+        self.assertIn("replacing existing output file", err)
+        with open(self.other) as f:
+            self.assertEqual(f.read(), PLAINTEXT)
+
+    def test_decrypt_refuses_an_existing_output_with_a_second_name(self):
+        enc = os.path.join(self.tmp, "data.enc")
+        self.assertEqual(self._enc(self.plain, enc)[0], 0)
+        os.link(self.other, os.path.join(self.tmp, "second-name.bin"))
         code, _, err = self._run(["decrypt", "-i", enc, "-o", self.other])
         self.assertEqual(code, 1)
         self.assertIn("already exists", err)
@@ -503,11 +517,19 @@ class TestReviewFindingsRound2(unittest.TestCase):
         existing = os.path.join(self.tmp, "target.txt")
         with open(existing, "wb") as f:
             f.write(b"keep")
+        # 1.4 line (gitlab#423 review): on decrypt the user's own regular file
+        # is replaced as release 1.4.9 did - claimed, not reserved, not touched
+        # here; every other action still refuses it.
         with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit):
+            self.assertIsNone(
                 crypt_cli._claim_explicit_output(
                     self._args(existing, action="decrypt", inp=garbage)
                 )
+            )
+            with self.assertRaises(SystemExit):
+                crypt_cli._claim_explicit_output(self._args(existing, action="rekey", inp=garbage))
+        with open(existing, "rb") as f:
+            self.assertEqual(f.read(), b"keep")
         if crypt_cli._decrypt_input_is_directory_archive(garbage) is None:  # 1.5.x: unclassifiable
             fresh = os.path.join(self.tmp, "fresh.txt")
             self.assertIsNone(

@@ -534,7 +534,12 @@ def encrypt_file_with_keystore(
                         with open(output_file, "rb") as f:
                             full_content = f.read()
 
-                        with open(output_file, "wb") as f:
+                        # gitlab#423: the output was re-opened by path with a
+                        # plain open(); it goes through the writer of every
+                        # other output (the user's own regular file, no link)
+                        from .crypt_utils import open_distinct_output
+
+                        with open_distinct_output(output_file) as f:
                             f.write(new_metadata_b64)
                             f.write(full_content[colon_pos:])
 

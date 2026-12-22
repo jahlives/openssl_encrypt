@@ -50,14 +50,22 @@ from .crypt_core import (
 )
 from .crypt_errors import KeystoreError, set_debug_mode
 from .crypt_utils import (
+    OUTPUT_FILE,
+    OUTPUT_RESERVED,
     ExplicitAlgorithmAction,
     ExplicitValueAction,
     display_password_with_timeout,
     eprint,
     expand_glob_patterns,
+    forget_all_output_claims,
+    forget_reserved_output,
     generate_strong_password,
+    output_claim,
     password_to_bytes,
     prompt_and_read,
+    remember_output_claim,
+    remember_reserved_output,
+    remember_unreserved_output,
     request_confirmation,
     sanitize_for_display,
     secure_shred_file,
@@ -5211,6 +5219,24 @@ def _shred_input_after_success(args, output_path) -> None:
             "Note: --shred skipped: the input is not a regular file, so there is nothing to overwrite."
         )
         return
+    if (
+        getattr(args, "action", None) == "encrypt"
+        and output_path
+        and not getattr(args, "output", None)
+        and not getattr(args, "overwrite", False)
+    ):
+        # gitlab#423: a derived output name. The input is the only copy
+        # unless the ciphertext landed in a regular file of that name.
+        try:
+            landed = stat.S_ISREG(os.lstat(output_path).st_mode)
+        except (OSError, TypeError, ValueError):
+            landed = False
+        if not landed:
+            eprint(
+                "WARNING: --shred skipped: the encrypted output is not a regular file at "
+                f"{sanitize_for_display(str(output_path))}, so the input may be the only copy."
+            )
+            return
     if getattr(args, "overwrite", False) or _shred_targets_the_result(source_input, output_path):
         eprint(
             "WARNING: --shred skipped: the input path now holds the result, so there is no "
@@ -5245,8 +5271,6 @@ def _reserve_output_path(path: str) -> Optional[str]:
     try:
         # gitlab#423: the writer accepts an existing file at this path only
         # if it is still THIS file, compared through its descriptor
-        from .crypt_utils import remember_reserved_output
-
         remember_reserved_output(path, os.fstat(fd))
     except OSError:
         pass
@@ -5448,6 +5472,9 @@ def _claim_explicit_output(args, second_password=None) -> Optional[str]:
         except OSError:
             pass
     if _output_entry_is_a_stream(out_s):
+        # gitlab#423: noted as the stream it is, so the writer refuses
+        # anything else it finds there at the write
+        remember_unreserved_output(out_s)
         return None
     shown = sanitize_for_display(out_s)
     if os.path.lexists(out_s):
@@ -5456,6 +5483,16 @@ def _claim_explicit_output(args, second_password=None) -> Optional[str]:
             # directory: the core applies the directory rule (a symlink to a
             # directory is refused here and by the core alike; a classified
             # archive skipped this check earlier -- same outcome, fail closed)
+            return None
+        if args.action == "decrypt" and _replaceable_decrypt_output(out_s):
+            # 1.4 line only: release 1.4.9 replaced an existing output file on
+            # decrypt, and a command line that worked there keeps working
+            # (the gitlab#359 refusal stays for encrypt and for everything
+            # that is not the user's own single-named regular file). The
+            # writer confirms the same facts on the descriptor.
+            remember_output_claim(out_s, OUTPUT_FILE)
+            if not getattr(args, "quiet", False):
+                eprint(f"Note: replacing existing output file {shown}")
             return None
         message = (
             f"output file already exists: {shown} -- refusing to replace it; "
@@ -5473,6 +5510,9 @@ def _claim_explicit_output(args, second_password=None) -> Optional[str]:
         # unclassifiable payload (stdin, armored, keyed hidden header): an
         # existing file was refused above; the core creates the file or
         # directory itself -- no reservation that could stand in its way
+        # gitlab#423: not reserved, so noted as absent - a FIFO put there
+        # before the write does not get the plaintext
+        remember_unreserved_output(out_s)
         return None
     error = _reserve_output_path(out_s)
     if error:
@@ -5488,14 +5528,16 @@ def _claim_explicit_output(args, second_password=None) -> Optional[str]:
 
 
 def _refuse_linked_derived_encrypt_output(args) -> None:
-    """Refuse an encrypt run whose DERIVED output name is a link (gitlab#423).
+    """Claim the DERIVED output name of an encrypt run (gitlab#423).
 
     Without ``-o`` the ciphertext goes to ``<input>.encrypted`` (``<input>.enc``
     with ``--for``). That name was never looked at: a link planted there, in a
     directory another user can write to, sent the ciphertext over the file the
-    link pointed to and changed that file's mode. An existing regular file at
-    the name is replaced as before (the writer takes it only if it is the
-    user's own single-named file).
+    link pointed to and changed that file's mode; a FIFO there received the
+    ciphertext while ``--shred`` removed the input. Only a regular file is
+    written at a derived name: anything else found there is refused here,
+    before a credential is used, and by the writer at the write. An existing
+    regular file is replaced as before (if it is the user's own, single-named).
 
     Args:
         args: The parsed command line.
@@ -5509,16 +5551,41 @@ def _refuse_linked_derived_encrypt_output(args) -> None:
         return
     derived = source + (".enc" if getattr(args, "for_identity", None) else ".encrypted")
     try:
-        linked = os.path.islink(derived)
+        entry = os.lstat(derived)
+    except FileNotFoundError:
+        entry = None
     except (OSError, ValueError):
         return
-    if not linked:
+    remember_output_claim(derived, OUTPUT_FILE)
+    if entry is None or stat.S_ISREG(entry.st_mode):
         return
+    what = "a symbolic link" if stat.S_ISLNK(entry.st_mode) else "not a regular file"
     _refuse_request(
         args,
-        f"the output name {sanitize_for_display(derived)} is a symbolic link; it is not "
-        "followed. Remove it or give the output with --output.",
+        f"the output name {sanitize_for_display(derived)} is {what}; nothing is written "
+        "to it. Remove it or give the output with --output.",
     )
+
+
+def _replaceable_decrypt_output(path: str) -> bool:
+    """Whether ``decrypt -o path`` may replace what is at ``path`` (1.4 line).
+
+    Only a regular file of the effective user with a single name, looked at
+    without following a link.
+
+    Args:
+        path: The explicit output of a decrypt run.
+
+    Returns:
+        bool: True when the entry is replaced as release 1.4.9 did.
+    """
+    try:
+        entry = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        return False
+    return not hasattr(os, "geteuid") or entry.st_uid == os.geteuid()
 
 
 def _keystore_password_from_file(path: str, args=None, decrypting: bool = False) -> Optional[str]:
@@ -5849,21 +5916,42 @@ def _discard_reserved_outputs(paths) -> None:
         pass
 
 
+def _is_the_unused_reservation(path: str) -> bool:
+    """Whether the entry at ``path`` is the still-empty reservation (gitlab#423).
+
+    The name is removed only while it leads to the file that was reserved:
+    an empty regular file with the recorded identity. Where no identity is
+    recorded, or the file system gave the file another number meanwhile, the
+    user's own single-named empty file is taken for it (the gitlab#350 rule);
+    a link, a file of another user or anything with content is left alone.
+
+    Args:
+        path: The reserved output path.
+
+    Returns:
+        bool: True when the entry may be unlinked.
+    """
+    entry = os.lstat(path)
+    if not stat.S_ISREG(entry.st_mode) or entry.st_size != 0:
+        return False
+    claim = output_claim(path)
+    if claim and claim[0] == OUTPUT_RESERVED and claim[1] == (entry.st_dev, entry.st_ino):
+        return True
+    own = not hasattr(os, "geteuid") or entry.st_uid == os.geteuid()
+    return own and entry.st_nlink == 1
+
+
 def _discard_reserved_output(path) -> None:
     """Remove a reserved-but-unused output file after a failed decryption."""
     if not path or not isinstance(path, str):
         return
     try:
-        from .crypt_utils import forget_reserved_output
-
-        forget_reserved_output(path)  # gitlab#423: no longer a reservation
-    except Exception:
-        pass
-    try:
-        if os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) == 0:
+        if _is_the_unused_reservation(path):
             os.unlink(path)
     except OSError:
         pass
+    finally:
+        forget_reserved_output(path)  # gitlab#423: no longer a reservation
 
 
 def _report_asymmetric_output_error(args, output_file: str, reason: str) -> None:
@@ -8419,6 +8507,8 @@ def main_with_args(args=None):
     from .json_output import reset_emitted
 
     reset_emitted()
+    # gitlab#423: no output claim of an earlier run in this process applies
+    forget_all_output_claims()
     if args is not None:
         # A reused namespace of an earlier run in this process: its password
         # file is not this run's (the signal handler below reads the flag).
@@ -17137,6 +17227,9 @@ def main_with_args(args=None):
                 _discard_reserved_outputs(_reserved_outputs)
             else:
                 _reserved_outputs.clear()  # committed: atexit must not touch it
+        # gitlab#423: committed or released, nothing of this run is a claim any
+        # more (a long-lived process judged a later run by these entries)
+        forget_all_output_claims()
 
     # Exit with appropriate code
     # One document per JSON invocation (gitlab#270 F4): a failed operation

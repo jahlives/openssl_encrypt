@@ -12128,7 +12128,8 @@ def encrypt_file(
             # Add two newlines after encrypted data when writing to stdout/stderr
             if output_file in ("/dev/stdout", "/dev/stderr"):
                 file.write(b"\n\n")
-        _same_file_output = False
+        # (set by path instead where the platform has no fchmod: Windows)
+        _same_file_output = not _DESCRIPTOR_MODE_SUPPORTED
 
     # Set secure permissions on the output file (the same-file writer's result;
     # a distinct output got its mode through the descriptor above)
@@ -14542,6 +14543,7 @@ def _write_replacement_bytes(new_payload: bytes, input_file, output_file) -> Non
 # pass through).
 # gitlab#423: the writer lives in crypt_utils (the streaming writer uses it
 # too); the names stay here for the callers and tests that know them.
+from .crypt_utils import DESCRIPTOR_MODE_SUPPORTED as _DESCRIPTOR_MODE_SUPPORTED  # noqa: E402
 from .crypt_utils import PASSTHROUGH_OUTPUT_NAMES as _PASSTHROUGH_OUTPUT_NAMES  # noqa: E402
 from .crypt_utils import PASSTHROUGH_OUTPUT_PREFIXES as _PASSTHROUGH_OUTPUT_PREFIXES  # noqa: E402
 from .crypt_utils import open_distinct_output as _open_distinct_output_impl  # noqa: E402
@@ -18057,7 +18059,7 @@ def decrypt_file(
         # reserved one), and its mode is set through the descriptor.
         with _open_distinct_output(output_file) as file:
             file.write(decrypted_data)
-        _distinct_plaintext_output = True
+        _distinct_plaintext_output = _DESCRIPTOR_MODE_SUPPORTED
 
     # Set secure permissions on the output file (by path only where the writer
     # above did not already do it through the descriptor)

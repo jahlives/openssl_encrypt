@@ -409,15 +409,29 @@ class TestDistinctOutputWriter(unittest.TestCase):
         self.assertIn("Refusing to write", err.getvalue())
 
     @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "needs O_NOFOLLOW")
-    def test_symlink_to_a_device_is_refused_too(self):
-        """No follow-if-stream step: it would race (review)."""
+    def test_symlink_to_a_device_is_written_through(self):
+        """gitlab#423 review: release 1.4.9 wrote through a link to a device
+        (/dev/mapper/x, /dev/disk/by-*); refusing every link broke that. The
+        link is followed without creating or truncating and the DESCRIPTOR
+        decides - a device or the user's own FIFO is written, a regular file
+        is not - so there is still no check-then-open step to race."""
         from openssl_encrypt.modules import crypt_core
         from openssl_encrypt.modules.crypt_errors import ValidationError
 
         link = os.path.join(self.tmp, "null.bin")
         os.symlink("/dev/null", link)
+        with crypt_core._open_distinct_output(link) as fh:
+            fh.write(b"discarded")
+        self.assertTrue(os.path.islink(link))
+        victim = os.path.join(self.tmp, "victim.bin")
+        with open(victim, "wb") as fh:
+            fh.write(b"keep")
+        to_file = os.path.join(self.tmp, "to-file.bin")
+        os.symlink(victim, to_file)
         with redirect_stderr(io.StringIO()), self.assertRaises(ValidationError):
-            crypt_core._open_distinct_output(link)
+            crypt_core._open_distinct_output(to_file)
+        with open(victim, "rb") as fh:
+            self.assertEqual(fh.read(), b"keep")
 
     def test_dev_stdout_redirected_to_a_file_still_works(self):
         from openssl_encrypt.modules import crypt_core
