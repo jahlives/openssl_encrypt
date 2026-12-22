@@ -301,21 +301,210 @@ class TestPepperBoundFile(_Case):
         with self._no_factor_available():
             self.assertEqual(self._opens_with(NEW), PLAINTEXT)
 
-    def test_with_a_pepper_given_the_gate_lets_the_rekey_through(self):
+    def test_with_a_new_pepper_the_new_file_is_bound_to_it(self):
         self._pepper_file()
-        seen = {}
-
-        def writer(**kwargs):
-            seen.update(kwargs)
-            return True
-
-        with mock.patch.object(
-            crypt_core, "decrypt_file", return_value=PLAINTEXT
-        ), mock.patch.object(crypt_core, "encrypt_file", side_effect=writer):
-            result, _ = self._rekey(pepper_plugin=self.server, pepper_name="some-name")
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        with self._factors_load_on_their_own():  # the decryption fetches the old one
+            result, _ = self._rekey(pepper_plugin=self.server)
         self.assertTrue(result)
-        self.assertIs(seen.get("pepper_plugin"), self.server)
-        self.assertEqual(seen.get("pepper_name"), "some-name")
+        encryption = _header(self.enc)["encryption"]
+        self.assertEqual(encryption.get("pepper_plugin"), "remote")
+        new_name = encryption["pepper_name"]
+        self.assertNotEqual(new_name, old_name, "the pepper sealed under the old password")
+        self.assertIn(new_name, self.server.blobs)
+        self.assertIn(old_name, self.server.blobs, "the old pepper must not be replaced")
+        with self._no_factor_available():
+            with self.assertRaises(Exception):
+                self._opens_with(NEW)
+        with self._factors_load_on_their_own():
+            self.assertEqual(self._opens_with(NEW), PLAINTEXT)
+            with self.assertRaises(Exception):
+                self._opens_with(OLD)
+
+    def test_a_name_without_a_plugin_binds_nothing_and_is_refused(self):
+        before = self._pepper_file()
+        name = _header(self.enc)["encryption"]["pepper_name"]
+        for given in (name, "another-name"):
+            with self.subTest(name=given), self._factors_load_on_their_own():
+                with mock.patch.object(
+                    crypt_core, "decrypt_file", side_effect=AssertionError("old password used")
+                ):
+                    with self.assertRaises(RekeyRefusal) as ctx:
+                        self._rekey(pepper_name=given)
+                self.assertIn("without a pepper plugin", str(ctx.exception))
+        with open(self.enc, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_the_files_own_pepper_cannot_be_taken_over_by_name(self):
+        before = self._pepper_file()
+        name = _header(self.enc)["encryption"]["pepper_name"]
+        with mock.patch.object(
+            crypt_core, "decrypt_file", side_effect=AssertionError("old password used")
+        ):
+            with self.assertRaises(RekeyRefusal) as ctx:
+                self._rekey(pepper_plugin=self.server, pepper_name=name)
+        self.assertIn("sealed under the old password", str(ctx.exception))
+        self.assertIn("--pepper", str(ctx.exception))
+        with open(self.enc, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+
+class TestWhatWasWrittenIsChecked(_Case):
+    """The result is installed only if it records the factors it was to keep."""
+
+    def _writer_that_forgets_the_token(self):
+        real = crypt_core.encrypt_file
+
+        def forgetful(**kwargs):
+            kwargs["hsm_plugin"] = None
+            return real(**kwargs)
+
+        return mock.patch.object(crypt_core, "encrypt_file", side_effect=forgetful)
+
+    def test_in_place(self):
+        before = self._token_file()
+        with self._writer_that_forgets_the_token():
+            with self.assertRaises(RekeyRefusal) as ctx:
+                self._rekey(hsm_plugin=self.token)
+        self.assertIn("not bound to the hardware token", str(ctx.exception))
+        with open(self.enc, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["file.enc", "plain"])
+
+    def test_through_a_second_name(self):
+        before = self._token_file()
+        other = os.path.join(self.tmp, "other-name.enc")
+        try:
+            os.link(self.enc, other)
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest("no hard links here")
+        with self._writer_that_forgets_the_token():
+            with self.assertRaises(RekeyRefusal):
+                self._rekey(hsm_plugin=self.token)
+        for path in (self.enc, other):
+            with open(path, "rb") as handle:
+                self.assertEqual(handle.read(), before)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["file.enc", "other-name.enc", "plain"])
+
+    def test_a_separate_output_is_removed_again(self):
+        before = self._token_file()
+        out = os.path.join(self.tmp, "new.enc")
+        err = io.StringIO()
+        with self._writer_that_forgets_the_token(), contextlib.redirect_stderr(err):
+            with self.assertRaises(RekeyRefusal):
+                rekey_file(
+                    self.enc,
+                    out,
+                    OLD,
+                    NEW,
+                    quiet=True,
+                    hash_config=dict(HASH_CONFIG),
+                    hsm_plugin=self.token,
+                )
+        self.assertFalse(os.path.exists(out), "a file without the token was left behind")
+        with open(self.enc, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_the_reader_of_the_result(self):
+        missing = crypt_core._rekey_factors_missing_in
+        self._token_file()
+        self.assertEqual(missing(self.enc, ["hsm"]), [])
+        self.assertEqual(missing(self.enc, ["hsm", "pepper"]), ["pepper"])
+        with open(self.enc, "rb") as handle:
+            data = handle.read()
+        self.assertEqual(missing(data, ["hsm"]), [])
+        self.assertEqual(missing(b"no header at all", ["hsm"]), ["hsm"])
+        self.assertEqual(missing(os.path.join(self.tmp, "missing"), ["pepper"]), ["pepper"])
+        self.assertEqual(missing(b"anything", []), [])
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["file.enc", "plain"])
+
+
+class TestAnotherKindOfToken(_Case):
+    def test_the_refusal_names_both_plugins(self):
+        refusal = crypt_core.rekey_second_factor_refusal
+        header = {"metadata": {"encryption": {"hsm_plugin": "yubikey_hsm"}}}
+        for allow in (False, True):
+            text = refusal(
+                header,
+                hardware_token=True,
+                pepper=False,
+                allow_drop=allow,
+                token_plugin_id="fido2_hsm",
+            )
+            self.assertIn("yubikey_hsm", text)
+            self.assertIn("fido2_hsm", text)
+        # the challenge-response family opens each other's files
+        self.assertIsNone(
+            refusal(
+                header,
+                hardware_token=True,
+                pepper=False,
+                allow_drop=False,
+                token_plugin_id="onlykey_hsm",
+            )
+        )
+        self.assertIsNone(
+            refusal(
+                header,
+                hardware_token=True,
+                pepper=False,
+                allow_drop=False,
+                token_plugin_id="yubikey_hsm",
+            )
+        )
+
+    def test_refused_before_the_token_is_asked(self):
+        self._token_file()
+        other = _Token()
+        other.plugin_id = "fido2_hsm"
+        with mock.patch.object(
+            crypt_core, "decrypt_file", side_effect=AssertionError("old password used")
+        ):
+            with self.assertRaises(RekeyRefusal) as ctx:
+                self._rekey(hsm_plugin=other)
+        self.assertIn("fido2_hsm", str(ctx.exception))
+        self.assertEqual(other.asked, 0)
+
+
+class TestHiddenHeaderIsKept(_Case):
+    """A keyless hidden header is a property of the file a rekey keeps."""
+
+    def _hidden(self):
+        return self._write(hidden_header=True)
+
+    def test_in_place(self):
+        self._hidden()
+        self.assertTrue(extract_file_metadata(self.enc)["hidden"])
+        result, _ = self._rekey()
+        self.assertTrue(result)
+        described = extract_file_metadata(self.enc)
+        self.assertTrue(described["hidden"], "the rekeyed file has a readable header")
+        self.assertFalse(described["keyed"])
+        with open(self.enc, "rb") as handle:
+            self.assertFalse(handle.read().startswith(b"eyJ"))
+        self.assertEqual(self._opens_with(NEW), PLAINTEXT)
+
+    def test_with_another_output(self):
+        self._hidden()
+        out = os.path.join(self.tmp, "new.enc")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(
+                rekey_file(self.enc, out, OLD, NEW, quiet=True, hash_config=dict(HASH_CONFIG))
+            )
+        self.assertTrue(extract_file_metadata(out)["hidden"])
+
+    def test_a_plain_header_stays_plain(self):
+        self._write()
+        self._rekey()
+        self.assertFalse(extract_file_metadata(self.enc)["hidden"])
+
+    def test_with_a_token_the_hidden_result_is_checked_too(self):
+        self._token_file(hidden_header=True)
+        result, _ = self._rekey(hsm_plugin=self.token)
+        self.assertTrue(result)
+        described = extract_file_metadata(self.enc)
+        self.assertTrue(described["hidden"])
+        self.assertEqual(described["metadata"]["encryption"].get("hsm_plugin"), "yubikey_hsm")
 
 
 class TestOtherFiles(_Case):
@@ -470,13 +659,25 @@ class TestCommandLine(_Case):
 
         self.assertIsNotNone(refusal(args()))
         self.assertIsNone(refusal(args(hsm="yubikey")))
+        self.assertIsNone(refusal(args(hsm="onlykey")))
+        # another kind of token cannot open the file: said before it is initialised
+        self.assertIn("fido2_hsm", refusal(args(hsm="fido2")))
+        self.assertIn("piv_hsm", refusal(args(hsm="PIV", allow_drop_second_factor=True)))
         self.assertIsNone(refusal(args(allow_drop_second_factor=True)))
+        self.assertNotIn("put the command first", refusal(args()))
         self.assertIsNotNone(refusal(args(pepper_name="n")))
         self._pepper_file()
         self.assertIsNotNone(refusal(args()))
         self.assertIsNone(refusal(args(pepper_name="n")))
         self.assertIsNone(refusal(args(pepper=True)))
         self.assertIsNotNone(refusal(args(hsm="yubikey")))
+
+    def test_the_option_first_form_is_told_where_the_options_are(self):
+        self._token_file()
+        legacy = argparse.Namespace(input=self.enc, hsm=None)  # no pepper / confirmation there
+        text = crypt_cli._rekey_second_factor_refusal(legacy)
+        self.assertIn("--allow-drop-second-factor", text)
+        self.assertIn("put the command first", text)
 
     def test_a_source_that_cannot_be_read_is_left_to_rekey_file(self):
         refusal = crypt_cli._rekey_second_factor_refusal

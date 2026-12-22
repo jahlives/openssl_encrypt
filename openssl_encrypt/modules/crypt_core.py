@@ -9932,14 +9932,10 @@ def encrypt_file(
 
                 else:
                     # Auto-generate mode: create new pepper
-                    # Auto-generated peppers are a file-encryption feature: bytes input
-                    # (rekey/API callers) passes an explicit pepper_name instead. The id
-                    # itself is random since gitlab#370 and no longer needs the path.
-                    if input_is_bytes:
-                        raise ValidationError(
-                            "Auto-generated pepper requires a file path. "
-                            "Use --pepper-name with bytes input."
-                        )
+                    # gitlab#414: also for in-memory input (rekey). The id is
+                    # random since gitlab#370 and needs no path; refusing bytes
+                    # here left a pepper-bound file no way to be rekeyed onto a
+                    # pepper - the old one is sealed under the old password.
                     if not quiet:
                         eprint("Generating new remote pepper...")
 
@@ -14427,7 +14423,12 @@ def _rekey_source_second_factors(file_metadata) -> list:
 
 
 def rekey_second_factor_refusal(
-    file_metadata, *, hardware_token: bool, pepper: bool, allow_drop: bool
+    file_metadata,
+    *,
+    hardware_token: bool,
+    pepper: bool,
+    allow_drop: bool,
+    token_plugin_id: Optional[str] = None,
 ) -> Optional[str]:
     """Why a rekey must not start, as far as the file's second factor goes (gitlab#414).
 
@@ -14444,33 +14445,94 @@ def rekey_second_factor_refusal(
         pepper: The rekey runs with a pepper plugin or a named pepper.
         allow_drop: The loss of the factor was confirmed
             (``--allow-drop-second-factor``).
+        token_plugin_id: The ``plugin_id`` of the hardware-token plugin the
+            rekey runs with, when known: a token of another kind than the
+            one the header names cannot open the file, which is said here
+            instead of after the token was asked.
 
     Returns:
         The error text, or None when the rekey keeps every factor the header
         records, the header records none, or the loss was confirmed.
     """
+    factors = _rekey_source_second_factors(file_metadata)
+    plugin = None
+    if "hsm" in factors:
+        plugin = sanitize_for_display(
+            str(file_metadata["metadata"]["encryption"].get("hsm_plugin"))
+        )[:80]
+        if (
+            hardware_token
+            and isinstance(token_plugin_id, str)
+            and not _hsm_plugins_compatible(
+                token_plugin_id, file_metadata["metadata"]["encryption"].get("hsm_plugin")
+            )
+        ):
+            return (
+                f"this file is bound to a hardware token of the HSM plugin '{plugin}', and "
+                f"the rekey was given '{sanitize_for_display(token_plugin_id)[:80]}', which "
+                "cannot open it. Give the token the file is bound to."
+            )
     if allow_drop:
         return None
-    factors = _rekey_source_second_factors(file_metadata)
     lost, again = [], []
     if "hsm" in factors and not hardware_token:
-        plugin = file_metadata["metadata"]["encryption"].get("hsm_plugin")
-        lost.append(f"a hardware token (HSM plugin '{sanitize_for_display(str(plugin))[:80]}')")
-        again.append("--hsm PLUGIN")
+        lost.append(f"a hardware token (HSM plugin '{plugin}')")
+        again.append("--hsm PLUGIN for the token")
     if "pepper" in factors and not pepper:
         lost.append("a remote pepper")
-        again.append("--pepper-name NAME")
+        again.append(
+            "--pepper for a new pepper - the one the file has is sealed under the old "
+            "password and cannot be taken over - or --pepper-name NAME for a pepper "
+            "that is already sealed under the new password"
+        )
     if not lost:
         return None
     return (
         "this file is bound to "
         + " and ".join(lost)
         + ", and this rekey would write a file that opens with the password alone - "
-        "the second factor would be gone. Give it again ("
-        + " / ".join(again)
-        + ") so that the new file is bound to it, or confirm the loss with "
-        "--allow-drop-second-factor (allow_drop_second_factor=True)."
+        "the second factor would be gone. Bind the new file to a second factor again ("
+        + "; ".join(again)
+        + "), or confirm the loss with --allow-drop-second-factor "
+        "(allow_drop_second_factor=True)."
     )
+
+
+_REKEY_FACTOR_NAMES = {"hsm": "hardware token", "pepper": "remote pepper"}
+
+
+def _rekey_factors_missing_in(written, kept) -> list:
+    """Which second factors a freshly written rekey result does NOT record (gitlab#414).
+
+    The check on what a rekey is given decides what the new file is meant to
+    be bound to; this one looks at what the writer really recorded, before
+    the result is installed. A header that cannot be read counts as missing
+    everything.
+
+    Args:
+        written: Path of the new file, or its bytes (in-memory result).
+        kept: The factors (``"hsm"`` / ``"pepper"``) the new file has to carry.
+
+    Returns:
+        The names from ``kept`` the new header does not record.
+    """
+    if not kept:
+        return []
+    probe = None
+    try:
+        if isinstance(written, (bytes, bytearray)):
+            fd, probe = tempfile.mkstemp(prefix=".rekey_check_")
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(written)
+            recorded = _rekey_source_second_factors(extract_file_metadata(probe))
+        else:
+            recorded = _rekey_source_second_factors(extract_file_metadata(written))
+    except Exception:
+        recorded = []
+    finally:
+        if probe is not None:
+            _remove_quietly(probe)
+    return [name for name in kept if name not in recorded]
 
 
 def rekey_file(
@@ -14654,16 +14716,61 @@ def rekey_file(
         # tried or a token is asked. The decryption below would load the
         # factor the header names by itself; the re-encryption would not.
         _source_factors = _rekey_source_second_factors(file_metadata)
-        _hardware_token_given = hsm_plugin is not None
-        _pepper_given = pepper_plugin is not None or pepper_name is not None
+        # "given" is what the writer binds: encrypt_file uses a factor only
+        # for a plugin object that is true. A name without a plugin binds
+        # nothing (it was counted as a pepper here, and the new file opened
+        # with the password alone).
+        _hardware_token_given = bool(hsm_plugin)
+        _pepper_given = bool(pepper_plugin)
+        if pepper_name is not None and not _pepper_given:
+            raise RekeyRefusal(
+                "Refusing to rekey: a pepper name was given without a pepper plugin "
+                "(pepper_plugin); the new file would not be bound to any pepper."
+            )
         _factor_refusal = rekey_second_factor_refusal(
             file_metadata,
             hardware_token=_hardware_token_given,
             pepper=_pepper_given,
             allow_drop=bool(allow_drop_second_factor),
+            token_plugin_id=(
+                getattr(hsm_plugin, "plugin_id", None) if _hardware_token_given else None
+            ),
         )
         if _factor_refusal:
             raise RekeyRefusal(f"Refusing to rekey: {_factor_refusal}")
+        # A remote pepper is sealed under the file password. The one the
+        # source names cannot be opened with the new password, so taking it
+        # over by name can only fail - after the whole file was decrypted.
+        # Said here instead, before the old password is used.
+        _source_pepper_name = None
+        if "pepper" in _source_factors:
+            _source_pepper_name = file_metadata["metadata"]["encryption"].get("pepper_name")
+        if (
+            _pepper_given
+            and pepper_name is not None
+            and _source_pepper_name is not None
+            and pepper_name == _source_pepper_name
+            and isinstance(old_password, (bytes, bytearray))
+            and isinstance(new_password, (bytes, bytearray))
+            and not hmac.compare_digest(bytes(old_password), bytes(new_password))
+        ):
+            raise RekeyRefusal(
+                "Refusing to rekey: the pepper the file names is sealed under the old "
+                "password and cannot be opened with the new one. Run the rekey with a "
+                "new pepper instead (--pepper; pepper_plugin without pepper_name), which "
+                "is sealed under the new password."
+            )
+        # the factors the new file has to carry (checked again on what was written)
+        _kept_factors = [
+            name
+            for name, given in (("hsm", _hardware_token_given), ("pepper", _pepper_given))
+            if name in _source_factors and given
+        ]
+        # gitlab#414 review: a keyless hidden header is a property of the file
+        # as well - without this the rekeyed file had a readable header
+        # (algorithm, KDF costs, plugin names) where the source looked like
+        # random bytes. A keyed hidden source cannot be read here at all.
+        _keep_hidden = bool(file_metadata.get("hidden")) and not file_metadata.get("keyed")
         _dropped_factors = [
             text
             for name, given, text in (
@@ -14906,6 +15013,7 @@ def rekey_file(
             xor_mode=target_xor_mode,
             parallel_kdf=parallel_kdf,
             kdf_workers=kdf_workers,
+            hidden_header=_keep_hidden,
         )
 
         # Step 3: Clear plaintext from memory after encryption
@@ -14915,6 +15023,26 @@ def rekey_file(
 
         if not success:
             raise RekeyError("Re-encryption failed")
+
+        # gitlab#414 review: what the writer recorded, not what it was asked
+        # for, decides whether the result may be installed. Before the
+        # replacement / the write-through; a separate output that fails the
+        # check is removed again.
+        if in_place:
+            _written = temp_output_path
+        elif write_through:
+            _written = success
+        else:
+            _written = output_file
+        _unbound = _rekey_factors_missing_in(_written, _kept_factors)
+        if _unbound:
+            if not in_place and not write_through:
+                _remove_quietly(output_file)
+            raise RekeyRefusal(
+                "Refusing to install the rekeyed file: it is not bound to the "
+                + " and ".join(_REKEY_FACTOR_NAMES[name] for name in _unbound)
+                + " it was to keep. The source file was not changed."
+            )
 
         # Step 5: For in-place, atomically replace the original
         if in_place:

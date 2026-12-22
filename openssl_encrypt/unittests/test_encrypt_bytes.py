@@ -333,27 +333,36 @@ class TestEncryptBytesValidation(unittest.TestCase):
                 quiet=True,
             )
 
-    def test_auto_pepper_raises_with_bytes_input(self):
-        """encrypt_file() raises ValidationError when auto-pepper needs file path but gets bytes."""
-        # Auto-pepper (pepper_plugin without pepper_name) requires os.path.abspath(input_file)
-        # which fails with bytes input. The function should raise a clear error.
-        # We use a mock pepper plugin to trigger the auto-pepper path.
-        try:
-            from unittest.mock import MagicMock
+    def test_auto_pepper_is_generated_for_bytes_input(self):
+        """encrypt_file() seals a new remote pepper for in-memory input as well (gitlab#414).
 
-            mock_pepper = MagicMock()
-            with self.assertRaises((ValidationError, KeyDerivationError)) as ctx:
-                encrypt_file(
-                    input_file=b"test data",
-                    output_file=None,
-                    password=self.password,
-                    quiet=True,
-                    pepper_plugin=mock_pepper,
-                    pepper_name=None,  # No name → auto-generate → needs file path
-                )
-            self.assertIn("pepper", str(ctx.exception).lower())
-        except ImportError:
-            self.skipTest("unittest.mock not available")
+        The refusal that stood here ("Auto-generated pepper requires a file
+        path") dated from the time the pepper's name was derived from the
+        input path. The name is random since gitlab#370, and the refusal left
+        a rekey - which re-encrypts from memory - no way to bind the new file
+        to a pepper.
+        """
+        import base64
+        import json
+        from unittest.mock import MagicMock
+
+        mock_pepper = MagicMock()
+        result = encrypt_file(
+            input_file=b"test data",
+            output_file=None,
+            password=self.password,
+            quiet=True,
+            pepper_plugin=mock_pepper,
+            pepper_name=None,  # no name: a new pepper under a random name
+        )
+        self.assertIsInstance(result, bytes)
+        mock_pepper.store_pepper.assert_called_once()
+        name = mock_pepper.store_pepper.call_args.kwargs["name"]
+        self.assertRegex(name, r"^[0-9a-f]{32}$")
+        header = json.loads(base64.b64decode(result.split(b":", 1)[0]))
+        self.assertEqual(header["encryption"].get("pepper_plugin"), "remote")
+        self.assertEqual(header["encryption"].get("pepper_name"), name)
+        mock_pepper.update_pepper.assert_not_called()
 
 
 if __name__ == "__main__":

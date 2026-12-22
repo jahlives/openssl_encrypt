@@ -204,6 +204,75 @@ class TestRekeyInPlace(_Case):
         self.assertIn("changed while it was being rekeyed", problem)
         with open(self.asc, "rb") as handle:
             self.assertEqual(handle.read(), before)
+        # ... and without a digest of what was de-armored nothing is installed
+        for digest in (None, "not bytes"):
+            args._armored_input_sha256 = digest
+            self.assertIsNotNone(crypt_cli._install_rearmored_rekey(args))
+            with open(self.asc, "rb") as handle:
+                self.assertEqual(handle.read(), before)
+        del args._armored_input_sha256
+        self.assertIsNotNone(crypt_cli._install_rearmored_rekey(args))
+
+    def test_the_digest_is_of_the_bytes_that_were_de_armored(self):
+        import hashlib
+
+        before = self._make()
+        seen = {}
+        real = crypt_cli._install_rearmored_rekey
+
+        def spy(args):
+            seen["digest"] = args._armored_input_sha256
+            return real(args)
+
+        with mock.patch.object(crypt_cli, "_install_rearmored_rekey", side_effect=spy):
+            code, out, err = _run_cli(["rekey", "-i", self.asc, *FAST], ENV)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen["digest"], hashlib.sha256(before).digest())
+
+    def test_a_failed_restore_points_at_the_backup(self):
+        from openssl_encrypt.modules.crypt_errors import ValidationError
+
+        self._make()
+        with mock.patch.object(
+            crypt_core,
+            "_write_replacement_bytes",
+            side_effect=ValidationError(
+                "file rewrite failed and the original could not be restored"
+            ),
+        ):
+            code, out, err = _run_cli(["rekey", "-i", self.asc, *FAST, "--quiet"], ENV)
+        self.assertEqual(code, 1)
+        self.assertIn("backup", err)
+        self.assertNotIn("was left as it is", err)
+        self.assertNotIn("Rekey completed successfully", err)
+
+    def test_a_keyless_hidden_header_stays_hidden(self):
+        from openssl_encrypt.modules.crypt_core import extract_file_metadata
+
+        plain = os.path.join(self.tmp, "plain")
+        with open(plain, "wb") as handle:
+            handle.write(PLAINTEXT)
+        with contextlib.redirect_stderr(io.StringIO()):
+            encrypt_file(
+                plain,
+                self.asc,
+                OLD.encode(),
+                dict(HASH_CONFIG),
+                quiet=True,
+                algorithm=EncryptionAlgorithm.AES_GCM,
+                hidden_header=True,
+            )
+        os.unlink(plain)
+        armor_file(self.asc)
+        code, out, err = _run_cli(["rekey", "-i", self.asc, *FAST], ENV)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(is_armored_file(self.asc))
+        probe = os.path.join(self.tmp, "probe.bin")
+        with open(probe, "wb") as handle:
+            handle.write(dearmor_file(self.asc))
+        self.assertTrue(extract_file_metadata(probe)["hidden"], "the header became readable")
+        os.unlink(probe)
+        self.assertEqual(self._opens_with(self.asc, NEW), PLAINTEXT)
 
     def test_every_name_of_a_linked_file_gets_the_new_data(self):
         self._make()
@@ -273,7 +342,15 @@ class TestDecryptOverwrite(_Case):
 
         def spy(input_file, output_file, *args, **kwargs):
             written.append(output_file)
+            # created before the first plaintext byte: a regular file of the
+            # user's own, owner-only, not something a plain open would follow
+            state = os.lstat(output_file)
+            self.reserved.append(
+                (stat.S_ISREG(state.st_mode), stat.S_IMODE(state.st_mode), state.st_size)
+            )
             return real(input_file, output_file, *args, **kwargs)
+
+        self.reserved = []
 
         with mock.patch.object(crypt_cli, "decrypt_file", side_effect=spy):
             code, out, err = _run_cli(
@@ -291,6 +368,7 @@ class TestDecryptOverwrite(_Case):
         self.assertEqual(stat.S_IMODE(os.stat(self.asc).st_mode), 0o640)
         # no plaintext was ever written into the temp directory
         self.assertTrue(written)
+        self.assertEqual(self.reserved, [(True, 0o600, 0)] * len(written))
         for path in written:
             self.assertEqual(os.path.dirname(os.path.abspath(path)), self.home, path)
         self._assert_nothing_left()
@@ -319,11 +397,51 @@ class TestDecryptOverwrite(_Case):
 
     def test_a_file_without_armor_is_overwritten_as_before(self):
         self._make(armored=False)
+        os.chmod(self.asc, 0o644)
         code, out, err, written = self._decrypt()
         self.assertEqual(code, 0, err)
         with open(self.asc, "rb") as handle:
             self.assertEqual(handle.read(), PLAINTEXT)
+        self.assertEqual(stat.S_IMODE(os.stat(self.asc).st_mode), 0o644)
+        self.assertEqual(self.reserved, [(True, 0o600, 0)] * len(written))
         self._assert_nothing_left()
+
+    def test_a_name_that_is_taken_is_not_written_through(self):
+        before = self._make()
+        victim = os.path.join(self.tmp, "victim")
+        with open(victim, "wb") as handle:
+            handle.write(b"untouched")
+        fixed = mock.Mock()
+        fixed.hex = "0" * 32
+        planted = os.path.join(self.home, ".secret.asc." + "0" * 12 + ".tmp")
+        os.symlink(victim, planted)
+        with mock.patch.object(crypt_cli.uuid, "uuid4", return_value=fixed):
+            code, out, err = _run_cli(
+                ["decrypt", "-i", self.asc, "--overwrite"], {"CRYPT_PASSWORD": OLD}
+            )
+        self.assertEqual(code, 1, err)
+        with open(victim, "rb") as handle:
+            self.assertEqual(handle.read(), b"untouched")
+        with open(self.asc, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_standard_input_has_no_file_to_overwrite(self):
+        class _Unread:
+            @property
+            def buffer(self):
+                raise AssertionError("standard input was read")
+
+        with mock.patch.object(sys, "stdin", _Unread()), mock.patch(
+            "getpass.getpass", side_effect=AssertionError("prompted")
+        ):
+            code, out, err = _run_cli(["decrypt", "-i", "/dev/stdin", "--overwrite"], {})
+            self.assertEqual(code, 1, err)
+            self.assertIn("standard input is no file", err)
+            # under --json the missing -o is refused first (as before): no result either
+            code, out, err = _run_cli(["decrypt", "-i", "/dev/stdin", "--overwrite", "--json"], {})
+            self.assertIn(code, (1, 2), err)
+            self.assertEqual(json.loads(out.strip().splitlines()[-1])["status"], "error")
+        self.assertEqual(os.listdir(self.scratch), [])
 
 
 if __name__ == "__main__":

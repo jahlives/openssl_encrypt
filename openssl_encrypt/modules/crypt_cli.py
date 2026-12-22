@@ -7913,19 +7913,32 @@ def _install_rearmored_rekey(args) -> Optional[str]:
 
     original = args._original_input
     shown = sanitize_for_display(str(original))[:200]
+    # The digest of the bytes that were de-armored (taken from that one read).
+    # Without it nothing says that the file is still the one that was rekeyed,
+    # so nothing is installed.
     expected = getattr(args, "_armored_input_sha256", None)
-    if expected is not None:
-        current = _file_sha256(original)
-        if current is None or not hmac.compare_digest(current, expected):
-            return (
-                f"{shown} changed while it was being rekeyed; it was left as it is and "
-                "still opens with the old password. Run the rekey again."
-            )
+    current = _file_sha256(original) if isinstance(expected, bytes) else None
+    if current is None or not hmac.compare_digest(current, expected):
+        return (
+            f"{shown} changed while it was being rekeyed (or could not be read again); "
+            "it was left as it is and still opens with the old password. Run the rekey "
+            "again."
+        )
     try:
         with open(args.input, "rb") as handle:
             rekeyed = handle.read()
         _write_replacement_bytes(armor(rekeyed), original, None)
     except Exception as error:
+        if "could not be restored" in str(getattr(error, "details", "") or error):
+            # the writer said where (CRITICAL lines above): written through a
+            # link, the write failed and so did putting the original back
+            return (
+                f"the rekeyed data could not be written back to {shown}, and its previous "
+                "content could not be put back either: the only complete copy is the "
+                "backup file named in the CRITICAL message above (beside the file, name "
+                "starting with .slotbak_). Move it back into place; it opens with the "
+                "old password."
+            )
         return (
             f"the rekeyed data could not be written back to {shown} "
             f"({type(error).__name__}); the file was left as it is and still opens "
@@ -7938,17 +7951,21 @@ def _rekey_source_header(input_file):
     """The header of a rekey source, also when the file is ASCII-armored.
 
     The pre-flight checks of ``rekey`` run before the armored input is
-    de-armored for the operation itself; an armored source is de-armored
-    here into an owner-only temporary file that is removed again.
+    de-armored for the operation itself. An armored source is de-armored in
+    memory here and its header parsed from those bytes (no temporary file).
+    A hidden header inside the armor cannot be read this way; ``rekey_file``
+    takes the same decision once the input has been de-armored.
 
     Args:
         input_file: The file named with ``-i``.
 
     Returns:
-        The result of ``extract_file_metadata``, or None when there is no
-        readable header (``rekey_file`` then reports what is wrong).
+        A dict with the header under ``"metadata"`` (what
+        ``extract_file_metadata`` returns for a plain file), or None when
+        there is no readable header (``rekey_file`` then reports what is
+        wrong).
     """
-    import tempfile
+    import base64
 
     from .armor import dearmor_file, is_armored_file
     from .crypt_core import extract_file_metadata
@@ -7958,19 +7975,30 @@ def _rekey_source_header(input_file):
             return None
         if not is_armored_file(input_file):
             return extract_file_metadata(input_file)
-        raw = dearmor_file(input_file)
-        fd, path = tempfile.mkstemp(suffix=".dearmored-header")
+        header_b64, separator, _ = dearmor_file(input_file).partition(b":")
+        if not separator:
+            return None
+        text = base64.b64decode(header_b64, validate=True).decode("utf-8")
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(raw)
-            return extract_file_metadata(path)
-        finally:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            from .json_validator import secure_metadata_loads
+
+            metadata = secure_metadata_loads(text)
+        except ImportError:
+            import json
+
+            metadata = json.loads(text)
+        return {"metadata": metadata} if isinstance(metadata, dict) else None
     except Exception:
         return None
+
+
+#: ``--hsm`` values and the plugin each stands for (the id a header records).
+_HSM_OPTION_PLUGIN_IDS = {
+    "yubikey": "yubikey_hsm",
+    "onlykey": "onlykey_hsm",
+    "fido2": "fido2_hsm",
+    "piv": "piv_hsm",
+}
 
 
 def _rekey_second_factor_refusal(args) -> Optional[str]:
@@ -7991,12 +8019,23 @@ def _rekey_second_factor_refusal(args) -> Optional[str]:
     header = _rekey_source_header(getattr(args, "input", None))
     if header is None:
         return None
-    return rekey_second_factor_refusal(
+    token = getattr(args, "hsm", None)
+    refusal = rekey_second_factor_refusal(
         header,
-        hardware_token=bool(getattr(args, "hsm", None)),
+        hardware_token=bool(token),
         pepper=bool(getattr(args, "pepper", False) or getattr(args, "pepper_name", None)),
         allow_drop=bool(getattr(args, "allow_drop_second_factor", False)),
+        # the kind of token, before it is initialised or asked
+        token_plugin_id=_HSM_OPTION_PLUGIN_IDS.get(str(token).lower()) if token else None,
     )
+    if refusal and not hasattr(args, "allow_drop_second_factor"):
+        # The command line was read by the parser of the option-first form,
+        # which has --hsm but neither the pepper options nor the confirmation.
+        refusal += (
+            " The pepper options and --allow-drop-second-factor belong to the command "
+            "form: put the command first (rekey -i FILE ...)."
+        )
+    return refusal
 
 
 def _template_unused_by_for_note(args) -> Optional[str]:
@@ -9625,6 +9664,26 @@ def main_with_args(args=None):
             else:
                 eprint(f"Error: {_slot_refusal}")
             sys.exit(1)
+
+    # gitlab#415 review: "decrypt --overwrite" of standard input has no file
+    # to overwrite - the plaintext was written to the temp directory, thrown
+    # away and the run reported success (v1.4.9 as well).
+    if (
+        args.action == "decrypt"
+        and getattr(args, "overwrite", False)
+        and getattr(args, "input", None) in ("/dev/stdin", "-")
+    ):
+        _stdin_overwrite = (
+            "--overwrite replaces the input file with the plaintext, and standard input "
+            "is no file. Give an output file with -o."
+        )
+        if getattr(args, "json", False):
+            from .json_output import emit_json_error
+
+            emit_json_error(_stdin_overwrite)
+        else:
+            eprint(f"Error: {_stdin_overwrite}")
+        sys.exit(1)
 
     # gitlab#414: likewise for a hardware token / remote pepper the file is
     # bound to and this rekey would not carry over.
@@ -11445,13 +11504,24 @@ def main_with_args(args=None):
     if args.action in ("decrypt", "info", "verify", "rekey") and getattr(args, "input", None):
         import tempfile
 
-        from .armor import ArmorError, dearmor_file, is_armored_file
+        from .armor import ArmorError, dearmor, is_armored_file
 
         if is_armored_file(args.input):
             try:
-                dearmored_bytes = dearmor_file(args.input)
+                # gitlab#415 review: ONE read. The bytes that are de-armored
+                # are the bytes whose digest an in-place rekey later compares
+                # the file with.
+                with open(args.input, "rb") as _armored_handle:
+                    _armored_raw = _armored_handle.read()
+                dearmored_bytes = dearmor(_armored_raw)
             except ArmorError as armor_err:
                 eprint(f"Error: input is ASCII-armored but malformed: {armor_err}")
+                sys.exit(1)
+            except OSError as armor_err:
+                eprint(
+                    "Error: the ASCII-armored input could not be read: "
+                    f"{os.strerror(armor_err.errno) if armor_err.errno else type(armor_err).__name__}"
+                )
                 sys.exit(1)
             else:
                 with tempfile.NamedTemporaryFile(
@@ -11467,7 +11537,9 @@ def main_with_args(args=None):
                 args._original_input = args.input
                 # gitlab#415: an in-place rekey writes back to this file; it
                 # must still be the one that was de-armored.
-                args._armored_input_sha256 = _file_sha256(args.input)
+                import hashlib
+
+                args._armored_input_sha256 = hashlib.sha256(_armored_raw).digest()
                 args.input = dearmored_path
                 if getattr(args, "debug", False):
                     eprint(f"DEBUG: De-armored input to temp file: {args.input}")
@@ -15713,6 +15785,18 @@ def main_with_args(args=None):
                 temp_output = os.path.join(
                     temp_dir, f".{os.path.basename(overwrite_target)}{temp_suffix}"
                 )
+                # gitlab#415 review: created here - exclusively, without
+                # following a link, owner-only - before the first plaintext
+                # byte, instead of by the writer's plain open (umask mode,
+                # through a planted link). The mode of the user's file is
+                # applied after the write, as before.
+                _temp_reserve_error = _reserve_output_path(temp_output)
+                if _temp_reserve_error:
+                    eprint(
+                        "Error: the temporary file for --overwrite could not be created "
+                        f"beside the input: {_temp_reserve_error}"
+                    )
+                    sys.exit(1)
 
                 # Add to cleanup list
                 temp_files_to_cleanup.append(temp_output)

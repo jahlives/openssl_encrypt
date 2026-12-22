@@ -1918,8 +1918,8 @@ def setup_rekey_parser(subparser):
         action="store_true",
         help="Confirm a rekey of a file that is bound to a hardware token or a remote "
         "pepper without giving that factor again: the result opens with the new "
-        "password alone. Without this flag such a rekey is refused; give --hsm / "
-        "--pepper-name instead to bind the new file to the factor.",
+        "password alone. Without this flag such a rekey is refused; give --hsm (the "
+        "token) or --pepper (a new pepper) instead to bind the new file to a factor.",
     )
 
     # HSM plugin arguments
@@ -1946,12 +1946,17 @@ def setup_rekey_parser(subparser):
     pepper_group.add_argument(
         "--pepper",
         action="store_true",
-        help="Enable remote pepper storage for re-encrypted file.",
+        help="Bind the re-encrypted file to a NEW remote pepper, sealed under the new "
+        "password and stored on the pepper server. This is how a file that has a "
+        "remote pepper keeps one: its old pepper is sealed under the old password "
+        "and cannot be taken over (it stays on the server).",
     )
     pepper_group.add_argument(
         "--pepper-name",
         metavar="NAME",
-        help="Use an existing named pepper from the remote server.",
+        help="Use an existing named pepper from the remote server. It has to be "
+        "sealed under the NEW password; the pepper the file names is sealed under "
+        "the old one and is refused here.",
     )
 
     # Format version options
