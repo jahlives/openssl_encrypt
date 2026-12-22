@@ -122,7 +122,7 @@ REQUIRED_PHRASES = [
     "MUST therefore accept exactly one trailing",  # §3.3 (1.3.2)
     "rejects the file on a mismatch (constant-time compare)",  # §10 (1.3.2)
     "4. payload  = payload_decode(payload text)",  # §9.1 (1.3.2 consistency)
-    "5. payload = payload_decode(payload text)",  # §9.2 (1.3.2 consistency)
+    "payload = payload_decode(payload text)",  # §9.2 (1.3.2 consistency; step 2a since 1.5.1)
     # --- 1.4: writer contract ---
     "the FIRST S2V component",  # §9.1 / §14.10 aes-siv PQC data cipher
     'b"-pqc-key-expansion"',  # §9.1 / §14.10 1.5.x Threefish data cipher
@@ -164,7 +164,12 @@ REQUIRED_PHRASES = [
     "neither does a run whose\nevidence is not committed to this repository",  # §14.18 column rule
     'a row is\nmarked "no" until such a run has exercised it',  # §14.18 column rule (replaces the pre-evidence wording)
     # --- 1.5.0: per-wrap cascade DEK-wrap salt (gitlab#319) ---
-    "**Spec version:** 1.5.0 (2026-12-13)",  # header
+    "**Spec version 1.5.0** (2026-12-13)",  # header (superseded by 1.5.1)
+    # --- 1.5.1: recipient-mode payload digest (gitlab#413) ---
+    "**Spec version:** 1.5.1 (2026-12-22)",  # header
+    "require lowercase_hex(SHA256(payload)) == hashes.encrypted_hash",  # §9.2 step 2a
+    "`signature.algorithm` is the one member the signature does not cover",  # §9.2 step 2
+    "recipient-mode files written by releases 1.4.0–1.4.8, inside the signed metadata",  # §10
     "master_salt = base64_decode(encryption.cascade_wrap_salt)  if the field is present",  # §8.1 reader rule
     "never fall back to the fixed salt",  # §8.1 fail-closed
     "cascade_wrap_salt = 32 random bytes   (FRESH for every wrap of the DEK",  # §14.8 writer rule

@@ -1006,6 +1006,26 @@ def decrypt_recipient(meta, payload, rcpt, allow_unsigned=False):
             ),
             "ML-DSA signature",
         )
+        # §9.2 step 2: signature.algorithm is not signature-covered
+        check(
+            meta["signature"].get("algorithm") == rcpt["sender_sig_algorithm"],
+            "signature algorithm is not the sender identity's",
+        )
+    # §9.2 step 2a: the payload against the digest in the signed metadata. The
+    # bulk AEAD has no associated data and every recipient can derive its key.
+    body = payload_decode(payload)
+    hashes_ = meta.get("hashes") if isinstance(meta.get("hashes"), dict) else {}
+    recorded = hashes_.get("encrypted_hash")
+    if isinstance(recorded, str) and len(recorded) == 64:
+        check(
+            hmac.compare_digest(sha256(body).hex(), recorded.lower()),
+            "payload digest (hashes.encrypted_hash)",
+        )
+    else:
+        check(
+            allow_unsigned or bool(hashes_.get("original_hash")),
+            "signed metadata carries no digest of the content",
+        )
     encaps = base64.b64decode(entry["encapsulated_key"])
     kem = oqs.KeyEncapsulation(entry["kem_algorithm"], secret_key=rcpt["private_key"])
     ss = kem.decap_secret(encaps)
@@ -1039,7 +1059,6 @@ def decrypt_recipient(meta, payload, rcpt, allow_unsigned=False):
     salt = base64.b64decode(dc["salt"])
     hc, kc = dc.get("hash_config", {}), dc.get("kdf_config", {})
     v = meta["format_version"]
-    body = payload_decode(payload)
     last = None
     variants = [None] if kc.get("kdf_flag_variant") or not kc.get("pbkdf2") else ["quiet", "loud"]
     for var in variants:
@@ -1047,9 +1066,18 @@ def decrypt_recipient(meta, payload, rcpt, allow_unsigned=False):
         dk = finalize(K, "fernet", salt, False, ks)
         note("recipient.dk", dk)
         try:
-            return AESGCM(dk[:32]).decrypt(body[:12], body[12:], None)
+            plaintext = AESGCM(dk[:32]).decrypt(body[:12], body[12:], None)
         except Exception as e:
             last = e
+            continue
+        # §9.2 step 5 / §10: files of releases 1.4.0-1.4.8 sign SHA-256 of the plaintext
+        if hashes_.get("original_hash"):
+            check(
+                isinstance(hashes_["original_hash"], str)
+                and hmac.compare_digest(sha256(plaintext).hex(), hashes_["original_hash"].lower()),
+                "plaintext digest (hashes.original_hash)",
+            )
+        return plaintext
     raise last
 
 

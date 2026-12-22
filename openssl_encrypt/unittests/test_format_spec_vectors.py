@@ -16,6 +16,7 @@ DO NOT regenerate the vectors to make a failing test pass; a failure means
 the on-disk format or the spec drifted.
 """
 
+import base64
 import hashlib
 import importlib.util
 import json
@@ -401,6 +402,62 @@ class TestFormatSpecVectorsCleanRoom(unittest.TestCase):
             for name in ("v14_pqc.enc", "v13_pqc_hkdf.enc", "v13_pqc_legacy_kdf.enc"):
                 with self.subTest(vector=os.path.relpath(os.path.join(d, name), HERE)):
                     self._check(os.path.join(d, name), b"fixture-corpus-password-2026", expected)
+
+
+class TestRecipientPayloadIsBoundToTheSignature(unittest.TestCase):
+    """gitlab#413, FORMAT.md 1.5.1 section 9.2 step 2a: a recipient replaces the
+    payload of the signed vector with one encrypted under the key every
+    recipient can derive; the signed metadata stays byte for byte."""
+
+    NAME = "v7_recipient_wrap3"
+
+    def setUp(self):
+        if importlib.util.find_spec("oqs") is None:
+            self.skipTest("oqs not installed")
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        self.info = MANIFEST["vectors"][self.NAME]
+        self.cr = _load_cleanroom()
+        self.genuine = os.path.join(SPEC_DIR, self.NAME + ".enc")
+        self.assertEqual(
+            self.cr.decrypt_file(self.genuine, b"", None, None, _recipient(self.info)),
+            _plaintext(self.info),
+        )
+        key = bytes.fromhex(self.cr.INTER["recipient.dk"])[:32]
+        nonce = os.urandom(12)
+        with open(self.genuine, "rb") as fh:
+            head = fh.read().partition(b":")[0]
+        self.swapped = os.path.join(tempfile.mkdtemp(), "swapped.enc")
+        with open(self.swapped, "wb") as fh:
+            fh.write(
+                head
+                + b":"
+                + base64.b64encode(nonce + AESGCM(key).encrypt(nonce, b"not the signer's", None))
+            )
+
+    def test_cleanroom_refuses_the_swapped_payload(self):
+        with self.assertRaises(self.cr.FormatError) as caught:
+            self.cr.decrypt_file(self.swapped, b"", None, None, _recipient(self.info))
+        self.assertIn("payload digest", str(caught.exception))
+
+    def test_reference_refuses_the_swapped_payload(self):
+        if not _reference_can_read(self.NAME, self.info):
+            self.skipTest("not readable by the reference implementation of this line")
+        from openssl_encrypt.modules.crypt_core import decrypt_file_asymmetric
+
+        r = _recipient(self.info)
+        out = os.path.join(tempfile.mkdtemp(), "out")
+        with self.assertRaises(Exception) as caught:
+            decrypt_file_asymmetric(
+                self.swapped,
+                out,
+                recipient=_identity_from_raw_keys(r),
+                sender_public_key=r["sender_sig_public"],
+                sender_signing_algorithm=r["sender_sig_algorithm"],
+                quiet=True,
+            )
+        self.assertIn("does not match", str(caught.exception))
+        self.assertFalse(os.path.exists(out))
 
 
 if __name__ == "__main__":

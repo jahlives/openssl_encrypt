@@ -1,6 +1,16 @@
 # openssl_encrypt — On-Disk Format Specification
 
-> **Spec version:** 1.5.0 (2026-12-13) — 1.4.3 plus one additive envelope field (gitlab#319, security): a cascade
+> **Spec version:** 1.5.1 (2026-12-22) — 1.5.0 plus one reader rule for recipient mode (gitlab#413, security): a
+> reader that verifies the signature of a `mode: "asymmetric"` file MUST compare SHA-256 of the decoded payload with
+> the signed `hashes.encrypted_hash` before it unwraps the bulk password (§9.2 step 2a). The payload is encrypted
+> without associated data under a key that every recipient of the file can derive, so without the comparison a
+> co-recipient can replace the payload under an unchanged, valid signature. §9.2 also states that
+> `signature.algorithm` is not signature-covered, and §10 is corrected on two points: the comparison is a MUST for
+> signed recipient-mode files, and `original_hash` WAS written (inside the signed metadata) on recipient-mode files
+> by releases 1.4.0 to 1.4.8 — read from the writer of every release tag; release 1.4.9 writes `encrypted_hash`
+> only, and no release wrote neither. The reference did not compare `encrypted_hash` on recipient-mode files before
+> 1.4.10 / 1.5.0. No format change: recipient mode stays `format_version` 7.
+> **Spec version 1.5.0** (2026-12-13) — 1.4.3 plus one additive envelope field (gitlab#319, security): a cascade
 > DEK wrap now carries its own random 32-byte salt in `encryption.cascade_wrap_salt`; the reader derives the wrap's
 > cascade master salt from that field and uses the historical fixed literal ONLY when the field is absent (legacy
 > files). Rationale: every cascade layer derives its key AND nonce from HKDF(wrap_key, master_salt) and wrap_key is a
@@ -1492,7 +1502,7 @@ recipient with ML-KEM.
   "sender": { "key_id": "<fingerprint>", "sig_algorithm": "ML-DSA-65" }
 },
 "derivation_config": { … },                         // §5 shape
-"hashes": { "encrypted_hash": "<hex>" },            // original_hash never written
+"hashes": { "encrypted_hash": "<hex>" },            // releases 1.4.0–1.4.8 also wrote original_hash here (§10)
 "signature": { "algorithm": "ML-DSA-65", "value": "<b64>" }
 ```
 
@@ -1511,6 +1521,22 @@ recipient with ML-KEM.
        round-3 sizes of the two other names are `ML-DSA-44` = `Dilithium2` (public key 1312, signature 2420) and `ML-DSA-87` =
        `Dilithium5` (public key 2592, signature 4595); FIPS 204 ML-DSA-44 / -87 signatures (2420 / 4627 bytes) are likewise
        not interchangeable even where a length coincides (ML-DSA-44), because the two generations are different algorithms.
+     — `signature.algorithm` is the one member the signature does not cover. A reader that knows which algorithm the sender's
+       identity key belongs to MUST verify with that algorithm and reject a file that names another one (names compared after
+       mapping the legacy `Dilithium2/3/5` spellings; letter case and surrounding white space of the IDENTITY's stored value are
+       not significant) **[added in 1.5.1]**.
+2a. payload digest **[added in 1.5.1, gitlab#413]** — MUST whenever the signature of step 2 is verified, and done by the
+    reference before step 3 also when the caller opted out of verification:
+     payload = payload_decode(payload text)                                                  (§3.3; for a hidden container, its raw body)
+     require lowercase_hex(SHA256(payload)) == hashes.encrypted_hash                          (constant-time; 64 hex digits, letter case
+                                                                                               of the recorded value not significant)
+     — the bulk AEAD of step 5 carries no associated data and its key derives from a password every recipient unwraps, so this
+       comparison is what binds the content to the signature: without it any recipient can replace the payload and leave the
+       signature valid.
+     — `hashes.encrypted_hash` absent or not 64 hex digits while the signature is verified: the reader MUST NOT present the
+       content as signed. The 1.5 line of the reference refuses the file. The 1.4 line decrypts it and warns, except when the
+       signed metadata carries `original_hash`, which step 5 compares before any plaintext is released. No release wrote a
+       recipient-mode file without `encrypted_hash`.
 3. ss = ML-KEM-decapsulate(entry.kem_algorithm, own private key, base64_decode(entry.encapsulated_key))
    ep = base64_decode(entry.encrypted_password);  nonce = ep[0:12];  ct = ep[12:]
    if wrap_version present:  require wrap_version == 3 (integer), then
@@ -1523,8 +1549,10 @@ recipient with ML-KEM.
 4. dk = SEQUENTIAL derivation (§5.3) of bulk_password with the file's derivation_config at the file's format_version (7:
         no XOR accumulator, K = chain output), key_length 32, finalised as for algorithm "fernet" (§5.5): with a KDF stage
         dk = urlsafe_b64(K) (44 ASCII bytes), without one dk = standard_b64(SHA256(K)). The PBKDF2 flag-variant rule applies.
-5. payload = payload_decode(payload text);  plaintext = AES-256-GCM-decrypt(key = dk[0:32], payload[0:12], payload[12:], aad = none)   (§3.3)
+5. plaintext = AES-256-GCM-decrypt(key = dk[0:32], payload[0:12], payload[12:], aad = none)        (payload as decoded in step 2a)
    (the AES key is the first 32 bytes of the Base64 TEXT, a historical quirk that is normative)
+   if hashes.original_hash is present (files of releases 1.4.0–1.4.8): require lowercase_hex(SHA256(plaintext)) == it
+   before any plaintext is released (§10)
 ```
 
 **`key_id` = identity fingerprint (normative) [corrected in 1.4.3].** Spec 1.4
@@ -1584,12 +1612,14 @@ identities and MUST NOT be emitted.
 
 `hashes` is a JSON object with two optional SHA-256 hex digests. Neither is
 required for a correct decryption; the AEAD tag (or the Fernet HMAC) is the
-integrity mechanism.
+integrity mechanism. The one exception is recipient mode (§9.2): there the
+signature covers the metadata only, and `encrypted_hash` inside the signed
+metadata is what ties the payload to it **[corrected in 1.5.1]**.
 
 | Field            | When present                          | Reader behaviour |
 |------------------|---------------------------------------|------------------|
-| `original_hash`  | files written before 2026-08 (symmetric); never on asymmetric files | if present, `SHA256(plaintext)` hex MUST equal it (the reference compares in constant time, except on the streaming path). If absent, no check. Writers stopped emitting it because it is an unkeyed plaintext-confirmation oracle. |
-| `encrypted_hash` | only when `aead_binding` is false/absent (Fernet, Camellia, pre-binding files) | presence is validated against `aead_binding` (§6). When present, the reference computes `SHA256` (hex) of the DECODED payload blob — the bytes `payload_decode()` returns (§3.3), i.e. the nonce/token/ciphertext bytes, never the Base64 text and never any tolerated whitespace — and rejects the file on a mismatch (constant-time compare) **[corrected in 1.3.2: spec 1.1–1.3.1 said the reference does not compare it]**. A decryptor SHOULD do the same. |
+| `original_hash`  | symmetric files written before 2026-08; recipient-mode files written by releases 1.4.0–1.4.8, inside the signed metadata (release 1.4.9 stopped) **[corrected in 1.5.1: 1.1–1.5.0 said "never on asymmetric files"]** | if present, `SHA256(plaintext)` hex MUST equal it (the reference compares in constant time, except on the streaming path). If absent, no check. Writers stopped emitting it because it is an unkeyed plaintext-confirmation oracle. |
+| `encrypted_hash` | only when `aead_binding` is false/absent (Fernet, Camellia, pre-binding files, recipient mode) | presence is validated against `aead_binding` (§6). When present, the reference computes `SHA256` (hex) of the DECODED payload blob — the bytes `payload_decode()` returns (§3.3), i.e. the nonce/token/ciphertext bytes, never the Base64 text and never any tolerated whitespace — and rejects the file on a mismatch (constant-time compare) **[corrected in 1.3.2: spec 1.1–1.3.1 said the reference does not compare it]**. A decryptor SHOULD do the same; for a recipient-mode file whose signature it verifies it MUST, before unwrapping the bulk password (§9.2 step 2a) **[corrected in 1.5.1: the statement above held for the symmetric reader only — the recipient-mode reader of the reference did not compare the field before 1.4.10 / 1.5.0]**. |
 
 The plaintext is written verbatim. There is no compression layer and no
 archive container in the format: a directory encrypted by the tool is
@@ -6480,7 +6510,7 @@ armor of the wk01 bytes.
 |---|---|
 | `aead_binding` | written as `true` on every file whose bulk cipher is an AEAD or a cascade (single, streaming, envelope, PQC hybrid); ABSENT on Fernet and recipient-mode files; NEVER written as `false` by any current writer. A writer MUST NOT write `false`; it MUST bind (the unbound form exists only in pre-binding files). |
 | `hashes.encrypted_hash` | written ONLY when `aead_binding` is absent, i.e. Fernet (§14.5) and recipient mode (§14.11): SHA-256 hex of the raw payload blob before Base64 (the Fernet token bytes; `nonce ‖ ct ‖ tag` for recipient mode). MUST be absent on bound files (§6 consistency rule). |
-| `hashes.original_hash` | NEVER written by either line (removed as a plaintext-confirmation oracle, gitlab#245). A writer MUST NOT write it. |
+| `hashes.original_hash` | NEVER written by either line (removed as a plaintext-confirmation oracle, gitlab#245). A writer MUST NOT write it. (Releases 1.4.0–1.4.8 wrote and signed it on recipient-mode files; readers still compare it when present, §10.) |
 | `hashes` on bound files | the empty object `{}` — always present. |
 
 ### 14.15 Allowed and prohibited combinations
