@@ -17145,6 +17145,9 @@ def main_with_args(args=None):
 
                 if success:
                     exit_code = 0
+                    # gitlab#422: the rewrite is committed - the file opens with
+                    # the new password whatever happens after this line
+                    args._rekey_committed = True
                 else:
                     exit_code = 1
                     if not args.quiet:
@@ -17311,6 +17314,11 @@ def main_with_args(args=None):
                     or (isinstance(_leaving, SystemExit) and _leaving.code in (0, None))
                 )
             )
+            if args.action == "rekey":
+                # The rewrite decides, not the exit status: once it is
+                # committed the new password is the one to keep, even if a
+                # later step of the run failed; before that nothing is stored.
+                _succeeded = bool(getattr(args, "_rekey_committed", False))
             if _succeeded:
                 try:
                     _keyring_secret = password

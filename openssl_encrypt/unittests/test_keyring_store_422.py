@@ -151,6 +151,47 @@ class TestKeyringStoreAfterSuccess(unittest.TestCase):
         self.assertEqual(self._entries(), {})
         self.assertIn("not stored in the keyring", done.stderr)
 
+    def test_rekey_stores_once_the_rewrite_is_committed_whatever_follows(self):
+        """The file opens with the new password from the commit on; a step
+        that fails after it must not leave the keyring with nothing."""
+        import contextlib
+        import io
+
+        self._encrypt("--quiet")
+        stored = []
+        fake = mock.Mock(set_password=lambda service, label, secret: stored.append(secret))
+        argv = [
+            "openssl-encrypt",
+            "rekey",
+            "-i",
+            self.enc,
+            "--password-file",
+            self.files["old"],
+            "--rekey-password-file",
+            self.files["new"],
+            "--keyring-store",
+            "rotated",
+            "--json",
+            "--quiet",
+        ]
+        code = 0
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(
+            sys.modules, {"keyring": fake}
+        ), mock.patch(
+            "openssl_encrypt.modules.json_output.emit_json",
+            side_effect=RuntimeError("after the commit"),
+        ), contextlib.redirect_stderr(
+            io.StringIO()
+        ), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            try:
+                code = crypt_cli.main() or 0
+            except SystemExit as leaving:
+                code = leaving.code or 0
+        self.assertEqual(code, 1)
+        self.assertEqual(stored, [NEW])
+
     def test_decrypt_with_a_wrong_password_keeps_the_entry(self):
         self._encrypt("--keyring-store", "good")
         out = os.path.join(self.tmp, "back")
