@@ -14319,6 +14319,37 @@ def _rewrites_same_file(input_file, output_file) -> bool:
     return os.path.samestat(input_stat, output_stat)
 
 
+class ReplacementWrittenError(OSError):
+    """The new bytes are in place; a step AFTER the write failed (gitlab#414).
+
+    Raised by :func:`_write_replacement_bytes` when the content was written
+    (and synced) but the owner-only mode could not be set afterwards - chmod
+    on a file the user may write but does not own. A caller that cleans up
+    after a failed write must not treat this as "nothing was written": the
+    file holds the new content. It is an ``OSError``, so callers that only
+    report the failure go on doing that.
+    """
+
+
+def _secure_mode_after_committed_write(path) -> None:
+    """Set the owner-only mode on a file whose new content is already in place.
+
+    Args:
+        path: The file that was just written.
+
+    Raises:
+        ReplacementWrittenError: The mode could not be set; the content is
+            the new one all the same.
+    """
+    try:
+        set_secure_permissions(path)
+    except Exception as error:
+        raise ReplacementWrittenError(
+            "the file was written, but its permissions could not be set "
+            f"({type(error).__name__})"
+        ) from error
+
+
 def _write_replacement_bytes(new_payload: bytes, input_file, output_file) -> None:
     """Replace output_file's contents with new_payload without destroying it.
 
@@ -14347,6 +14378,9 @@ def _write_replacement_bytes(new_payload: bytes, input_file, output_file) -> Non
     Raises:
         ValidationError: A same-file rewrite of a non-regular file, which
             cannot be backed up and so cannot be made recoverable.
+        ReplacementWrittenError: The content was written; setting the
+            owner-only mode afterwards failed (write-through and distinct
+            destinations - the atomic path sets the mode before the rename).
     """
     destroys_input = _write_destroys_input(input_file, output_file)
     if output_file is None:
@@ -14503,7 +14537,9 @@ def _write_replacement_bytes(new_payload: bytes, input_file, output_file) -> Non
             _remove_or_warn(backup_path)
             raise
         _remove_or_warn(backup_path)
-        set_secure_permissions(output_file)
+        # gitlab#414: the new bytes are written and synced - this is past the
+        # commit point, and a failure here is reported as such
+        _secure_mode_after_committed_write(output_file)
     elif destroys_input:
         # Same file, but not a regular one: a FIFO or a device node named as
         # both input and output. No backup can be taken -- reading a FIFO
@@ -14534,7 +14570,7 @@ def _write_replacement_bytes(new_payload: bytes, input_file, output_file) -> Non
         # symbolic link (gitlab#350 review).
         with _open_distinct_output(output_file) as out:
             out.write(new_payload)
-        set_secure_permissions(output_file)
+        _secure_mode_after_committed_write(output_file)
 
 
 # Destinations that are streams by name: a symlink in /dev or /proc whose
@@ -15146,13 +15182,17 @@ def rekey_previous_pepper_note(name) -> str:
     )
 
 
+class _RekeyResultUnreadable(Exception):
+    """The header of a rekey result could not be read back for its check."""
+
+
 def _rekey_factors_missing_in(written, kept, probe_dir=None) -> list:
     """Which second factors a freshly written rekey result does NOT record (gitlab#414).
 
     The check on what a rekey is given decides what the new file is meant to
     be bound to; this one looks at what the writer really recorded, before
-    the result is installed. A header that cannot be read counts as missing
-    everything.
+    the result is installed. A header that cannot be read is no answer: that
+    is said as such (the result is not installed either way).
 
     Args:
         written: Path of the new file, or its bytes (in-memory result).
@@ -15163,6 +15203,10 @@ def _rekey_factors_missing_in(written, kept, probe_dir=None) -> list:
 
     Returns:
         The names from ``kept`` the new header does not record.
+
+    Raises:
+        _RekeyResultUnreadable: The new header could not be read (the copy
+            could not be created, the header does not parse).
     """
     if not kept:
         return []
@@ -15175,12 +15219,35 @@ def _rekey_factors_missing_in(written, kept, probe_dir=None) -> list:
             recorded = _rekey_source_second_factors(extract_file_metadata(probe))
         else:
             recorded = _rekey_source_second_factors(extract_file_metadata(written))
-    except Exception:
-        recorded = []
+    except Exception as error:
+        raise _RekeyResultUnreadable(type(error).__name__) from error
     finally:
         if probe is not None:
             _remove_quietly(probe)
     return [name for name in kept if name not in recorded]
+
+
+def _rekey_result_installed(target, created) -> bool:
+    """Whether ``target`` is the file a rekey bound to a pepper it created (gitlab#414).
+
+    Asked before a pepper of a rekey that did not report success is deleted:
+    the flag that says "installed" cannot be set at the very instant the
+    rename returns, and a step after the write (a mode change, an interrupt)
+    can fail while the user's file already is the new one. A file whose
+    header names one of the peppers this run stored needs that pepper.
+
+    Args:
+        target: The path the rekey writes to.
+        created: The pepper names this run stored.
+
+    Returns:
+        True when the header at ``target`` names one of them.
+    """
+    try:
+        encryption = extract_file_metadata(target)["metadata"]["encryption"]
+        return isinstance(encryption, dict) and encryption.get("pepper_name") in list(created)
+    except Exception:
+        return False
 
 
 def rekey_file(
@@ -15692,7 +15759,17 @@ def rekey_file(
             _written = success
         else:
             _written = output_file
-        _unbound = _rekey_factors_missing_in(_written, _kept_factors, probe_dir=input_dir)
+        try:
+            _unbound = _rekey_factors_missing_in(_written, _kept_factors, probe_dir=input_dir)
+        except _RekeyResultUnreadable as _unreadable:
+            if not in_place and not write_through:
+                _remove_quietly(output_file)
+            raise RekeyRefusal(
+                "Refusing to install the rekeyed file: whether it is bound to the "
+                + " and ".join(_REKEY_FACTOR_NAMES[name] for name in _kept_factors)
+                + f" it was to keep could not be checked ({_unreadable}). The source "
+                "file was not changed."
+            )
         if _unbound:
             if not in_place and not write_through:
                 _remove_quietly(output_file)
@@ -15716,12 +15793,30 @@ def rekey_file(
             finally:
                 os.close(mode_fd)
             os.replace(temp_output_path, rewrite_target)
+            # gitlab#414: THE commit point - the user's file is the new one.
+            # Nothing after this line may make the clean-up below take the
+            # rekey for failed (it would delete the pepper the file needs).
+            _rekey_done = True
             _fsync_directory(input_dir)
             temp_output_path = None  # Prevent cleanup since it's been moved
         elif write_through:
             # success carries the ciphertext bytes when encrypt_file is given
             # no output path.
-            _write_replacement_bytes(success, input_file, rewrite_target)
+            try:
+                _write_replacement_bytes(success, input_file, rewrite_target)
+            except ReplacementWrittenError as _mode_error:
+                # written and synced: the file opens with the new password.
+                # Only the owner-only mode could not be set afterwards.
+                _rekey_done = True
+                _mode_warning = (
+                    "the rekeyed file was written and opens with the new password, but "
+                    f"its permissions could not be set ({_mode_error.__cause__.__class__.__name__})"
+                    "; check the mode of the file."
+                )
+                from .json_output import add_warning as _add_mode_warning
+
+                _add_mode_warning(_mode_warning)
+                eprint(f"WARNING: {_mode_warning}")
 
         _rekey_done = True
         _previous_pepper = None
@@ -15758,7 +15853,15 @@ def rekey_file(
         # gitlab#414: a pepper this run stored for a file that was never
         # installed belongs to nothing. Only names recorded by this run; the
         # source's pepper is not touched.
-        if not _rekey_done and _pepper_recorder is not None and _pepper_recorder.created:
+        # ... and "never installed" is asked of the file itself as well: an
+        # interrupt right after the rename, or a failure after the bytes were
+        # written, leaves the flag unset on a file that needs the pepper.
+        if (
+            not _rekey_done
+            and _pepper_recorder is not None
+            and _pepper_recorder.created
+            and not _rekey_result_installed(rewrite_target, _pepper_recorder.created)
+        ):
             _undeleted = rekey_undeleted_pepper_text(
                 rekey_delete_created_peppers(pepper_plugin, _pepper_recorder.created)
             )

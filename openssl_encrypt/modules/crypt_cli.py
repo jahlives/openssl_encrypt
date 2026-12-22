@@ -8118,7 +8118,7 @@ def _install_rearmored_rekey(args) -> Optional[str]:
     import hmac
 
     from .armor import armor
-    from .crypt_core import _write_replacement_bytes
+    from .crypt_core import ReplacementWrittenError, _write_replacement_bytes
 
     original = args._original_input
     shown = sanitize_for_display(str(original))[:200]
@@ -8133,11 +8133,32 @@ def _install_rearmored_rekey(args) -> Optional[str]:
             "it was left as it is and still opens with the old password. Run the rekey "
             "again."
         )
+    armored = None
     try:
         with open(args.input, "rb") as handle:
-            rekeyed = handle.read()
-        _write_replacement_bytes(armor(rekeyed), original, None)
+            armored = armor(handle.read())
+        _write_replacement_bytes(armored, original, None)
     except Exception as error:
+        # gitlab#414: "the new bytes are in the user's file" is the commit
+        # point. A failure after it (the mode change of a written-through
+        # file) is a warning on a rekey that happened - the file opens with
+        # the NEW password, and whatever the rekey created for it stays.
+        # Asked of the file itself too, not only of the error type.
+        if isinstance(error, ReplacementWrittenError) or (
+            armored is not None
+            and _file_sha256(original) == __import__("hashlib").sha256(armored).digest()
+        ):
+            from .json_output import add_warning
+
+            cause = error.__cause__ if error.__cause__ is not None else error
+            warning = (
+                f"{shown} was rekeyed and now opens with the new password, but a step "
+                f"after the write failed ({type(cause).__name__}): check the mode of "
+                "the file."
+            )
+            add_warning(warning)
+            eprint(f"WARNING: {warning}")
+            return None
         if "could not be restored" in str(getattr(error, "details", "") or error):
             # the writer said where (CRITICAL lines above): written through a
             # link, the write failed and so did putting the original back

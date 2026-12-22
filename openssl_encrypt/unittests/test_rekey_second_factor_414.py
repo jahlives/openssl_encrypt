@@ -422,6 +422,122 @@ class TestPepperOfAFailedRekey(_Case):
         self.assertEqual(recorder.created, [])
 
 
+class TestPepperOfAnInstalledRekey(_Case):
+    """Once the new bytes are in the user's file, the pepper they need stays -
+    whatever fails afterwards (gitlab#414, closing review)."""
+
+    def _new_name(self, old_name):
+        names = [name for name in self.server.blobs if name != old_name]
+        self.assertEqual(len(names), 1, self.server.blobs.keys())
+        return names[0]
+
+    def _assert_installed(self, old_name):
+        new_name = self._new_name(old_name)
+        self.assertEqual(self.server.deleted, [], "the pepper of the installed file was deleted")
+        self.assertEqual(_header(self.enc)["encryption"]["pepper_name"], new_name)
+        with self._factors_load_on_their_own():
+            self.assertEqual(self._opens_with(NEW), PLAINTEXT)
+
+    def _linked(self):
+        other = os.path.join(self.tmp, "other-name.enc")
+        try:
+            os.link(self.enc, other)  # a second name: the rekey writes through
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest("no hard links here")
+
+    def test_a_mode_change_that_fails_after_the_write_through(self):
+        self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        self._linked()
+        with self._factors_load_on_their_own(), mock.patch.object(
+            crypt_core, "set_secure_permissions", side_effect=PermissionError("not the owner")
+        ):
+            result, err = self._rekey(pepper_plugin=self.server)
+        self.assertTrue(result, "a rekey that was written is not a failed one")
+        self.assertIn("permissions could not be set", err)
+        self._assert_installed(old_name)
+
+    def test_an_interrupt_right_after_the_rename(self):
+        self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        with self._factors_load_on_their_own(), mock.patch.object(
+            crypt_core, "_fsync_directory", side_effect=KeyboardInterrupt
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self._rekey(pepper_plugin=self.server)
+        self._assert_installed(old_name)
+
+    def test_the_file_itself_is_asked_when_the_flag_was_never_set(self):
+        # an interrupt in the instant between the rename and the flag: the
+        # file names the new pepper, so the pepper is not deleted
+        self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        real_replace = os.replace
+
+        def replace_then_interrupt(source, target):
+            real_replace(source, target)
+            raise KeyboardInterrupt
+
+        with self._factors_load_on_their_own(), mock.patch.object(
+            crypt_core.os, "replace", side_effect=replace_then_interrupt
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self._rekey(pepper_plugin=self.server)
+        self._assert_installed(old_name)
+
+    def test_an_interrupt_during_the_write_through_after_the_bytes_are_in(self):
+        self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        self._linked()
+        with self._factors_load_on_their_own(), mock.patch.object(
+            crypt_core, "set_secure_permissions", side_effect=KeyboardInterrupt
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self._rekey(pepper_plugin=self.server)
+        self._assert_installed(old_name)
+
+    def test_a_failure_before_the_rename_still_deletes_the_new_pepper(self):
+        before = self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        with self._factors_load_on_their_own(), mock.patch.object(
+            crypt_core.os, "replace", side_effect=OSError("no space")
+        ):
+            with self.assertRaises(Exception):
+                self._rekey(pepper_plugin=self.server)
+        self.assertEqual(list(self.server.blobs), [old_name])
+        self.assertEqual(len(self.server.deleted), 1)
+        with open(self.enc, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_a_failed_write_through_that_was_restored_deletes_it_too(self):
+        before = self._pepper_file()
+        old_name = _header(self.enc)["encryption"]["pepper_name"]
+        self._linked()
+        with self._factors_load_on_their_own(), mock.patch.object(
+            crypt_core.os, "fsync", side_effect=OSError("i/o error")
+        ):
+            with self.assertRaises(Exception):
+                self._rekey(pepper_plugin=self.server)
+        self.assertEqual(list(self.server.blobs), [old_name])
+        with open(self.enc, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_the_writer_names_what_happened(self):
+        self._write()
+        with open(self.enc, "rb") as handle:
+            new = handle.read() + b"x"
+        self._linked()
+        with mock.patch.object(
+            crypt_core, "set_secure_permissions", side_effect=PermissionError("not the owner")
+        ):
+            with self.assertRaises(crypt_core.ReplacementWrittenError) as ctx:
+                crypt_core._write_replacement_bytes(new, self.enc, None)
+        self.assertIsInstance(ctx.exception, OSError)
+        self.assertIsInstance(ctx.exception.__cause__, PermissionError)
+        with open(self.enc, "rb") as handle:
+            self.assertEqual(handle.read(), new, "the bytes are in place")
+
+
 class TestThePreviousPepperIsNamed(_Case):
     def test_a_note_and_a_json_warning_after_a_rekey_onto_a_new_pepper(self):
         from openssl_encrypt.modules import json_output
@@ -510,6 +626,54 @@ class TestArmoredSourceWithAPepper(_Case):
         self.assertEqual(len(self.server.deleted), 1)
         with open(self.enc, "rb") as handle:
             self.assertEqual(handle.read(), before)
+
+    def test_a_mode_change_that_fails_after_the_write_back(self):
+        from openssl_encrypt.modules.armor import dearmor_file
+
+        old_name = self._armored_pepper_file()
+        other = os.path.join(self.tmp, "other-name.asc")
+        try:
+            os.link(self.enc, other)  # a second name: written through
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest("no hard links here")
+        with self._factors_load_on_their_own(), mock.patch.object(
+            crypt_core, "set_secure_permissions", side_effect=PermissionError("not the owner")
+        ):
+            code, out, err = _run_cli(
+                ["rekey", "-i", self.enc, "--pepper", *self.FAST, "--json"], self.ENV
+            )
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("still opens with the old password", err)
+        self.assertIn("now opens with the new password", err)
+        document = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(document["status"], "ok")
+        self.assertTrue(any("new password" in text for text in document.get("warnings", [])))
+        self.assertEqual(self.server.deleted, [], "the pepper of the installed file was deleted")
+        self.assertEqual(len(self.server.blobs), 2)
+        probe = os.path.join(self.tmp, "probe.enc")
+        with open(probe, "wb") as handle:
+            handle.write(dearmor_file(self.enc))
+        new_name = _header(probe)["encryption"]["pepper_name"]
+        self.assertNotEqual(new_name, old_name)
+        self.assertIn(new_name, self.server.blobs)
+        with self._factors_load_on_their_own(), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(decrypt_file(probe, None, NEW, quiet=True), PLAINTEXT)
+
+    def test_an_error_after_the_bytes_reached_the_file_is_no_failure_either(self):
+        old_name = self._armored_pepper_file()
+        real = crypt_core._write_replacement_bytes
+
+        def write_then_fail(payload, input_file, output_file):
+            real(payload, input_file, output_file)
+            raise OSError("reported after the write")
+
+        with self._factors_load_on_their_own(), mock.patch.object(
+            crypt_core, "_write_replacement_bytes", side_effect=write_then_fail
+        ):
+            code, out, err = _run_cli(["rekey", "-i", self.enc, "--pepper", *self.FAST], self.ENV)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("still opens with the old password", err)
+        self.assertEqual(self.server.deleted, [])
 
     def test_the_note_comes_after_the_file_was_installed(self):
         old_name = self._armored_pepper_file()
@@ -657,10 +821,27 @@ class TestWhatWasWrittenIsChecked(_Case):
         with open(self.enc, "rb") as handle:
             data = handle.read()
         self.assertEqual(missing(data, ["hsm"]), [])
-        self.assertEqual(missing(b"no header at all", ["hsm"]), ["hsm"])
-        self.assertEqual(missing(os.path.join(self.tmp, "missing"), ["pepper"]), ["pepper"])
+        # a header that cannot be read is no answer about the factors
+        for unreadable in (b"no header at all", os.path.join(self.tmp, "missing")):
+            with self.assertRaises(crypt_core._RekeyResultUnreadable):
+                missing(unreadable, ["hsm"])
+        with self.assertRaises(crypt_core._RekeyResultUnreadable):
+            missing(data, ["hsm"], probe_dir=os.path.join(self.tmp, "no-such-directory"))
         self.assertEqual(missing(b"anything", []), [])
         self.assertEqual(sorted(os.listdir(self.tmp)), ["file.enc", "plain"])
+
+    def test_a_result_that_cannot_be_read_back_is_not_called_unbound(self):
+        before = self._token_file()
+        with mock.patch.object(
+            crypt_core.tempfile, "mkstemp", side_effect=PermissionError("read-only directory")
+        ), mock.patch.object(crypt_core, "_rewrites_same_file", return_value=False):
+            # written through: the result is in memory and needs a copy to be read
+            with self.assertRaises(RekeyRefusal) as ctx:
+                self._rekey(hsm_plugin=self.token)
+        self.assertIn("could not be checked", str(ctx.exception))
+        self.assertNotIn("is not bound", str(ctx.exception))
+        with open(self.enc, "rb") as handle:
+            self.assertEqual(handle.read(), before)
 
 
 class TestAnotherKindOfToken(_Case):
