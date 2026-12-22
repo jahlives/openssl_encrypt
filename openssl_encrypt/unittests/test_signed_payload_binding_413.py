@@ -13,12 +13,14 @@ signer never wrote. Files of releases up to 1.4.8 are protected by the signed
 
 import base64
 import contextlib
+import getpass
 import hashlib
 import io
 import json
 import os
 import pathlib
 import shutil
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -39,6 +41,10 @@ except Exception:  # pragma: no cover
     LIBOQS_AVAILABLE = False
 
 FIXTURES = pathlib.Path(__file__).parent / "testfiles" / "asymmetric_wrap"
+# Written by a release before 1.4.9: both digests in the signed metadata, the
+# older password wrap (no wrap_version).
+PRE_149_FILE = FIXTURES / "v7_wrap_v2_prefix.enc"
+PRE_149_PLAINTEXT = FIXTURES / "plaintext.bin"
 V149_FILE = FIXTURES / "v149_signed_encrypted_hash_only.enc"
 V149_PLAINTEXT = FIXTURES / "v149_signed_plaintext.txt"
 
@@ -229,20 +235,77 @@ class TestCoRecipientCannotReplaceTheContent(_Base):
         self.assertIn("does not match", str(caught.exception))
         self.assertNothingWritten()
 
+    def _refused_before_any_key_work(self, **options):
+        calls = []
+
+        def spy(name, real):
+            def wrapped(*args, **kwargs):
+                calls.append(name)
+                return real(*args, **kwargs)
+
+            return wrapped
+
+        with unittest.mock.patch.object(
+            crypt_core, "generate_key", spy("generate_key", crypt_core.generate_key)
+        ), unittest.mock.patch.object(
+            PasswordWrapper, "decapsulate", spy("decapsulate", PasswordWrapper.decapsulate)
+        ), unittest.mock.patch.object(
+            PasswordWrapper,
+            "unwrap_password",
+            spy("unwrap_password", PasswordWrapper.unwrap_password),
+        ):
+            with self.assertRaises(Exception) as caught:
+                self._decrypt(**options)
+        self.assertIn("does not match", str(caught.exception))
+        self.assertEqual(calls, [])
+        self.assertNothingWritten()
+
     def test_the_refusal_comes_before_the_key_is_derived(self):
         self._encrypt()
         self._forge_as_mallory()
-        calls = []
-        real = crypt_core.generate_key
+        self._refused_before_any_key_work()
 
-        def spy(*args, **kwargs):
-            calls.append(1)
-            return real(*args, **kwargs)
+    def test_no_verified_line_precedes_the_refusal(self):
+        self._encrypt()
+        self._forge_as_mallory()
+        self._arm_all()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(Exception):
+            decrypt_file_asymmetric(
+                input_file=self.enc,
+                output_file=self.out,
+                recipient=self.bob,
+                sender_public_key=self.sender.signing_public_key,
+                quiet=False,
+            )
+        self.assertNotIn("Signature verified", stderr.getvalue())
 
-        with unittest.mock.patch.object(crypt_core, "generate_key", spy):
-            with self.assertRaises(Exception):
-                self._decrypt()
-        self.assertEqual(calls, [])
+    def test_the_verified_line_names_the_local_identity(self):
+        self._encrypt()
+        _, err = self._decrypt(quiet=False, sender_display_name="alice\x1b[2Jlocal")
+        self.assertIn("Signature verified from: alice", err)
+        self.assertIn(f"({self.sender.fingerprint})", err)
+        self.assertNotIn("\x1b", err)
+
+    def test_a_forged_payload_under_a_hidden_header_is_refused(self):
+        from openssl_encrypt.modules.hidden_header import unwrap_hidden, wrap_hidden
+
+        self._encrypt(hidden_header=True)
+        with open(self.enc, "rb") as handle:
+            header, _body = unwrap_hidden(handle.read(), second_password=None)
+        metadata = json.loads(header)
+        self._arm_all()
+        key = _key_as_recipient(metadata, self.mallory)
+        with open(self.enc, "wb") as handle:
+            handle.write(
+                wrap_hidden(
+                    header,  # the signed metadata, byte for byte
+                    _forged_payload(key, FORGED),
+                    base64.b64decode(metadata["derivation_config"]["salt"]),
+                    second_password=None,
+                )
+            )
+        self._refused_before_any_key_work()
 
     def test_a_flipped_payload_bit_is_refused(self):
         self._encrypt()
@@ -362,11 +425,14 @@ class TestTheSignatureAlgorithmIsTheSendersOwn(_Base):
 
 
 @unittest.skipIf(not LIBOQS_AVAILABLE, "liboqs not available")
-@unittest.skipUnless(V149_FILE.exists(), "fixture of the 1.4 line")
 class TestAFileOfRelease149(unittest.TestCase):
     """Written by the v1.4.9 tag (only ``encrypted_hash`` in the signed metadata)."""
 
     def setUp(self):
+        if crypt_core.SIGNED_FILE_WITHOUT_PAYLOAD_DIGEST_REFUSED:
+            self.skipTest("the fixture's identities and its PBKDF2 chain are the 1.4 line's")
+        # on the 1.4 line a missing fixture is a failure, not a skip
+        self.assertTrue(V149_FILE.exists(), V149_FILE)
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.recipient = Identity.load(
@@ -413,32 +479,235 @@ class TestAFileOfRelease149(unittest.TestCase):
         self.assertFalse(os.path.exists(self.out))
 
 
+class TestASignedPlaintextDigestCoversTheContent(_Base):
+    """Releases 1.4.0 to 1.4.8 signed ``original_hash`` (SHA-256 of the
+    plaintext), which the reader compares before it writes anything."""
+
+    def _write(self, content=GENUINE):
+        self._encrypt(recipients=[self.bob])
+        metadata, payload = _split(self.enc)
+        del metadata["hashes"]["encrypted_hash"]
+        metadata["hashes"]["original_hash"] = hashlib.sha256(content).hexdigest()
+        _join(self.enc, self._resign(metadata), payload)
+        return metadata
+
+    def test_only_the_plaintext_digest(self):
+        self._write()
+        if crypt_core.SIGNED_FILE_WITHOUT_PAYLOAD_DIGEST_REFUSED:
+            with self.assertRaises(Exception) as caught:
+                self._decrypt()
+            self.assertIn("does not cover the content", str(caught.exception))
+            return
+        result, err = self._decrypt()
+        self.assertEqual(result, GENUINE)
+        self.assertNotIn("does not cover the content", err)
+        self.assertEqual(json_output._warnings, [])
+
+    def test_a_replaced_payload_fails_that_digest_before_anything_is_written(self):
+        if crypt_core.SIGNED_FILE_WITHOUT_PAYLOAD_DIGEST_REFUSED:
+            self.skipTest("the 1.5 line refuses such a file before decrypting")
+        metadata = self._write()
+        self._arm_all()
+        key = _key_as_recipient(metadata, self.bob)
+        with open(self.enc, "rb") as handle:
+            head = handle.read().partition(b":")[0]
+        with open(self.enc, "wb") as handle:
+            handle.write(head + b":" + base64.b64encode(_forged_payload(key, FORGED)))
+        with self.assertRaises(Exception) as caught:
+            self._decrypt()
+        self.assertIn("Hash verification failed", str(caught.exception))
+        self.assertNothingWritten()
+
+
+class TestStoredSpellingsOfTheSendersAlgorithm(_Base):
+    """An identity document was never held to one spelling of its algorithm."""
+
+    def test_spellings_release_149_verified_with(self):
+        for stored in ("ML-DSA-65\n", "ML-DSA-65\r\n", "ml-dsa-65", " ML-DSA-65 ", "dilithium3"):
+            with self.subTest(stored=stored):
+                if os.path.exists(self.out):
+                    os.remove(self.out)
+                self._encrypt(recipients=[self.bob])
+                result, _ = self._decrypt(sender_signing_algorithm=stored)
+                self.assertEqual(result, GENUINE)
+
+    def test_another_algorithm_stays_refused_in_any_spelling(self):
+        for stored in ("ML-DSA-87\n", "ml-dsa-44"):
+            with self.subTest(stored=stored):
+                self._encrypt(recipients=[self.bob])
+                with self.assertRaises(Exception) as caught:
+                    self._decrypt(sender_signing_algorithm=stored)
+                self.assertIn("signature algorithm", str(caught.exception))
+
+    def test_an_identity_with_no_known_algorithm(self):
+        self._encrypt(recipients=[self.bob])
+        if crypt_core.UNKNOWN_SENDER_ALGORITHM_REFUSED:
+            with self.assertRaises(Exception):
+                self._decrypt(sender_signing_algorithm="SomethingElse-1")
+        else:
+            # the 1.4 line: the file's own algorithm decides, as in 1.4.9
+            result, _ = self._decrypt(sender_signing_algorithm="SomethingElse-1")
+            self.assertEqual(result, GENUINE)
+
+
+def _run_cli(argv):
+    from openssl_encrypt.modules import crypt_cli
+
+    out, err = io.StringIO(), io.StringIO()
+    old_argv = sys.argv
+    sys.argv = ["crypt.py", *argv]
+    try:
+        json_output.reset_emitted()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                crypt_cli.main()
+                code = 0
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        sys.argv = old_argv
+    return code, out.getvalue(), err.getvalue()
+
+
 @unittest.skipIf(not LIBOQS_AVAILABLE, "liboqs not available")
-class TestAnOlderFileWithBothDigests(unittest.TestCase):
-    """Releases 1.4.0 to 1.4.8 signed ``original_hash`` as well; the fixture of
-    the wrap tests is such a file and has to keep decrypting."""
+class TestThroughTheCommandLine(unittest.TestCase):
+    PASS = "identity-pass-413"
 
-    def test_the_wrap_fixture_still_decrypts(self):
-        fixture = FIXTURES / "v7_wrap_v2_prefix.enc"
-        if not fixture.exists():
-            self.skipTest("fixture not in this tree")
-        metadata, payload = _split(fixture)
-        digest = metadata.get("hashes", {}).get("encrypted_hash")
-        self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+    @classmethod
+    def setUpClass(cls):
+        from openssl_encrypt.modules.identity import IdentityStore
 
+        cls.tmp = tempfile.mkdtemp()
+        cls.store_dir = os.path.join(cls.tmp, "store")
+        store = IdentityStore(base_path=pathlib.Path(cls.store_dir))
+        cls.alice = Identity.generate("alice413", None, cls.PASS)
+        cls.bob = Identity.generate("bob413", None, cls.PASS)
+        cls.mallory = Identity.generate("mallory413", None, cls.PASS)
+        for identity in (cls.alice, cls.bob, cls.mallory):
+            store.add_identity(identity, cls.PASS)
+        cls.keys = {who: _capture(getattr(cls, who)) for who in ("alice", "bob", "mallory")}
 
-class TestTheCommandLinePassesTheIdentitysAlgorithm(unittest.TestCase):
-    def test_both_decrypt_call_sites(self):
-        import inspect
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
 
-        from openssl_encrypt.modules import crypt_cli
-
-        source = inspect.getsource(crypt_cli)
-        self.assertEqual(source.count("sender_signing_algorithm=sender_signing_algorithm,"), 2)
-        self.assertEqual(
-            source.count("sender_signing_algorithm = getattr("),
-            source.count("sender_public_key = sender.signing_public_key"),
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=self.tmp)
+        env = unittest.mock.patch.dict(
+            os.environ, {"OPENSSL_ENCRYPT_IDENTITY_STORE": self.store_dir}
         )
+        env.start()
+        self.addCleanup(env.stop)
+        prompt = unittest.mock.patch.object(getpass, "getpass", return_value=self.PASS)
+        prompt.start()
+        self.addCleanup(prompt.stop)
+        src = os.path.join(self.dir, "message.txt")
+        with open(src, "wb") as handle:
+            handle.write(GENUINE)
+        self.enc = os.path.join(self.dir, "message.enc")
+        for who, keys in self.keys.items():
+            _arm(getattr(self, who), keys)
+        encrypt_file_asymmetric(
+            input_file=src,
+            output_file=self.enc,
+            recipients=[self.bob, self.mallory],
+            sender=self.alice,
+            hash_config=dict(CHEAP),
+            quiet=True,
+        )
+        os.remove(src)
+        self.out = os.path.join(self.dir, "message.out")
+
+    def _decrypt(self, *extra, source=None):
+        return _run_cli(
+            ["decrypt", "-i", source or self.enc, "-o", self.out, "--with-key", "bob413", *extra]
+        )
+
+    def _forge(self):
+        metadata, _ = _split(self.enc)
+        key = _key_as_recipient(metadata, _arm(self.mallory, self.keys["mallory"]))
+        with open(self.enc, "rb") as handle:
+            head = handle.read().partition(b":")[0]
+        with open(self.enc, "wb") as handle:
+            handle.write(head + b":" + base64.b64encode(_forged_payload(key, FORGED)))
+
+    def test_the_genuine_file_names_the_local_identity(self):
+        for extra in (("--verify-from", "alice413"), ()):
+            with self.subTest(extra=extra):
+                if os.path.exists(self.out):
+                    os.remove(self.out)
+                code, _, err = self._decrypt(*extra)
+                self.assertEqual(code, 0, err)
+                self.assertIn("Signature verified from: alice413 (", err)
+                with open(self.out, "rb") as handle:
+                    self.assertEqual(handle.read(), GENUINE)
+
+    def test_a_replaced_payload_is_refused(self):
+        self._forge()
+        code, _, err = self._decrypt("--verify-from", "alice413")
+        self.assertEqual(code, 1)
+        self.assertIn("does not match", err)
+        self.assertNotIn("Signature verified", err)
+        self.assertFalse(os.path.exists(self.out) and os.path.getsize(self.out))
+
+    def test_a_replaced_payload_in_an_armored_file_is_refused(self):
+        from openssl_encrypt.modules.armor import armor_file
+
+        self._forge()
+        armored = os.path.join(self.dir, "message.asc")
+        shutil.copyfile(self.enc, armored)
+        armor_file(armored)
+        code, _, err = self._decrypt("--verify-from", "alice413", source=armored)
+        self.assertEqual(code, 1)
+        self.assertIn("does not match", err)
+        self.assertNotIn("Signature verified", err)
+        self.assertFalse(os.path.exists(self.out) and os.path.getsize(self.out))
+
+    def test_another_signature_algorithm_in_the_header_is_refused(self):
+        metadata, payload = _split(self.enc)
+        metadata["signature"]["algorithm"] = "ML-DSA-87"
+        _join(self.enc, metadata, payload)
+        code, _, err = self._decrypt("--verify-from", "alice413")
+        self.assertEqual(code, 1)
+        self.assertIn("signature algorithm", err)
+        self.assertFalse(os.path.exists(self.out) and os.path.getsize(self.out))
+
+
+@unittest.skipIf(not LIBOQS_AVAILABLE, "liboqs not available")
+class TestAFileOfAReleaseBefore149(unittest.TestCase):
+    """Both digests in the signed metadata (releases 1.4.0 to 1.4.8)."""
+
+    def setUp(self):
+        if crypt_core.SIGNED_FILE_WITHOUT_PAYLOAD_DIGEST_REFUSED:
+            self.skipTest("the fixture's identities and its PBKDF2 chain are the 1.4 line's")
+        # on the 1.4 line a missing fixture is a failure, not a skip
+        self.assertTrue(PRE_149_FILE.exists(), PRE_149_FILE)
+        self.assertTrue(V149_FILE.exists(), V149_FILE)
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def test_it_carries_both_digests_and_decrypts(self):
+        metadata, payload = _split(PRE_149_FILE)
+        self.assertEqual(sorted(metadata["hashes"]), ["encrypted_hash", "original_hash"])
+        self.assertEqual(metadata["hashes"]["encrypted_hash"], hashlib.sha256(payload).hexdigest())
+        recipient = Identity.load(
+            FIXTURES / "recipient_identity", passphrase="fixture-recipient-pass"
+        )
+        sender = Identity.load(FIXTURES / "sender_identity", passphrase="fixture-sender-pass")
+        out = os.path.join(self.dir, "out.bin")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            decrypt_file_asymmetric(
+                input_file=str(PRE_149_FILE),
+                output_file=out,
+                recipient=recipient,
+                sender_public_key=sender.signing_public_key,
+                sender_signing_algorithm=sender.signing_algorithm,
+                quiet=True,
+            )
+        with open(out, "rb") as handle:
+            self.assertEqual(handle.read(), PRE_149_PLAINTEXT.read_bytes())
+        self.assertNotIn("does not cover", stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -15237,6 +15237,7 @@ def main_with_args(args=None):
                                     # Load sender public key for verification
                                     sender_public_key = None
                                     sender_signing_algorithm = None  # gitlab#413
+                                    sender_display_name = None
                                     skip_verification = getattr(args, "skip_verification", False)
 
                                     if not skip_verification:
@@ -15253,6 +15254,7 @@ def main_with_args(args=None):
                                                 )
                                                 sys.exit(1)
                                             sender_public_key = sender.signing_public_key
+                                            sender_display_name = getattr(sender, "name", None)
                                             sender_signing_algorithm = getattr(
                                                 sender, "signing_algorithm", None
                                             )
@@ -15271,6 +15273,9 @@ def main_with_args(args=None):
                                                 )
                                                 if sender:
                                                     sender_public_key = sender.signing_public_key
+                                                    sender_display_name = getattr(
+                                                        sender, "name", None
+                                                    )
                                                     sender_signing_algorithm = getattr(
                                                         sender, "signing_algorithm", None
                                                     )
@@ -15302,6 +15307,7 @@ def main_with_args(args=None):
                                             recipient=recipient,
                                             sender_public_key=sender_public_key,
                                             sender_signing_algorithm=sender_signing_algorithm,
+                                            sender_display_name=sender_display_name,
                                             skip_verification=skip_verification,
                                             quiet=args.quiet,
                                             progress=args.progress,
@@ -15425,6 +15431,7 @@ def main_with_args(args=None):
                             # Load sender public key for verification
                             sender_public_key = None
                             sender_signing_algorithm = None  # gitlab#413
+                            sender_display_name = None
                             skip_verification = getattr(args, "skip_verification", False)
 
                             if not skip_verification:
@@ -15441,6 +15448,7 @@ def main_with_args(args=None):
                                         )
                                         sys.exit(1)
                                     sender_public_key = sender.signing_public_key
+                                    sender_display_name = getattr(sender, "name", None)
                                     sender_signing_algorithm = getattr(
                                         sender, "signing_algorithm", None
                                     )
@@ -15459,6 +15467,7 @@ def main_with_args(args=None):
                                         )
                                         if sender:
                                             sender_public_key = sender.signing_public_key
+                                            sender_display_name = getattr(sender, "name", None)
                                             sender_signing_algorithm = getattr(
                                                 sender, "signing_algorithm", None
                                             )
@@ -15518,6 +15527,7 @@ def main_with_args(args=None):
                                     recipient=recipient,
                                     sender_public_key=sender_public_key,
                                     sender_signing_algorithm=sender_signing_algorithm,
+                                    sender_display_name=sender_display_name,
                                     skip_verification=skip_verification,
                                     quiet=args.quiet,
                                     progress=args.progress,

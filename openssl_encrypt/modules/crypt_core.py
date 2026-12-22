@@ -230,8 +230,10 @@ def payload_decode(region: bytes) -> bytes:
 
     Args:
         region: Every byte after the first ``:`` of a non-streaming standard
-            container (hidden-container bodies and streaming payloads are raw
-            bytes and never pass through here).
+            container. Streaming payloads are raw bytes and never pass
+            through here; the raw body of a hidden container does not either,
+            except in recipient mode, whose reader encodes it again and
+            decodes it with this function (decrypt_file_asymmetric).
 
     Returns:
         The decoded ciphertext blob.
@@ -8006,11 +8008,46 @@ def _check_signed_payload_digest(metadata, payload: bytes, signature_verified: b
         raise ValueError(
             f"Refusing to decrypt: {_SIGNATURE_DOES_NOT_COVER_CONTENT}. Nothing was decrypted."
         )
+    hashes = metadata.get("hashes") if isinstance(metadata, dict) else None
+    if isinstance(hashes, dict) and hashes.get("original_hash"):
+        # The signed digest of the PLAINTEXT is compared after the decryption
+        # and before anything is written (releases 1.4.0 to 1.4.8 wrote it):
+        # the signature covers the content of such a file.
+        return
     from .json_output import add_warning
 
     # not gated on quiet: it says what "Signature verified" is worth here
     eprint(f"WARNING: {_SIGNATURE_DOES_NOT_COVER_CONTENT}.")
     add_warning(_SIGNATURE_DOES_NOT_COVER_CONTENT)
+
+
+# gitlab#413: an identity whose stored signing algorithm is no name this
+# program knows. The 1.5 line refuses to verify with it; the 1.4 line lets the
+# file's own algorithm decide, as release 1.4.9 did.
+UNKNOWN_SENDER_ALGORITHM_REFUSED = False
+
+
+def _known_signature_algorithm(name) -> Optional[str]:
+    """Map a signature algorithm name to its standard spelling (gitlab#413).
+
+    Stored identity documents were never held to an exact spelling: a trailing
+    line break passes the identity check and the pattern allows lower case.
+    Both are the same algorithm here.
+
+    Args:
+        name: An algorithm name from a file or an identity.
+
+    Returns:
+        Optional[str]: The standard name ("ML-DSA-65"), or None when the value
+        names no signature algorithm of this program.
+    """
+    from .pqc_signing import LEGACY_TO_STANDARD_SIG, LIBOQS_SIG_NAMES
+
+    if not isinstance(name, str):
+        return None
+    known = {standard.lower(): standard for standard in LIBOQS_SIG_NAMES}
+    known.update({legacy.lower(): standard for legacy, standard in LEGACY_TO_STANDARD_SIG.items()})
+    return known.get(name.strip().lower())
 
 
 def _signature_algorithm_is_the_senders(recorded, sender_algorithm) -> bool:
@@ -8024,15 +8061,15 @@ def _signature_algorithm_is_the_senders(recorded, sender_algorithm) -> bool:
         sender_algorithm: ``signing_algorithm`` of the sender's identity.
 
     Returns:
-        bool: True when both name the same algorithm (legacy names included).
+        bool: True when both name the same algorithm (legacy names, letter
+        case and surrounding white space make no difference). False for a
+        file that names another one. An identity whose own value names no
+        known algorithm decides nothing on the 1.4 line (True).
     """
-    from .pqc_signing import LEGACY_TO_STANDARD_SIG
-
-    if not isinstance(recorded, str) or not isinstance(sender_algorithm, str):
-        return False
-    return LEGACY_TO_STANDARD_SIG.get(recorded, recorded) == LEGACY_TO_STANDARD_SIG.get(
-        sender_algorithm, sender_algorithm
-    )
+    senders = _known_signature_algorithm(sender_algorithm)
+    if senders is None:
+        return not UNKNOWN_SENDER_ALGORITHM_REFUSED
+    return _known_signature_algorithm(recorded) == senders
 
 
 @_hint_dropped_hkdf_stage_on_failure
@@ -8048,7 +8085,8 @@ def decrypt_file_asymmetric(
     second_password=None,
     hidden_header=None,
     allow_high_kdf_cost: bool = False,
-    sender_signing_algorithm: str = None,
+    sender_signing_algorithm: Optional[str] = None,
+    sender_display_name: Optional[str] = None,
 ):
     """
     Decrypt a file asymmetrically encrypted with Format V7.
@@ -8076,6 +8114,8 @@ def decrypt_file_asymmetric(
         sender_signing_algorithm: The signature algorithm of the sender's
             identity. When given, a file that names another algorithm for its
             signature is refused (gitlab#413); None keeps the file's own.
+        sender_display_name: The name the sender's identity has in the local
+            store; shown beside the fingerprint in the "verified" line.
 
     Returns:
         bytes: The decrypted content.
@@ -8211,13 +8251,6 @@ def decrypt_file_asymmetric(
                 "Decryption ABORTED for security."
             )
 
-        if not quiet:
-            # key_id is signature-covered, but the signer is only as trusted
-            # as the pinned contact — a malicious pinned sender must not be
-            # able to repaint this line's verdict (gitlab#172).
-            sender_id = metadata["asymmetric"]["sender"]["key_id"]
-            eprint(f"Signature verified from: {sanitize_for_display(sender_id)} ✅")
-
     else:
         if not quiet:
             eprint("⚠️ WARNING: Signature verification SKIPPED!")
@@ -8228,6 +8261,17 @@ def decrypt_file_asymmetric(
     # line (gitlab#346).
     encrypted_data = payload_decode(encrypted_data_b64)
     _check_signed_payload_digest(metadata, encrypted_data, signature_verified=not skip_verification)
+    if not skip_verification and not quiet:
+        # Only now: the signature is valid AND the content is the content it
+        # covers (gitlab#413). key_id is signature-covered, but the signer is
+        # only as trusted as the pinned contact — a malicious pinned sender
+        # must not be able to repaint this line's verdict (gitlab#172).
+        sender_id = sanitize_for_display(str(metadata["asymmetric"]["sender"]["key_id"]))
+        if sender_display_name:
+            # the name this identity has in the LOCAL store, not one the file
+            # supplies: a recipient who signs a file again signs as themselves
+            sender_id = f"{sanitize_for_display(str(sender_display_name))[:120]} ({sender_id})"
+        eprint(f"Signature verified from: {sender_id} ✅")
 
     # Step 4: Unwrap password (fast)
     try:
