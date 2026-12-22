@@ -260,5 +260,69 @@ class TestArmoredRecipientFileInPlace(_Recipient):
         self.assertEqual(self._text(enc), b"gitlab#415\n")
 
 
+class TestANamespaceUsedForASecondRun(_Files):
+    """In-process callers hand ``main_with_args`` a namespace more than once.
+    What a run notes on it for itself must not reach the next run."""
+
+    def _namespace(self, argv):
+        from openssl_encrypt.modules.crypt_cli_subparser import create_subparser_main
+
+        with mock.patch.object(sys, "argv", ["openssl-encrypt", *argv]):
+            _parser, namespace = create_subparser_main()
+        return namespace
+
+    def _second(self, text, name):
+        plain = os.path.join(self.tmp, name + ".txt")
+        with open(plain, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        enc = os.path.join(self.tmp, name + ".enc")
+        code, err = _run(["encrypt", "-i", plain, "-o", enc, *KDF, "--quiet"])
+        self.assertEqual(code, 0, err[-800:])
+        return enc
+
+    def test_the_second_run_touches_only_its_own_file(self):
+        armored = self._encrypted("first.asc", "--armor")
+        other = self._second("the second file\n", "second")
+        namespace = self._namespace(["--quiet", "decrypt", "-i", armored, "--overwrite"])
+        code, err = _run([], namespace=namespace)
+        self.assertEqual(code, 0, err[-800:])
+        self.assertEqual(self._text(armored), b"gitlab#415\n")
+        # the same namespace again, for another (not armored) file
+        namespace.input = other
+        code, err = _run([], namespace=namespace)
+        self.assertEqual(code, 0, err[-800:])
+        self.assertEqual(self._text(other), b"the second file\n")
+        self.assertEqual(self._text(armored), b"gitlab#415\n", "run 2 wrote over the file of run 1")
+
+    def test_nothing_a_run_noted_for_itself_is_left_on_the_namespace(self):
+        names = crypt_cli._PER_RUN_ATTRIBUTES
+        for expected in (
+            "_original_input",
+            "_armored_input_sha256",
+            "_keyring_store_pending",
+            "_password_from_env",
+            "_rekey_committed",
+            "_random_password_file_written",
+        ):
+            self.assertIn(expected, names)
+        import argparse
+
+        namespace = argparse.Namespace(input="x", **{name: "stale" for name in names})
+        crypt_cli._reset_per_run_state(namespace)
+        for name in names:
+            self.assertFalse(getattr(namespace, name, None), name)
+        self.assertEqual(namespace.input, "x")
+
+    def test_every_underscore_attribute_the_command_line_sets_is_listed(self):
+        """A new per-run note on the namespace has to be added to the reset."""
+        import inspect
+        import re
+
+        source = inspect.getsource(crypt_cli)
+        assigned = set(re.findall(r"\bargs\.(_[A-Za-z0-9_]+)\s*=[^=]", source))
+        assigned |= set(re.findall(r'setattr\(args, "(_[A-Za-z0-9_]+)"', source))
+        self.assertEqual(assigned - set(crypt_cli._PER_RUN_ATTRIBUTES), set())
+
+
 if __name__ == "__main__":
     unittest.main()

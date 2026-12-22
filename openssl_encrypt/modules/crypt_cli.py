@@ -8731,6 +8731,43 @@ def _install_in_place_plaintext(stage: str, target: str) -> None:
         os.close(dir_fd)
 
 
+#: Everything a run notes for itself on the parsed namespace. An in-process
+#: caller may hand the same namespace to ``main_with_args`` again; a note of
+#: the earlier run must not steer the later one (gitlab#415). A new
+#: underscore attribute set on ``args`` belongs in this list - a test compares
+#: it with the source.
+_PER_RUN_ATTRIBUTES = (
+    "_armored_input_sha256",
+    "_keyring_store_pending",
+    "_loaded_template_config",
+    "_original_input",
+    "_password_from_env",
+    "_password_option_given",
+    "_policy_refusal_text",
+    "_random_password_file_written",
+    "_rekey_committed",
+    "_rekey_single_pass",
+    "_reserved_outputs",
+)
+
+
+def _reset_per_run_state(args) -> None:
+    """Remove the notes of an earlier run from a namespace (gitlab#415).
+
+    Args:
+        args: The namespace handed to ``main_with_args``, or None when the
+            command line is still to be parsed.
+    """
+    if args is None:
+        return
+    for name in _PER_RUN_ATTRIBUTES:
+        try:
+            if hasattr(args, name):
+                delattr(args, name)
+        except AttributeError:
+            pass
+
+
 class _DispatchFailed(BaseException):
     """A dispatch branch failed after it reported why (gitlab#420).
 
@@ -8746,8 +8783,10 @@ def main_with_args(args=None):
     reset_emitted()
     # gitlab#423: no output claim of an earlier run in this process applies
     forget_all_output_claims()
-    if args is not None and getattr(args, "_rekey_committed", False):
-        args._rekey_committed = False  # gitlab#422: a namespace used again
+    # gitlab#415: nor what that run noted for itself on a namespace that is
+    # handed in again (the armored input it was rebound from, a pending
+    # keyring store, the commit flag of a rekey, ...)
+    _reset_per_run_state(args)
     # gitlab#419: nor its cleartext debug mode, whatever exit the last run took
     set_show_secrets(False)
     if args is not None:
