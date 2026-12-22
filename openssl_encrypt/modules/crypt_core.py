@@ -13404,6 +13404,47 @@ def _envelope_routes_independent(format_version, xor_mode) -> bool:
     return xor_mode == "independent" or format_version in (11, 12) or format_version >= 14
 
 
+def _strip_unapplied_pbkdf2_members(derivation_config) -> bool:
+    """Take the PBKDF2 record out of a re-emitted independent-XOR ``derivation_config``.
+
+    gitlab#416: releases 1.4.0 to 1.4.9 wrote a ``pbkdf2`` entry also into
+    independent-XOR files, where no PBKDF2 ever ran. The envelope fast-path
+    rekey writes a NEW header around the retained ciphertext; that header
+    must not repeat the claim. The same members ``_without_unapplied_pbkdf2``
+    takes out of a writer's configuration: the nested ``pbkdf2`` record is
+    removed, a flat ``pbkdf2_iterations`` is set to 0.
+
+    Key-equivalent: the independent derivation reads none of them, and the
+    whole ``derivation_config`` is outside the bulk AAD (``envelope_aad``),
+    the DEK wrap AAD (slot count) and the slot-set MAC.
+
+    Args:
+        derivation_config: The new header's ``derivation_config`` (mutated).
+
+    Returns:
+        bool: True when a member was removed or reset.
+    """
+    if not isinstance(derivation_config, dict):
+        return False
+    changed = False
+    sections = [derivation_config]
+    sections += [
+        derivation_config[name]
+        for name in ("kdf_config", "hash_config")
+        if isinstance(derivation_config.get(name), dict)
+    ]
+    for section in sections:
+        if "pbkdf2" in section:
+            del section["pbkdf2"]
+            changed = True
+        if "pbkdf2_iterations" in section:
+            flat = section["pbkdf2_iterations"]
+            if isinstance(flat, bool) or not isinstance(flat, int) or flat != 0:
+                section["pbkdf2_iterations"] = 0
+                changed = True
+    return changed
+
+
 def _normalise_unapplied_kdf_members(derivation_config, format_version, xor_mode) -> list:
     """Make a re-emitted ``derivation_config`` record only what the derivation applies.
 
@@ -13609,14 +13650,18 @@ def _rekey_envelope_fast(
             )
         except Exception:
             _stretched = True  # a record nothing can read: the derivation below says so
-        if _unapplied_pbkdf2 or not _stretched:
+        # Only when NOTHING stretches. A source with real stretching next to
+        # the inert PBKDF2 record keeps the header-only path (and with it its
+        # recovery slots): the record is taken out of the new header below.
+        if not _stretched:
             if not quiet:
                 eprint(
-                    "Note: the source "
+                    "Note: the source has a key derivation that does not stretch the "
+                    "password"
                     + (
-                        f"records {_unapplied_pbkdf2} PBKDF2 rounds that were never applied"
+                        f" (its {_unapplied_pbkdf2} recorded PBKDF2 rounds were never applied)"
                         if _unapplied_pbkdf2
-                        else "has a key derivation that does not stretch the password"
+                        else ""
                     )
                     + " (gitlab#416); it is re-encrypted in full and the new file uses "
                     "the default key derivation."
@@ -13706,6 +13751,16 @@ def _rekey_envelope_fast(
         if not quiet:
             for _kdf_note in _kdf_notes:
                 eprint(f"Note: {_kdf_note}.")
+        # gitlab#416: likewise the PBKDF2 record of an independent-XOR source,
+        # which no derivation applied - before the new KEK is derived from
+        # this dict. Nothing bound to the retained ciphertext, to the DEK
+        # wrap or to the slot set covers derivation_config (checked below).
+        if _envelope_routes_independent(format_version, xor_mode):
+            if _strip_unapplied_pbkdf2_members(new_meta["derivation_config"]) and not quiet:
+                eprint(
+                    "Note: the source recorded PBKDF2 rounds its key derivation never "
+                    "applied (gitlab#416); the rekeyed header does not record them."
+                )
 
         new_kek = _derive_envelope_kek(
             new_password, new_meta["derivation_config"], algorithm, format_version, xor_mode
@@ -14899,6 +14954,8 @@ def _rekey_full_reencrypt_reasons(
     pqc_key: bool,
     weak_format: bool,
     format_version,
+    unstretched: bool = False,
+    inert_pbkdf2: bool = True,
 ) -> str:
     """Why a rekey of an envelope file cannot rewrite the header alone (gitlab#398).
 
@@ -14914,6 +14971,11 @@ def _rekey_full_reencrypt_reasons(
         pqc_key: A post-quantum private key was passed.
         weak_format: The source's format version is one a rekey migrates.
         format_version: The source's format version, for the text.
+        unstretched: gitlab#416. The source derives on the independent-XOR
+            path with nothing that stretches the password; such a file is
+            always re-encrypted in full.
+        inert_pbkdf2: With ``unstretched``: the header records PBKDF2 rounds
+            (which that derivation does not apply).
 
     Returns:
         The reasons as one phrase for a message.
@@ -14933,6 +14995,11 @@ def _rekey_full_reencrypt_reasons(
         reasons.append("a post-quantum key is used")
     if weak_format:
         reasons.append(f"format version {format_version} is always migrated by a rekey")
+    if unstretched:
+        reasons.append(
+            "its key derivation does not stretch the password"
+            + (" (recorded PBKDF2 rounds are not applied)" if inert_pbkdf2 else "")
+        )
     if not reasons:
         # every option allowed it, the file did not
         return (
@@ -15618,6 +15685,21 @@ def rekey_file(
         _source_slots = _rekey_source_recovery_slots(file_metadata)
         if _source_slots is not None:
             if _source_slots and not allow_drop_recovery:
+                # gitlab#416: an independent-XOR source that stretches nothing
+                # is never rewritten header-only - one of the reasons to name
+                _source_unstretched, _source_inert_pbkdf2 = False, False
+                try:
+                    _source_meta = file_metadata["metadata"]
+                    if _envelope_routes_independent(
+                        _source_meta.get("format_version", 1),
+                        _source_meta.get("xor_mode", "sequential"),
+                    ):
+                        _source_unstretched = not _independent_config_stretches(
+                            _flatten_derivation_config(_source_meta["derivation_config"])
+                        )
+                        _source_inert_pbkdf2 = _unapplied_pbkdf2_rounds(_source_meta) > 0
+                except Exception:
+                    _source_unstretched = False  # a header nothing can read: said elsewhere
                 # gitlab#398: say WHY the header-only path is not taken here
                 _why = _rekey_full_reencrypt_reasons(
                     requested_algorithm=new_algorithm is not None or cascade or bool(cipher_names),
@@ -15632,6 +15714,8 @@ def rekey_file(
                     pqc_key=pqc_private_key is not None,
                     weak_format=original_format_version in _UNSAFE_SEQUENTIAL_XOR_VERSIONS,
                     format_version=original_format_version,
+                    unstretched=_source_unstretched,
+                    inert_pbkdf2=_source_inert_pbkdf2,
                 )
                 _refusal = (
                     f"Refusing to rekey: this rekey re-encrypts the file in full ({_why}), "

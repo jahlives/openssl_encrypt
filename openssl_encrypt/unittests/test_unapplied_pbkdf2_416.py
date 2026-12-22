@@ -488,13 +488,111 @@ class TestEnvelopeFastPathRekey(_Files):
         with self.assertRaises(Exception):
             decrypt_file(self.out, None, PASSWORD, quiet=True)
 
-    def test_the_fast_path_leaves_such_sources_alone(self):
-        for name in ("v149_v14_envelope_hkdf_pbkdf2.enc", "v149_v14_envelope_sha256_pbkdf2.enc"):
-            with self.subTest(name=name):
-                before = self._copy(name)
-                self.assertFalse(self._fast())  # the caller falls back to the full path
-                self.assertEqual(open(self.out, "rb").read(), before)
-                self.assertEqual(decrypt_file(self.out, None, PASSWORD, quiet=True), b"hello\n")
+    def test_the_fast_path_leaves_an_unstretched_source_alone(self):
+        before = self._copy("v149_v14_envelope_hkdf_pbkdf2.enc")
+        self.assertFalse(self._fast())  # the caller falls back to the full path
+        self.assertEqual(open(self.out, "rb").read(), before)
+        self.assertEqual(decrypt_file(self.out, None, PASSWORD, quiet=True), b"hello\n")
+
+    def _with_a_recovery_code(self, name):
+        from openssl_encrypt.modules.recovery_slots import generate_recovery_code
+
+        self._copy(name)
+        code = generate_recovery_code()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(
+                crypt_core.add_recovery_slots(
+                    self.out,
+                    None,
+                    [{"type": "recovery_code", "code": code}],
+                    in_place=True,
+                    password=PASSWORD,
+                )
+            )
+        self.assertTrue(_header(self.out)["encryption"].get("dek_slots"))
+        return code
+
+    def _data_key(self, **credential):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return bytes(crypt_core._recover_envelope_dek(_header(self.out), **credential))
+
+    def test_real_stretching_next_to_the_inert_record_keeps_the_header_only_path(self):
+        """{sha256 rounds, pbkdf2 1000} by v1.4.9, with a recovery slot: the
+        header-only rekey must not send it to the full path, which drops the
+        slots (and refuses without --allow-drop-recovery)."""
+        code = self._with_a_recovery_code("v149_v14_envelope_sha256_pbkdf2.enc")
+        self.assertEqual(crypt_core._unapplied_pbkdf2_rounds(_header(self.out)), 1000)
+        self.assertTrue(_stretches(self.out))
+        payload = open(self.out, "rb").read().split(b":", 1)[1]
+        slots = _header(self.out)["encryption"]["dek_slots"]
+        data_key = self._data_key(recovery_code=code)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertTrue(rekey_file(self.out, None, PASSWORD, NEW_PASSWORD, quiet=False))
+        self.assertIn("envelope fast-path", err.getvalue())
+        self.assertIn("PBKDF2", err.getvalue())
+        self.assertEqual(open(self.out, "rb").read().split(b":", 1)[1], payload)  # header only
+        header = _header(self.out)
+        self.assertEqual(header["encryption"]["dek_slots"], slots, "the slots were not kept")
+        self.assertNotIn("pbkdf2", header["derivation_config"]["kdf_config"])
+        self.assertEqual(crypt_core._unapplied_pbkdf2_rounds(header), 0)
+        self.assertTrue(_stretches(self.out))
+        self.assertEqual(decrypt_file(self.out, None, NEW_PASSWORD, quiet=True), b"hello\n")
+        with self.assertRaises(Exception):
+            decrypt_file(self.out, None, PASSWORD, quiet=True)
+        # the recovery code still opens the same data key, the new password too
+        self.assertEqual(self._data_key(recovery_code=code), data_key)
+        self.assertEqual(self._data_key(password=NEW_PASSWORD), data_key)
+
+    def test_the_inert_record_is_taken_out_in_its_flat_form_too(self):
+        strip = crypt_core._strip_unapplied_pbkdf2_members
+        derivation = {
+            "salt": "x",
+            "pbkdf2_iterations": 5,
+            "kdf_config": {"pbkdf2": {"rounds": 9}, "pbkdf2_iterations": 7, "argon2": {"a": 1}},
+            "hash_config": {"sha256": 10, "pbkdf2_iterations": 3},
+        }
+        self.assertTrue(strip(derivation))
+        self.assertEqual(
+            derivation,
+            {
+                "salt": "x",
+                "pbkdf2_iterations": 0,
+                "kdf_config": {"pbkdf2_iterations": 0, "argon2": {"a": 1}},
+                "hash_config": {"sha256": 10, "pbkdf2_iterations": 0},
+            },
+        )
+        clean = {"salt": "x", "kdf_config": {"argon2": {}}, "hash_config": {"pbkdf2_iterations": 0}}
+        self.assertFalse(strip(clean))
+        for odd in (None, [], "x", {"kdf_config": []}):
+            self.assertFalse(strip(odd))
+
+    def test_an_unstretched_source_with_slots_says_why_it_is_re_encrypted(self):
+        self._with_a_recovery_code("v149_v14_envelope_hkdf_pbkdf2.enc")
+        before = open(self.out, "rb").read()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(Exception) as ctx:
+            rekey_file(self.out, None, PASSWORD, NEW_PASSWORD, quiet=True)
+        text = err.getvalue() + str(ctx.exception)
+        self.assertIn("--allow-drop-recovery", text)
+        self.assertIn("does not stretch the password", text)
+        self.assertIn("PBKDF2 rounds are not applied", text)
+        self.assertEqual(open(self.out, "rb").read(), before)
+
+    def test_the_reason_for_an_unstretched_source(self):
+        reasons = crypt_core._rekey_full_reencrypt_reasons
+        common = dict(
+            requested_algorithm=False,
+            requested_derivation=False,
+            hardware_token=False,
+            pepper=False,
+            parallel_kdf=False,
+            pqc_key=False,
+            weak_format=False,
+            format_version=14,
+        )
+        self.assertIn("PBKDF2 rounds are not applied", reasons(unstretched=True, **common))
+        self.assertNotIn("stretch", reasons(**common))
 
     def test_a_source_whose_derivation_stretches_nothing_is_left_alone_too(self):
         self._encrypt({"sha256": 0}, envelope=True)
