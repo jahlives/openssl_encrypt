@@ -16682,8 +16682,11 @@ def main_with_args(args=None):
                             second_password=_hidden_second_password,
                         )
                     if success:
-                        # Apply the original permissions to the temp file
-                        os.chmod(temp_output, original_permissions)
+                        # gitlab#415: the owner bits of the ciphertext's mode only. A
+                        # .enc that arrived by scp or a checkout is commonly 0644, and
+                        # the full mode left the plaintext readable by everybody
+                        # (the recipient-mode path clamps likewise).
+                        os.chmod(temp_output, original_permissions & 0o700)
 
                         # Replace the original file with the decrypted file
                         os.replace(temp_output, output_file)
