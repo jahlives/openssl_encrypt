@@ -12,6 +12,7 @@ import base64
 import getpass
 import json
 import logging
+import errno
 import os
 import re
 import secrets
@@ -8227,6 +8228,42 @@ def _record_single_pass_template_rounds(hash_config, args) -> None:
                     f"as sha256 - the independent-XOR derivation always uses HKDF-SHA256 (use "
                     f"--use-xor-composition for the sequential chain, which honours it)"
                 )
+
+
+def _remove_empty_directory_only(path, quiet: bool) -> bool:
+    """``shred`` of a directory without ``--recursive`` (gitlab#421).
+
+    Only an empty directory is removed. A directory with content is refused
+    and nothing below it is read, overwritten or unlinked; a link to a
+    directory is refused as well (its target is not what was named).
+
+    Args:
+        path: The directory named on the command line (or matched by a pattern).
+        quiet: True under ``--quiet``; the refusal is printed all the same.
+
+    Returns:
+        bool: True when the directory was empty and is removed.
+    """
+    shown = sanitize_for_display(str(path))
+    if os.path.islink(path):
+        eprint(f"Error: {shown} is a link to a directory; it is not followed. Nothing was removed.")
+        return False
+    try:
+        os.rmdir(path)
+    except OSError as error:
+        if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            eprint(
+                f"Error: {shown} is a directory that is not empty. Nothing below it was "
+                "touched; use --recursive to shred a directory with its content."
+            )
+        else:
+            eprint(
+                f"Error: {shown} could not be removed: {sanitize_for_display(error.strerror or '')}"
+            )
+        return False
+    if not quiet:
+        eprint(f"Removed empty directory: {shown}")
+    return True
 
 
 class _DispatchFailed(BaseException):
@@ -16665,11 +16702,15 @@ def main_with_args(args=None):
 
             if not matched_paths:
                 if not args.quiet:
-                    eprint(f"No files or directories match the pattern: {args.input}")
+                    eprint(
+                        f"No files or directories match the pattern: {sanitize_for_display(str(args.input))}"
+                    )
                 if getattr(args, "json", False):
                     from .json_output import emit_json_error
 
-                    emit_json_error(f"No files or directories match the pattern: {args.input}")
+                    emit_json_error(
+                        f"No files or directories match the pattern: {sanitize_for_display(str(args.input))}"
+                    )
                 exit_code = 1
             else:
                 # If there are multiple files/dirs to shred, inform the user
@@ -16682,36 +16723,19 @@ def main_with_args(args=None):
                 for path in matched_paths:
                     # Special handling for directories without recursive flag
                     if os.path.isdir(path) and not args.recursive:
-                        # Directory detected but recursive flag not provided
-                        if args.quiet:
-                            # In quiet mode, fail immediately without
-                            # confirmation
-                            if not args.quiet:
-                                eprint(
-                                    f"Error: {path} is a directory. "
-                                    f"Use --recursive to shred directories."
-                                )
+                        # gitlab#421: without --recursive nothing below a
+                        # directory is touched. The prompt used to promise
+                        # "only empty directories will be removed" and then
+                        # shredded the whole tree.
+                        if not _remove_empty_directory_only(path, args.quiet):
                             overall_success = False
-                            continue
-                        else:
-                            # Ask for confirmation since this is potentially
-                            # dangerous
-                            confirm_message = (
-                                f"WARNING: {path} is a directory but --recursive flag is not specified. "
-                                f"Only empty directories will be removed. Continue?"
-                            )
-                            if request_confirmation(confirm_message):
-                                success = secure_shred_file(path, args.shred_passes, args.quiet)
-                                if not success:
-                                    overall_success = False
-                            else:
-                                eprint(f"Skipping directory: {path}")
-                                continue
+                        continue
                     else:
                         # File or directory with recursive flag
                         if not args.quiet:
                             eprint(
-                                f"Securely shredding {'directory' if os.path.isdir(path) else 'file'}: {path}"
+                                f"Securely shredding {'directory' if os.path.isdir(path) else 'file'}: "
+                                f"{sanitize_for_display(str(path))}"
                             )
 
                         success = secure_shred_file(path, args.shred_passes, args.quiet)
