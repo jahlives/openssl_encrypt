@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import secrets
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -436,9 +437,65 @@ def _sync_directory(directory) -> None:
         os.close(descriptor)
 
 
+#: The files of a stored identity; ``_replace_identity_files`` writes siblings
+#: ``.<file>.<16 hex>.tmp`` and backups ``.<file>.<16 hex>.bak`` beside them.
+_IDENTITY_FILE_NAMES = (
+    "encryption_private.pem",
+    "signing_private.pem",
+    "encryption_public.pem",
+    "signing_public.pem",
+    "identity.json",
+)
+_IDENTITY_LEFTOVER_RE = re.compile(
+    r"\A\.(?P<target>"
+    + "|".join(re.escape(name) for name in _IDENTITY_FILE_NAMES)
+    + r")\.[0-9a-f]{16}\.(?:bak|tmp)\Z"
+)
+_warned_leftover_directories = set()
+
+
+def _leftover_identity_entries(directory, targets=None) -> List[Path]:
+    """Backups and siblings an interrupted save left in an identity directory (gitlab#419).
+
+    A backup holds the PREVIOUS private key, sealed under the previous
+    passphrase: left behind, it keeps an old passphrase useful.
+
+    Args:
+        directory: The identity directory.
+        targets: Limit the result to leftovers of these file names.
+
+    Returns:
+        List[Path]: Regular files (never links or directories) whose name is
+        exactly ``.<identity file>.<16 hex digits>.bak`` or ``.tmp``.
+    """
+    found = []
+    try:
+        names = sorted(os.listdir(str(directory)))
+    except OSError:
+        return found
+    for name in names:
+        match = _IDENTITY_LEFTOVER_RE.match(name)
+        if not match or (targets is not None and match.group("target") not in targets):
+            continue
+        entry = Path(directory) / name
+        try:
+            if stat.S_ISREG(os.lstat(str(entry)).st_mode):
+                found.append(entry)
+        except OSError:
+            continue
+    return found
+
+
+def _shown_names(paths) -> str:
+    return ", ".join(sanitize_for_display(Path(path).name) for path in paths)
+
+
 def _replace_identity_files(files, create_secure_file) -> None:
     """Replace the files of an identity so that a failure loses nothing (gitlab#419).
 
+    0. Backups and siblings an earlier, interrupted save left for the same
+       files are removed (regular files of exactly that name pattern only),
+       and that is said.
     1. Every file is written completely to a sibling that is created
        exclusively and without following a link, and synced.
     2. Every target that exists gets a backup sibling (a hard link; a copy
@@ -451,8 +508,9 @@ def _replace_identity_files(files, create_secure_file) -> None:
     protection block the old private keys belong to - and only then removes
     the new siblings. If putting the backups back fails as well, nothing more
     is removed: backups and siblings stay beside the targets and the error
-    says so. A rename replaces a link at the target instead of writing
-    through it.
+    names them. A rename replaces a link at the target instead of writing
+    through it. A backup that cannot be removed after a successful save is
+    named in a warning: it still holds the previous private key.
 
     Args:
         files: ``(target, data, level)`` triples in the order to rename.
@@ -464,13 +522,25 @@ def _replace_identity_files(files, create_secure_file) -> None:
     if not files:
         return
     directory = files[0][0].parent
-    tag = secrets.token_hex(8)
+    stale = _leftover_identity_entries(directory, {target.name for target, _d, _l in files})
+    swept = []
+    for entry in stale:
+        try:
+            os.unlink(str(entry))  # unlink never follows a link
+            swept.append(entry)
+        except OSError:
+            pass
+    if swept:
+        eprint(
+            f"Note: removed {len(swept)} file(s) an interrupted identity save had left in "
+            f"{sanitize_for_display(str(directory))}: {_shown_names(swept)}"
+        )
     staged = []  # (sibling, target, level) not yet renamed
     backups = []  # (backup, target) of targets that existed
     renamed = []  # targets already replaced
     try:
         for target, data, level in files:
-            sibling = target.with_name(f".{target.name}.{tag}.tmp")
+            sibling = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
             fd = create_secure_file(sibling, level, exclusive=True)
             staged.append((sibling, target, level))
             with os.fdopen(fd, "wb") as handle:
@@ -483,14 +553,11 @@ def _replace_identity_files(files, create_secure_file) -> None:
         for _sibling, target, level in staged:
             if not os.path.lexists(target):
                 continue
-            backup = target.with_name(f".{target.name}.{tag}.bak")
+            backup = target.with_name(f".{target.name}.{secrets.token_hex(8)}.bak")
             try:
                 os.link(target, backup, follow_symlinks=False)
             except (OSError, NotImplementedError, TypeError):
-                fd = create_secure_file(backup, level, exclusive=True)
-                with os.fdopen(fd, "wb") as handle, open(target, "rb") as source:
-                    handle.write(source.read())
-                    handle.flush()
+                _copy_identity_file(target, backup, level, create_secure_file)
             backups.append((backup, target))
     except BaseException:
         # nothing was renamed: the targets are untouched
@@ -521,11 +588,13 @@ def _replace_identity_files(files, create_secure_file) -> None:
                 if target not in had_backup:
                     os.unlink(target)  # a file the old identity did not have
         except OSError as rollback_failure:
+            left = [b for b, _t in backups if os.path.lexists(b)]
+            new = [sibling for sibling, _t, _l in staged if os.path.lexists(sibling)]
             raise OSError(
                 f"Saving the identity failed ({failure}) and the previous files could "
-                f"not be put back ({rollback_failure}). Nothing more was removed: the "
-                f"previous files are the '.*.{tag}.bak' entries and the new ones the "
-                f"'.*.{tag}.tmp' entries in {directory}."
+                f"not be put back ({rollback_failure}). Nothing more was removed in "
+                f"{directory}: previous files: {_shown_names(left) or 'none'}; new files: "
+                f"{_shown_names(new) or 'none'}."
             ) from failure
         for sibling, _target, _level in staged:
             try:
@@ -534,12 +603,66 @@ def _replace_identity_files(files, create_secure_file) -> None:
                 pass
         _sync_directory(directory)
         raise
+    kept = []
     for backup, _target in backups:
         try:
             os.unlink(backup)
         except OSError:
-            pass
+            kept.append(backup)
     _sync_directory(directory)
+    if kept:
+        eprint(
+            "WARNING: the identity was saved, but the backup(s) of the previous files "
+            f"could not be removed from {sanitize_for_display(str(directory))}: "
+            f"{_shown_names(kept)}. They hold the previous private key under the previous "
+            "passphrase - remove them."
+        )
+
+
+def _copy_identity_file(target, backup, level, create_secure_file) -> None:
+    """Copy ``target`` to a new ``backup`` where a hard link cannot be made (gitlab#419).
+
+    The source is opened without following a link and has to be a regular
+    file; the backup is created exclusively with the level of the target.
+
+    Raises:
+        OSError: If the source is no regular file or the copy fails.
+    """
+    source = os.open(str(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(source).st_mode):
+            raise OSError(f"{target} is not a regular file")
+        fd = create_secure_file(backup, level, exclusive=True)
+        with os.fdopen(fd, "wb") as handle:
+            while True:
+                block = os.read(source, 1 << 16)
+                if not block:
+                    break
+                handle.write(block)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+    finally:
+        os.close(source)
+
+
+def _warn_about_leftover_identity_entries(directory) -> None:
+    """Say, once per directory, that an interrupted save left files behind (gitlab#419)."""
+    key = str(directory)
+    if key in _warned_leftover_directories:
+        return
+    leftovers = _leftover_identity_entries(directory)
+    if not leftovers:
+        return
+    _warned_leftover_directories.add(key)
+    eprint(
+        f"WARNING: {sanitize_for_display(key)} holds {len(leftovers)} file(s) an "
+        f"interrupted identity save left behind: {_shown_names(leftovers)}. A '.bak' file "
+        "holds a previous private key under its previous passphrase. They are removed by "
+        "the next save of this identity; remove them yourself if none follows."
+    )
 
 
 @dataclass
@@ -727,6 +850,8 @@ class Identity:
         """
         if not path.exists():
             raise IdentityNotFoundError(f"Identity not found at {path}")
+
+        _warn_about_leftover_identity_entries(path)
 
         # Load identity.json
         identity_json_path = path / "identity.json"
@@ -1314,7 +1439,16 @@ class IdentityStore:
             path = self.base_path / identity.name
             if not path.exists():
                 path = self.contacts_path / identity.name
-            return Identity.load(path, passphrase, load_private_keys)
+            reloaded = Identity.load(path, passphrase, load_private_keys)
+            # gitlab#419: the name was only the way back to the files (an own
+            # identity can shadow a contact of the same name): what is
+            # returned has to carry the fingerprint that was asked for
+            if reloaded.fingerprint != fingerprint:
+                raise IdentityError(
+                    "The identity found for this fingerprint could not be reloaded "
+                    "unambiguously (another identity of the same name was loaded)"
+                )
+            return reloaded
         return identity
 
     def add_identity(

@@ -129,6 +129,7 @@ class TestIdentitySave(unittest.TestCase):
         names = os.listdir(self.path)
         self.assertTrue(any(n.endswith(".bak") for n in names), names)
         self.assertTrue(any(n.endswith(".tmp") for n in names), names)
+        identity_module._warned_leftover_directories.clear()
 
     def test_a_first_save_that_fails_leaves_nothing_half_written(self):
         patcher, _calls = self._fail_rename(3)
@@ -216,6 +217,182 @@ class TestStoredNameWithALineBreak(unittest.TestCase):
         )
         self.assertIsNone(error)
         self.assertIsNone(found)
+
+
+class TestLeftoversOfAnInterruptedSave(unittest.TestCase):
+    """A backup holds the previous private key under the previous passphrase."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.identity = Identity.generate("alice", None, "leftover passphrase 419")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.path = Path(self.tmp) / "alice"
+        self.identity.save(self.path, "leftover passphrase 419")
+        identity_module._warned_leftover_directories.clear()
+
+    def _captured(self, call):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = call()
+        return result, err.getvalue()
+
+    def _plant(self):
+        stale = [
+            self.path / ".encryption_private.pem.0123456789abcdef.bak",
+            self.path / ".identity.json.fedcba9876543210.tmp",
+        ]
+        for entry in stale:
+            entry.write_bytes(b"old key material")
+        keep = [
+            self.path / ".encryption_private.pem.0123456789ABCDEF.bak",  # not lower-case hex
+            self.path / ".encryption_private.pem.0123456789abcde.bak",  # 15 digits
+            self.path / ".notes.0123456789abcdef.bak",  # no identity file
+            self.path / "encryption_private.pem.0123456789abcdef.bak",  # no leading dot
+        ]
+        for entry in keep:
+            entry.write_bytes(b"somebody else's")
+        outside = Path(self.tmp) / "outside"
+        outside.write_bytes(b"untouched")
+        link = self.path / ".signing_private.pem.00112233445566aa.bak"
+        os.symlink(outside, link)
+        folder = self.path / ".signing_public.pem.00112233445566bb.tmp"
+        folder.mkdir()
+        return stale, keep + [link, folder], outside
+
+    def test_only_exact_regular_leftovers_are_listed(self):
+        stale, _keep, _outside = self._plant()
+        self.assertEqual(
+            sorted(identity_module._leftover_identity_entries(self.path)), sorted(stale)
+        )
+
+    def test_load_warns_once(self):
+        stale, _keep, _outside = self._plant()
+        _loaded, err = self._captured(lambda: Identity.load(self.path, None, False))
+        self.assertIn("interrupted identity save", err)
+        for entry in stale:
+            self.assertIn(entry.name, err)
+        _loaded, err = self._captured(lambda: Identity.load(self.path, None, False))
+        self.assertEqual(err, "")
+        for entry in stale:
+            self.assertTrue(entry.exists())  # a load removes nothing
+
+    def test_a_clean_directory_gives_no_warning(self):
+        _loaded, err = self._captured(lambda: Identity.load(self.path, None, False))
+        self.assertEqual(err, "")
+
+    def test_the_next_save_sweeps_them_and_says_so(self):
+        stale, keep, outside = self._plant()
+        _none, err = self._captured(
+            lambda: self.identity.save(self.path, "leftover passphrase 419", overwrite=True)
+        )
+        self.assertIn("removed 2 file(s)", err)
+        for entry in stale:
+            self.assertFalse(entry.exists())
+        for entry in keep:
+            self.assertTrue(os.path.lexists(entry), entry)
+        self.assertEqual(outside.read_bytes(), b"untouched")
+        Identity.load(self.path, "leftover passphrase 419")
+
+    def test_a_backup_that_cannot_be_removed_is_named(self):
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if str(path).endswith(".bak"):
+                raise OSError(13, "Permission denied")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(os, "unlink", unlink):
+            _none, err = self._captured(
+                lambda: self.identity.save(self.path, "leftover passphrase 419", overwrite=True)
+            )
+        self.assertIn("could not be removed", err)
+        self.assertIn("previous private key", err)
+        left = [n for n in os.listdir(self.path) if n.endswith(".bak")]
+        self.assertTrue(left)
+        for name in left:
+            self.assertIn(name, err)
+
+    def test_every_sibling_and_backup_has_a_token_of_its_own(self):
+        names = []
+        real = os.replace
+
+        def replace(src, dst, *args, **kwargs):
+            names.extend(os.listdir(self.path))
+            return real(src, dst, *args, **kwargs)
+
+        with mock.patch.object(os, "replace", replace):
+            self.identity.save(self.path, "leftover passphrase 419", overwrite=True)
+        tokens = [n.split(".")[-2] for n in set(names) if n.endswith((".tmp", ".bak"))]
+        self.assertGreaterEqual(len(tokens), 10)
+        self.assertEqual(len(tokens), len(set(tokens)))
+
+    def test_backup_by_copy_where_links_are_unavailable(self):
+        """The copy opens the source without following a link and needs a regular file."""
+        with mock.patch.object(os, "link", side_effect=OSError(1, "Operation not permitted")):
+            self.identity.save(self.path, "second leftover passphrase", overwrite=True)
+        Identity.load(self.path, "second leftover passphrase")
+        self.assertEqual([n for n in os.listdir(self.path) if n.startswith(".")], [])
+
+        from openssl_encrypt.modules.file_permissions import PermissionLevel, create_secure_file
+
+        outside = Path(self.tmp) / "outside"
+        outside.write_bytes(b"secret elsewhere")
+        link = Path(self.tmp) / "link"
+        os.symlink(outside, link)
+        backup = Path(self.tmp) / "copy.bak"
+        with self.assertRaises(OSError):
+            identity_module._copy_identity_file(
+                link, backup, PermissionLevel.OWNER_ONLY, create_secure_file
+            )
+        self.assertFalse(backup.exists())
+        with self.assertRaises(OSError):
+            identity_module._copy_identity_file(
+                Path(self.tmp), backup, PermissionLevel.OWNER_ONLY, create_secure_file
+            )
+
+    def test_rollback_failure_names_what_was_left(self):
+        real = os.replace
+        calls = []
+
+        def replace(src, dst, *args, **kwargs):
+            calls.append(dst)
+            if len(calls) >= 2:
+                raise OSError(28, "No space left on device")
+            return real(src, dst, *args, **kwargs)
+
+        with mock.patch.object(os, "replace", replace):
+            with self.assertRaises(OSError) as caught:
+                self.identity.save(self.path, "second leftover passphrase", overwrite=True)
+        message = str(caught.exception)
+        self.assertIn("could not be put back", message)
+        for name in os.listdir(self.path):
+            if name.endswith((".bak", ".tmp")):
+                self.assertIn(name, message)
+
+
+class TestFingerprintLookupReload(unittest.TestCase):
+    def test_reload_by_name_must_carry_the_fingerprint(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        store = identity_module.IdentityStore(base_path=Path(tmp) / "store")
+        wanted = Identity.generate("alice", None, "fingerprint reload 419")
+        other = Identity.generate("alice", None, "fingerprint reload 419")
+        store.add_identity(wanted, passphrase="fingerprint reload 419", overwrite=False)
+        found = store.get_by_fingerprint(
+            wanted.fingerprint, passphrase="fingerprint reload 419", load_private_keys=True
+        )
+        self.assertEqual(found.fingerprint, wanted.fingerprint)
+        with mock.patch.object(Identity, "load", return_value=other):
+            with mock.patch.object(store, "list_identities", return_value=[wanted]):
+                with self.assertRaises(identity_module.IdentityError):
+                    store.get_by_fingerprint(
+                        wanted.fingerprint,
+                        passphrase="fingerprint reload 419",
+                        load_private_keys=True,
+                    )
 
 
 if __name__ == "__main__":
