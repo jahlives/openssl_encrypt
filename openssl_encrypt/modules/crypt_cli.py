@@ -814,14 +814,18 @@ def load_template_file(template_name: str) -> Optional[Dict[str, Any]]:
 
                             return secure_template_loads(json_content)
                         except (JSONSecurityError, JSONValidationError) as e:
-                            eprint(f"Error: Invalid template JSON in {template_path}: {e}")
+                            eprint(
+                                f"Error: Invalid template JSON in {sanitize_for_display(str(template_path))}: {sanitize_for_display(str(e))}"
+                            )
                             sys.exit(1)
                         except ImportError:
                             # Fallback to basic JSON loading if validator not available
                             try:
                                 return json.loads(json_content)
                             except json.JSONDecodeError as e:
-                                eprint(f"Error: Invalid JSON in template {template_path}: {e}")
+                                eprint(
+                                    f"Error: Invalid JSON in template {sanitize_for_display(str(template_path))}: {sanitize_for_display(str(e))}"
+                                )
                                 sys.exit(1)
                     else:
                         # gitlab#372: YAML used to be a bare safe_load with no
@@ -844,18 +848,26 @@ def load_template_file(template_name: str) -> Optional[Dict[str, Any]]:
                                 yaml.load(yaml_content, Loader=_NoAliasSafeLoader)
                             )
                         except (JSONSecurityError, JSONValidationError) as e:
-                            eprint(f"Error: Invalid template YAML in {template_path}: {e}")
+                            eprint(
+                                f"Error: Invalid template YAML in {sanitize_for_display(str(template_path))}: {sanitize_for_display(str(e))}"
+                            )
                             sys.exit(1)
                         except yaml.YAMLError as e:
-                            eprint(f"Error: Invalid YAML in template {template_path}: {e}")
+                            eprint(
+                                f"Error: Invalid YAML in template {sanitize_for_display(str(template_path))}: {sanitize_for_display(str(e))}"
+                            )
                             sys.exit(1)
             except SystemExit:
                 raise
             except Exception as e:
-                eprint(f"Error loading template {template_path}: {e}")
+                eprint(
+                    f"Error loading template {sanitize_for_display(str(template_path))}: {sanitize_for_display(str(e))}"
+                )
                 sys.exit(1)
 
-    eprint(f"Template {safe_template_name} not found in {template_dir}")
+    eprint(
+        f"Template {sanitize_for_display(str(safe_template_name))} not found in {sanitize_for_display(str(template_dir))}"
+    )
     sys.exit(1)
 
 
@@ -3688,7 +3700,7 @@ def _handle_template_analyze(template_mgr: TemplateManager, args):
 
     template = template_mgr.get_template_by_name(template_name)
     if not template:
-        eprint(f"❌ Template '{template_name}' not found.")
+        eprint(f"❌ Template '{sanitize_for_display(str(template_name))}' not found.")
         sys.exit(1)
 
     report = template_mgr.generate_template_report(template)
@@ -3753,10 +3765,10 @@ def _handle_template_compare(template_mgr: TemplateManager, args):
     template2 = template_mgr.get_template_by_name(template2_name)
 
     if not template1:
-        eprint(f"❌ Template '{template1_name}' not found.")
+        eprint(f"❌ Template '{sanitize_for_display(str(template1_name))}' not found.")
         sys.exit(1)
     if not template2:
-        eprint(f"❌ Template '{template2_name}' not found.")
+        eprint(f"❌ Template '{sanitize_for_display(str(template2_name))}' not found.")
         sys.exit(1)
 
     comparison = template_mgr.compare_templates(template1, template2)
@@ -3841,7 +3853,7 @@ def _handle_template_delete(template_mgr: TemplateManager, args):
 
     template = template_mgr.get_template_by_name(template_name)
     if not template:
-        eprint(f"❌ Template '{template_name}' not found.")
+        eprint(f"❌ Template '{sanitize_for_display(str(template_name))}' not found.")
         sys.exit(1)
 
     if template.is_built_in:
@@ -6770,11 +6782,13 @@ def main():
         not_found = getattr(getattr(_keyring, "errors", None), "PasswordDeleteError", ())
         try:
             _keyring.delete_password("openssl_encrypt", label)
-            eprint(f"Password removed from keyring: '{label}'")
+            eprint(f"Password removed from keyring: '{sanitize_for_display(str(label))}'")
         except not_found:
-            eprint(f"No password found in keyring for label '{label}'")
+            eprint(f"No password found in keyring for label '{sanitize_for_display(str(label))}'")
         except Exception as error:
-            eprint(f"Error: could not remove '{label}' from the keyring: {error}")
+            eprint(
+                f"Error: could not remove '{sanitize_for_display(str(label))}' from the keyring ({type(error).__name__})"
+            )
             eprint("  The password may still be stored.")
             sys.exit(1)
         sys.exit(0)
@@ -8368,6 +8382,30 @@ _PASSWORD_NOT_TEXT = (
 )
 
 
+def _explicit_password_source(args) -> Optional[str]:
+    """The option that names the password on the command line, if any (gitlab#419).
+
+    A password that came from ``OPENSSL_ENCRYPT_PASSWORD`` is no explicit
+    source (``CRYPT_PASSWORD`` keeps its place before it).
+
+    Args:
+        args: The parsed command line, after the sources were read.
+
+    Returns:
+        Optional[str]: The option's name, or None when the password does not
+        come from the command line.
+    """
+    if not getattr(args, "password", None) or getattr(args, "_password_from_env", False):
+        return None
+    if getattr(args, "password_file", None):
+        return "--password-file"
+    if getattr(args, "password_fd", None) is not None:
+        return "--password-fd"
+    if getattr(args, "keyring_load", None):
+        return "--keyring-load"
+    return "--password"
+
+
 class _DispatchFailed(BaseException):
     """A dispatch branch failed after it reported why (gitlab#420).
 
@@ -9702,13 +9740,14 @@ def main_with_args(args=None):
         sys.exit(2)
 
     # Configure logging level based on debug flag
+    # gitlab#419: set on every run. It was only set under --debug, so a later
+    # run in the same process inherited cleartext mode from an earlier one.
+    set_show_secrets(bool(args.debug and unsafe_show_secrets))
     if args.debug:
         import logging
 
         # Cleartext secrets in debug output are an explicit opt-in; the
         # default is redaction via the debug_secret() chokepoint.
-        set_show_secrets(unsafe_show_secrets)
-
         # Configure the root logger to DEBUG level
         root_logger = logging.getLogger()
         root_logger.setLevel(logging.DEBUG)
@@ -9887,6 +9926,18 @@ def main_with_args(args=None):
     # gitlab#423: a derived output name (no -o) that is a link is refused here,
     # before a credential is used; the writer refuses it again at the write.
     _refuse_linked_derived_encrypt_output(args)
+    # gitlab#419: hiding / extracting that cannot happen is refused up front.
+    # Without the plugin, --stego-hide wrote the plain ciphertext (with
+    # --overwrite over the input) and the run ended with status 0.
+    if (
+        (args.action == "encrypt" and getattr(args, "stego_hide", None))
+        or (args.action == "decrypt" and getattr(args, "stego_extract", None))
+    ) and _get_steganography_plugin(quiet=True) is None:
+        _refuse_request(
+            args,
+            "steganography was asked for (--stego-hide / --stego-extract) but its plugin "
+            "cannot be loaded (it needs Pillow and numpy); nothing was written.",
+        )
 
     # Fail-closed for the monolithic global --json (gitlab#268): an action the
     # monolithic parser routes that has no JSON emitter must refuse the flag
@@ -11253,6 +11304,7 @@ def main_with_args(args=None):
                     sys.exit(1)
             elif env_pw:
                 args.password = env_pw
+                args._password_from_env = True  # gitlab#419: no explicit source
                 # Register before delete so redaction survives the variable's
                 # removal (gitlab#147).
                 register_consumed_secret("OPENSSL_ENCRYPT_PASSWORD", env_pw)
@@ -11270,7 +11322,9 @@ def main_with_args(args=None):
                 if stored_pw:
                     args.password = stored_pw
                 else:
-                    eprint(f"No password found in keyring for label '{args.keyring_load}'")
+                    eprint(
+                        f"No password found in keyring for label '{sanitize_for_display(str(args.keyring_load))}'"
+                    )
             except ImportError:
                 eprint("Error: keyring package not installed. Install with: pip install keyring")
                 sys.exit(1)
@@ -11810,7 +11864,9 @@ def main_with_args(args=None):
                 # Use first matching identity
                 args.key_identity = matching[0].name
                 if not args.quiet:
-                    eprint(f"Using identity '{args.key_identity}' for decryption")
+                    eprint(
+                        f"Using identity '{sanitize_for_display(str(args.key_identity))}' for decryption"
+                    )
 
     # Get password (only for encrypt/decrypt actions)
     # Skip password prompt for asymmetric encryption/decryption (uses identity-based keys)
@@ -11910,6 +11966,7 @@ def main_with_args(args=None):
                         sys.exit(1)
                 elif env_pw:
                     args.password = env_pw
+                    args._password_from_env = True  # gitlab#419: no explicit source
                     # Register before delete so redaction survives the variable's
                     # removal (gitlab#147).
                     register_consumed_secret("OPENSSL_ENCRYPT_PASSWORD", env_pw)
@@ -11927,7 +11984,9 @@ def main_with_args(args=None):
                     if stored_pw:
                         args.password = stored_pw
                     else:
-                        eprint(f"No password found in keyring for label '{args.keyring_load}'")
+                        eprint(
+                            f"No password found in keyring for label '{sanitize_for_display(str(args.keyring_load))}'"
+                        )
                 except ImportError:
                     eprint(
                         "Error: keyring package not installed. Install with: pip install keyring"
@@ -12169,7 +12228,10 @@ def main_with_args(args=None):
                         eprint("\nGenerated a random password for encryption.")
 
                 # Check for password from environment variable first
-                elif os.environ.get("CRYPT_PASSWORD"):
+                # (gitlab#419: unless the command line names a source of its own
+                # - an exported CRYPT_PASSWORD silently replaced the password of
+                # --password-file / --password-fd / -p / --keyring-load)
+                elif os.environ.get("CRYPT_PASSWORD") and not _explicit_password_source(args):
                     # Get password from environment variable
                     env_password = os.environ.get("CRYPT_PASSWORD")
 
@@ -12205,6 +12267,18 @@ def main_with_args(args=None):
 
                 # If password provided as argument
                 elif args.password:
+                    if os.environ.get("CRYPT_PASSWORD"):
+                        # gitlab#419: not used, but consumed like a used one
+                        register_consumed_secret("CRYPT_PASSWORD", os.environ["CRYPT_PASSWORD"])
+                        try:
+                            del os.environ["CRYPT_PASSWORD"]
+                        except KeyError:
+                            pass
+                        if not args.quiet:
+                            eprint(
+                                "Note: CRYPT_PASSWORD is set but not used: the password given "
+                                f"with {_explicit_password_source(args)} is used."
+                            )
 
                     # Validate password strength if policy is enabled, not in force mode, and not in test mode
                     if (
@@ -12479,6 +12553,16 @@ def main_with_args(args=None):
 
     # Check for Argon2 availability if needed
     if (args.enable_argon2 or args.argon2_preset) and not ARGON2_AVAILABLE:
+        if getattr(args, "action", None) in ("encrypt", "rekey", "derive-password"):
+            # gitlab#419: fail closed like the other stages (gitlab#288). The
+            # stage was switched off with a warning that --quiet hides, and the
+            # file was written without the key stretching that was asked for.
+            _refuse_request(
+                args,
+                "Argon2 was asked for (--enable-argon2 / --argon2-preset) but the "
+                "argon2-cffi module is not installed; nothing was written. Install it "
+                "(pip install argon2-cffi) or choose another key derivation.",
+            )
         if not args.quiet:
             eprint("Warning: argon2-cffi module not found. Argon2 will be disabled.")
             eprint("Install with: pip install argon2-cffi")
@@ -13284,7 +13368,7 @@ def main_with_args(args=None):
 
                     except KeyNotFoundError:
                         eprint(
-                            f"ERROR: Recipient identity '{recipient_name}' not found ❌",
+                            f"ERROR: Recipient identity '{sanitize_for_display(str(recipient_name))}' not found ❌",
                             file=sys.stderr,
                         )
                         sys.exit(1)
@@ -13298,7 +13382,7 @@ def main_with_args(args=None):
                         eprint(f"ERROR: {e} ❌", file=sys.stderr)
                         sys.exit(1)
                     except Exception as e:
-                        error_msg = f"ERROR: Failed to load identity '{recipient_name}'"
+                        error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(recipient_name))}'"
                         if str(e):
                             error_msg += f": {e}"
                         error_msg += " ❌"
@@ -13317,7 +13401,7 @@ def main_with_args(args=None):
                 sender_metadata = store.get_by_name(args.sign_with, load_private_keys=False)
                 if sender_metadata is None:
                     eprint(
-                        f"ERROR: Sender identity '{args.sign_with}' not found ❌",
+                        f"ERROR: Sender identity '{sanitize_for_display(str(args.sign_with))}' not found ❌",
                         file=sys.stderr,
                     )
                     sys.exit(1)
@@ -13374,12 +13458,12 @@ def main_with_args(args=None):
                     )
                     if sender is None:
                         eprint(
-                            f"ERROR: Sender identity '{args.sign_with}' not found ❌",
+                            f"ERROR: Sender identity '{sanitize_for_display(str(args.sign_with))}' not found ❌",
                             file=sys.stderr,
                         )
                         sys.exit(1)
                 except Exception as e:
-                    error_msg = f"ERROR: Failed to load identity '{args.sign_with}'"
+                    error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(args.sign_with))}'"
                     if str(e):
                         error_msg += f": {e}"
                     error_msg += " ❌"
@@ -15491,7 +15575,7 @@ def main_with_args(args=None):
                                         != ProtectionLevel.HSM_ONLY
                                     ):
                                         recipient_passphrase = getpass.getpass(
-                                            f"Passphrase for identity '{args.key_identity}': "
+                                            f"Passphrase for identity '{sanitize_for_display(str(args.key_identity))}': "
                                         )
 
                                     # Clear passphrase prompt line immediately in quiet mode
@@ -15512,9 +15596,7 @@ def main_with_args(args=None):
                                             )
                                             sys.exit(1)
                                     except Exception as e:
-                                        error_msg = (
-                                            f"ERROR: Failed to load identity '{args.key_identity}'"
-                                        )
+                                        error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(args.key_identity))}'"
                                         if str(e):
                                             error_msg += f": {e}"
                                         error_msg += " ❌"
@@ -15545,7 +15627,7 @@ def main_with_args(args=None):
                                             )
                                             if sender is None:
                                                 eprint(
-                                                    f"ERROR: Sender identity '{args.verify_from}' not found ❌",
+                                                    f"ERROR: Sender identity '{sanitize_for_display(str(args.verify_from))}' not found ❌",
                                                     file=sys.stderr,
                                                 )
                                                 sys.exit(1)
@@ -15690,7 +15772,7 @@ def main_with_args(args=None):
                                 or recipient_metadata.protection.level != ProtectionLevel.HSM_ONLY
                             ):
                                 recipient_passphrase = getpass.getpass(
-                                    f"Passphrase for identity '{args.key_identity}': "
+                                    f"Passphrase for identity '{sanitize_for_display(str(args.key_identity))}': "
                                 )
 
                             # Clear passphrase prompt line immediately in quiet mode
@@ -15711,7 +15793,7 @@ def main_with_args(args=None):
                                     )
                                     sys.exit(1)
                             except Exception as e:
-                                error_msg = f"ERROR: Failed to load identity '{args.key_identity}'"
+                                error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(args.key_identity))}'"
                                 if str(e):
                                     error_msg += f": {e}"
                                 error_msg += " ❌"
@@ -15739,7 +15821,7 @@ def main_with_args(args=None):
                                     )
                                     if sender is None:
                                         eprint(
-                                            f"ERROR: Sender identity '{args.verify_from}' not found ❌",
+                                            f"ERROR: Sender identity '{sanitize_for_display(str(args.verify_from))}' not found ❌",
                                             file=sys.stderr,
                                         )
                                         sys.exit(1)

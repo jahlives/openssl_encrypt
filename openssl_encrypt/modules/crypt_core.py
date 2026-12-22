@@ -12426,6 +12426,38 @@ def assess_decrypt_compatibility(metadata) -> dict:
     }
 
 
+def _info_number(value) -> str:
+    """A header value that should be a number, for display (gitlab#419).
+
+    ``info`` reads headers of every age, some without a schema check: a string
+    in such a field went to the terminal as it was.
+
+    Args:
+        value: The value from the header.
+
+    Returns:
+        str: The number, or the escaped and shortened text of anything else.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return sanitize_for_display(str(value))[:40]
+
+
+def _info_bits(key_size) -> str:
+    """A key size in bytes from the header, shown in bits (gitlab#419).
+
+    Args:
+        key_size: The value from the header.
+
+    Returns:
+        str: ``key_size * 8`` for an integer; the escaped text otherwise (a
+        string was repeated eight times).
+    """
+    if isinstance(key_size, int) and not isinstance(key_size, bool):
+        return str(key_size * 8)
+    return sanitize_for_display(str(key_size))[:40]
+
+
 def print_file_info(input_file: str, json_output: bool = False, second_password=None) -> dict:
     """
     Display encrypted file metadata without decrypting.
@@ -12467,7 +12499,7 @@ def print_file_info(input_file: str, json_output: bool = False, second_password=
     encrypted_at = metadata.get("encrypted_at")
 
     eprint("File Information:")
-    eprint(f"  Format Version:    {format_version}")
+    eprint(f"  Format Version:    {_info_number(format_version)}")
     # mode / xor_mode / encrypted_at are enum/pattern-constrained by the schema
     # only for v3+; a crafted legacy (v1/v2) file skips schema validation, so
     # sanitize them too (gitlab#236 review -- same terminal-repaint sink).
@@ -12499,11 +12531,11 @@ def print_file_info(input_file: str, json_output: bool = False, second_password=
                 cipher = layer.get("cipher", "unknown")
                 key_size = layer.get("key_size", 0)
                 eprint(
-                    f"      Layer {i+1}:       {sanitize_for_display(cipher)} ({key_size * 8} bits)"
+                    f"      Layer {i+1}:       {sanitize_for_display(cipher)} ({_info_bits(key_size)} bits)"
                 )
         total_overhead = encryption.get("total_overhead")
         if total_overhead:
-            eprint(f"    Total Overhead:  {total_overhead} bytes")
+            eprint(f"    Total Overhead:  {_info_number(total_overhead)} bytes")
     else:
         algorithm = encryption.get("algorithm", "unknown")
         eprint(f"    Algorithm:       {sanitize_for_display(algorithm)}")
@@ -12512,11 +12544,11 @@ def print_file_info(input_file: str, json_output: bool = False, second_password=
             eprint(f"    Encryption Data: {sanitize_for_display(encryption_data)}")
         key_size = encryption.get("key_size")
         if key_size:
-            eprint(f"    Key Size:        {key_size * 8} bits")
+            eprint(f"    Key Size:        {_info_bits(key_size)} bits")
 
     pq_bits = encryption.get("pq_security_bits")
     if pq_bits:
-        eprint(f"    PQ Security:     {pq_bits} bits")
+        eprint(f"    PQ Security:     {_info_number(pq_bits)} bits")
 
     # Key derivation section
     derivation = metadata.get("derivation_config", {})
