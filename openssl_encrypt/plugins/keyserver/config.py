@@ -375,9 +375,11 @@ class KeyserverConfig:
         from openssl_encrypt.modules.file_permissions import create_secure_file
 
         sibling = config_path.with_name(f".{config_path.name}.{secrets.token_hex(8)}.tmp")
+        created = False  # only a sibling this call created is ever removed
         try:
             try:
                 fd = create_secure_file(sibling, PermissionLevel.OWNER_ONLY, exclusive=True)
+                created = True
                 with os.fdopen(fd, "w") as f:
                     json.dump(data, f, indent=2)
                     f.flush()
@@ -387,10 +389,11 @@ class KeyserverConfig:
                         pass
                 os.replace(sibling, config_path)
             except BaseException:
-                try:
-                    os.unlink(sibling)
-                except OSError:
-                    pass
+                if created:
+                    try:
+                        os.unlink(sibling)
+                    except OSError:
+                        pass
                 raise
 
             logger.info(f"Saved keyserver config to {config_path}")

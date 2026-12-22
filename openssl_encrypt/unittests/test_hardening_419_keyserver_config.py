@@ -56,6 +56,17 @@ class TestKeyserverConfigWrite(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(sorted(os.listdir(self.tmp)), ["config.json"])
 
+    def test_an_existing_entry_at_the_sibling_name_is_not_removed(self):
+        """If the exclusive create fails, the entry is somebody else's: it stays."""
+        import secrets
+
+        with mock.patch.object(secrets, "token_hex", return_value="feedfacefeedface"):
+            stranger = self.tmp / ".config.json.feedfacefeedface.tmp"
+            stranger.write_text("not ours")
+            with self.assertRaises(Exception):
+                self.config.to_file(self.path)
+            self.assertEqual(stranger.read_text(), "not ours")
+
 
 if __name__ == "__main__":
     unittest.main()

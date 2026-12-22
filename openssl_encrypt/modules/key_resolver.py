@@ -149,6 +149,10 @@ class KeyResolver:
                 local_identity = self.identity_store.get_by_name(
                     local_identity.name, passphrase=None, load_private_keys=True
                 )
+                # the name was only the way back to the files: what is
+                # returned has to be the identity with the fingerprint asked for
+                if local_identity is None or local_identity.fingerprint != identifier.lower():
+                    raise KeyNotFoundError(f"Key not found for identifier: '{identifier}'")
         else:
             local_identity = None
 

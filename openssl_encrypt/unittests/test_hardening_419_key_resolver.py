@@ -79,6 +79,18 @@ class TestResolverReachesTheKeyserver(unittest.TestCase):
         self.assertEqual(identity.name, "alice")
         self.plugin.fetch_key.assert_not_called()
 
+    def test_reload_by_name_must_give_the_fingerprint_asked_for(self):
+        """With private keys the match is reloaded by name; a name that leads to
+        another identity (own identity shadowing a contact) must not be returned."""
+        self.store.add_identity(self.alice.to_identity(), passphrase=None, overwrite=False)
+        impostor = self.other.to_identity()
+        with mock.patch.object(self.store, "get_by_name", return_value=impostor):
+            with self.assertRaises(KeyNotFoundError):
+                self._resolver().resolve(self.alice.fingerprint, load_private_keys=True)
+        with mock.patch.object(self.store, "get_by_name", return_value=None):
+            with self.assertRaises(KeyNotFoundError):
+                self._resolver().resolve(self.alice.fingerprint, load_private_keys=True)
+
     def test_names_resolve_as_before(self):
         self.store.add_identity(self.alice.to_identity(), passphrase=None, overwrite=False)
         self.assertEqual(self._resolver().resolve("alice").name, "alice")

@@ -35,17 +35,31 @@ class TestNoVerdict(unittest.TestCase):
         self.addCleanup(json_output.reset_emitted)
 
     def _call(self, quiet, tty=False, answer=None):
+        """``tty``: whether the process has a terminal; ``answer``: what is typed there."""
+        from openssl_encrypt.modules import key_resolver
+
         err = io.StringIO()
+        asked = []
+
+        def ask(prompt, shown_first=""):
+            asked.append(prompt)
+            return answer if tty else None
+
         stdin = mock.Mock()
-        stdin.isatty.return_value = tty
+        stdin.isatty.return_value = True
+        stdin.readline.return_value = "yes\n"  # a pipe that says yes must not count
         patches = [
             mock.patch.object(
                 crypt_core, "eprint", lambda *a, **k: err.write(" ".join(map(str, a)) + "\n")
             ),
+            mock.patch.object(key_resolver, "_ask_on_the_terminal", ask),
             mock.patch.object(crypt_core.sys, "stdin", stdin),
+            mock.patch.object(
+                crypt_core,
+                "prompt_and_read",
+                side_effect=AssertionError("standard input must not be asked"),
+            ),
         ]
-        if answer is not None:
-            patches.append(mock.patch.object(crypt_core, "prompt_and_read", lambda prompt: answer))
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -54,6 +68,7 @@ class TestNoVerdict(unittest.TestCase):
             crypt_core._integrity_check_gave_no_verdict("ConnectionError: refused\x1b[31m", quiet)
         except crypt_core.IntegrityVerificationError as exc:
             raised = exc
+        self.asked = asked
         return raised, err.getvalue()
 
     def test_said_under_quiet_and_escapes_sanitized(self):
@@ -76,6 +91,10 @@ class TestNoVerdict(unittest.TestCase):
         self.assertIsNone(raised)
         raised, _ = self._call(quiet=False, tty=False, answer="yes")
         self.assertIsNotNone(raised)
+        self.assertIn("no terminal", str(raised))
+        raised, _ = self._call(quiet=False, tty=True, answer="")
+        self.assertIsNotNone(raised)
+        self.assertTrue(self.asked)
 
     def test_decrypt_routes_every_no_verdict_case_through_it(self):
         source = inspect.getsource(crypt_core.decrypt_file)

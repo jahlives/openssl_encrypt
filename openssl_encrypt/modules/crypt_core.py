@@ -155,20 +155,23 @@ def _integrity_check_gave_no_verdict(reason: str, quiet: bool = False) -> None:
             pass
         return
     eprint(f"ERROR: {message}")
+    # The answer is read on the controlling terminal, after what was typed
+    # before the question is dropped (as for the keyserver trust question):
+    # standard input may be a pipe that answers without anyone reading.
+    answer = None
     try:
-        interactive = bool(sys.stdin and sys.stdin.isatty())
-    except (AttributeError, ValueError):
-        interactive = False
-    if not interactive:
+        from .key_resolver import _ask_on_the_terminal
+
+        answer = _ask_on_the_terminal("Proceed without the integrity check? [y/N]: ")
+    except Exception:
+        answer = None
+    if answer is None:
         raise IntegrityVerificationError(
             "Decryption aborted: the requested integrity verification gave no verdict "
-            f"({text}); run without --verify-integrity to decrypt without the check"
+            f"({text}) and there is no terminal to ask on; run without --verify-integrity "
+            "to decrypt without the check"
         )
-    try:
-        response = prompt_and_read("Proceed without the integrity check? [y/N]: ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        response = ""
-    if response not in ("y", "yes"):
+    if answer.strip().lower() not in ("y", "yes"):
         raise IntegrityVerificationError(
             f"Decryption aborted: the requested integrity verification gave no verdict ({text})"
         )
