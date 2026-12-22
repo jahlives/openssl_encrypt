@@ -8381,6 +8381,26 @@ def _record_single_pass_template_rounds(hash_config, args) -> None:
                 )
 
 
+def _is_link_to_a_directory(path) -> bool:
+    """Whether a ``shred`` argument is a symbolic link to a directory (gitlab#421).
+
+    The name is judged without its trailing separators: ``os.path.islink``
+    answers for ``link/`` what it answers for the directory behind it.
+
+    Args:
+        path: The argument (or pattern match) of the shred action.
+
+    Returns:
+        bool: True when the tree behind it is not the user's named target.
+    """
+    text = os.fspath(path)
+    bare = text.rstrip("/" + (os.sep if os.sep != "/" else "") + (os.altsep or ""))
+    try:
+        return bool(bare) and os.path.islink(bare) and os.path.isdir(text)
+    except (OSError, ValueError):
+        return False
+
+
 def _remove_empty_directory_only(path, quiet: bool) -> bool:
     """``shred`` of a directory without ``--recursive`` (gitlab#421).
 
@@ -17185,6 +17205,15 @@ def main_with_args(args=None):
 
                 # Process each matched path
                 for path in matched_paths:
+                    if _is_link_to_a_directory(path):
+                        # gitlab#421: "link/" is not a link for islink(), so
+                        # --recursive shredded the tree the link points to
+                        eprint(
+                            f"Error: {sanitize_for_display(str(path))} is a link to a "
+                            "directory; it is not followed. Nothing was removed."
+                        )
+                        overall_success = False
+                        continue
                     # Special handling for directories without recursive flag
                     if os.path.isdir(path) and not args.recursive:
                         # gitlab#421: without --recursive nothing below a

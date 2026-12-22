@@ -66,7 +66,30 @@ class TestShredDirectoryWithoutRecursive(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse(os.path.exists(empty))
 
+    def test_a_link_with_a_trailing_separator_is_not_followed(self):
+        """``islink("link/")`` is False: with --recursive the tree behind the
+        link was shredded (release 1.4.9 too)."""
+        link = os.path.join(self.tmp, "link")
+        try:
+            os.symlink(self.tree, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("no symbolic links here")
+        for extra in (("--recursive",), ("--recursive", "--quiet"), ()):
+            with self.subTest(extra=extra):
+                done = _shred("-i", link + os.sep, *extra)
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn("link to a directory", done.stderr)
+                self.assertTrue(os.path.islink(link))
+                self._untouched()
+
+    def test_the_tree_itself_is_still_shredded_with_a_trailing_separator(self):
+        done = _shred("-i", self.tree + os.sep, "--recursive", "--quiet")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(os.path.exists(self.tree))
+
     def test_a_link_to_a_directory_is_not_followed(self):
+        """Without --recursive and answered with "y", release 1.4.9 followed
+        the link and destroyed the tree behind it (measured)."""
         link = os.path.join(self.tmp, "link")
         try:
             os.symlink(self.tree, link)
