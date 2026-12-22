@@ -22,7 +22,7 @@ Features:
 import base64
 import logging
 from typing import Dict, List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import requests
 
@@ -34,6 +34,12 @@ logger = logging.getLogger(__name__)
 
 class PepperError(Exception):
     """Base exception for pepper operations"""
+
+    pass
+
+
+class PepperNotFoundError(PepperError):
+    """The server answered that the pepper (or the path) does not exist."""
 
     pass
 
@@ -90,10 +96,34 @@ def _pepper_endpoint(name) -> str:
         or len(name) > _PEPPER_NAME_MAX_CHARS
         or name in (".", "..")
         or "/" in name
-        or any(ord(char) < 32 or ord(char) == 127 for char in name)
+        or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in name)
     ):
         raise PepperError("Invalid pepper name")
     return "/peppers/" + quote(name, safe="")
+
+
+def _pre_1410_endpoint(name) -> Optional[str]:
+    """The endpoint releases up to 1.4.9 effectively requested for ``name`` (gitlab#419).
+
+    Those releases put the name into the URL as it was: the HTTP library cut
+    it at "?" or "#", and the server decoded percent escapes. That name is
+    rebuilt here and goes through the same rule and the same encoding as
+    every other name - a decoded "/" or dot segment is refused - so the
+    fallback never sends anything the exact request could not send.
+
+    Args:
+        name: The pepper's name as stored in the file.
+
+    Returns:
+        Optional[str]: The endpoint, or None when this line has no fallback
+        or the name has nothing a release would have requested differently.
+
+    Raises:
+        PepperError: If the rebuilt name cannot be a pepper name.
+    """
+    if not PRE_1410_PEPPER_URL_FALLBACK or not any(char in name for char in "?#%"):
+        return None
+    return _pepper_endpoint(unquote(name.split("?")[0].split("#")[0]))
 
 
 class PepperPlugin(BasePlugin):
@@ -290,6 +320,8 @@ class PepperPlugin(BasePlugin):
             # Handle other errors
             if response.status_code >= 400:
                 error_detail = response.json().get("detail", f"HTTP {response.status_code}")
+                if response.status_code == 404:
+                    raise PepperNotFoundError(f"Server error: {error_detail}")
                 raise PepperError(f"Server error: {error_detail}")
 
             return response.json()
@@ -461,17 +493,15 @@ class PepperPlugin(BasePlugin):
         endpoint = _pepper_endpoint(name)
         try:
             response = self._make_request("GET", endpoint)
-        except (NetworkError, AuthenticationError):
-            raise
-        except PepperError:
-            if not (PRE_1410_PEPPER_URL_FALLBACK and any(c in name for c in "?#%")):
+        except PepperNotFoundError:
+            legacy = _pre_1410_endpoint(name)
+            if legacy is None or legacy == endpoint:
                 raise
-            # what releases up to 1.4.9 requested for such a name
             logger.warning(
-                "Pepper not found under its exact name; trying the request form of "
-                "releases before 1.4.10 for a name with '?', '#' or '%%'"
+                "Pepper not found under its exact name; asking for the name releases "
+                "before 1.4.10 effectively requested for a name with '?', '#' or '%%'"
             )
-            response = self._make_request("GET", f"/peppers/{name}")
+            response = self._make_request("GET", legacy)
         pepper_b64 = response["pepper_encrypted"]
         return base64.b64decode(pepper_b64)
 

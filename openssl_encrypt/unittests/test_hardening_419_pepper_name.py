@@ -18,7 +18,9 @@ def _plugin(answers):
 
     def request(method, endpoint, json_data=None, totp_code=None):
         calls.append((method, endpoint))
-        answer = answers.get(endpoint, PepperError("Server error: Pepper not found"))
+        answer = answers.get(
+            endpoint, pepper_plugin.PepperNotFoundError("Server error: Pepper not found")
+        )
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -67,24 +69,78 @@ class TestRequestFormOfEarlierReleases(unittest.TestCase):
         self.assertEqual(calls, [("GET", "/peppers/x%3Fy")])
 
     def test_what_1_4_9_requested_is_tried_on_the_1_4_line_only(self):
-        plugin, calls = _plugin({"/peppers/x?y": BLOB})
-        if pepper_plugin.PRE_1410_PEPPER_URL_FALLBACK:
-            self.assertEqual(plugin.get_pepper("x?y"), b"sealed")
-            self.assertEqual(calls, [("GET", "/peppers/x%3Fy"), ("GET", "/peppers/x?y")])
-        else:
-            with self.assertRaises(PepperError):
-                plugin.get_pepper("x?y")
-            self.assertEqual(calls, [("GET", "/peppers/x%3Fy")])
+        for name, exact, legacy in (
+            ("x?y", "/peppers/x%3Fy", "/peppers/x"),
+            ("x#frag", "/peppers/x%23frag", "/peppers/x"),
+            ("a%41b", "/peppers/a%2541b", "/peppers/aAb"),
+            ("a%20b?q", "/peppers/a%2520b%3Fq", "/peppers/a%20b"),
+        ):
+            with self.subTest(name=name):
+                plugin, calls = _plugin({legacy: BLOB})
+                if pepper_plugin.PRE_1410_PEPPER_URL_FALLBACK:
+                    self.assertEqual(plugin.get_pepper(name), b"sealed")
+                    self.assertEqual(calls, [("GET", exact), ("GET", legacy)])
+                else:
+                    with self.assertRaises(PepperError):
+                        plugin.get_pepper(name)
+                    self.assertEqual(calls, [("GET", exact)])
 
-    def test_no_second_request_for_ordinary_names_or_network_errors(self):
+    def test_the_fallback_never_leaves_the_one_segment(self):
+        """An encoded separator or dot segment must not come back decoded."""
+        for name in ("%2e%2e", "..%2fprofile", "a%2Fb", "%2e", "x%00y", "?", "#x", "%2f?x"):
+            with self.subTest(name=name):
+                plugin, calls = _plugin({})
+                with self.assertRaises(PepperError):
+                    plugin.get_pepper(name)
+                for _method, endpoint in calls:
+                    self.assertNotIn("/", endpoint[len("/peppers/") :])
+                    self.assertNotIn(endpoint, ("/peppers/.", "/peppers/.."))
+                self.assertLessEqual(len(calls), 1)
+
+    def test_only_a_not_found_answer_leads_to_the_second_request(self):
+        for answer in (
+            PepperError("Pepper plugin is disabled in configuration"),
+            pepper_plugin.TOTPRequiredError("TOTP required"),
+            pepper_plugin.AuthenticationError("forbidden"),
+            NetworkError("down"),
+        ):
+            with self.subTest(answer=type(answer).__name__):
+                plugin, calls = _plugin({"/peppers/x%3Fy": answer, "/peppers/x": BLOB})
+                with self.assertRaises(type(answer)):
+                    plugin.get_pepper("x?y")
+                self.assertEqual(calls, [("GET", "/peppers/x%3Fy")])
+
+    def test_no_second_request_for_ordinary_names(self):
         plugin, calls = _plugin({})
         with self.assertRaises(PepperError):
             plugin.get_pepper("plain")
         self.assertEqual(len(calls), 1)
-        plugin, calls = _plugin({"/peppers/x%3Fy": NetworkError("down")})
-        with self.assertRaises(NetworkError):
-            plugin.get_pepper("x?y")
+        plugin, calls = _plugin({})
+        with self.assertRaises(PepperError):
+            plugin.get_pepper("50%")  # decodes to itself: nothing else to ask for
         self.assertEqual(len(calls), 1)
+
+    def test_c1_controls_are_refused(self):
+        for name in ("a\x85b", "a\x9bb", "a\x7fb"):
+            plugin, calls = _plugin({})
+            with self.assertRaises(PepperError):
+                plugin.get_pepper(name)
+            self.assertEqual(calls, [])
+
+    def test_a_404_is_a_not_found_error(self):
+        plugin = PepperPlugin.__new__(PepperPlugin)
+        plugin.config = mock.Mock(enabled=True, server_url="https://p.example")
+        plugin.config.connect_timeout_seconds = 1
+        plugin.config.read_timeout_seconds = 1
+        for status, kind in ((404, pepper_plugin.PepperNotFoundError), (500, PepperError)):
+            response = mock.Mock(status_code=status)
+            response.json.return_value = {"detail": "nope"}
+            session = mock.Mock()
+            session.request.return_value = response
+            with mock.patch.object(plugin, "_get_session", return_value=session, create=True):
+                with self.assertRaises(kind) as caught:
+                    plugin._make_request("GET", "/peppers/x")
+            self.assertIs(type(caught.exception), kind)
 
 
 if __name__ == "__main__":
