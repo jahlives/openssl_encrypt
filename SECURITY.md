@@ -239,7 +239,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10; treat a password as partly disclosed if such an error text was logged somewhere others can read.
 
-**Disclosure:** tracked as gitlab#424, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#424 / GHSA-mpg6-rpw5-64mq, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-67: Output Files Were Written Through a Link Planted at the Output Name — Resolved
 
@@ -254,7 +254,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10. Until then: do not encrypt or decrypt into directories that other users can write to.
 
-**Disclosure:** tracked as gitlab#423, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#423 / GHSA-r7hj-hv2p-f9wx, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-66: `--keyring-store` Stored the Old Password on `rekey` and a Wrong Password After a Failed `decrypt` — Resolved
 
@@ -269,7 +269,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10 and store the current password again for files that were rekeyed with `--keyring-store`; delete keyring entries that hold retired passwords.
 
-**Disclosure:** tracked as gitlab#422, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#422 / GHSA-q77w-89gp-pr95, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-65: `shred` of a Directory Without `--recursive` Destroyed the Whole Tree — Resolved
 
@@ -284,7 +284,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10. Until then: never name a directory to `shred` unless the whole tree is meant.
 
-**Disclosure:** tracked as gitlab#421, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#421 / GHSA-cfr4-rgwq-xm74, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-64: Several Failures Ended With Exit Status 0 and No Output File — Resolved
 
@@ -299,7 +299,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10. Until then: check that the output file exists and is not empty instead of relying on the exit status, in particular with `--cascade`.
 
-**Disclosure:** tracked as gitlab#420, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#420 / GHSA-hm96-rrrr-jgcr, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-63: A PBKDF2 Count Was Recorded and Counted as Key Stretching on a Derivation That Never Runs PBKDF2 — Files With an Unstretched Key — Resolved
 
@@ -316,7 +316,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10, check files written with a custom template or through the API with `info`, and encrypt again those whose key nothing stretches (and change the password if the file may have been copied).
 
-**Disclosure:** tracked as gitlab#416, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#416 / GHSA-jw42-974r-hpxh, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-62: In-Place `rekey` and `decrypt --overwrite` of an ASCII-Armored File Worked on a Temporary Copy — the File Kept Its Old Password, Plaintext Landed in the Temporary Directory — Resolved
 
@@ -333,7 +333,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10 and repeat the rekey of armored files that were rekeyed in place. Until the upgrade: rekey armored files with `-o` to a new file, or de-armor first.
 
-**Disclosure:** tracked as gitlab#415, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#415 / GHSA-87r5-hrjg-xm4x, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-61: `rekey` Silently Dropped a File's Hardware Token or Remote Pepper — Resolved
 
@@ -350,7 +350,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10, check rekeyed files with `info`, and rekey the affected ones again with the token or pepper option. Until the upgrade: always repeat `--hsm ...` / the pepper options on `rekey`.
 
-**Disclosure:** tracked as gitlab#414, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#414 / GHSA-3xc2-vmvf-8jw5, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-60: Signed Recipient-Mode Files Did Not Bind the Encrypted Content to the Signature — a Co-Recipient Could Replace the Content — Resolved
 
@@ -365,7 +365,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10. Signed files received through another recipient while 1.4.9 was in use can be checked by decrypting them again with 1.4.10: a replaced content is refused.
 
-**Disclosure:** tracked as gitlab#413, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#413 / GHSA-f22v-vmmh-cpm3, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-59: Unlocking a Portable Drive Wrote the Decrypted Data Through a Link Planted on the Drive — Resolved
 
@@ -380,7 +380,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10 and re-create portable drives. Until then: check that `data/unlocked` and `data/decrypted` are not links before unlocking a drive that was out of your hands.
 
-**Disclosure:** tracked as gitlab#418, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#418 / GHSA-gjmc-jfqm-8p5v, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-58: `keystore export-qr` Wrote the Key Image With the Umask's Mode, Through a Link and Over an Existing File — Resolved
 
@@ -395,7 +395,7 @@ relevant.
 
 **Mitigation for existing installs:** upgrade to 1.4.10; set the mode of existing key images to owner-only or delete them, and consider a key whose private image was readable by others as disclosed.
 
-**Disclosure:** tracked as gitlab#417, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+**Disclosure:** tracked as gitlab#417 / GHSA-7c75-682p-25w3, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
 
 ### ADVISORY 2026-57: `--algorithm` Without a Hash or KDF Option Was Silently Replaced by the Default Cascade — an ML-KEM Request Produced a File Without Post-Quantum Protection — Resolved
 
