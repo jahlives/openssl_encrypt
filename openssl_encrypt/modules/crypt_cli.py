@@ -8494,6 +8494,28 @@ def _explicit_password_source(args) -> Optional[str]:
     return "--password"
 
 
+def _prompt_password(prompt: str) -> str:
+    """Ask for the password without echo (gitlab#424).
+
+    ``getpass`` reads through a strict text wrapper - the terminal, or stdin
+    when there is none. A byte that is no text in the encoding of the
+    environment raised a ``UnicodeDecodeError`` whose text names the byte and
+    its position in the password. Which passwords are accepted is unchanged;
+    only that error is replaced by a fixed message.
+
+    Args:
+        prompt: The prompt text.
+
+    Returns:
+        str: What was entered.
+    """
+    try:
+        return getpass.getpass(prompt)
+    except UnicodeError:
+        eprint(_PASSWORD_NOT_TEXT)
+        sys.exit(1)
+
+
 class _DispatchFailed(BaseException):
     """A dispatch branch failed after it reported why (gitlab#420).
 
@@ -11102,7 +11124,7 @@ def main_with_args(args=None):
         elif not sys.stdin.isatty():
             _pw = sys.stdin.readline().rstrip("\n")
         else:
-            _pw = getpass.getpass("Password to check: ")
+            _pw = _prompt_password("Password to check: ")
 
         _report = build_strength_report(
             _pw,
@@ -11425,9 +11447,9 @@ def main_with_args(args=None):
             # Prompt for password. With --confirm, prompt twice and reject
             # on mismatch — guards against typos that would silently produce
             # a different (wrong-but-valid-looking) derived value.
-            args.password = getpass.getpass("Password for key derivation: ")
+            args.password = _prompt_password("Password for key derivation: ")
             if getattr(args, "confirm", False):
-                confirm_pw = getpass.getpass("Confirm password: ")
+                confirm_pw = _prompt_password("Confirm password: ")
                 if confirm_pw != args.password:
                     eprint(
                         "Error: passwords do not match. Re-run without typos; "
@@ -12406,10 +12428,10 @@ def main_with_args(args=None):
                             pwd1 = pwd2 = None
                             try:
                                 pwd1 = bytearray(
-                                    password_to_bytes(getpass.getpass("Enter password: "))
+                                    password_to_bytes(_prompt_password("Enter password: "))
                                 )
                                 pwd2 = bytearray(
-                                    password_to_bytes(getpass.getpass("Confirm password: "))
+                                    password_to_bytes(_prompt_password("Confirm password: "))
                                 )
                             except ValueError as e:
                                 for _buf in (pwd1, pwd2):
@@ -12463,7 +12485,7 @@ def main_with_args(args=None):
                     else:
                         # Always prompt for a password, even in quiet mode
                         # We need to show the prompt but we can hide any extra text
-                        pwd = getpass.getpass("Enter password: ")
+                        pwd = _prompt_password("Enter password: ")
 
                         # In quiet or progress mode, move up one line and clear it after
                         # getting the password.
@@ -12597,10 +12619,10 @@ def main_with_args(args=None):
                         pwd1 = pwd2 = None
                         try:
                             pwd1 = bytearray(
-                                password_to_bytes(getpass.getpass("Enter new password: "))
+                                password_to_bytes(_prompt_password("Enter new password: "))
                             )
                             pwd2 = bytearray(
-                                password_to_bytes(getpass.getpass("Confirm new password: "))
+                                password_to_bytes(_prompt_password("Confirm new password: "))
                             )
                         except ValueError as e:
                             for _buf in (pwd1, pwd2):

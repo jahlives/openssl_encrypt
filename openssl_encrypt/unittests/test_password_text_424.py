@@ -23,7 +23,7 @@ KDF = ("--algorithm", "aes-gcm", "--enable-argon2", "--argon2-rounds", "1")
 LEAKS = ("0xe4", "\\xe4", "\\udce4", "position 4", "can't decode", "can't encode", "Traceback")
 
 
-class TestPasswordText(unittest.TestCase):
+class _CommandLine(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -35,7 +35,7 @@ class TestPasswordText(unittest.TestCase):
             handle.write(LATIN1 + b"\n")
         self.enc = os.path.join(self.tmp, "c.enc")
 
-    def _run(self, *argv, env_extra=None, pass_fds=()):
+    def _run(self, *argv, env_extra=None, pass_fds=(), stdin=None):
         env = dict(os.environ)
         env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
         env["LC_ALL"] = "C.UTF-8"
@@ -49,6 +49,7 @@ class TestPasswordText(unittest.TestCase):
             env=env,
             timeout=300,
             pass_fds=pass_fds,
+            input=stdin,
         )
 
     def _no_leak(self, done):
@@ -56,6 +57,8 @@ class TestPasswordText(unittest.TestCase):
         for leak in LEAKS:
             self.assertNotIn(leak, text)
 
+
+class TestPasswordText(_CommandLine):
     def test_a_password_file_with_a_byte_that_is_no_utf8(self):
         done = self._run(
             "encrypt", "-i", self.src, "-o", self.enc, *KDF, "--password-file", self.pw, "-q"
@@ -133,6 +136,104 @@ class TestPasswordText(unittest.TestCase):
             self.assertNotIn(leak, text)
 
 
+class TestStrictStandardInput(_CommandLine):
+    """The prompt (without a terminal) and ``--password-file -`` read stdin
+    through a strict text wrapper; its error names the byte and position."""
+
+    STRICT = {"PYTHONIOENCODING": "utf-8:strict"}
+
+    def test_the_prompt(self):
+        done = self._run(
+            "encrypt",
+            "-i",
+            self.src,
+            "-o",
+            self.enc,
+            *KDF,
+            env_extra=self.STRICT,
+            stdin=LATIN1 + b"\n" + LATIN1 + b"\n",
+        )
+        self._no_leak(done)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(b"could not be read as text", done.stderr)
+        self.assertFalse(os.path.exists(self.enc))
+
+    def test_the_prompt_of_rekey_for_the_new_password(self):
+        good = os.path.join(self.tmp, "good")
+        with open(good, "w", encoding="utf-8") as handle:
+            handle.write("Correct-Horse-Battery-Staple-9!x")
+        done = self._run(
+            "encrypt", "-i", self.src, "-o", self.enc, *KDF, "--password-file", good, "-q"
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        done = self._run(
+            "rekey",
+            "-i",
+            self.enc,
+            "--password-file",
+            good,
+            env_extra=self.STRICT,
+            stdin=LATIN1 + b"\n" + LATIN1 + b"\n",
+        )
+        self._no_leak(done)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(b"could not be read as text", done.stderr)
+
+    def test_the_password_file_that_is_standard_input(self):
+        done = self._run(
+            "encrypt",
+            "-i",
+            self.src,
+            "-o",
+            self.enc,
+            *KDF,
+            "--password-file",
+            "-",
+            "-q",
+            env_extra=self.STRICT,
+            stdin=LATIN1 + b"\n",
+        )
+        self._no_leak(done)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(b"could not be read as text", done.stderr)
+
+    def test_a_text_password_is_still_accepted_from_the_prompt(self):
+        text = "Pässwörd-with-ümlauts-99!xy\n".encode("utf-8")
+        done = self._run(
+            "encrypt", "-i", self.src, "-o", self.enc, *KDF, env_extra=self.STRICT, stdin=text * 2
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        with open(self.pw, "wb") as handle:
+            handle.write(text)
+        back = os.path.join(self.tmp, "back")
+        done = self._run("decrypt", "-i", self.enc, "-o", back, "--password-file", self.pw, "-q")
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+
+
+class TestFileWrittenByRelease149(_CommandLine):
+    """A file release 1.4.9 wrote with a non-ASCII UTF-8 password file."""
+
+    GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testfiles", "cli_149_compat")
+
+    def test_it_opens_with_the_same_password_file(self):
+        back = os.path.join(self.tmp, "back")
+        done = self._run(
+            "decrypt",
+            "-i",
+            os.path.join(self.GOLDEN, "utf8_password_file.enc"),
+            "-o",
+            back,
+            "--password-file",
+            os.path.join(self.GOLDEN, "password_utf8.txt"),
+            "-q",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        with open(back, "rb") as handle, open(
+            os.path.join(self.GOLDEN, "plaintext.txt"), "rb"
+        ) as expected:
+            self.assertEqual(handle.read(), expected.read())
+
+
 class TestSource(unittest.TestCase):
     def test_no_strict_text_read_of_a_password_source_is_left(self):
         source = inspect.getsource(crypt_cli.main_with_args)
@@ -145,6 +246,8 @@ class TestSource(unittest.TestCase):
         ):
             self.assertNotIn(strict, source)
         self.assertGreaterEqual(source.count("except UnicodeError:"), 7)
+        for prompt in ("Enter password: ", "Confirm password: ", "Enter new password: "):
+            self.assertNotIn('getpass.getpass("%s")' % prompt, source)
 
     def test_the_fixed_message_names_nothing_of_the_password(self):
         self.assertNotIn("{", crypt_cli._PASSWORD_NOT_TEXT)
