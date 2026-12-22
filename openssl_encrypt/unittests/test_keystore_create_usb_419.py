@@ -176,5 +176,93 @@ class TestCreateUsbDefault(unittest.TestCase):
         self.assertIn("seal", err)
 
 
+@unittest.skipUnless(getattr(keystore_cli, "USB_AVAILABLE", False), "portable media not available")
+class TestKeptDerivationIsReported(TestCreateUsbDefault):
+    def _recreate(self):
+        result = {}
+        real = keystore_cli.create_portable_usb
+
+        def spy(path, password, **kw):
+            with mock.patch.object(
+                usb_creator.USBDriveCreator, "_copy_openssl_encrypt_project", return_value={}
+            ):
+                result.update(real(path, password, **kw))
+            return result
+
+        with mock.patch.object(keystore_cli, "create_portable_usb", spy), mock.patch.object(
+            usb_creator, "eprint", lambda *a, **k: None
+        ):
+            code, err = _run(["create-usb", self.usb, "--password-file", self.pwfile])
+        return code, err, result
+
+    def test_a_new_drive_reports_the_default(self):
+        code, err, result = self._recreate()
+        self.assertEqual(code, 0, err)
+        self.assertFalse(result["key_derivation_kept"])
+        self.assertEqual(result["key_derivation"], usb_creator.default_usb_hash_config())
+        self.assertIn("Used the default key derivation", err)
+
+    def test_a_kept_derivation_is_in_the_result_and_the_default_is_not_claimed(self):
+        self._drive_as_the_earlier_keystore_tool_made_it()
+        code, err, result = self._recreate()
+        self.assertEqual(code, 0, err)
+        self.assertTrue(result["key_derivation_kept"])
+        self.assertIsNone(result["key_derivation"])
+        self.assertNotIn("sha512 x", err)
+        self.assertIn("kept the key derivation", err)
+        self.assertIn("PBKDF2", err)
+
+    def test_an_ignored_configuration_file_is_a_refusal_not_the_fallback(self):
+        creator, portable = self._drive_as_the_earlier_keystore_tool_made_it()
+        planted = os.path.join(portable, "config", "hash_config.json")
+        with open(planted, "w") as handle:
+            handle.write("{ not json")
+        code, err, result = self._recreate()
+        self.assertEqual(code, 1, err)
+        self.assertTrue(os.path.exists(planted))
+
+    def test_the_refusal_names_the_profile_the_fallback_was_tried_with(self):
+        self._drive_as_the_earlier_keystore_tool_made_it()  # made with "standard"
+        code, err = _run(
+            [
+                "create-usb",
+                self.usb,
+                "--password-file",
+                self.pwfile,
+                "--security-profile",
+                "paranoid",
+            ]
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("'paranoid' security profile", err)
+
+
+@unittest.skipUnless(getattr(keystore_cli, "USB_AVAILABLE", False), "portable media not available")
+class TestVerifySummary(unittest.TestCase):
+    def test_partially_covered_files_are_named_after_the_verdict(self):
+        err = []
+        with mock.patch.object(keystore_cli, "eprint", lambda *a, **k: err.append(str(a[0]))):
+            keystore_cli._report_partially_covered({"partially_covered_files": []})
+            self.assertEqual(err, [])
+            keystore_cli._report_partially_covered(
+                {"partially_covered_files": ["tool/big\x1b[2Jname.exe"]}
+            )
+        text = "\n".join(err)
+        self.assertIn("Not fully covered", text)
+        self.assertIn("first 1 GiB", text)
+        self.assertNotIn("\x1b", text)
+
+    def test_both_command_lines_report_them(self):
+        from pathlib import Path as _Path
+
+        modules = _Path(keystore_cli.__file__).parent
+        self.assertIn(
+            "_report_partially_covered(result)", (modules / "keystore_cli.py").read_text()
+        )
+        main_cli = (modules / "crypt_cli.py").read_text(encoding="utf-8")
+        self.assertIn('result.get("partially_covered_files")', main_cli)
+        self.assertIn("Not fully covered", main_cli)
+
+
 if __name__ == "__main__":
     unittest.main()

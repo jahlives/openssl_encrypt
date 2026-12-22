@@ -339,6 +339,9 @@ class USBDriveCreator:
     #: gitlab#418: where decrypted data is written below DATA_DIR (unlock, and
     #: the drive script's ``decrypt -o <relative>``); verify-usb flags a link there.
     _WORKSPACE_OUTPUT_DIRS = ("unlocked", "decrypted")
+    #: File names the hash manifest covers (matched below the whole installation,
+    #: the user's workspace included).
+    _HASH_MANIFEST_PATTERNS = ("*.py", "*.exe", "openssl_encrypt", "*.sh", "*.bat", "*.conf")
     # Artifacts legitimately not in the manifest: the manifest itself, and files
     # written after it (the cryptographic hash manifest + its instructions).
     _INTEGRITY_EXCLUDED_NAMES = (".integrity", "hash_manifest.enc", "VERIFY_INTEGRITY.md")
@@ -446,6 +449,9 @@ class USBDriveCreator:
                     raise USBCreationError(f"{option} does not exist: {candidate}")
             # gitlab#418: a file the integrity check could only cover in part
             self._refuse_oversized_installation_file("--executable-path", executable_path)
+            # ... and one already on the drive that the hash manifest reads in
+            # full: refused here, not after the drive has been rewritten
+            self._refuse_oversized_manifest_files(usb_path / self.PORTABLE_DIR)
 
             # gitlab#389: a KDF configuration the manifest encryption refuses
             # (gitlab#337 / gitlab#387) is refused HERE, before anything is
@@ -516,6 +522,7 @@ class USBDriveCreator:
             # source stays with the caller.)
             replaces_keystore = bool(keystore_path and os.path.exists(keystore_path))
             encryption_key = None
+            key_derivation_kept = False
             try:
                 salt, encryption_key, salt_is_new = self._creation_salt_and_key(
                     portable_root,
@@ -537,23 +544,47 @@ class USBDriveCreator:
                 # with the configuration this drive was created with. The
                 # stored file is not authenticated, but the kept data has to
                 # open under the key it gives - which is what is checked next.
-                earlier = self._running_drive_stages(
-                    self._read_hash_config_from_integrity(portable_root, password)
-                )
+                stored = self._read_hash_config_from_integrity(portable_root, password)
+                if stored is None and os.path.lexists(
+                    portable_root / self.CONFIG_DIR / "hash_config.json"
+                ):
+                    # a configuration file is there but was ignored (a link,
+                    # oversized, invalid): not "a drive without one"
+                    raise
+                earlier = self._running_drive_stages(stored)
                 if earlier == hash_config:
                     raise
                 self._refuse_unrun_drive_stages(earlier)
-                salt, encryption_key, salt_is_new = self._creation_salt_and_key(
-                    portable_root, secure_password, earlier, keep_keystore=not replaces_keystore
-                )
                 try:
+                    salt, encryption_key, salt_is_new = self._creation_salt_and_key(
+                        portable_root,
+                        secure_password,
+                        earlier,
+                        keep_keystore=not replaces_keystore,
+                    )
                     carried_vault, vault_salt = self._carried_workspace_vault(
                         portable_root, secure_password, earlier, encryption_key, salt_is_new
                     )
+                except DriveDataUnopenedError as unopened_again:
+                    if encryption_key is not None:
+                        secure_memzero(encryption_key)
+                        encryption_key = None
+                    if earlier:
+                        raise
+                    # the PBKDF2 fallback works with the security profile of
+                    # THIS run: say so, it is the one thing left to try
+                    raise DriveDataUnopenedError(
+                        f"{unopened_again} (Also tried: the PBKDF2 key derivation of drives "
+                        f"without a stored configuration, with the "
+                        f"'{self.security_profile.value}' security profile. If the drive was "
+                        "created with another --security-profile, give that one.)"
+                    ) from unopened_again
                 except BaseException:
-                    secure_memzero(encryption_key)
+                    if encryption_key is not None:
+                        secure_memzero(encryption_key)
                     raise
                 hash_config = earlier
+                key_derivation_kept = True
                 _kept = (
                     "the key derivation it was created with"
                     if earlier
@@ -760,6 +791,18 @@ class USBDriveCreator:
 
             return {
                 "success": True,
+                # gitlab#419: True when an existing drive kept the key
+                # derivation it was created with instead of the default
+                "key_derivation_kept": key_derivation_kept,
+                "key_derivation": (
+                    {
+                        name: rounds
+                        for name, rounds in hash_config.items()
+                        if isinstance(rounds, int) and not isinstance(rounds, bool)
+                    }
+                    if hash_config
+                    else None
+                ),
                 "usb_path": str(usb_path),
                 "portable_root": str(portable_root.relative_to(usb_path)),
                 "security_profile": self.security_profile.value,
@@ -3125,22 +3168,39 @@ class USBDriveCreator:
         Raises:
             USBCreationError: ``dest_dir`` is a link of any kind or not a directory.
         """
-        dest_dir.parent.mkdir(parents=True, exist_ok=True)
-        # the drive's workspace directory itself (data/) must not be a link either
+
+        def cannot(path, error) -> USBCreationError:
+            return USBCreationError(
+                f"Cannot examine {sanitize_for_display(str(path))}: "
+                f"{sanitize_for_display(str(error.strerror or type(error).__name__))}"
+            )
+
+        # The drive's workspace directory itself (data/) is examined first and
+        # must be a real directory: nothing is created through a link there,
+        # and only this one level is created when it is missing.
+        parent = dest_dir.parent
         try:
-            above = os.lstat(dest_dir.parent)
+            above = os.lstat(parent)
+        except FileNotFoundError:
+            try:
+                os.mkdir(parent)
+                above = os.lstat(parent)
+            except OSError as error:
+                raise cannot(parent, error) from error
         except OSError as error:
-            raise USBCreationError(f"Cannot examine {dest_dir.parent}: {error}") from error
+            raise cannot(parent, error) from error
         if cls._is_link_like(above) or not stat.S_ISDIR(above.st_mode):
-            raise cls._unlock_link_refusal(dest_dir.parent)
+            raise cls._unlock_link_refusal(parent)
         try:
             os.mkdir(dest_dir)  # never follows a link in the final component
         except FileExistsError:
-            pass
+            pass  # a directory - or a link, also a dangling one: examined next
+        except OSError as error:
+            raise cannot(dest_dir, error) from error
         try:
             entry = os.lstat(dest_dir)
         except OSError as error:
-            raise USBCreationError(f"Cannot examine {dest_dir}: {error}") from error
+            raise cannot(dest_dir, error) from error
         if cls._is_link_like(entry) or not stat.S_ISDIR(entry.st_mode):
             raise cls._unlock_link_refusal(dest_dir)
         return entry
@@ -3666,6 +3726,53 @@ fi
                 "check covers. It cannot be part of the installation."
             )
 
+    def _refuse_oversized_manifest_files(self, portable_root: Path) -> None:
+        """Refuse a drive that holds a file the hash manifest cannot read (gitlab#418).
+
+        The hash manifest is written at the end of a creation and reads every
+        file matching ``_HASH_MANIFEST_PATTERNS`` in full, up to
+        ``_MAX_HASH_BYTES``; a larger one stops it - by then the drive has
+        been rewritten ("the drive was written, but its hash manifest could
+        not be created"). Such a file is looked for before anything is
+        written.
+
+        Args:
+            portable_root: The installation directory on the drive (it may
+                not exist yet).
+
+        Raises:
+            USBCreationError: A file of an earlier installation, or of the
+                workspace, matches a manifest pattern and is too large.
+        """
+        import fnmatch
+
+        try:
+            entry = os.lstat(portable_root)
+        except OSError:
+            return  # a new drive
+        if self._is_link_like(entry) or not stat.S_ISDIR(entry.st_mode):
+            return  # refused with its own message by the directory claims
+        for path in self._workspace_regular_files(portable_root):
+            if path.name.startswith(".") or not any(
+                fnmatch.fnmatch(path.name, pattern) for pattern in self._HASH_MANIFEST_PATTERNS
+            ):
+                continue
+            try:
+                size = os.lstat(path).st_size
+            except OSError:
+                continue
+            if size > self._MAX_HASH_BYTES:
+                try:
+                    shown = str(path.relative_to(portable_root))
+                except ValueError:
+                    shown = path.name
+                raise USBCreationError(
+                    f"{sanitize_for_display(shown)[:200]} on the drive is larger than "
+                    f"{self._MAX_HASH_BYTES} bytes and would be part of the drive's hash "
+                    "manifest, which reads its files in full. Move that file off the drive "
+                    "(or rename it) and run create-usb again; nothing has been changed."
+                )
+
     def _manifest_digest(self, path: Path, shown: str) -> str:
         """The digest a manifest records for one file (gitlab#418).
 
@@ -3690,6 +3797,26 @@ fi
         digest = self._sha256_file(path)
         self._note_partial_coverage(path, shown, {})
         return digest
+
+    @staticmethod
+    def _size_differs(path: Path, recorded) -> bool:
+        """Whether a listed file has another size than its manifest recorded.
+
+        Args:
+            path: The file on the drive.
+            recorded: The recorded size, or None (a manifest of an earlier
+                release records none: nothing to compare).
+
+        Returns:
+            bool: True only for a recorded integer that differs from the
+            file's size now.
+        """
+        if isinstance(recorded, bool) or not isinstance(recorded, int):
+            return False
+        try:
+            return os.lstat(path).st_size != recorded
+        except OSError:
+            return True
 
     def _note_partial_coverage(self, path: Path, shown: str, results: Dict) -> None:
         """Record a verified file whose digest covers only its first part.
@@ -3767,6 +3894,7 @@ fi
             # contains no symlinks. The real source tree contains none, so this is
             # a safety net, not a functional restriction.
             checksums = {}
+            sizes: Dict[str, int] = {}
             for dirpath, dirnames, filenames in os.walk(str(portable_root), followlinks=False):
                 for name in list(dirnames):
                     full = os.path.join(dirpath, name)
@@ -3795,6 +3923,7 @@ fi
                         continue
                     if os.path.isfile(full):
                         checksums[rel] = self._manifest_digest(Path(full), rel)
+                        sizes[rel] = os.lstat(full).st_size
                     elif not os.path.isdir(full):
                         # A special file (FIFO/socket/device) is neither a legit
                         # tool file nor a directory; refuse rather than silently
@@ -3807,11 +3936,13 @@ fi
             # F13: hash the root-level autorun files (they live at the USB root,
             # above portable_root, and the OS auto-executes them on insert).
             root_checksums = {}
+            root_sizes: Dict[str, int] = {}
             if usb_root is not None:
                 for name in self._ROOT_AUTORUN_NAMES:
                     autorun_path = usb_root / name
                     if autorun_path.is_file():
                         root_checksums[name] = self._manifest_digest(autorun_path, name)
+                        root_sizes[name] = os.lstat(autorun_path).st_size
 
             # Create integrity data
             integrity_data = {
@@ -3821,6 +3952,13 @@ fi
                 "security_profile": self.security_profile.value,
                 "checksums": checksums,
                 "root_checksums": root_checksums,  # F13: root-level autorun.*
+                # gitlab#418: the size of every listed file. A digest covers
+                # the first _MAX_HASH_BYTES of a file; with the size recorded,
+                # anything appended to (or cut from) a listed file is seen
+                # whatever its length. Readers of earlier releases ignore
+                # these keys; a manifest without them is verified as before.
+                "sizes": sizes,
+                "root_sizes": root_sizes,
                 "file_count": len(checksums),
                 "hash_config": hash_config,  # Store hash configuration for verification
             }
@@ -3929,6 +4067,13 @@ fi
             # detection so pre-fix drives verify exactly as they did before.
             scan_version = integrity_data.get("scan_version", 1)
             root_checksums = integrity_data.get("root_checksums", {})
+            # gitlab#418: recorded by this release on; absent on older drives
+            recorded_sizes = integrity_data.get("sizes")
+            if not isinstance(recorded_sizes, dict):
+                recorded_sizes = {}
+            recorded_root_sizes = integrity_data.get("root_sizes")
+            if not isinstance(recorded_root_sizes, dict):
+                recorded_root_sizes = {}
 
             # Verify current checksums
             verification_results = {
@@ -3953,6 +4098,8 @@ fi
 
                 try:
                     current_hash = self._sha256_file(full_path)
+                    if self._size_differs(full_path, recorded_sizes.get(file_path)):
+                        current_hash = None  # a change of size is a change
                 except OSError:
                     # A listed name that is no longer a regular file -- a
                     # planted FIFO, a directory, a symlink out of the drive --
@@ -3979,6 +4126,8 @@ fi
                         continue
                     try:
                         autorun_hash = self._sha256_file(autorun_path)
+                        if self._size_differs(autorun_path, recorded_root_sizes.get(name)):
+                            autorun_hash = None
                     except OSError:
                         autorun_hash = None
                     if autorun_hash == expected_hash:
@@ -4563,7 +4712,8 @@ def main():
         script_dir = Path(__file__).parent
         lib_dir = script_dir / "openssl_encrypt_lib"
         workspace_dir = script_dir / "data"
-        workspace_dir.mkdir(exist_ok=True)
+        # a link at data/ itself would redirect everything below it
+        _claim_workspace_dir(workspace_dir)
 
         # Sealed-workspace commands operate on the vault directly (no CLI call).
         if operation in ("seal", "unlock"):
@@ -5050,14 +5200,7 @@ if __name__ == "__main__":
 
             # Files to hash for manifest
             files_to_hash = []
-            hash_patterns = [
-                "*.py",
-                "*.exe",
-                "openssl_encrypt",
-                "*.sh",
-                "*.bat",
-                "*.conf",
-            ]
+            hash_patterns = list(self._HASH_MANIFEST_PATTERNS)
 
             # gitlab#396: enumerated without looking through a link (the
             # tree includes the user's workspace) and read through the bounded

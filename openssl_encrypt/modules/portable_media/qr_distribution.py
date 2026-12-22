@@ -542,6 +542,25 @@ def owner_only_is_enforceable() -> bool:
     return bool(_HAS_WIN32)
 
 
+def _restrict_to_owner_on_windows(path: str) -> None:
+    """Apply the owner-only DACL to a file this module created (Windows).
+
+    Without pywin32 nothing can be applied; :func:`owner_only_is_enforceable`
+    tells callers so before they write private key material.
+
+    Args:
+        path: The file that was just created.
+    """
+    try:
+        from .. import file_permissions
+    except ImportError:
+        from openssl_encrypt.modules import file_permissions
+    if not getattr(file_permissions, "_HAS_WIN32", False):
+        return
+    dacl = file_permissions._build_dacl(file_permissions.PermissionLevel.OWNER_ONLY)
+    file_permissions._apply_dacl(str(path), dacl)
+
+
 def write_qr_image(image, path: str, private: bool = True) -> None:
     """Write one QR image to a file this call creates (gitlab#417).
 
@@ -567,54 +586,43 @@ def write_qr_image(image, path: str, private: bool = True) -> None:
         f"{shown} already exists. A key image is never written over an existing file "
         "or through a link: remove it or give another path."
     )
-    created = False
+    # One exclusive, binary, no-follow create for every platform. (O_BINARY:
+    # on Windows a descriptor opened without it is in text mode until a file
+    # object puts it into binary mode; a PNG must never pass through that.)
+    flags = (
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
-        if sys.platform == "win32":
+        # the umask applies: it can only take bits away, so a private image
+        # is never wider than 0600 and a public one never wider than the
+        # user's own umask allows
+        descriptor = os.open(path, flags, 0o600 if private else 0o644)
+    except FileExistsError:
+        raise exists from None
+    except OSError as error:
+        # nothing was created by this call: nothing is removed
+        raise QRImageTargetError(
+            f"{shown} cannot be created: {error.strerror or type(error).__name__}"
+        ) from None
+    created = True  # from here on the file at ``path`` is this call's
+    if private and sys.platform == "win32":
+        # the mode bits mean nothing there: restrict the file by its DACL
+        try:
+            _restrict_to_owner_on_windows(path)
+        except BaseException:
             try:
-                from ..file_permissions import PermissionLevel, create_secure_file
-            except ImportError:
-                from openssl_encrypt.modules.file_permissions import (
-                    PermissionLevel,
-                    create_secure_file,
-                )
-            level = (
-                PermissionLevel.OWNER_ONLY if private else PermissionLevel.OWNER_WRITE_PUBLIC_READ
-            )
-            if os.path.lexists(path):
-                raise exists
-            try:
-                descriptor = create_secure_file(path, level, exclusive=True)
-            except FileExistsError:
-                raise exists from None
-            except BaseException:
-                # created by this call (it did not exist a moment ago and the
-                # create was exclusive), but its protection failed: take it back
+                os.close(descriptor)
+            finally:
                 try:
                     os.unlink(path)
                 except OSError:
                     pass
-                raise
-        else:
-            flags = (
-                os.O_CREAT
-                | os.O_EXCL
-                | os.O_WRONLY
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-            )
-            # the umask applies: it can only take bits away, so a private
-            # image is never wider than 0600 and a public one never wider
-            # than the user's own umask allows
-            descriptor = os.open(path, flags, 0o600 if private else 0o644)
-        created = True
-    except FileExistsError:
-        raise exists from None
-    except QRImageTargetError:
-        raise
-    except OSError as error:
-        raise QRImageTargetError(
-            f"{shown} cannot be created: {error.strerror or type(error).__name__}"
-        ) from None
+            raise
     try:
         with os.fdopen(descriptor, "wb") as handle:
             image.save(handle, format="PNG")

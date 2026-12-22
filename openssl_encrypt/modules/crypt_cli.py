@@ -10023,6 +10023,15 @@ def main_with_args(args=None):
                 eprint(
                     f"  Created at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(result['created_at']))}"
                 )
+                # gitlab#418: said after the verdict, never part of it
+                if result.get("partially_covered_files"):
+                    _names = ", ".join(
+                        sanitize_for_display(n) for n in result["partially_covered_files"]
+                    )
+                    eprint(
+                        "  Not fully covered (counted as verified, but only the first 1 GiB "
+                        f"of each is checked; content beyond it is NOT): {_names}"
+                    )
                 return 0
             else:
                 eprint("✗ USB integrity verification FAILED")

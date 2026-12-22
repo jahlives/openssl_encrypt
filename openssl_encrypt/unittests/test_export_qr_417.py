@@ -311,5 +311,90 @@ class TestTheLibraryHelper(unittest.TestCase):
             self.assertEqual(handle.read(), "keep me")
 
 
+class TestTheImageFile(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, ignore_errors=True)
+
+    def test_the_written_image_is_the_image(self):
+        """Byte for byte a PNG: decoded again and compared pixel by pixel."""
+        from PIL import Image
+
+        from openssl_encrypt.modules.portable_media import qr_distribution
+
+        qr = qr_distribution.QRKeyDistribution().create_key_qr(b"key material \n\r\n" * 4, "k")
+        path = os.path.join(self.tmp, "k.png")
+        qr_distribution.save_qr_images(qr, path, private=True)
+        with Image.open(path) as loaded:
+            loaded.load()
+            self.assertEqual(loaded.format, "PNG")
+            original = qr.get_image() if hasattr(qr, "get_image") else qr
+            self.assertEqual(loaded.size, original.size)
+            self.assertEqual(
+                list(loaded.convert("1").getdata()), list(original.convert("1").getdata())
+            )
+
+    def test_the_file_is_opened_binary_exclusive_and_without_following(self):
+        """Where the platform has O_BINARY (Windows) it must be set: a
+        descriptor opened without it is in text mode."""
+        from PIL import Image
+
+        from openssl_encrypt.modules.portable_media import qr_distribution
+
+        seen = {}
+        real_open = os.open
+
+        def spying_open(path, flags, mode=0o777, **kw):
+            seen["flags"] = flags
+            return real_open(path, flags & ~0x8000_0000, mode, **kw)
+
+        with mock.patch.object(os, "O_BINARY", 0x8000_0000, create=True), mock.patch.object(
+            qr_distribution.os, "open", spying_open
+        ):
+            qr_distribution.write_qr_image(
+                Image.new("1", (8, 8)), os.path.join(self.tmp, "b.png"), private=True
+            )
+        self.assertTrue(seen["flags"] & 0x8000_0000)
+        self.assertTrue(seen["flags"] & os.O_EXCL)
+        if hasattr(os, "O_NOFOLLOW"):
+            self.assertTrue(seen["flags"] & os.O_NOFOLLOW)
+
+    def test_a_failed_create_removes_nothing(self):
+        """Only a file this call created is ever taken back."""
+        from PIL import Image
+
+        from openssl_encrypt.modules.portable_media import qr_distribution
+
+        path = os.path.join(self.tmp, "other.png")
+        with open(path, "w") as handle:
+            handle.write("somebody else's")
+
+        def refusing_open(*a, **k):
+            raise PermissionError(13, "Permission denied")
+
+        with mock.patch.object(qr_distribution.os, "open", refusing_open):
+            with self.assertRaises(qr_distribution.QRImageTargetError):
+                qr_distribution.write_qr_image(Image.new("1", (8, 8)), path, private=True)
+        with open(path) as handle:
+            self.assertEqual(handle.read(), "somebody else's")
+
+    def test_a_failed_protection_step_takes_the_new_file_back(self):
+        from PIL import Image
+
+        from openssl_encrypt.modules.portable_media import qr_distribution
+
+        path = os.path.join(self.tmp, "w.png")
+
+        def failing(_path):
+            raise OSError("no DACL")
+
+        with mock.patch.object(qr_distribution.sys, "platform", "win32"), mock.patch.object(
+            qr_distribution, "_restrict_to_owner_on_windows", failing
+        ):
+            with self.assertRaises(OSError):
+                qr_distribution.write_qr_image(Image.new("1", (8, 8)), path, private=True)
+        self.assertFalse(os.path.exists(path))
+
+
 if __name__ == "__main__":
     unittest.main()

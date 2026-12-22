@@ -37,13 +37,12 @@ PROBE = textwrap.dedent("""
         name = os.path.basename(argv[0]) if argv else ""
         if name in ("ldconfig", "gcc", "cc", "ld", "objdump", "pkg-config", "uname"):
             return True
-        # the RandomX availability probe: this interpreter importing one module
-        return (
-            len(argv) == 3
-            and argv[0] == sys.executable
-            and argv[1] == "-c"
-            and argv[2].startswith("import randomx")
-        )
+        # the RandomX availability probe: this interpreter, this exact program
+        return argv == [
+            sys.executable,
+            "-c",
+            'import randomx_native; randomx_native.RandomX; print("SUCCESS")',
+        ]
     class guarded_popen(real_popen):
         def __init__(self, cmd, *a, **k):
             argv = [cmd] if isinstance(cmd, str) else [str(c) for c in cmd]
@@ -52,6 +51,12 @@ PROBE = textwrap.dedent("""
                 raise OSError("blocked by the test")
             super().__init__(cmd, *a, **k)
     subprocess.Popen = guarded_popen
+    # ... and the ways around Popen: os.system, os.exec*, os.spawn*, os.posix_spawn
+    def audit(event, args):
+        if event in ("os.system", "os.exec", "os.spawn", "os.posix_spawn"):
+            calls.append(["os", event, str(args)[:200]])
+            raise OSError("blocked by the test")
+    sys.addaudithook(audit)
     def no_network(address, *a, **k):
         calls.append(["network", str(address)])
         raise OSError("blocked by the test")
@@ -100,6 +105,10 @@ class TestTheProbeItself(unittest.TestCase):
                         start([sys.executable, "-m", "pip", "install", "whirlpool-py311"])
                     except OSError:
                         pass
+                try:
+                    os.system("pip install whirlpool-py311")
+                except OSError:
+                    pass
                 print("PROBE " + json.dumps({"available": False, "calls": calls}))
                 """)
         )
@@ -109,9 +118,10 @@ class TestTheProbeItself(unittest.TestCase):
         lines = [line for line in done.stdout.splitlines() if line.startswith("PROBE ")]
         self.assertTrue(lines, done.stdout[-1000:] + done.stderr[-1000:])
         calls = json.loads(lines[-1][len("PROBE ") :])["calls"]
-        self.assertEqual(len(calls), 3, calls)
-        for call in calls:
+        self.assertEqual(len(calls), 4, calls)
+        for call in calls[:3]:
             self.assertIn("pip", call)
+        self.assertEqual(calls[3][:2], ["os", "os.system"])
 
 
 class TestImportingThePackageChangesNothing(unittest.TestCase):

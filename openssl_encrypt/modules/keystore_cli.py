@@ -4157,11 +4157,8 @@ def handle_create_usb_command(args):
 
             hash_config = default_usb_hash_config(args.security_profile)
             default_hash_config = True
-            eprint(
-                "Using the default key derivation for a new drive: "
-                + ", ".join(f"{name} x {rounds}" for name, rounds in sorted(hash_config.items()))
-                + " rounds (give hash or KDF options to choose another one)"
-            )
+            # what really ran is said after the creation: an existing drive
+            # may keep the derivation it was created with
 
         # Prepare options
         options = {
@@ -4182,6 +4179,29 @@ def handle_create_usb_command(args):
             default_hash_config=default_hash_config,
             **options,
         )
+
+        if default_hash_config and not result.get("key_derivation_kept"):
+            eprint(
+                "Used the default key derivation for a new drive: "
+                + ", ".join(
+                    f"{name} x {rounds}"
+                    for name, rounds in sorted(
+                        (result.get("key_derivation") or hash_config).items()
+                    )
+                )
+                + " rounds (give hash or KDF options to choose another one)"
+            )
+        elif result.get("key_derivation_kept"):
+            kept = result.get("key_derivation")
+            eprint(
+                "The drive kept the key derivation it was created with: "
+                + (
+                    ", ".join(f"{name} x {rounds}" for name, rounds in sorted(kept.items()))
+                    + " rounds"
+                    if kept
+                    else "PBKDF2-HMAC-SHA256 (no stored configuration)"
+                )
+            )
 
         if result["success"]:
             eprint("✅ Portable USB drive created successfully!")
@@ -4235,6 +4255,23 @@ def handle_create_usb_command(args):
         return 1
 
 
+def _report_partially_covered(result) -> None:
+    """Say which verified files are covered only in part (gitlab#418).
+
+    Args:
+        result: The result of ``verify_usb_integrity``.
+    """
+    partial = result.get("partially_covered_files") or []
+    if not partial:
+        return
+    eprint(
+        "\n⚠️  Not fully covered (counted as verified above, but only the first 1 GiB of "
+        "each of these files is checked; content beyond it is NOT):"
+    )
+    for file_path in partial:
+        eprint(f"      - {sanitize_for_display(str(file_path))}")
+
+
 def handle_verify_usb_command(args):
     """Handle verify-usb command"""
     if not USB_AVAILABLE:
@@ -4278,25 +4315,27 @@ def handle_verify_usb_command(args):
         if result["tampered_files"]:
             eprint("\n⚠️  Tampered files detected:")
             for file_path in result["tampered_files"]:
-                eprint(f"      - {file_path}")
+                eprint(f"      - {sanitize_for_display(str(file_path))}")
 
         if result["missing_file_list"]:
             eprint("\n⚠️  Missing files:")
             for file_path in result["missing_file_list"]:
-                eprint(f"      - {file_path}")
+                eprint(f"      - {sanitize_for_display(str(file_path))}")
 
         if result.get("added_file_list"):
             eprint("\n⚠️  Added files detected (not present at creation):")
             for file_path in result["added_file_list"]:
-                eprint(f"      - {file_path}")
+                eprint(f"      - {sanitize_for_display(str(file_path))}")
 
         if result["integrity_ok"]:
             eprint("\n✅ USB drive integrity verified successfully!")
             eprint(f"   Created: {time.ctime(result['created_at'])}")
+            _report_partially_covered(result)
             return 0
         else:
             eprint("\n❌ USB drive integrity check FAILED!")
             eprint("   The drive may have been tampered with or corrupted.")
+            _report_partially_covered(result)
             return 1
 
     except USBCreationError as e:

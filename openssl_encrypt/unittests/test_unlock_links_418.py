@@ -448,5 +448,99 @@ class TestTheDrivesOwnScript(_Drive):
         )
 
 
+class TestConfirmationReview(_Drive):
+    CONFIG = {"sha256": 2}
+    BOUND = 1024 * 1024
+
+    def _bound(self):
+        return mock.patch.object(usb_creator.USBDriveCreator, "_MAX_HASH_BYTES", self.BOUND)
+
+    def test_a_large_file_the_hash_manifest_would_read_is_refused_up_front(self):
+        """The hash manifest reads *.py, *.sh, *.conf ... in full; it used to
+        stop on a large one after the drive had been rewritten."""
+        self._create()
+        big = self.portable / "data" / "notes.conf"
+        big.write_bytes(b"x" * (self.BOUND + 1))
+        integrity = self.portable / self.creator.INTEGRITY_FILE
+        before = (integrity.read_bytes(), self.salt.read_bytes())
+        with self._bound():
+            with self.assertRaises(USBCreationError) as ctx:
+                self._create()
+        self.assertIn("notes.conf", str(ctx.exception))
+        self.assertIn("hash manifest", str(ctx.exception))
+        self.assertEqual((integrity.read_bytes(), self.salt.read_bytes()), before)
+        self.assertTrue(big.exists())
+
+    def test_a_large_file_no_manifest_pattern_matches_does_not_stop_the_creation(self):
+        self._create()
+        (self.portable / "data" / "movie.bin").write_bytes(b"x" * (self.BOUND + 1))
+        with self._bound():
+            self._create()
+
+    def test_the_size_of_every_listed_file_is_recorded_and_checked(self):
+        self._create()
+        listed = self.portable / "crypt.py"
+        good = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, self.CONFIG)
+        self.assertTrue(good["integrity_ok"], good)
+        # appended behind the part a digest would cover (bound = the file's size)
+        with mock.patch.object(
+            usb_creator.USBDriveCreator, "_MAX_HASH_BYTES", listed.stat().st_size
+        ):
+            with open(listed, "ab") as handle:
+                handle.write(b"# appended")
+            result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, self.CONFIG)
+        self.assertFalse(result["integrity_ok"], result)
+        self.assertIn("crypt.py", result["tampered_files"])
+
+    def test_a_manifest_without_sizes_is_verified_as_before(self):
+        self.assertFalse(usb_creator.USBDriveCreator._size_differs(Path(__file__), None))
+        self.assertFalse(usb_creator.USBDriveCreator._size_differs(Path(__file__), True))
+        self.assertFalse(usb_creator.USBDriveCreator._size_differs(Path(__file__), "12"))
+        size = os.lstat(__file__).st_size
+        self.assertFalse(usb_creator.USBDriveCreator._size_differs(Path(__file__), size))
+        self.assertTrue(usb_creator.USBDriveCreator._size_differs(Path(__file__), size + 1))
+        # end to end: a drive whose manifest has no sizes (as 1.4.9 wrote it)
+        real_dumps = usb_creator.json.dumps
+
+        def without_sizes(value, *a, **k):
+            if isinstance(value, dict) and "checksums" in value:
+                value = {k_: v for k_, v in value.items() if k_ not in ("sizes", "root_sizes")}
+            return real_dumps(value, *a, **k)
+
+        with mock.patch.object(usb_creator.json, "dumps", without_sizes):
+            self._create()
+        result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, self.CONFIG)
+        self.assertTrue(result["integrity_ok"], result)
+
+    def test_the_script_claims_the_workspace_directory_itself(self):
+        self._create()
+        script = (self.portable / "crypt.py").read_text(encoding="utf-8")
+        self.assertNotIn("workspace_dir.mkdir(exist_ok=True)", script)
+        self.assertIn("_claim_workspace_dir(workspace_dir)", script)
+        self.assertLess(
+            script.index("_claim_workspace_dir(workspace_dir)"),
+            script.index("if operation in ("),
+        )
+
+
+class TestTheUnlockClaim(_Vault):
+    @unittest.skipUnless(POSIX, "symbolic links")
+    def test_a_dangling_link_at_the_workspace_directory_is_a_refusal_not_a_crash(self):
+        self.data.rmdir()
+        os.symlink(self.tmp / "nowhere", self.data)
+        with self.assertRaises(USBCreationError):
+            self.unlock()
+        self.assertFalse((self.tmp / "nowhere").exists())
+
+    def test_only_the_workspace_level_is_created(self):
+        dest = self.tmp / "missing-a" / "missing-b" / "unlocked"
+        with self.assertRaises(USBCreationError):
+            self.creator._unlock_workspace_vault(self.vault, dest, self.key)
+        self.assertFalse((self.tmp / "missing-a").exists())
+        # one missing level (data/) is created
+        dest = self.tmp / "fresh-data" / "unlocked"
+        self.assertEqual(self.creator._unlock_workspace_vault(self.vault, dest, self.key), 3)
+
+
 if __name__ == "__main__":
     unittest.main()
