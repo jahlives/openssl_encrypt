@@ -849,7 +849,12 @@ def setup_encrypt_parser(subparser):
         required=True,
         help="Input file to encrypt",
     )
-    subparser.add_argument("--output", "-o", help="Output file (optional)")
+    subparser.add_argument(
+        "--output",
+        "-o",
+        help="Output file (optional). An existing file other than the input is refused, "
+        "not replaced.",
+    )
     subparser.add_argument(
         "--armor",
         "-a",
@@ -1246,7 +1251,12 @@ def setup_decrypt_parser(subparser):
         required=True,
         help="Input file to decrypt",
     )
-    subparser.add_argument("--output", "-o", help="Output file (optional)")
+    subparser.add_argument(
+        "--output",
+        "-o",
+        help="Output file (optional). An existing regular file of your own is replaced, "
+        "with a note; a link, a hard-linked file or another user's file is refused.",
+    )
     subparser.add_argument(
         "--overwrite",
         "-f",
@@ -1490,7 +1500,8 @@ def setup_rekey_parser(subparser):
     subparser.add_argument(
         "--output",
         "-o",
-        help="Output file (optional, default: rekey in-place)",
+        help="Output file (optional, default: rekey in-place). An existing file other than "
+        "the input is refused, not replaced.",
     )
 
     # Template selection group
@@ -2024,7 +2035,8 @@ def setup_shred_parser(subparser):
         "--recursive",
         "-r",
         action="store_true",
-        help="Process directories recursively when shredding",
+        help="Shred a directory with its content. Without it an empty directory is removed "
+        "and a directory that is not empty is refused.",
     )
 
 

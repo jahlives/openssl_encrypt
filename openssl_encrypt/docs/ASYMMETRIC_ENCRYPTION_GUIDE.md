@@ -21,10 +21,10 @@ First, create identities for yourself and your contacts:
 
 ```bash
 # Create your own identity
-openssl_encrypt identity create --name Alice --email alice@example.com
+openssl-encrypt identity create --name Alice --email alice@example.com
 
 # Create another identity (e.g., for a colleague)
-openssl_encrypt identity create --name Bob --email bob@example.com
+openssl-encrypt identity create --name Bob --email bob@example.com
 ```
 
 You'll be prompted to enter a passphrase to protect the private keys.
@@ -32,7 +32,7 @@ You'll be prompted to enter a passphrase to protect the private keys.
 ### 2. List Your Identities
 
 ```bash
-openssl_encrypt identity list
+openssl-encrypt identity list
 ```
 
 This shows all identities (both your own with private keys and contacts with public keys only).
@@ -40,7 +40,7 @@ This shows all identities (both your own with private keys and contacts with pub
 ### 3. Encrypt for a Recipient
 
 ```bash
-openssl_encrypt encrypt --input secret.txt --for Bob --sign-with Alice
+openssl-encrypt encrypt --input secret.txt --for-identity Bob --sign-with Alice
 ```
 
 This will:
@@ -52,7 +52,7 @@ This will:
 ### 4. Decrypt a File
 
 ```bash
-openssl_encrypt decrypt --input secret.txt.enc --key Bob --verify-from Alice
+openssl-encrypt decrypt --input secret.txt.enc --with-key Bob --verify-from Alice
 ```
 
 This will:
@@ -67,10 +67,10 @@ This will:
 
 ```bash
 # Basic identity
-openssl_encrypt identity create --name YourName --email your@email.com
+openssl-encrypt identity create --name YourName --email your@email.com
 
 # With custom algorithms
-openssl_encrypt identity create --name YourName \
+openssl-encrypt identity create --name YourName \
     --kem-algorithm ML-KEM-1024 \
     --sig-algorithm ML-DSA-87
 ```
@@ -85,10 +85,17 @@ openssl_encrypt identity create --name YourName \
 - `ML-DSA-65` (NIST Security Level 3, default)
 - `ML-DSA-87` (NIST Security Level 5)
 
+> **Note:** `encrypt --for-identity` and `--sign-with` wrap the file key with
+> ML-KEM-768 and sign with ML-DSA-65, whatever the identity was created with.
+> Keep the defaults for identities you use to encrypt files: with an
+> ML-KEM-1024 recipient or an ML-DSA-87 signer the encryption fails, and a
+> file written for an ML-KEM-512 recipient cannot be decrypted by that
+> recipient.
+
 ### Viewing Identity Details
 
 ```bash
-openssl_encrypt identity show Alice
+openssl-encrypt identity show Alice
 ```
 
 ### Exporting Public Keys
@@ -96,7 +103,7 @@ openssl_encrypt identity show Alice
 To share your public key with others:
 
 ```bash
-openssl_encrypt identity export --identity Alice --output alice_public.json
+openssl-encrypt identity export Alice --output alice_public.json
 ```
 
 Send `alice_public.json` to your contacts (via email, secure messaging, etc.).
@@ -106,7 +113,7 @@ Send `alice_public.json` to your contacts (via email, secure messaging, etc.).
 When you receive someone's public key:
 
 ```bash
-openssl_encrypt identity import --file bob_public.json
+openssl-encrypt identity import --file bob_public.json
 ```
 
 This adds Bob as a contact (public keys only).
@@ -115,7 +122,7 @@ If you already hold the document in memory rather than in a file, pipe it in
 with `--data-stdin`:
 
 ```bash
-cat bob_public.json | openssl_encrypt identity import --data-stdin
+cat bob_public.json | openssl-encrypt identity import --data-stdin
 ```
 
 There is deliberately no flag that takes the document as a command-line
@@ -127,7 +134,7 @@ Use `--alias` to file the contact under a name of your choosing instead of
 the one in the document:
 
 ```bash
-openssl_encrypt identity import --file bob_public.json --alias bob-work
+openssl-encrypt identity import --file bob_public.json --alias bob-work
 ```
 
 The alias is a local label only. Identities are pinned by fingerprint, not by
@@ -139,16 +146,16 @@ under a name you already have is refused unless you pass
 
 ```bash
 # With confirmation prompt
-openssl_encrypt identity delete Alice
+openssl-encrypt identity delete Alice
 
 # Skip confirmation
-openssl_encrypt identity delete Alice --force
+openssl-encrypt identity delete Alice --force
 
 # If a name exists as BOTH an own identity and a contact (possible on stores
 # written before 1.4.9), choose which entry to remove. The default removes
 # both: leaving one behind means the name silently resolves to the survivor.
-openssl_encrypt identity delete Alice --kind own      # keeps the contact
-openssl_encrypt identity delete Alice --kind contact  # keeps your identity
+openssl-encrypt identity delete Alice --kind own      # keeps the contact
+openssl-encrypt identity delete Alice --kind contact  # keeps your identity
 ```
 
 `identity list` reports such a collision. Deleting an own identity destroys
@@ -158,7 +165,7 @@ the identity store first.
 ### Changing Passphrases
 
 ```bash
-openssl_encrypt identity change-password Alice
+openssl-encrypt identity change-password Alice
 ```
 
 ## Advanced Usage
@@ -168,10 +175,10 @@ openssl_encrypt identity change-password Alice
 Encrypt for multiple recipients (all can decrypt):
 
 ```bash
-openssl_encrypt encrypt --input secret.txt \
-    --for Bob \
-    --for Charlie \
-    --for Diana \
+openssl-encrypt encrypt --input secret.txt \
+    --for-identity Bob \
+    --for-identity Charlie \
+    --for-identity Diana \
     --sign-with Alice
 ```
 
@@ -179,22 +186,26 @@ Each recipient can independently decrypt the file with their own private key.
 
 ### Custom Hash Configuration
 
-Use stronger key derivation:
+Add hash rounds to the key derivation of the file key (by default a
+recipient-mode file records none: the file key is derived from a random
+secret that is wrapped for each recipient, not from a passphrase):
 
 ```bash
-openssl_encrypt encrypt --input secret.txt \
-    --for Bob \
+openssl-encrypt encrypt --input secret.txt \
+    --for-identity Bob \
     --sign-with Alice \
     --sha512-rounds 10 \
-    --blake2b-rounds 5 \
-    --pbkdf2-iterations 200000
+    --blake2b-rounds 5
 ```
+
+The content of a recipient-mode file is always encrypted with AES-256-GCM;
+`--algorithm` and `--encryption-data` select nothing here.
 
 ### Skip Signature Verification (Not Recommended)
 
 ```bash
-openssl_encrypt decrypt --input secret.txt.enc \
-    --key Bob \
+openssl-encrypt decrypt --input secret.txt.enc \
+    --with-key Bob \
     --no-verify
 ```
 
@@ -205,7 +216,7 @@ openssl_encrypt decrypt --input secret.txt.enc \
 If the sender's public key is in your identity store:
 
 ```bash
-openssl_encrypt decrypt --input secret.txt.enc --key Bob
+openssl-encrypt decrypt --input secret.txt.enc --with-key Bob
 ```
 
 The tool will automatically find and verify Alice's signature if Alice is in your contacts.
@@ -247,7 +258,7 @@ This system uses a **Trust-On-First-Use (TOFU)** model:
 **Important**: Verify fingerprints out-of-band (phone call, video chat, etc.):
 
 ```bash
-openssl_encrypt identity show Bob
+openssl-encrypt identity show Bob
 ```
 
 Compare the fingerprint with the one Bob tells you directly.
@@ -258,10 +269,10 @@ Always verify signatures when decrypting:
 
 ```bash
 # Good - verifies signature
-openssl_encrypt decrypt --input file.enc --key Bob --verify-from Alice
+openssl-encrypt decrypt --input file.enc --with-key Bob --verify-from Alice
 
 # Dangerous - skips verification
-openssl_encrypt decrypt --input file.enc --key Bob --no-verify
+openssl-encrypt decrypt --input file.enc --with-key Bob --no-verify
 ```
 
 Signature verification ensures:
@@ -312,7 +323,7 @@ ERROR: Identity 'Alice' not found
 **Solution**: Create the identity or check spelling:
 
 ```bash
-openssl_encrypt identity list
+openssl-encrypt identity list
 ```
 
 ### "liboqs not available"
@@ -396,22 +407,22 @@ Alice wants to share a sensitive document with Bob and Charlie:
 
 ```bash
 # Alice encrypts
-openssl_encrypt encrypt --input report.pdf \
-    --for Bob \
-    --for Charlie \
+openssl-encrypt encrypt --input report.pdf \
+    --for-identity Bob \
+    --for-identity Charlie \
     --sign-with Alice \
     --output report.pdf.enc
 
 # Alice sends report.pdf.enc to Bob and Charlie
 
 # Bob decrypts
-openssl_encrypt decrypt --input report.pdf.enc \
-    --key Bob \
+openssl-encrypt decrypt --input report.pdf.enc \
+    --with-key Bob \
     --verify-from Alice
 
 # Charlie independently decrypts
-openssl_encrypt decrypt --input report.pdf.enc \
-    --key Charlie \
+openssl-encrypt decrypt --input report.pdf.enc \
+    --with-key Charlie \
     --verify-from Alice
 ```
 
@@ -421,36 +432,34 @@ Dev team shares credentials:
 
 ```bash
 # Export public keys
-openssl_encrypt identity export --identity DevLead --output devlead_public.json
+openssl-encrypt identity export DevLead --output devlead_public.json
 
 # Team members import
-openssl_encrypt identity import --file devlead_public.json
+openssl-encrypt identity import --file devlead_public.json
 
 # DevLead encrypts credentials for team
-openssl_encrypt encrypt --input credentials.txt \
-    --for Dev1 \
-    --for Dev2 \
-    --for Dev3 \
+openssl-encrypt encrypt --input credentials.txt \
+    --for-identity Dev1 \
+    --for-identity Dev2 \
+    --for-identity Dev3 \
     --sign-with DevLead
 ```
 
-### Example 3: Paranoid Security
+### Example 3: Additional Hash Rounds
 
-Maximum security configuration:
+Identities with the default algorithms (see the note under
+[Creating Identities](#creating-identities)) and extra hash rounds:
 
 ```bash
-# Create identity with strongest algorithms
-openssl_encrypt identity create --name SecureAlice \
-    --kem-algorithm ML-KEM-1024 \
-    --sig-algorithm ML-DSA-87
+# Create the identity (ML-KEM-768 / ML-DSA-65)
+openssl-encrypt identity create --name SecureAlice
 
-# Encrypt with maximum KDF rounds
-openssl_encrypt encrypt --input topsecret.txt \
-    --for SecureBob \
+# Encrypt with additional hash rounds
+openssl-encrypt encrypt --input topsecret.txt \
+    --for-identity SecureBob \
     --sign-with SecureAlice \
     --sha512-rounds 20 \
-    --blake2b-rounds 15 \
-    --pbkdf2-iterations 500000
+    --blake2b-rounds 15
 ```
 
 ## API Usage (Python)
@@ -498,7 +507,7 @@ A: Private keys are unrecoverable. This is by design for security. Always keep s
 
 **Q: Can I encrypt for myself?**
 
-A: Yes! Encrypt `--for Alice --sign-with Alice` to encrypt files for your own future use.
+A: Yes! Encrypt `--for-identity Alice --sign-with Alice` to encrypt files for your own future use.
 
 **Q: How secure is ML-KEM-768?**
 
@@ -514,8 +523,8 @@ A: Yes! Post-quantum algorithms protect the key exchange, but your passphrase pr
 
 ## Related Documentation
 
-- [Main README](../README.md)
-- [Security Policy](security.md)
+- [Main README](../../README.md)
+- [Security Policy](../../SECURITY.md)
 - [Algorithm Reference](algorithm-reference.md)
 
 ## Support

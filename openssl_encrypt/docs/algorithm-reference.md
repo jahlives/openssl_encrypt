@@ -333,6 +333,6 @@ Research → Evaluation → Implementation → Standardization → Deployment �
 
 ---
 
-This algorithm reference provides comprehensive information about all cryptographic algorithms in OpenSSL Encrypt. For implementation details, see the [Security Documentation](security.md).
+This algorithm reference provides comprehensive information about all cryptographic algorithms in OpenSSL Encrypt. For the security policy and advisories, see [SECURITY.md](../../SECURITY.md).
 
 **Last updated**: June 16, 2025

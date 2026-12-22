@@ -4,7 +4,7 @@
 
 OpenSSL Encrypt follows [Semantic Versioning (SemVer)](https://semver.org/) for version numbering and maintains comprehensive version history to track the evolution of cryptographic security features, post-quantum implementations, and security enhancements.
 
-**Current Version:** `1.4.5` (Production Release)
+**Current Version:** `1.4.10` (Production Release)
 
 **Development Status:** Production/Stable
 
@@ -26,7 +26,7 @@ OpenSSL Encrypt follows [Semantic Versioning (SemVer)](https://semver.org/) for 
   MPE, Token2 PIN+ R3.3+, or any compliant PIV smart card). Deterministic
   signing (Ed25519, RSA PKCS#1 v1.5) is normalized into a pepper via
   HKDF-SHA256; ECDSA/RSA-PSS are rejected. New flags:
-  `--hsm-pkcs11-lib`, `--hsm-piv-slot {9a,9c,9d,9e}`, `--hsm-biometric`.
+  `--hsm-pkcs11-lib`, `--hsm-piv-slot {9a,9d,9e}`, `--hsm-biometric`.
   Requires `python-pkcs11`. See [PIV_BACKEND](PIV_BACKEND.md).
 
 - **ASCII armor** (`encrypt --armor` / `-a`): PEM-style Base64 output that
@@ -52,7 +52,7 @@ OpenSSL Encrypt follows [Semantic Versioning (SemVer)](https://semver.org/) for 
   `--signer` to pin), reports which component(s) verified, and supports `--json`.
   New module `modules/file_signature.py`.
 
-### 1.4.5 (Current) - Dependency Security Updates
+### 1.4.5 - Dependency Security Updates
 **Release Date:** June 12, 2026
 **Status:** Production Release
 

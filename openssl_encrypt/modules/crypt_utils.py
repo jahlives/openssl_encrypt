@@ -1308,21 +1308,20 @@ def show_security_recommendations():
 
     eprint("2. Scrypt: Strong memory-hard function that offers good protection")
     eprint("   against custom hardware attacks.")
-    eprint("   - Recommended: --scrypt-n 16384 --scrypt-r 8 --scrypt-p 1\n")
+    eprint("   - Recommended: --enable-scrypt --scrypt-n 16384 --scrypt-r 8 --scrypt-p 1\n")
 
     eprint("3. SHA3-256: Modern, NIST-standardized hash function with strong security properties.")
     eprint("   More resistant to length extension attacks than SHA-2 family (SHA-256/SHA-512).")
     eprint("   - Recommended: --sha3-256-rounds 10000 to 50000 for good security\n")
 
-    eprint("4. PBKDF2: Widely compatible but less resistant to hardware attacks.")
-    eprint("   - Minimum recommended: --pbkdf2-iterations 600000\n")
+    eprint("4. PBKDF2: Deprecated. Files that use it can still be decrypted, but encrypt")
+    eprint("   refuses --pbkdf2-iterations. Use Argon2id (see 1.) or the default profile")
+    eprint("   (--standard).\n")
 
     eprint("Combining Hash Algorithms:")
     eprint("-------------------------")
     eprint("You can combine multiple algorithms for defense in depth:")
-    eprint(
-        "Example: --enable-argon2 --argon2-time 3 --sha3-256-rounds 10000 --pbkdf2-iterations 100000\n"
-    )
+    eprint("Example: --enable-argon2 --argon2-time 3 --sha3-256-rounds 10000\n")
 
     # Check Argon2 availability and show appropriate message
     from .crypt_core import check_argon2_support

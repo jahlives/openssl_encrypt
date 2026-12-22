@@ -206,7 +206,7 @@ signs a deterministic challenge derived from the salt, and the signature is
 normalized into a pepper via HKDF-SHA256 — so the same key on multiple devices
 always yields identical peppers. Only deterministic signature schemes are
 allowed (Ed25519, RSA PKCS#1 v1.5); ECDSA and RSA-PSS are rejected. It uses its
-own flags (`--hsm-pkcs11-lib`, `--hsm-piv-slot {9a,9c,9d,9e}`, `--hsm-biometric`)
+own flags (`--hsm-pkcs11-lib`, `--hsm-piv-slot {9a,9d,9e}`, `--hsm-biometric`)
 and requires `python-pkcs11`. See [PIV_BACKEND.md](PIV_BACKEND.md) for full setup.
 
 ## Future HSM Support

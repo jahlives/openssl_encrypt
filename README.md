@@ -64,7 +64,7 @@ For deep-dives into the cryptographic design and security policies of this proje
 
 - **Security fixes (1.4.10)**: this release resolves the advisories 2026-44 to 2026-68 in [SECURITY.md](SECURITY.md) — among them: `encrypt --algorithm X` without a hash or KDF option wrote the default cascade instead of X since 1.4.2, so a request for `ml-kem-*-hybrid` produced a file without post-quantum protection (ADVISORY 2026-57 — check such files with `info` and re-encrypt them); files encrypted by 1.4.2 to 1.4.9 with a RandomX option but without `--enable-randomx` can have a key that does not depend on the password (ADVISORY 2026-56 — check such files with `info` and re-encrypt them); a cascade file's key re-wrap reused per-layer keys and nonces; GPG signature verification matched a fingerprint by suffix; asymmetric decrypt echoed the plaintext to stdout; the default `encrypt` route applied no password policy; a crafted header could hide KDF cost from the decrypt ceilings; the key of a portable drive was a single SHA-256 when its configuration asked for stages the drive does not run; `--argon2-preset` given alone never ran Argon2; and the plugin "sandbox" did not contain plugin code. Found by the pre-release review of 1.4.10 itself: in a signed recipient-mode file written by 1.4.9 another recipient could replace the content while the signature still verified (ADVISORY 2026-60); an in-place `rekey` of an ASCII-armored file reported success and left the file under its old password (ADVISORY 2026-62 — repeat such rekeys); `rekey` silently dropped a file's hardware token or remote pepper (ADVISORY 2026-61 — check rekeyed files with `info`); a PBKDF2 count from a template or the API was recorded and counted as key stretching although the default derivation never runs PBKDF2 (ADVISORY 2026-63 — `info` marks such files "recorded, not applied"); several failures exited with status 0 (ADVISORY 2026-64); `shred` of a directory without `--recursive` destroyed the tree (ADVISORY 2026-65); and output files were written through a link planted at the output name (ADVISORY 2026-67). Upgrading is recommended; SECURITY.md says for each advisory whether existing files, drives or credentials need action.
 - **Everything 1.4.9 can decrypt, 1.4.10 can decrypt**: the fixes refuse to *write* weak or unreadable data and warn about existing data; they do not strand it. Where an earlier release silently skipped a key-derivation stage or substituted a hash, decryption reproduces that with a warning that names the problem (some cases need the documented recovery setting, which the error message names). `derive-password` keeps deriving the values 1.4.9 derived and warns about options that never had an effect. `info` reports, without your password, which files should be re-encrypted before moving to 1.5.
-- **Command lines that behave differently (1.4.10)**: `rekey` of a file bound to a hardware token or remote pepper refuses unless the second factor is given again or `--allow-drop-second-factor` is; `encrypt -o` and `rekey -o` refuse an existing output file, while `decrypt` still replaces an existing file of your own and says so; an output name that is a link to a regular file, a hard-linked file or another user's file is refused; `shred` refuses a populated directory without `--recursive` and any link to a directory; `--keyring-store` stores the password only after success (the new one on `rekey`); `encrypt --for-identity` always uses AES-256-GCM and says so when another cipher is requested; `keystore export-qr` warns unless `--public-only` or the new `--include-private` is given; a template with a PBKDF2 count is refused on the default derivation; with `CRYPT_PASSWORD` exported an explicit password option is still ignored, as before, but now with a warning (the 1.5 line uses the option). Failures that used to exit 0 now exit 1.
+- **Command lines that behave differently (1.4.10)**: `rekey` of a file bound to a hardware token or remote pepper refuses unless the second factor is given again or `--allow-drop-second-factor` is; `encrypt -o` and `rekey -o` refuse an existing output file, while `decrypt` still replaces an existing file of your own and says so; an output name that is a link to a regular file, a hard-linked file or another user's file is refused; `shred` refuses a populated directory without `--recursive` and any link to a directory; `--keyring-store` stores the password only after success (the new one on `rekey`); `encrypt --for-identity` always uses AES-256-GCM and says so when another cipher is requested; `keystore export-qr` without `--public-only` and without the new `--include-private` still exports the private key, as before, but now warns that the image holds it unencrypted and that the 1.5 line refuses this command line; `--include-private` exports the private key with the same warning about the unencrypted image, `--public-only` exports the public key only, and the two together are refused; a template with a PBKDF2 count is refused on the default derivation; with `CRYPT_PASSWORD` exported an explicit password option is still ignored, as before, but now with a warning (the 1.5 line uses the option). Failures that used to exit 0 now exit 1.
 - **Key derivation fails closed (1.4.10)**: a configured Argon2, Balloon, Scrypt, HKDF or RandomX stage that cannot run stops the encryption instead of silently deriving a weaker key; hash options that were recorded but never applied are refused; the writer refuses combinations whose output no reader accepts (the historical `hqc-*`, `mayo-*` and `cross-*` hybrids are read-only now — use `ml-kem-*-hybrid`).
 - **Plugins are trusted code, and processor plugins are confined (1.4.10)**: see [Plugin trust model](#plugin-trust-model). On Linux the worker process for pre- and post-processor plugins is confined by the kernel to the capabilities the plugin declared.
 - **Keystore writes are locked and atomic (1.4.10)**: two runs adding a key at the same time no longer lose one, and `encrypt`/`decrypt` in the sub-command form honour `--keystore-path` and the other keystore options (they were silently ignored). Write `--keystore-password` in full; the abbreviation `--keystore-pass` is ambiguous there now.
@@ -283,7 +283,7 @@ Centralized cryptographic algorithm registration and validation framework.
   devices always yields identical peppers. Algorithm-agnostic across
   Ed25519 and RSA-2048/3072/4096; non-deterministic schemes (ECDSA,
   RSA-PSS) are rejected. New flags: `--hsm-pkcs11-lib PATH` (required),
-  `--hsm-piv-slot {9a,9c,9d,9e}`, `--hsm-biometric`. Requires
+  `--hsm-piv-slot {9a,9d,9e}` (9c is refused), `--hsm-biometric`. Requires
   `python-pkcs11` (`pip install -r requirements-hsm.txt`). See
   [PIV_BACKEND.md](openssl_encrypt/docs/PIV_BACKEND.md) for setup.
 - **OnlyKey support** (`--hsm onlykey` / `--hsm onlykey-only`, slots 1..12)
@@ -296,17 +296,17 @@ Centralized cryptographic algorithm registration and validation framework.
 
 ### `info` action — encrypted file inspection with CLI reconstruction
 
-`openssl_encrypt info <file>` reads the metadata of an encrypted file
+`openssl-encrypt info -i <file>` reads the metadata of an encrypted file
 without decrypting it. In addition to the human-readable summary, the
 output now ends with a "Reconstructed CLI" section showing the
-`openssl_encrypt encrypt` command that would produce equivalent
+`encrypt` command line that would produce equivalent
 encryption settings on a fresh file. Salt and per-file random values
 are deliberately NOT reconstructed (only the deterministic
 configuration: cipher / cascade chain, KDFs, hash rounds, HSM binding,
 pepper).
 
 ```bash
-$ openssl_encrypt info myfile.enc
+$ openssl-encrypt info -i myfile.enc
 File Information:
   Format Version:    9
   ...
@@ -335,22 +335,22 @@ encryption, encrypted archives) from a memorable input.
 ```bash
 # Basic: derive a 32-byte key from a password (auto-generated salt
 # echoed to stderr so you can reproduce)
-openssl_encrypt derive-password --enable-argon2 --argon2-rounds 10
+openssl-encrypt derive-password --enable-argon2 --argon2-rounds 10
 
 # Reproducible (specify the salt)
-openssl_encrypt derive-password --salt 0123456789abcdef0123456789abcdef \
+openssl-encrypt derive-password --salt 0123456789abcdef0123456789abcdef \
     --enable-argon2 --argon2-rounds 10
 
 # Confirm the password twice — guards against typos that would
 # silently produce a wrong-but-valid-looking output
-openssl_encrypt derive-password --confirm --enable-argon2 --argon2-rounds 10
+openssl-encrypt derive-password --confirm --enable-argon2 --argon2-rounds 10
 
 # Mix in a hardware token: same password + same salt + same hardware
 # secret = same output. Re-provisioning the token changes the output
 # (a stderr reminder fires when --hsm is used without --salt).
-openssl_encrypt derive-password --hsm yubikey --salt 0123...abcdef \
+openssl-encrypt derive-password --hsm yubikey --salt 0123...abcdef \
     --enable-argon2 --argon2-rounds 10
-openssl_encrypt derive-password --hsm onlykey --hsm-slot 3 --salt 0123...abcdef \
+openssl-encrypt derive-password --hsm onlykey --hsm-slot 3 --salt 0123...abcdef \
     --enable-argon2 --argon2-rounds 10
 ```
 
@@ -384,13 +384,13 @@ alternative to character-based generation:
 
 ```bash
 # Default: 10 words from the bundled EFF Large Wordlist (~129 bits of entropy)
-openssl_encrypt generate-password --dice
+openssl-encrypt generate-password --dice
 
 # Customize word count and separator
-openssl_encrypt generate-password --dice --dice-count 7 --dice-sep -
+openssl-encrypt generate-password --dice --dice-count 7 --dice-sep -
 
 # Bring your own wordlist (EFF format or plain text)
-openssl_encrypt generate-password --dice --dice-list ~/my-wordlist.txt
+openssl-encrypt generate-password --dice --dice-list ~/my-wordlist.txt
 ```
 
 The bundled wordlist is the [EFF Large Wordlist for Passphrases](https://www.eff.org/dice)
@@ -409,16 +409,16 @@ or an interactive prompt (in that order of precedence).
 
 ```bash
 # Interactive prompt; human-readable report on stderr
-openssl_encrypt check-password
+openssl-encrypt check-password
 
 # From an environment variable, JSON report on stdout
-CRYPT_PASSWORD='correct horse battery staple' openssl_encrypt check-password --json
+CRYPT_PASSWORD='correct horse battery staple' openssl-encrypt check-password --json
 
 # Use as a scriptable gate: non-zero exit if it fails the policy
-echo -n "$pw" | openssl_encrypt check-password --password-policy paranoid --strict-strength
+echo -n "$pw" | openssl-encrypt check-password --password-policy paranoid --strict-strength
 
 # Quick check via -p (discouraged: visible in shell history and process list)
-openssl_encrypt check-password -p 'candidate-password'
+openssl-encrypt check-password -p 'candidate-password'
 ```
 
 Pattern-aware detection uses the optional `zxcvbn` package when installed and a
@@ -720,7 +720,7 @@ Hybrid encryption combining classical symmetric ciphers with post-quantum KEMs:
 |Scrypt  |Memory-hard       |✅ Supported   |GPU-resistant               |
 |HKDF    |Extract-and-expand|✅ Supported   |Key expansion               |
 |RandomX |CPU-hard          |✅ Supported   |Anti-ASIC (from Monero)     |
-|PBKDF2  |Iterative         |⚠ Deprecated  |Warns on use; still in `--quick`|
+|PBKDF2  |Iterative         |⚠ Deprecated  |In no profile; `encrypt` refuses `--pbkdf2-iterations`|
 
 ### Hash Functions
 
@@ -1013,13 +1013,19 @@ python -m openssl_encrypt.modules.keystore_cli --keystore keys.pqc list-keys
 ---
 ## Configuration Templates
 
-Pre-configured security profiles in `templates/`:
+Built-in security profiles, selected with `--quick`, `--standard` or `--paranoid`
+(`--standard` is what `encrypt` uses when no hash or KDF option is given):
 
-|Template       |Use Case                      |KDF                                          |Time |
-|---------------|------------------------------|---------------------------------------------|-----|
-|`quick.json`   |Fast encryption, good security|PBKDF2 (100k) + SHA-256/SHA3-512 rounds      |~1s  |
-|`standard.json`|Balanced (default)            |Argon2id + Scrypt + SHA/BLAKE/SHAKE rounds   |~5s  |
-|`paranoid.json`|Maximum security              |Argon2id + Scrypt + extended hash-round chain|~60s+|
+|Option      |Use Case                      |Key derivation                                                              |Cipher                                 |Time   |
+|------------|------------------------------|----------------------------------------------------------------------------|---------------------------------------|-------|
+|`--quick`   |Fast encryption, good security|Argon2id (32 MB) + SHA-256/SHA3-512 rounds                                  |AES-GCM-SIV                            |~1-2s  |
+|`--standard`|Balanced (default)            |Argon2id (64 MB, 10 rounds) + RandomX (light) + SHA3-512/BLAKE3 rounds      |AES-256-GCM → ChaCha20-Poly1305 cascade|~10-20s|
+|`--paranoid`|Maximum security              |Argon2id (128 MB, 200 rounds) + Scrypt + Balloon + extended hash-round chain|XChaCha20-Poly1305                     |~60s+  |
+
+No profile uses PBKDF2. `--template NAME` loads `NAME.json` (or `.yaml` / `.yml`) from
+`openssl_encrypt/templates/`; the `quick.json`, `standard.json` and `paranoid.json` shipped
+there are separate files with their own settings (`--template standard` is not `--standard`).
+See the [User Guide](openssl_encrypt/docs/user-guide.md#security-templates).
 ---
 ## Project Structure
 
@@ -1041,7 +1047,7 @@ openssl_encrypt/
 │   ├── password_policy.py   # Password validation
 │   ├── dbus_service.py      # D-Bus integration (Linux)
 │   └── plugin_system/       # Plugin loading, signature gate, worker confinement
-├── unittests/               # Modularized test suite (6100+ tests, domain-specific files)
+├── unittests/               # Modularized test suite (7200+ tests, domain-specific files)
 │   └── testfiles/           # Test vectors (password: 1234)
 ├── templates/               # Security profiles
 └── docs/                    # Documentation

@@ -223,10 +223,7 @@ print(oqs.get_enabled_kem_mechanisms())
 
 #### Whirlpool Hash Algorithm
 
-The package automatically installs the appropriate Whirlpool module for your Python version:
-
-- **Python 3.11+**: `whirlpool-py311>=1.0.0`
-- **Python 3.10 and below**: `Whirlpool`
+The package requires Python 3.11 or higher and installs the Whirlpool module `whirlpool-py311>=1.0.0` as a dependency.
 
 If you encounter installation issues, see the [Whirlpool Troubleshooting](#whirlpool-troubleshooting) section.
 
@@ -347,7 +344,7 @@ python -m openssl_encrypt.crypt ACTION [OPTIONS]
 
 | Option | Algorithm | Description |
 |--------|-----------|-------------|
-| `--algorithm fernet` | Fernet | AES-128-CBC with HMAC (default) |
+| `--algorithm fernet` | Fernet | AES-128-CBC with HMAC. The parser default, but only written when you give a hash or KDF option yourself; without one, `encrypt` uses the Standard profile and writes its AES-256-GCM → ChaCha20-Poly1305 cascade (see [Security Templates](#security-templates)) |
 | `--algorithm aes-gcm` | AES-GCM | AES-256 with authentication |
 | `--algorithm aes-gcm-siv` | AES-GCM-SIV | Nonce-misuse resistant |
 | `--algorithm chacha20-poly1305` | ChaCha20-Poly1305 | Stream cipher alternative |
@@ -559,9 +556,9 @@ Pre-configured security profiles for different use cases:
 - **Security Level**: Good
 - **Performance**: High
 - **Configuration**:
-  - Argon2id: 512MB memory, 2 iterations
-  - Single-layer key derivation
-  - PBKDF2: 50,000 iterations
+  - Argon2id: 32 MB memory, time cost 2, parallelism 2, 1 round
+  - Hash rounds: SHA-256 (1,000), SHA3-512 (10,000)
+  - Cipher: AES-GCM-SIV
 
 ```bash
 python -m openssl_encrypt.crypt encrypt -i file.txt --quick
@@ -572,9 +569,10 @@ python -m openssl_encrypt.crypt encrypt -i file.txt --quick
 - **Security Level**: High
 - **Performance**: Medium
 - **Configuration**:
-  - Argon2id: 1GB memory, 3 iterations
-  - PBKDF2: 100,000 iterations
-  - BLAKE2b file hashing
+  - Argon2id: 64 MB memory, time cost 3, parallelism 4, 10 rounds
+  - RandomX: light mode, 10 rounds
+  - Hash rounds: SHA3-512 (10,000), BLAKE3 (10,000)
+  - Cipher: two-layer cascade, AES-256-GCM then ChaCha20-Poly1305
 
 ```bash
 python -m openssl_encrypt.crypt encrypt -i file.txt --standard
@@ -585,43 +583,63 @@ python -m openssl_encrypt.crypt encrypt -i file.txt
 ### Paranoid Template
 - **Use Case**: Maximum security for highly sensitive data
 - **Security Level**: Maximum
-- **Performance**: Low
+- **Performance**: Low (about a minute or more per file)
 - **Configuration**:
-  - Argon2id: 2GB memory, 4 iterations
-  - Multiple KDF layers (Argon2 + PBKDF2 + Scrypt)
-  - All available hash functions
-  - Extended key derivation chains
+  - Argon2id: 128 MB memory, time cost 4, parallelism 8, 200 rounds
+  - Scrypt (n=256, r=16, p=2) and Balloon (space cost 65536, time cost 3), each run once
+  - Hash rounds: SHA-512, SHA-256 and SHA3-256 (10,000 each), SHA3-512 (800,000), BLAKE2b (800,000), SHAKE-256 (400,000)
+  - Cipher: XChaCha20-Poly1305
 
 ```bash
 python -m openssl_encrypt.crypt encrypt -i top_secret.txt --paranoid
 ```
 
+No profile uses PBKDF2. In all three the stages are computed independently
+from the password and combined (`info` on the encrypted file lists every
+stage and its parameters).
+
 ### Custom Templates
 
-Create custom templates in the `./templates` directory:
+`--template NAME` loads `NAME.json` (or `NAME.yaml` / `NAME.yml`) from the
+`templates` directory of the installed package. `NAME` is a file name without
+extension, not a path. The settings go into a `hash_config` object, which must
+name `type` and `algorithm` and enable at least one hash or KDF stage.
+`pbkdf2_iterations` must be 0 (or absent): the default key derivation does not
+run PBKDF2 and refuses a count.
 
 ```bash
+# Locate the template directory of the installed package
+TEMPLATE_DIR=$(python -c "import openssl_encrypt, os; print(os.path.join(os.path.dirname(openssl_encrypt.__file__), 'templates'))")
+
 # Create a custom template file
-cat > ./templates/my_template.json << EOF
+cat > "$TEMPLATE_DIR/my_template.json" << EOF
 {
-    "argon2": {
-        "enabled": true,
-        "rounds": 5,
-        "memory_cost": 1048576,
-        "time_cost": 3
-    },
-    "pbkdf2": {
-        "enabled": true,
-        "iterations": 200000
-    },
-    "sha256": 1000000,
-    "blake2b": 500000
+    "hash_config": {
+        "sha3_512": 100000,
+        "blake2b": 100000,
+        "argon2": {
+            "enabled": true,
+            "time_cost": 3,
+            "memory_cost": 262144,
+            "parallelism": 4,
+            "hash_len": 32,
+            "type": 2,
+            "rounds": 1
+        },
+        "pbkdf2_iterations": 0,
+        "type": "id",
+        "algorithm": "aes-gcm-siv"
+    }
 }
 EOF
 
 # Use your custom template
 python -m openssl_encrypt.crypt encrypt -i file.txt --template my_template
 ```
+
+The package also ships `quick.json`, `standard.json` and `paranoid.json` in
+that directory. They are separate files with their own settings:
+`--template standard` is not the same configuration as `--standard`.
 
 ## Advanced Features
 
@@ -790,9 +808,10 @@ pip install whirlpool-py311  # For Python 3.11+
 # Use quick template for lower memory usage
 python -m openssl_encrypt.crypt encrypt -i file.txt --quick
 
-# Or reduce Argon2 memory
-python -m openssl_encrypt.crypt encrypt -i file.txt \
-    --enable-argon2 --argon2-memory 524288  # 512MB instead of 1GB
+# Or set the Argon2 memory yourself (in KiB; the default profile uses
+# 65536 = 64 MB and additionally runs RandomX)
+python -m openssl_encrypt.crypt encrypt -i file.txt --algorithm aes-gcm-siv \
+    --enable-argon2 --argon2-memory 32768  # 32 MB
 ```
 
 **Problem**: GUI doesn't start
@@ -822,9 +841,9 @@ python -m openssl_encrypt.crypt encrypt -i file.txt --algorithm chacha20-poly130
 # Use quick template
 python -m openssl_encrypt.crypt encrypt -i file.txt --quick
 
-# Reduce hash iterations
-python -m openssl_encrypt.crypt encrypt -i file.txt \
-    --pbkdf2-iterations 50000
+# Set the key-derivation cost yourself instead of using a profile
+python -m openssl_encrypt.crypt encrypt -i file.txt --algorithm aes-gcm-siv \
+    --enable-argon2 --argon2-time 2 --argon2-memory 65536
 ```
 
 #### Post-Quantum Issues
@@ -952,6 +971,6 @@ python -m openssl_encrypt.crypt decrypt -i file.enc --debug
 
 ---
 
-This user guide provides comprehensive information for using OpenSSL Encrypt effectively and securely. For advanced security topics, refer to the [Security Documentation](security.md).
+This user guide provides comprehensive information for using OpenSSL Encrypt effectively and securely. For the security policy and advisories, refer to [SECURITY.md](../../SECURITY.md).
 
 **Last updated**: March 5, 2026

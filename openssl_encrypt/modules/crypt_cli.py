@@ -6699,7 +6699,7 @@ def _streaming_options_without_effect(args) -> Optional[str]:
     if not given:
         return None
     if getattr(args, "for_identity", None):
-        why = "encryption to a recipient (--for) never uses chunked streaming"
+        why = "encryption to a recipient (--for-identity) never uses chunked streaming"
     else:
         source = getattr(args, "input", None)
         if not isinstance(source, str) or os.path.isfile(source):

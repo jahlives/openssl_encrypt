@@ -23,7 +23,7 @@ usage() {
     echo "Examples:"
     echo "  $0                                   # Build only (for build-remote.sh)"
     echo "  $0 --local-install                   # Build and install as stable"
-    echo "  $0 --local-install --version 1.4.9   # Build and install as 1.4.9-stable"
+    echo "  $0 --local-install --version 1.4.10  # Build and install as 1.4.10-stable"
     echo "  $0 --local-install --branch my-test  # Build and install as branch my-test"
     echo "  $0 --dev-install                     # Build and install as development (recommended for testing)"
 }
