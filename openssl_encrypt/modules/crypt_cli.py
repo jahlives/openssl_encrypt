@@ -8831,6 +8831,15 @@ def _reset_per_run_state(args) -> None:
             pass
 
 
+#: A recipient-mode file reached its decryption without an identity: none was
+#: named, and none was found for it automatically (gitlab#427).
+_NO_IDENTITY_FOR_RECIPIENT_FILE = (
+    "ERROR: this file is encrypted to an identity, but none was named and none could be "
+    "found for it automatically. Name the identity to decrypt with: --with-key NAME "
+    "(for a hidden header with a second password, give that password as well)."
+)
+
+
 class _DispatchFailed(BaseException):
     """A dispatch branch failed after it reported why (gitlab#420).
 
@@ -8846,6 +8855,10 @@ def main_with_args(args=None):
     reset_emitted()
     # gitlab#423: no output claim of an earlier run in this process applies
     forget_all_output_claims()
+    # gitlab#427: the header of the input is peeled once per run
+    from .crypt_core import clear_hidden_peel_cache, start_hidden_peel_cache
+
+    start_hidden_peel_cache()
     # gitlab#415: nor what that run noted for itself on a namespace that is
     # handed in again (the armored input it was rebound from, a pending
     # keyring store, the commit flag of a rekey, ...)
@@ -12286,7 +12299,12 @@ def main_with_args(args=None):
         try:
             # gitlab#427: what the command line says about the format decides
             # whether a header is peeled at all
-            encryption_info = detect_encryption_type(args.input, _hidden_for_decrypt(args))
+            # ... and with the second password the header of a KEYED hidden
+            # file is peeled too: its identity was never found here, and the
+            # run ended with a message that said this could not happen
+            encryption_info = detect_encryption_type(
+                args.input, _hidden_for_decrypt(args), _hidden_second_password
+            )
         except Exception as e:
             # If detection fails, assume symmetric and continue
             if args.debug:
@@ -16004,7 +16022,7 @@ def main_with_args(args=None):
                                 # Note: key_identity should already be set by auto-detection
                                 if not hasattr(args, "key_identity") or not args.key_identity:
                                     eprint(
-                                        "ERROR: No matching identity found. This should not happen after auto-detection.",
+                                        _NO_IDENTITY_FOR_RECIPIENT_FILE,
                                         file=sys.stderr,
                                     )
                                     sys.exit(1)
@@ -16270,7 +16288,7 @@ def main_with_args(args=None):
                             # Note: key_identity should already be set by auto-detection
                             if not hasattr(args, "key_identity") or not args.key_identity:
                                 eprint(
-                                    "ERROR: No matching identity found. This should not happen after auto-detection.",
+                                    _NO_IDENTITY_FOR_RECIPIENT_FILE,
                                     file=sys.stderr,
                                 )
                                 sys.exit(1)
@@ -17700,6 +17718,7 @@ def main_with_args(args=None):
         # gitlab#423: committed or released, nothing of this run is a claim any
         # more (a long-lived process judged a later run by these entries)
         forget_all_output_claims()
+        clear_hidden_peel_cache()  # gitlab#427: nor a peeled header
 
     # Exit with appropriate code
     # One document per JSON invocation (gitlab#270 F4): a failed operation

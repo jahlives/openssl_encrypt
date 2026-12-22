@@ -16165,6 +16165,60 @@ _HIDDEN_DETECT_CAP = 4 * 1024 * 1024  # bound on bytes scanned to classify a fil
 _HIDDEN_KEEP_READING_RE = re.compile(rb"^[A-Za-z0-9+/=]*$")
 
 
+#: The peeled hidden headers of the running command line (gitlab#427): None
+#: outside a run - library callers peel every time - or a dict with a random
+#: key for this run and the entries. The second password is never stored: an
+#: entry is found by a MAC of it under the run's key.
+_peel_cache: Optional[dict] = None
+
+
+def start_hidden_peel_cache() -> None:
+    """Begin a run of the command line: peeled headers are kept until it ends."""
+    global _peel_cache
+    _peel_cache = {"key": os.urandom(32), "entries": {}}
+
+
+def clear_hidden_peel_cache() -> None:
+    """End a run: forget every peeled header and the key they were filed under."""
+    global _peel_cache
+    if _peel_cache is not None:
+        _peel_cache["entries"].clear()
+        _peel_cache["key"] = b""
+    _peel_cache = None
+
+
+def _peel_cache_key(input_file, second_password, hidden_header, secure_mode):
+    """The cache key of a header peel, or None when nothing is cached.
+
+    The file is identified by device, inode, size and modification time, so a
+    file that changed is peeled again.
+
+    Args:
+        input_file: Path of the file.
+        second_password: The second password as bytes, or None.
+        hidden_header: The format option of the call.
+        secure_mode: The open mode of the call.
+    """
+    if _peel_cache is None:
+        return None
+    try:
+        entry = os.stat(input_file)
+    except (OSError, ValueError, TypeError):
+        return None
+    tag = None
+    if second_password:
+        tag = hmac.new(_peel_cache["key"], bytes(second_password), hashlib.sha256).digest()
+    return (
+        entry.st_dev,
+        entry.st_ino,
+        entry.st_size,
+        entry.st_mtime_ns,
+        tag,
+        hidden_header is True,
+        bool(secure_mode),
+    )
+
+
 def _maybe_peel_hidden(input_file, secure_mode, second_password, hidden_header):
     """Detect a hidden-format file and peel only its (whitened) header.
 
@@ -16223,9 +16277,19 @@ def _maybe_peel_hidden(input_file, secure_mode, second_password, hidden_header):
     _second_pw = (
         second_password.encode("utf-8") if isinstance(second_password, str) else second_password
     )
+    # gitlab#427: one run of the command line peels the header of its input
+    # up to three times (detection, routing, decryption) - for a keyed header
+    # that is the keyed Argon2 profile each time. While a run keeps a cache,
+    # the peel of an unchanged file under the same second password is reused.
+    cache_key = _peel_cache_key(input_file, _second_pw, hidden_header, secure_mode)
+    if cache_key is not None and cache_key in _peel_cache["entries"]:
+        return _peel_cache["entries"][cache_key]
     with safe_open_file(input_file, "rb", secure_mode=secure_mode) as f:
         header_bytes, body_offset = read_hidden_header(f, second_password=_second_pw)
-    return base64.b64encode(header_bytes), body_offset
+    result = (base64.b64encode(header_bytes), body_offset)
+    if cache_key is not None:
+        _peel_cache["entries"][cache_key] = result
+    return result
 
 
 #: gitlab#419: contents for which releases up to 1.4.9 did not compare the
