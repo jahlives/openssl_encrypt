@@ -217,21 +217,172 @@ class TestVerifyUsbSeesTheLinks(_Drive):
         self.assertTrue(result["integrity_ok"], result)
 
 
-class TestVerifyDoesNotPassAFileItHashedInPart(_Drive):
-    def test_a_listed_file_beyond_the_hashing_bound_fails_verification(self):
+class TestFilesLargerThanADigestCovers(_Drive):
+    """A digest covers the first ``_MAX_HASH_BYTES`` of a file (1 GiB)."""
+
+    CONFIG = {"sha256": 2}
+    BOUND = 1024 * 1024  # stands in for 1 GiB; every tool file is smaller
+
+    def _bound(self):
+        return mock.patch.object(usb_creator.USBDriveCreator, "_MAX_HASH_BYTES", self.BOUND)
+
+    def test_a_file_handed_in_is_refused_before_anything_is_written(self):
+        big = self.tmp / "big-executable"
+        big.write_bytes(b"x" * (self.BOUND + 1))
+        with self._bound():
+            with self.assertRaises(USBCreationError) as ctx:
+                self._create(executable_path=str(big))
+        self.assertIn("larger than", str(ctx.exception))
+        self.assertFalse(self.portable.exists())
+
+    def test_a_file_at_the_bound_is_accepted(self):
+        exact = self.tmp / "exact-executable"
+        exact.write_bytes(b"x" * self.BOUND)
+        with self._bound():
+            self._create(executable_path=str(exact))
+            result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, self.CONFIG)
+        self.assertTrue(result["integrity_ok"], result)
+        self.assertEqual(result["partially_covered_files"], [])
+
+    def _drive_with_a_large_file_already_on_it(self):
+        """As an earlier release left it: the file is on the drive, listed by
+        the digest of its first part."""
         self._create()
-        config = {"sha256": 2}
-        listed = self.portable / "crypt.py"
-        with mock.patch.object(
-            usb_creator.USBDriveCreator, "_MAX_HASH_BYTES", listed.stat().st_size
+        extra = self.portable / "config" / "extra.bin"
+        extra.write_bytes(b"x" * (self.BOUND + 4096))
+        return extra
+
+    def test_creation_over_such_a_drive_completes_and_says_so(self):
+        extra = self._drive_with_a_large_file_already_on_it()
+        err = []
+        with self._bound(), mock.patch.object(
+            usb_creator, "eprint", lambda *a, **k: err.append(str(a[0]))
         ):
-            good = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, config)
-            self.assertTrue(good["integrity_ok"], good)
-            with open(listed, "ab") as handle:
-                handle.write(b"# appended beyond the part that is hashed")
-            result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, config)
-        self.assertFalse(result["integrity_ok"], result)
-        self.assertIn("crypt.py", result["tampered_files"])
+            self._create()
+            result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, self.CONFIG)
+        self.assertTrue(any("only that first part" in line for line in err), err)
+        self.assertTrue(extra.exists())
+        self.assertTrue(result["integrity_ok"], result)
+
+    def test_verification_compares_what_was_recorded_and_reports_the_part(self):
+        extra = self._drive_with_a_large_file_already_on_it()
+        rel = os.path.join("config", "extra.bin")
+        with self._bound():
+            self._create()
+            err = []
+            with mock.patch.object(usb_creator, "eprint", lambda *a, **k: err.append(str(a[0]))):
+                result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, self.CONFIG)
+            self.assertTrue(result["integrity_ok"], result)
+            self.assertIn(rel, result["partially_covered_files"])
+            self.assertTrue(any("only that first part" in line for line in err), err)
+            # a change inside the covered part is still tampering
+            with open(extra, "r+b") as handle:
+                handle.write(b"y")
+            result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, self.CONFIG)
+            self.assertFalse(result["integrity_ok"], result)
+            self.assertIn(rel, result["tampered_files"])
+
+    def test_root_autorun_files_follow_the_same_rule(self):
+        """Creation rewrites the autorun files, so none is ever large; the
+        rule is wired for them all the same (recorded and verified through
+        the same two helpers)."""
+        self._create()
+        seen = []
+        real = usb_creator.USBDriveCreator._note_partial_coverage
+
+        def spy(creator, path, shown, results):
+            seen.append(shown)
+            return real(creator, path, shown, results)
+
+        with mock.patch.object(usb_creator.USBDriveCreator, "_note_partial_coverage", spy):
+            self._create()
+            recorded = set(seen)
+            del seen[:]
+            result = self.creator.verify_usb_integrity(str(self.usb), USB_PASSWORD, self.CONFIG)
+        self.assertTrue(result["integrity_ok"], result)
+        present = [n for n in self.creator._ROOT_AUTORUN_NAMES if (self.usb / n).is_file()]
+        self.assertTrue(present)
+        for name in present:
+            self.assertIn(name, recorded)
+            self.assertIn(name, seen)
+
+    def test_the_note_names_the_file_and_the_part(self):
+        big = self.tmp / "big"
+        big.write_bytes(b"x" * 2048)
+        results = {}
+        err = []
+        with mock.patch.object(usb_creator.USBDriveCreator, "_MAX_HASH_BYTES", 1024):
+            with mock.patch.object(usb_creator, "eprint", lambda *a, **k: err.append(str(a[0]))):
+                self.creator._note_partial_coverage(big, "big\x1b[0m", results)
+                self.creator._note_partial_coverage(self.tmp / "missing", "missing", results)
+        self.assertEqual(results["partially_covered_files"], ["big\x1b[0m"])
+        self.assertEqual(len(err), 1)
+        self.assertNotIn("\x1b", err[0])
+        self.assertIn("1024", err[0])
+
+
+class TestRefusalsSayWhatToDo(_Vault):
+    @unittest.skipUnless(POSIX, "symbolic links")
+    def test_the_refusal_names_the_way_out(self):
+        os.symlink(self.outside, self.dest)
+        with self.assertRaises(USBCreationError) as ctx:
+            self.unlock()
+        text = str(ctx.exception)
+        self.assertIn("remove the link", text)
+        self.assertIn("real directory on the drive", text)
+
+    @unittest.skipUnless(POSIX, "symbolic links")
+    def test_a_linked_workspace_directory_is_refused(self):
+        self.data.rmdir()
+        real = self.tmp / "real-data"
+        real.mkdir()
+        os.symlink(real, self.data)
+        with self.assertRaises(USBCreationError):
+            self.unlock()
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_member_names_are_escaped_in_the_refusal(self):
+        import io
+        import tarfile
+
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as tar:
+            info = tarfile.TarInfo("../evil\x1b[31m")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+        nonce = b"\x02" * self.creator.NONCE_LENGTH
+        vault = self.tmp / "crafted.vault"
+        vault.write_bytes(nonce + AESGCM(self.key).encrypt(nonce, buffer.getvalue(), None))
+        with self.assertRaises(USBCreationError) as ctx:
+            self.creator._unlock_workspace_vault(vault, self.dest, self.key)
+        self.assertNotIn("\x1b", str(ctx.exception))
+
+    @unittest.skipUnless(POSIX, "symbolic links")
+    def test_the_path_walk_says_when_a_swap_was_seen_after_the_write(self):
+        self.dest.mkdir()
+        (self.dest / "sub").mkdir()
+        real_write = usb_creator.USBDriveCreator._write_drive_file.__func__
+        done = []
+
+        def racing_write(cls, path, data, mode=0o600):
+            result = real_write(cls, path, data, mode)
+            if Path(path).name == "b.txt" and not done:
+                done.append(True)
+                os.rename(self.dest / "sub", self.dest / "sub.real")
+                os.symlink(self.outside, self.dest / "sub")
+            return result
+
+        with mock.patch.object(
+            usb_creator.USBDriveCreator, "_extracts_by_descriptor", staticmethod(lambda: False)
+        ), mock.patch.object(
+            usb_creator.USBDriveCreator, "_write_drive_file", classmethod(racing_write)
+        ):
+            with self.assertRaises(USBCreationError) as ctx:
+                self.unlock()
+        self.assertTrue(done)
+        self.assertIn("OUTSIDE", str(ctx.exception))
 
 
 class TestTheDrivesOwnScript(_Drive):
@@ -274,6 +425,16 @@ class TestTheDrivesOwnScript(_Drive):
         with self.assertRaises(SystemExit):
             namespace["_claim_workspace_output"](target, "sub/out.txt")
         self.assertEqual(list(outside.iterdir()), [])
+
+    def test_the_script_refuses_names_that_are_no_plain_relative_path(self):
+        namespace = self._namespace()
+        data = self.portable / self.creator.DATA_DIR
+        target = data / "decrypted"
+        for name in ("../out.txt", "a/../../b", "C:out.txt", "out.txt:stream", "bad\x00name"):
+            with self.subTest(name=name):
+                with self.assertRaises(SystemExit) as ctx:
+                    namespace["_claim_workspace_output"](target, name)
+                self.assertEqual(ctx.exception.code, 1)
 
     def test_the_script_uses_the_claim_on_both_paths(self):
         self._create()

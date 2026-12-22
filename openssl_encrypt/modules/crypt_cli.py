@@ -9753,10 +9753,14 @@ def main_with_args(args=None):
             # falling through to the PBKDF2-100k fallback (gitlab#205). It has
             # to be RECORDED, not just used, because verification re-derives
             # from whatever the drive stores.
+            _default_usb_hash_config = False
             if not hash_config:
                 from .portable_media.usb_creator import default_usb_hash_config
 
-                hash_config = default_usb_hash_config()
+                # gitlab#419: grows with --security-profile; an existing drive
+                # whose data does not open under it keeps its own derivation
+                hash_config = default_usb_hash_config(getattr(args, "security_profile", None))
+                _default_usb_hash_config = True
 
             # Build manifest hash config if manifest security profile specified
             manifest_hash_config = None
@@ -9833,6 +9837,7 @@ def main_with_args(args=None):
                 manifest_password=getattr(args, "manifest_password", None),
                 manifest_security_profile=getattr(args, "manifest_security_profile", None),
                 manifest_hash_config=manifest_hash_config,
+                default_hash_config=_default_usb_hash_config,
             )
 
             if getattr(args, "json", False):

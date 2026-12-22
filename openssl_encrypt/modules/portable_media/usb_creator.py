@@ -36,7 +36,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from ..crypt_utils import eprint, password_to_bytes
+from ..crypt_utils import eprint, password_to_bytes, sanitize_for_display
 
 try:
     from cryptography.hazmat.primitives import hashes
@@ -200,15 +200,44 @@ class _WipedSource:
 _DEFAULT_USB_HASH_ROUNDS = 600_000
 
 
-def default_usb_hash_config() -> Dict[str, int]:
-    """The hash config a create-usb with no explicit rounds should record."""
-    return {"sha512": _DEFAULT_USB_HASH_ROUNDS}
+# gitlab#419 (review): the default is scaled by the security profile, so that no
+# profile derives the drive key with less work than the PBKDF2 fallback it
+# replaces did (100 000 / 500 000 / 1 000 000 iterations).
+_DEFAULT_USB_HASH_ROUNDS_BY_PROFILE = {
+    "standard": _DEFAULT_USB_HASH_ROUNDS,
+    "high-security": 1_500_000,
+    "paranoid": 3_000_000,
+}
+
+
+def default_usb_hash_config(security_profile=None) -> Dict[str, int]:
+    """The hash config a create-usb with no explicit rounds should record.
+
+    Args:
+        security_profile: The drive's security profile (its value or the
+            enum member); None or an unknown value means "standard".
+
+    Returns:
+        Dict[str, int]: The hash rounds to record for a new drive.
+    """
+    name = getattr(security_profile, "value", security_profile)
+    rounds = _DEFAULT_USB_HASH_ROUNDS_BY_PROFILE.get(str(name), _DEFAULT_USB_HASH_ROUNDS)
+    return {"sha512": rounds}
 
 
 class USBCreationError(KeystoreError):
     """USB drive creation specific errors"""
 
     pass
+
+
+class DriveDataUnopenedError(USBCreationError):
+    """Data an earlier installation left on the drive does not open (gitlab#419).
+
+    Raised before anything on the drive is replaced, when the kept
+    ``config/keystore.encrypted`` or the old ``data/workspace.vault`` does not
+    authenticate under the key of this run.
+    """
 
 
 _PORTABLE_DIR_NAME = "openssl_encrypt_portable"
@@ -354,9 +383,18 @@ class USBDriveCreator:
         manifest_security_profile: Optional[str] = None,
         manifest_hash_config: Optional[Dict] = None,
         force: bool = False,
+        default_hash_config: bool = False,
     ) -> Dict[str, any]:
         """
         Create encrypted portable USB drive
+
+        ``default_hash_config`` (gitlab#419): the caller did not choose
+        ``hash_config`` but passed the default for a new drive. When data an
+        earlier installation left on the drive does not open under it, the
+        configuration that drive was created with is used instead (the one
+        stored on it, or none - the PBKDF2 fallback of drives made without
+        one), so re-running create-usb without options on an existing drive
+        keeps working; the drive then keeps its key derivation.
 
         Args:
             usb_path: Path to USB drive root
@@ -406,6 +444,8 @@ class USBDriveCreator:
             ):
                 if candidate and not os.path.exists(candidate):
                     raise USBCreationError(f"{option} does not exist: {candidate}")
+            # gitlab#418: a file the integrity check could only cover in part
+            self._refuse_oversized_installation_file("--executable-path", executable_path)
 
             # gitlab#389: a KDF configuration the manifest encryption refuses
             # (gitlab#337 / gitlab#387) is refused HERE, before anything is
@@ -475,12 +515,62 @@ class USBDriveCreator:
             # this run replaces the old keystore.encrypted earlier; its
             # source stays with the caller.)
             replaces_keystore = bool(keystore_path and os.path.exists(keystore_path))
-            salt, encryption_key, salt_is_new = self._creation_salt_and_key(
-                portable_root, secure_password, hash_config, keep_keystore=not replaces_keystore
-            )
-            carried_vault, vault_salt = self._carried_workspace_vault(
-                portable_root, secure_password, hash_config, encryption_key, salt_is_new
-            )
+            encryption_key = None
+            try:
+                salt, encryption_key, salt_is_new = self._creation_salt_and_key(
+                    portable_root,
+                    secure_password,
+                    hash_config,
+                    keep_keystore=not replaces_keystore,
+                )
+                carried_vault, vault_salt = self._carried_workspace_vault(
+                    portable_root, secure_password, hash_config, encryption_key, salt_is_new
+                )
+            except DriveDataUnopenedError:
+                if encryption_key is not None:
+                    secure_memzero(encryption_key)
+                    encryption_key = None
+                if not default_hash_config:
+                    raise
+                # gitlab#419: the default of a NEW drive does not open what an
+                # existing drive holds. Nothing has been replaced yet: go on
+                # with the configuration this drive was created with. The
+                # stored file is not authenticated, but the kept data has to
+                # open under the key it gives - which is what is checked next.
+                earlier = self._running_drive_stages(
+                    self._read_hash_config_from_integrity(portable_root, password)
+                )
+                if earlier == hash_config:
+                    raise
+                self._refuse_unrun_drive_stages(earlier)
+                salt, encryption_key, salt_is_new = self._creation_salt_and_key(
+                    portable_root, secure_password, earlier, keep_keystore=not replaces_keystore
+                )
+                try:
+                    carried_vault, vault_salt = self._carried_workspace_vault(
+                        portable_root, secure_password, earlier, encryption_key, salt_is_new
+                    )
+                except BaseException:
+                    secure_memzero(encryption_key)
+                    raise
+                hash_config = earlier
+                _kept = (
+                    "the key derivation it was created with"
+                    if earlier
+                    else "the PBKDF2 key derivation it was created with (no stored configuration)"
+                )
+                _note = (
+                    "NOTE: this drive holds data of an earlier installation that opens only "
+                    f"under {_kept}; the drive keeps it. To move the drive to the default of "
+                    "new drives, save the workspace (crypt.py unlock), remove "
+                    f"{self.DATA_DIR}/{self.VAULT_FILENAME} and config/keystore.encrypted from "
+                    "the drive (or pass the keystore again), and run create-usb again."
+                )
+                logger.warning(_note)
+                try:
+                    eprint(_note)
+                except Exception:  # nosec B110
+                    pass  # (stderr is gone: the log line above has to do)
             had_vault = carried_vault is not None
             try:
                 prepared_vault = self._build_workspace_vault(
@@ -683,6 +773,10 @@ class USBDriveCreator:
                 "created_at": time.time(),
             }
 
+        except DriveDataUnopenedError as e:
+            # Clean up on error; the kind of refusal stays visible to callers
+            self._cleanup_temp_files()
+            raise DriveDataUnopenedError(f"Failed to create portable USB: {e}") from e
         except Exception as e:
             # Clean up on error
             self._cleanup_temp_files()
@@ -808,7 +902,7 @@ class USBDriveCreator:
             # salt that file was sealed with - it could never be opened again,
             # not even with its own password. So a kept keystore that does not
             # open stops the creation, before the salt file is touched.
-            unopened = USBCreationError(
+            unopened = DriveDataUnopenedError(
                 "config/keystore.encrypted from an earlier installation is on the drive "
                 "and does not open with this password, this key-derivation configuration "
                 "and the drive's salt. Creating the drive would make it unreadable for "
@@ -976,7 +1070,7 @@ class USBDriveCreator:
             # nothing of the drive and is replaced (never written through)
             # when the new vault is renamed into place (gitlab#390).
             return None, None
-        unopened = USBCreationError(
+        unopened = DriveDataUnopenedError(
             f"{self.DATA_DIR}/{self.VAULT_FILENAME} from an earlier installation is on the "
             "drive and does not open with this password, this key-derivation configuration "
             "and the drive's salt. Creating the drive would replace it and lose its files. "
@@ -2989,7 +3083,9 @@ class USBDriveCreator:
                     except OSError as error:
                         # e.g. a directory standing at the member's name
                         raise USBCreationError(
-                            f"Cannot write vault member {member.name}: {error}"
+                            "Cannot write vault member "
+                            f"{sanitize_for_display(str(member.name))[:200]}: "
+                            f"{sanitize_for_display(str(error))}"
                         ) from error
                     count += 1
         finally:
@@ -3004,8 +3100,10 @@ class USBDriveCreator:
     def _unlock_link_refusal(cls, path) -> USBCreationError:
         """The refusal for a link where decrypted data would be written (gitlab#418)."""
         return USBCreationError(
-            f"{path} on the drive is a symbolic link or junction, or not a directory; "
-            "refusing to write decrypted data through it. Remove it and try again."
+            f"{sanitize_for_display(str(path))} on the drive is a symbolic link or "
+            "junction, or not a directory; refusing to write decrypted data through it. "
+            "Decrypted data is only written to a real directory on the drive: remove the "
+            "link (it is not part of the installation) and run the command again."
         )
 
     @classmethod
@@ -3028,6 +3126,13 @@ class USBDriveCreator:
             USBCreationError: ``dest_dir`` is a link of any kind or not a directory.
         """
         dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        # the drive's workspace directory itself (data/) must not be a link either
+        try:
+            above = os.lstat(dest_dir.parent)
+        except OSError as error:
+            raise USBCreationError(f"Cannot examine {dest_dir.parent}: {error}") from error
+        if cls._is_link_like(above) or not stat.S_ISDIR(above.st_mode):
+            raise cls._unlock_link_refusal(dest_dir.parent)
         try:
             os.mkdir(dest_dir)  # never follows a link in the final component
         except FileExistsError:
@@ -3102,7 +3207,10 @@ class USBDriveCreator:
             USBCreationError: An absolute name, a drive, ``..`` or no file name.
         """
         text = str(name)
-        refusal = USBCreationError(f"Refusing to extract vault member outside workspace: {name}")
+        refusal = USBCreationError(
+            "Refusing to extract vault member outside workspace: "
+            f"{sanitize_for_display(text)[:200]}"
+        )
         if os.sep != "/":
             text = text.replace(os.sep, "/")
         if text.startswith("/") or os.path.splitdrive(text)[0] or "\x00" in text:
@@ -3145,7 +3253,7 @@ class USBDriveCreator:
                 except OSError as error:
                     raise USBCreationError(
                         "Refusing to extract vault member through a link or a "
-                        f"non-directory: {'/'.join(parts)}"
+                        f"non-directory: {sanitize_for_display('/'.join(parts))[:200]}"
                     ) from error
                 opened.append(below)
                 current = below
@@ -3201,8 +3309,9 @@ class USBDriveCreator:
             USBCreationError: A link or a non-directory stands on the way.
             OSError: The file cannot be written.
         """
+        shown = sanitize_for_display("/".join(parts))[:200]
         refusal = USBCreationError(
-            f"Refusing to extract vault member through a link or a non-directory: {'/'.join(parts)}"
+            f"Refusing to extract vault member through a link or a non-directory: {shown}"
         )
 
         def examined(path: Path):
@@ -3224,10 +3333,23 @@ class USBDriveCreator:
                 pass
             levels.append((current, examined(current)))
         cls._write_drive_file(current / parts[-1], data)
+        swapped = USBCreationError(
+            f"A directory on the way to the vault member {shown} was replaced while it was "
+            "written (this platform cannot write relative to an opened directory). The "
+            "member may have been written OUTSIDE the drive's workspace: look for it where "
+            "the replaced name points, and do not trust this drive."
+        )
         for path, before in levels:
-            after = examined(path)
-            if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
-                raise refusal
+            try:
+                after = os.lstat(path)
+            except OSError as error:
+                raise swapped from error
+            if (
+                cls._is_link_like(after)
+                or not stat.S_ISDIR(after.st_mode)
+                or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+            ):
+                raise swapped
 
     def _create_encrypted_workspace(
         self, workspace_dir: Path, key: bytes, sealed_files: Optional[int] = None
@@ -3459,13 +3581,12 @@ fi
 
         return raw
 
-    def _sha256_file(self, path: Path, whole: bool = False) -> str:
+    def _sha256_file(self, path: Path) -> str:
         """SHA-256 of a regular file on a drive we do not trust.
 
-        With ``whole`` (verification, gitlab#418 review): a file larger than
-        the hashing bound is refused instead of being hashed in part, because
-        a digest of its first ``_MAX_HASH_BYTES`` says nothing about what
-        follows them.
+        The digest covers at most the first ``_MAX_HASH_BYTES`` of the file
+        (gitlab#418: creation and verification report a larger file as
+        covered in part, see :meth:`_note_partial_coverage`).
 
         Streamed in fixed-size chunks and hard-bounded so a very large
         attacker-supplied file cannot exhaust memory (gitlab#132), and opened
@@ -3495,8 +3616,6 @@ fi
             mode = opened.st_mode
             if not stat.S_ISREG(mode):
                 raise OSError(f"Not a regular file: {path}")
-            if whole and opened.st_size > self._MAX_HASH_BYTES:
-                raise OSError(f"Larger than the part that is hashed: {path}")
             # Clear O_NONBLOCK now that we know it is a regular file, so the
             # reads below behave normally.
             if hasattr(os, "O_NONBLOCK"):
@@ -3518,6 +3637,90 @@ fi
         finally:
             if fd is not None:
                 os.close(fd)
+
+    def _refuse_oversized_installation_file(self, option: str, candidate) -> None:
+        """Refuse a file for the installation that is larger than a digest covers.
+
+        gitlab#418: the drive's integrity check hashes the first
+        ``_MAX_HASH_BYTES`` of a file. A larger file would be recorded by a
+        digest that says nothing about what follows that part, so it is
+        refused when it is handed in - before anything is written.
+
+        Args:
+            option: The option that names the file (for the message).
+            candidate: Its path, or None.
+
+        Raises:
+            USBCreationError: The file is larger than a digest covers.
+        """
+        if not candidate:
+            return
+        try:
+            size = os.stat(candidate).st_size
+        except OSError:
+            return  # reported by the checks that read the file
+        if size > self._MAX_HASH_BYTES:
+            raise USBCreationError(
+                f"{option}: {sanitize_for_display(str(candidate))} is larger than "
+                f"{self._MAX_HASH_BYTES} bytes, the part of a file the drive's integrity "
+                "check covers. It cannot be part of the installation."
+            )
+
+    def _manifest_digest(self, path: Path, shown: str) -> str:
+        """The digest a manifest records for one file (gitlab#418).
+
+        A digest covers the first ``_MAX_HASH_BYTES`` of a file. A file that
+        is handed to create-usb is refused above that size
+        (:meth:`_refuse_oversized_installation_file`). One that is ALREADY on
+        the drive - left by an earlier installation - is recorded as earlier
+        releases recorded it, by the digest of that first part, and the
+        creation says so: refusing here would leave a rewritten drive without
+        its integrity file.
+
+        Args:
+            path: The file on the drive.
+            shown: Its name in messages.
+
+        Returns:
+            str: The SHA-256 hex digest (of at most ``_MAX_HASH_BYTES``).
+
+        Raises:
+            OSError: The file is not a regular file (as :meth:`_sha256_file`).
+        """
+        digest = self._sha256_file(path)
+        self._note_partial_coverage(path, shown, {})
+        return digest
+
+    def _note_partial_coverage(self, path: Path, shown: str, results: Dict) -> None:
+        """Record a verified file whose digest covers only its first part.
+
+        A manifest written by an earlier release (and nothing written since
+        gitlab#418) can list a file larger than ``_MAX_HASH_BYTES`` by the
+        digest of that first part. It verifies as it always did; the result
+        says that the rest of the file is not covered.
+
+        Args:
+            path: The file on the drive.
+            shown: Its name in the results.
+            results: The verification results being built.
+        """
+        try:
+            partial = os.lstat(path).st_size > self._MAX_HASH_BYTES
+        except OSError:
+            return
+        if not partial:
+            return
+        results.setdefault("partially_covered_files", []).append(shown)
+        message = (
+            f"WARNING: {sanitize_for_display(str(shown))} is larger than "
+            f"{self._MAX_HASH_BYTES} bytes: only that first part is covered by the "
+            "integrity check; a change behind it would not be seen."
+        )
+        logger.warning(message)
+        try:
+            eprint(message)
+        except Exception:  # nosec B110
+            pass  # (stderr is gone: the log line above has to do)
 
     def _integrity_excluded(self, rel: str) -> bool:
         """True if the ``portable_root``-relative path is excluded from integrity
@@ -3591,7 +3794,7 @@ fi
                     if self._integrity_excluded(rel):
                         continue
                     if os.path.isfile(full):
-                        checksums[rel] = self._sha256_file(Path(full))
+                        checksums[rel] = self._manifest_digest(Path(full), rel)
                     elif not os.path.isdir(full):
                         # A special file (FIFO/socket/device) is neither a legit
                         # tool file nor a directory; refuse rather than silently
@@ -3608,7 +3811,7 @@ fi
                 for name in self._ROOT_AUTORUN_NAMES:
                     autorun_path = usb_root / name
                     if autorun_path.is_file():
-                        root_checksums[name] = self._sha256_file(autorun_path)
+                        root_checksums[name] = self._manifest_digest(autorun_path, name)
 
             # Create integrity data
             integrity_data = {
@@ -3736,6 +3939,8 @@ fi
                 "tampered_files": [],
                 "missing_file_list": [],
                 "added_file_list": [],  # F13
+                # gitlab#418: files larger than the part a digest covers
+                "partially_covered_files": [],
             }
 
             for file_path, expected_hash in stored_checksums.items():
@@ -3747,18 +3952,18 @@ fi
                     continue
 
                 try:
-                    current_hash = self._sha256_file(full_path, whole=True)
+                    current_hash = self._sha256_file(full_path)
                 except OSError:
                     # A listed name that is no longer a regular file -- a
                     # planted FIFO, a directory, a symlink out of the drive --
-                    # is a substitution, so it IS tampering (gitlab#202). So is
-                    # a file that grew beyond the part a digest covers.
+                    # is a substitution, so it IS tampering (gitlab#202).
                     verification_results["failed_files"] += 1
                     verification_results["tampered_files"].append(file_path)
                     continue
 
                 if current_hash == expected_hash:
                     verification_results["verified_files"] += 1
+                    self._note_partial_coverage(full_path, file_path, verification_results)
                 else:
                     verification_results["failed_files"] += 1
                     verification_results["tampered_files"].append(file_path)
@@ -3778,6 +3983,7 @@ fi
                         autorun_hash = None
                     if autorun_hash == expected_hash:
                         verification_results["verified_files"] += 1
+                        self._note_partial_coverage(autorun_path, name, verification_results)
                     else:
                         verification_results["failed_files"] += 1
                         verification_results["tampered_files"].append(name)
@@ -4193,8 +4399,10 @@ def _normalise_output_args(args):
 
 def _workspace_link_refusal(path):
     eprint(
-        "ERROR: %s on the drive is a symbolic link or junction, or not a directory; "
-        "refusing to write decrypted data through it. Remove it and try again." % path
+        "ERROR: %r on the drive is a symbolic link or junction, or not a directory; "
+        "refusing to write decrypted data through it. Decrypted data is only written to "
+        "a real directory on the drive: remove the link (it is not part of the "
+        "installation) and run the command again." % (str(path),)
     )
     sys.exit(1)
 
@@ -4227,11 +4435,20 @@ def _claim_workspace_output(base_dir, relative):
     directories; the file itself is written by the tool, which does not
     follow a link at the output name."""
     base_dir = Path(base_dir)
-    _claim_workspace_dir(base_dir)
-    parts = [p for p in str(relative).replace(os.sep, "/").split("/") if p not in ("", ".")]
-    if not parts or ".." in parts:
-        eprint("ERROR: the output name %r leaves the drive's workspace." % (relative,))
+    text = str(relative)
+    parts = [p for p in text.replace(os.sep, "/").split("/") if p not in ("", ".")]
+    # checked before anything is created: no "..", no drive or stream form
+    # ("C:name", "name:stream"), no NUL - a name that is not a plain relative path
+    if (
+        not parts
+        or ".." in parts
+        or "\\x00" in text
+        or os.path.splitdrive(text)[0]
+        or any(":" in p for p in parts)
+    ):
+        eprint("ERROR: the output name %r is not a plain name inside the drive's workspace." % (text,))
         sys.exit(1)
+    _claim_workspace_dir(base_dir)
     current = base_dir
     for part in parts[:-1]:
         current = current / part

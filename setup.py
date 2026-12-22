@@ -240,7 +240,12 @@ class PostInstallCommand(Command):
             )
         except Exception as e:
             print(f"Warning: Failed to run post-install setup: {e}")
-            print("You may need to manually install Whirlpool: pip install whirlpool-py311")
+            print(
+                "Whirlpool is a pinned requirement of this package (whirlpool-py311, see "
+                "requirements-prod.txt): install the package with its requirements, e.g. "
+                "pip install --require-hashes -r requirements-prod.txt, then run "
+                "whirlpool-setup."
+            )
 
 
 # Published dependency metadata is declared explicitly instead of being

@@ -28,10 +28,30 @@ PROBE = textwrap.dedent("""
     calls = []
     for name in ("whirlpool", "whirlpool_py311", "pywhirlpool"):
         sys.modules[name] = None  # importing it raises ImportError
-    def refused(cmd, *a, **k):
-        calls.append(["subprocess"] + [str(c) for c in cmd])
-        raise subprocess.CalledProcessError(1, cmd)
-    subprocess.check_call = refused
+    # Every child process goes through Popen (run, call, check_call and
+    # check_output included). The probes the import is known to start are
+    # let through; anything else - an installer above all - is recorded and
+    # not started.
+    real_popen = subprocess.Popen
+    def expected(argv):
+        name = os.path.basename(argv[0]) if argv else ""
+        if name in ("ldconfig", "gcc", "cc", "ld", "objdump", "pkg-config", "uname"):
+            return True
+        # the RandomX availability probe: this interpreter importing one module
+        return (
+            len(argv) == 3
+            and argv[0] == sys.executable
+            and argv[1] == "-c"
+            and argv[2].startswith("import randomx")
+        )
+    class guarded_popen(real_popen):
+        def __init__(self, cmd, *a, **k):
+            argv = [cmd] if isinstance(cmd, str) else [str(c) for c in cmd]
+            if not expected(argv):
+                calls.append(["subprocess"] + argv)
+                raise OSError("blocked by the test")
+            super().__init__(cmd, *a, **k)
+    subprocess.Popen = guarded_popen
     def no_network(address, *a, **k):
         calls.append(["network", str(address)])
         raise OSError("blocked by the test")
@@ -66,6 +86,32 @@ def _probe(mode):
     lines = [line for line in done.stdout.splitlines() if line.startswith("PROBE ")]
     assert lines, done.stdout[-2000:] + done.stderr[-2000:]
     return json.loads(lines[-1][len("PROBE ") :])
+
+
+class TestTheProbeItself(unittest.TestCase):
+    def test_an_installer_started_by_any_subprocess_call_is_seen(self):
+        """The guard must catch run / Popen / check_call alike (not only one of them)."""
+        script = (
+            "MODE = 'guard-only'\n"
+            + PROBE.split("import openssl_encrypt.modules.crypt_core as core")[0]
+            + textwrap.dedent("""
+                for start in (subprocess.run, subprocess.check_call, subprocess.Popen):
+                    try:
+                        start([sys.executable, "-m", "pip", "install", "whirlpool-py311"])
+                    except OSError:
+                        pass
+                print("PROBE " + json.dumps({"available": False, "calls": calls}))
+                """)
+        )
+        done = subprocess.run(  # nosec B603 - this interpreter, a fixed script
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+        )
+        lines = [line for line in done.stdout.splitlines() if line.startswith("PROBE ")]
+        self.assertTrue(lines, done.stdout[-1000:] + done.stderr[-1000:])
+        calls = json.loads(lines[-1][len("PROBE ") :])["calls"]
+        self.assertEqual(len(calls), 3, calls)
+        for call in calls:
+            self.assertIn("pip", call)
 
 
 class TestImportingThePackageChangesNothing(unittest.TestCase):

@@ -232,5 +232,84 @@ class TestPublicExport(ExportQrBase):
             self.assertEqual(handle.read(), "keep me")
 
 
+class TestReviewFollowUps(ExportQrBase):
+    @unittest.skipUnless(POSIX, "POSIX modes")
+    def test_a_public_image_is_not_wider_than_a_strict_umask(self):
+        os.umask(0o077)
+        code, path, err = self.run_export(public_only=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_private_export_where_owner_only_cannot_be_enforced(self):
+        """Windows without pywin32: no DACL is applied."""
+        from openssl_encrypt.modules.portable_media import qr_distribution
+
+        with mock.patch.object(qr_distribution, "owner_only_is_enforceable", lambda: False):
+            code, path, err = self.run_export(include_private=True, quiet=True)
+        if keystore_cli.QR_PRIVATE_EXPORT_NEEDS_OPTION:  # the 1.5 line refuses
+            self.assertEqual(code, 1, err)
+            self.assertIn("pywin32", err)
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(_FakeKeystore.exported, [])
+        else:  # the 1.4 line warns, also under --quiet
+            self.assertEqual(code, 0, err)
+            self.assertIn("pywin32", err)
+            self.assertIn("cannot be restricted", err)
+
+    def test_a_public_export_is_not_affected_by_that(self):
+        from openssl_encrypt.modules.portable_media import qr_distribution
+
+        with mock.patch.object(qr_distribution, "owner_only_is_enforceable", lambda: False):
+            code, _, err = self.run_export(public_only=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("pywin32", err)
+
+
+class TestTheLibraryHelper(unittest.TestCase):
+    """``portable_media.create_key_qr(..., output_path=...)`` saved through a plain open too."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, ignore_errors=True)
+        self.old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, self.old_umask)
+
+    def _create(self, name="k.png"):
+        from openssl_encrypt.modules.portable_media import create_key_qr
+
+        path = os.path.join(self.tmp, name)
+        create_key_qr(b"key material", "k", output_path=path)
+        return path
+
+    @unittest.skipUnless(POSIX, "POSIX modes")
+    def test_the_image_is_owner_only(self):
+        path = self._create()
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_an_existing_file_is_not_overwritten(self):
+        from openssl_encrypt.modules.portable_media.qr_distribution import QRKeyError
+
+        path = os.path.join(self.tmp, "k.png")
+        with open(path, "w") as handle:
+            handle.write("earlier")
+        with self.assertRaises(QRKeyError):
+            self._create()
+        with open(path) as handle:
+            self.assertEqual(handle.read(), "earlier")
+
+    @unittest.skipUnless(POSIX, "symbolic links")
+    def test_a_link_is_not_written_through(self):
+        from openssl_encrypt.modules.portable_media.qr_distribution import QRKeyError
+
+        victim = os.path.join(self.tmp, "victim")
+        with open(victim, "w") as handle:
+            handle.write("keep me")
+        os.symlink(victim, os.path.join(self.tmp, "k.png"))
+        with self.assertRaises(QRKeyError):
+            self._create()
+        with open(victim) as handle:
+            self.assertEqual(handle.read(), "keep me")
+
+
 if __name__ == "__main__":
     unittest.main()

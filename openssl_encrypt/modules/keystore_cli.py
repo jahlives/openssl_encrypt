@@ -3689,93 +3689,11 @@ def handle_add_key_command(args, keystore_password) -> int:
 QR_PRIVATE_EXPORT_NEEDS_OPTION = False
 
 
-class _QrTargetRefused(Exception):
-    """An ``export-qr`` image path that must not be written (gitlab#417)."""
+def _qr_writer():
+    """The shared QR image writer (portable_media.qr_distribution, gitlab#417)."""
+    from .portable_media import qr_distribution
 
-
-def _qr_image_paths(output_path: str, count: Optional[int]) -> List[str]:
-    """The file names ``export-qr`` writes.
-
-    Args:
-        output_path: The path given on the command line.
-        count: Number of parts of a multi-part export, ``None`` for one image.
-
-    Returns:
-        List[str]: One path per image, in order.
-    """
-    if count is None:
-        return [output_path]
-    base_path = os.path.splitext(output_path)[0]
-    return [f"{base_path}_part_{number:02d}.png" for number in range(1, count + 1)]
-
-
-def _refuse_existing_qr_target(path: str) -> None:
-    """Refuse an image path that already names something (gitlab#417).
-
-    The image is created exclusively, so this is only the early, readable
-    answer: nothing is exported for a path that will be refused anyway.
-
-    Args:
-        path: The image path.
-
-    Raises:
-        _QrTargetRefused: If the name exists (as a file, a link or anything else).
-    """
-    if os.path.lexists(path):
-        raise _QrTargetRefused(
-            f"'{sanitize_for_display(str(path))}' already exists. A key image is never "
-            "written over an existing file or through a link: remove it or give another path."
-        )
-
-
-def _write_qr_image(image, path: str, private: bool) -> None:
-    """Write one QR image to a file this call creates (gitlab#417).
-
-    The image library opened the path like any file: with the mode the umask
-    leaves (world-readable as a rule), through a link at that name and over an
-    existing file. The image of a private export holds the private key
-    unencrypted. The file is now created exclusively and without following a
-    link, owner-only for a private export, and the image is written to that
-    descriptor. A failed write removes the file again.
-
-    Args:
-        image: The PIL image.
-        path: The image path.
-        private: Whether the image holds a private key (owner-only file).
-
-    Raises:
-        _QrTargetRefused: If the path exists or cannot be created safely.
-        OSError: If writing fails.
-    """
-    from .file_permissions import PermissionLevel, create_secure_file
-
-    level = PermissionLevel.OWNER_ONLY if private else PermissionLevel.OWNER_WRITE_PUBLIC_READ
-    try:
-        descriptor = create_secure_file(path, level, exclusive=True)
-    except FileExistsError:
-        raise _QrTargetRefused(
-            f"'{sanitize_for_display(str(path))}' already exists. A key image is never "
-            "written over an existing file or through a link: remove it or give another path."
-        ) from None
-    except OSError as error:
-        raise _QrTargetRefused(
-            f"'{sanitize_for_display(str(path))}' cannot be created: "
-            f"{sanitize_for_display(str(error.strerror or error))}"
-        ) from None
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            image.save(handle, format="PNG")
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass  # not every file system syncs; the content is written
-    except BaseException:
-        try:
-            os.unlink(path)  # created by this call (exclusive create)
-        except OSError:
-            pass
-        raise
+    return qr_distribution
 
 
 def handle_export_qr_command(args, keystore_password):
@@ -3814,13 +3732,33 @@ def handle_export_qr_command(args, keystore_password):
             "whoever sees or copies the image has the key."
         )
 
-    written: List[str] = []
+    qr_writer = _qr_writer()
+    if include_private and not qr_writer.owner_only_is_enforceable():
+        # gitlab#417 (review): on Windows without pywin32 no DACL is applied,
+        # so "readable by its owner only" would not be true
+        if QR_PRIVATE_EXPORT_NEEDS_OPTION:
+            eprint(
+                "Error: the image of a private export cannot be restricted to its owner on "
+                "this system (Windows without pywin32). Install pywin32, or export with "
+                "--public-only."
+            )
+            return 1
+        # not gated on --quiet
+        eprint(
+            "WARNING: the image cannot be restricted to its owner on this system (Windows "
+            "without pywin32): it inherits the permissions of its directory. Write it to a "
+            "directory only you can read."
+        )
+
     try:
         # A single image goes to the given path; refuse it before the keystore
         # is opened and the key decrypted (the parts of a multi-part export
         # are only known once the key is encoded, and are checked then).
-        if not getattr(args, "multi_qr", False):
-            _refuse_existing_qr_target(args.output_path)
+        if not getattr(args, "multi_qr", False) and os.path.lexists(args.output_path):
+            raise qr_writer.QRImageTargetError(
+                f"{str(args.output_path)!r} already exists. A key image is never written "
+                "over an existing file or through a link: remove it or give another path."
+            )
 
         # Prompt for password if not provided
         if not keystore_password:
@@ -3851,23 +3789,14 @@ def handle_export_qr_command(args, keystore_password):
         qr_dist = QRKeyDistribution()
         qr_images = qr_dist.create_key_qr(key_json, args.key_id, qr_format, args.compression)
 
-        # Save QR image(s)
+        # Save QR image(s): created exclusively, owner-only for a private
+        # export; an incomplete export leaves none of its files behind
+        saved = qr_writer.save_qr_images(qr_images, args.output_path, private=include_private)
         if isinstance(qr_images, list):
-            # Multi-QR: save with part numbers
-            paths = _qr_image_paths(args.output_path, len(qr_images))
-            for part_path in paths:
-                _refuse_existing_qr_target(part_path)
-            for i, (img, part_path) in enumerate(zip(qr_images, paths), 1):
-                _write_qr_image(img, part_path, include_private)
-                written.append(part_path)
-                eprint(
-                    f"Saved QR part {i}/{len(qr_images)}: {sanitize_for_display(str(part_path))}"
-                )
-            eprint(f"Key exported to {len(qr_images)} QR codes")
+            for i, part_path in enumerate(saved, 1):
+                eprint(f"Saved QR part {i}/{len(saved)}: {sanitize_for_display(str(part_path))}")
+            eprint(f"Key exported to {len(saved)} QR codes")
         else:
-            # Single QR: save directly
-            _write_qr_image(qr_images, args.output_path, include_private)
-            written.append(args.output_path)
             eprint(f"Key exported to QR code: {sanitize_for_display(str(args.output_path))}")
 
         key_type = "public+private" if include_private else "public only"
@@ -3875,25 +3804,17 @@ def handle_export_qr_command(args, keystore_password):
             f"Successfully exported {key_type} key "
             f"'{sanitize_for_display(str(args.key_id))[:120]}' to QR code(s)"
         )
-        written = []  # complete: nothing to take back
         return 0
 
-    except _QrTargetRefused as e:
-        eprint(f"QR export refused: {e}")
-        return 1
     except QRKeyError as e:
+        if type(e).__name__ == "QRImageTargetError":
+            eprint(f"QR export refused: {sanitize_for_display(str(e))}")
+            return 1
         eprint(f"QR export error: {sanitize_for_display(str(e))}")
         return 1
     except Exception as e:
         eprint(f"Export failed: {sanitize_for_display(str(e))}")
         return 1
-    finally:
-        # parts of an export that did not complete: each was created by this run
-        for leftover in written:
-            try:
-                os.unlink(leftover)
-            except OSError:
-                pass
 
 
 def handle_import_qr_command(args, keystore_password):
@@ -4207,6 +4128,7 @@ def handle_create_usb_command(args):
 
         # Build hash configuration from CLI arguments
         hash_config = _build_hash_config_from_args(args)
+        default_hash_config = False
         if hash_config:
             # gitlab#337: the drive's manifest is written on the independent-
             # XOR derivation, which runs scrypt / balloon / hkdf once; refuse a
@@ -4227,9 +4149,14 @@ def handle_create_usb_command(args):
             # The configuration is stored on the drive and read back by
             # verify-usb and by the drive's own script, so a new drive
             # carries its parameters; existing drives are not affected.
+            # (review) The default grows with --security-profile, so that no
+            # profile derives with less work than the fallback gave it; and an
+            # existing drive whose data does not open under it keeps the
+            # derivation it was created with (default_hash_config below).
             from .portable_media.usb_creator import default_usb_hash_config
 
-            hash_config = default_usb_hash_config()
+            hash_config = default_usb_hash_config(args.security_profile)
+            default_hash_config = True
             eprint(
                 "Using the default key derivation for a new drive: "
                 + ", ".join(f"{name} x {rounds}" for name, rounds in sorted(hash_config.items()))
@@ -4249,7 +4176,11 @@ def handle_create_usb_command(args):
 
         # Create USB drive with hash configuration
         result = create_portable_usb(
-            args.usb_path, usb_password, hash_config=hash_config, **options
+            args.usb_path,
+            usb_password,
+            hash_config=hash_config,
+            default_hash_config=default_hash_config,
+            **options,
         )
 
         if result["success"]:

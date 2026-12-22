@@ -759,11 +759,10 @@ pip install openssl_encrypt
 **Problem**: `ImportError: No module named 'whirlpool'`
 **Solution**:
 ```bash
-# For Python 3.11+
-pip install whirlpool-py311
-
-# For older Python versions
-pip install Whirlpool
+# whirlpool-py311 is a requirement of the package: installing openssl_encrypt
+# with pip brings it in. To install it from the hash-pinned lock file of a
+# source checkout (recommended; the pin and hash are in that file):
+pip install --require-hashes -r requirements-prod.txt
 
 # Manual setup if needed: makes an installed build importable (it links a
 # build made for another Python version). It installs nothing and contacts no

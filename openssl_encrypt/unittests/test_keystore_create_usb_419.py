@@ -71,6 +71,97 @@ class TestCreateUsbDefault(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("PASSED", err)
 
+    def test_the_default_grows_with_the_security_profile(self):
+        """No profile gets less work than the PBKDF2 fallback gave it before
+        (100 000 / 500 000 / 1 000 000 iterations)."""
+        standard = usb_creator.default_usb_hash_config("standard")["sha512"]
+        high = usb_creator.default_usb_hash_config("high-security")["sha512"]
+        paranoid = usb_creator.default_usb_hash_config("paranoid")["sha512"]
+        self.assertEqual(standard, usb_creator.default_usb_hash_config()["sha512"])
+        self.assertGreater(high, standard)
+        self.assertGreater(paranoid, high)
+        self.assertGreaterEqual(paranoid, 2 * 1_000_000)
+        self.assertLessEqual(paranoid, usb_creator.USBDriveCreator._MAX_HASH_CONFIG_ROUNDS)
+        self.assertEqual(
+            usb_creator.default_usb_hash_config(usb_creator.USBSecurityProfile.PARANOID),
+            usb_creator.default_usb_hash_config("paranoid"),
+        )
+        code, err, seen = self._create("--security-profile", "high-security")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen["hash_config"], usb_creator.default_usb_hash_config("high-security"))
+        self.assertTrue(seen["default_hash_config"])
+        code, err = _run(["verify-usb", self.usb, "--password-file", self.pwfile])
+        self.assertEqual(code, 0, err)
+        self.assertIn("PASSED", err)
+
+    def _drive_as_the_earlier_keystore_tool_made_it(self):
+        """No hash configuration: the PBKDF2 fallback, nothing stored on the drive."""
+        creator = usb_creator.USBDriveCreator()
+        with mock.patch.object(creator, "_copy_openssl_encrypt_project", return_value={}):
+            creator.create_portable_usb(self.usb, PASSWORD, hash_config=None, force=True)
+        portable = os.path.join(self.usb, creator.PORTABLE_DIR)
+        self.assertFalse(os.path.lexists(os.path.join(portable, "config", "hash_config.json")))
+        # something in the vault, so that it has to open on the next run
+        unlocked = os.path.join(portable, creator.DATA_DIR, "unlocked")
+        os.makedirs(unlocked, exist_ok=True)
+        with open(os.path.join(unlocked, "note.txt"), "wb") as handle:
+            handle.write(b"kept")
+        key = creator._derive_encryption_key(
+            usb_creator.SecureBytes(PASSWORD.encode()),
+            None,
+            creator._load_or_create_salt(usb_creator.Path(portable), create=False),
+        )
+        creator._seal_and_clear(
+            usb_creator.Path(unlocked),
+            usb_creator.Path(portable) / creator.DATA_DIR / creator.VAULT_FILENAME,
+            bytes(key),
+        )
+        # The keystore tool has no --yes: it refuses a drive that still has its
+        # autorun files (as 1.4.9 did). Without them the run goes on - which is
+        # also what the main CLI's create-usb --yes reaches on such a drive.
+        for name in creator._ROOT_AUTORUN_NAMES:
+            try:
+                os.unlink(os.path.join(self.usb, name))
+            except FileNotFoundError:
+                pass
+        return creator, portable
+
+    def test_an_existing_drive_without_stored_configuration_can_be_created_again(self):
+        creator, portable = self._drive_as_the_earlier_keystore_tool_made_it()
+        notes = []
+        with mock.patch.object(usb_creator, "eprint", lambda *a, **k: notes.append(str(a[0]))):
+            code, err, seen = self._create()
+        self.assertEqual(code, 0, err)
+        self.assertTrue(any("the drive keeps it" in note for note in notes), notes)
+        # the drive kept its derivation: still nothing stored, and it verifies and opens
+        self.assertFalse(os.path.lexists(os.path.join(portable, "config", "hash_config.json")))
+        code, err = _run(["verify-usb", self.usb, "--password-file", self.pwfile])
+        self.assertEqual(code, 0, err)
+        self.assertIn("PASSED", err)
+        key = creator._derive_encryption_key(
+            usb_creator.SecureBytes(PASSWORD.encode()),
+            None,
+            creator._load_or_create_salt(usb_creator.Path(portable), create=False),
+        )
+        dest = usb_creator.Path(self.tmp) / "out"
+        vault = usb_creator.Path(portable) / creator.DATA_DIR / creator.VAULT_FILENAME
+        self.assertEqual(creator._unlock_workspace_vault(vault, dest, bytes(key)), 1)
+        self.assertEqual((dest / "note.txt").read_bytes(), b"kept")
+
+    def test_a_wrong_password_on_such_a_drive_is_still_refused(self):
+        self._drive_as_the_earlier_keystore_tool_made_it()
+        other = os.path.join(self.tmp, "other-pw")
+        with open(other, "w") as handle:
+            handle.write("Another-Password-For-419!")
+        code, err = _run(["create-usb", self.usb, "--password-file", other])
+        self.assertEqual(code, 1, err)
+
+    def test_explicit_options_on_such_a_drive_are_not_replaced(self):
+        self._drive_as_the_earlier_keystore_tool_made_it()
+        code, err, seen = self._create("--sha256-rounds", "3")
+        self.assertEqual(code, 1, err)  # the vault does not open under the given options
+        self.assertFalse(seen.get("default_hash_config"))
+
     def test_an_explicit_hash_option_is_used_as_given(self):
         code, err, seen = self._create("--sha256-rounds", "3")
         self.assertEqual(code, 0, err)
