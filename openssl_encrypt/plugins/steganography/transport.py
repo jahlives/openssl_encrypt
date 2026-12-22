@@ -292,24 +292,39 @@ class SteganographyTransport:
         A temporary file beside the target (created exclusively, owner-only
         until it is complete), flushed to disk, given the mode of the file it
         replaces - or the mode a newly created file would have had - and
-        renamed over the target. A link is written through, as ``open`` did;
-        a target that is no regular file (a pipe, a device) is written
-        directly.
+        renamed over the target. A symbolic link at the target is refused
+        (gitlab#423: it used to be resolved, and the media was renamed into
+        the directory of whatever the link pointed to). A target that is no
+        regular file (a pipe, a device) is written through the output writer
+        of the package, which takes it only where the run claimed a stream.
 
         Args:
             output_media_path: Where the media goes.
             stego_data: Its bytes.
 
         Raises:
+            SteganographyError: The target is a symbolic link.
             OSError: The file could not be written; the target is unchanged.
         """
-        target = os.path.realpath(output_media_path)
+        from ...modules.crypt_utils import (
+            OUTPUT_FILE,
+            open_distinct_output,
+            output_claim,
+            remember_output_claim,
+        )
+
+        target = os.fspath(output_media_path)
         try:
-            existing = os.stat(target)
+            existing = os.lstat(target)  # the entry itself, never its target
         except FileNotFoundError:
             existing = None
+        if existing is not None and stat.S_ISLNK(existing.st_mode):
+            raise SteganographyError(
+                "the output is a symbolic link; the media is not written through it "
+                "(name the target itself if that is intended)"
+            )
         if existing is not None and not stat.S_ISREG(existing.st_mode):
-            with open(target, "wb") as handle:
+            with open_distinct_output(target, owner_only=False) as handle:
                 handle.write(stego_data)
             return
         if existing is not None:
@@ -330,6 +345,10 @@ class SteganographyTransport:
             if not hasattr(os, "fchmod"):
                 os.chmod(temporary, mode)  # pragma: no cover - Windows
             os.replace(temporary, target)
+            if output_claim(target) is not None:
+                # the name now leads to the file this run wrote: a later
+                # rewrite of the output finds that file, not the reservation
+                remember_output_claim(target, OUTPUT_FILE)
         except BaseException:
             try:
                 os.unlink(temporary)

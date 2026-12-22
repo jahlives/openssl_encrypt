@@ -9,6 +9,7 @@ that ensure key IDs are properly stored in metadata for keystore integration.
 import base64
 import json
 import os
+import tempfile
 from typing import Any, Dict, Optional, Tuple, Union
 
 from .crypt_core import decrypt_file as original_decrypt_file
@@ -357,14 +358,24 @@ def encrypt_file_with_keystore(
                         new_metadata_json = json.dumps(clean_metadata)
                         new_metadata_b64 = base64.b64encode(new_metadata_json.encode("utf-8"))
 
-                        tmp_output = f"{output_file}.tmp"
+                        # gitlab#423: an exclusive, owner-only sibling with a random
+                        # name. The predictable "<output>.tmp" was opened with a
+                        # plain open(): a link planted there took the ciphertext,
+                        # and the file had the mode the umask gives.
+                        _tmp_fd, tmp_output = tempfile.mkstemp(
+                            prefix="." + os.path.basename(output_file) + ".",
+                            suffix=".tmp",
+                            dir=os.path.dirname(os.path.abspath(output_file)),
+                        )
                         try:
-                            with open(tmp_output, "wb") as f:
+                            with os.fdopen(_tmp_fd, "wb") as f:
                                 f.write(new_metadata_b64)
                                 f.write(encrypted_data)
+                                f.flush()
+                                os.fsync(f.fileno())
                             os.replace(tmp_output, output_file)
                         finally:
-                            if os.path.exists(tmp_output):
+                            if os.path.lexists(tmp_output):
                                 try:
                                     os.remove(tmp_output)
                                 except OSError:

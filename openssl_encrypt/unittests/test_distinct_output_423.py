@@ -435,6 +435,11 @@ class TestTheWriteSitesUseTheWriter(unittest.TestCase):
         self.assertNotIn('open(path, "wb")', inspect.getsource(armor))
         self.assertNotIn('open(out_path, "wb")', inspect.getsource(armor))
         self.assertEqual(inspect.getsource(armor).count("open_distinct_output("), 2)
+        # ... nor the predictable "<output>.tmp" written with a plain open()
+        self.assertNotIn(
+            '.tmp"\n', inspect.getsource(keystore_wrapper).replace('suffix=".tmp"', "")
+        )
+        self.assertNotIn('open(tmp_output, "wb")', inspect.getsource(keystore_wrapper))
         for module in (keystore_wrapper, file_signature):
             source = inspect.getsource(module)
             self.assertNotIn('open(output_file, "wb")', source, module.__name__)
@@ -830,6 +835,100 @@ class TestArmorOutputs(TestCommandLine):
         self.assertEqual(done.returncode, 0, done.stderr[-600:])
         self.assertEqual(received, [b"gitlab#423\n"])
         self.assertTrue(stat.S_ISFIFO(os.stat(fifo).st_mode))
+
+
+def _stego_transport():
+    try:
+        import numpy  # noqa: F401
+        import PIL  # noqa: F401
+
+        from openssl_encrypt.plugins.steganography import transport
+
+        return transport
+    except Exception:
+        return None
+
+
+@unittest.skipUnless(POSIX and _stego_transport() is not None, "steganography with Pillow")
+class TestSteganographyOutput(TestCommandLine):
+    """The media writer resolved a link at the output and renamed the media
+    into the directory of its target; a non-regular target was written with a
+    plain open, whatever the run had claimed."""
+
+    locals().update({name: None for name in dir(TestCommandLine) if name.startswith("test_")})
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(crypt_utils.forget_all_output_claims)
+        self.writer = _stego_transport().SteganographyTransport._write_output
+
+    def test_a_new_file_and_an_own_existing_file(self):
+        out = os.path.join(self.tmp, "media.png")
+        self.writer(out, b"first")
+        self.writer(out, b"second")  # replaced, as before
+        with open(out, "rb") as handle:
+            self.assertEqual(handle.read(), b"second")
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith(".stego_")], [])
+
+    def test_a_link_is_refused_and_nothing_lands_beside_its_target(self):
+        from openssl_encrypt.plugins.steganography.core import SteganographyError
+
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.mkdir(elsewhere)
+        target = os.path.join(elsewhere, "theirs.png")
+        with open(target, "wb") as handle:
+            handle.write(b"victim data")
+        out = os.path.join(self.tmp, "media.png")
+        os.symlink(target, out)
+        with self.assertRaises(SteganographyError) as caught:
+            self.writer(out, b"media")
+        self.assertIn("symbolic link", str(caught.exception))
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), b"victim data")
+        self.assertEqual(os.listdir(elsewhere), ["theirs.png"])
+        self.assertTrue(os.path.islink(out))
+
+    def test_a_fifo_is_written_only_where_a_stream_was_claimed(self):
+        out = os.path.join(self.tmp, "pipe")
+        os.mkfifo(out)
+        reader = os.open(out, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        crypt_utils.remember_output_claim(out, crypt_utils.OUTPUT_FILE)  # a file was expected
+        with _quiet(), self.assertRaises(ValidationError):
+            self.writer(out, b"media")
+        crypt_utils.remember_unreserved_output(out)  # the user named this stream
+        self.writer(out, b"media")
+        self.assertEqual(os.read(reader, 16), b"media")
+
+    def test_the_reserved_output_of_a_run_becomes_the_media(self):
+        cover = os.path.join(self.tmp, "cover.png")
+        from PIL import Image
+
+        Image.frombytes("RGB", (400, 400), os.urandom(400 * 400 * 3)).save(cover)
+        out = os.path.join(self.tmp, "hidden.png")
+        done = self._run(
+            "encrypt",
+            "-i",
+            self.src,
+            "--stego-hide",
+            cover,
+            "-o",
+            out,
+            *self.KDF,
+            "--password-file",
+            self.pw,
+            "-q",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        with open(out, "rb") as handle:
+            self.assertEqual(handle.read(8), b"\x89PNG\r\n\x1a\n")
+        back = os.path.join(self.tmp, "back")
+        done = self._run(
+            "decrypt", "-i", out, "--stego-extract", "-o", back, "--password-file", self.pw, "-q"
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        with open(back, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "gitlab#423\n")
 
 
 @unittest.skipUnless(POSIX, "POSIX file semantics")

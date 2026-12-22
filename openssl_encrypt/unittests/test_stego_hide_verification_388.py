@@ -267,14 +267,16 @@ class TestTransportReadsBackWhatItHid(unittest.TestCase):
         os.chmod(self.output, 0o600)
         SteganographyTransport().hide_data_in_media(SECRET, self.cover, self.output)
         self.assertEqual(os.stat(self.output).st_mode & 0o777, 0o600)
-        # a link is written through, as open() did
+        # gitlab#423 closing review: a link is refused. It used to be resolved
+        # and the media renamed into the directory of whatever it pointed to.
         link = os.path.join(self.tmp.name, "link")
         os.symlink(self.output, link)
         os.unlink(self.output)
-        SteganographyTransport().hide_data_in_media(SECRET, self.cover, link)
+        with self.assertRaises(SteganographyError) as caught:
+            SteganographyTransport().hide_data_in_media(SECRET, self.cover, link)
+        self.assertIn("symbolic link", str(caught.exception))
         self.assertTrue(os.path.islink(link))
-        self.assertEqual(SteganographyTransport().extract_data_from_media(self.output), SECRET)
-        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["cover", "link", "output"])
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["cover", "link"])
 
 
 @unittest.skipUnless(AVAILABLE, "steganography dependencies not available")
