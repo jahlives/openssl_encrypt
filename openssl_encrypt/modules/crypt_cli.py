@@ -71,6 +71,7 @@ from .crypt_utils import (
     sanitize_for_display,
     secure_shred_file,
     show_security_recommendations,
+    shred_target,
     tty_clear_line,
 )
 from .debug_redaction import debug_secret, set_show_secrets, show_secrets_enabled
@@ -5290,7 +5291,7 @@ def _shred_input_after_success(args, output_path) -> None:
         return
     if not getattr(args, "quiet", False):
         eprint("Shredding the original file as requested...")
-    if not secure_shred_file(source_input, passes, getattr(args, "quiet", False)):
+    if not secure_shred_file(source_input, passes, getattr(args, "quiet", False), own_input=True):
         eprint(
             f"WARNING: shredding {sanitize_for_display(source_input)} did not complete; "
             "see the messages above for what was left behind."
@@ -8484,10 +8485,11 @@ def _is_link_to_a_directory(path) -> bool:
     Returns:
         bool: True when the tree behind it is not the user's named target.
     """
-    text = os.fspath(path)
-    bare = text.rstrip("/" + (os.sep if os.sep != "/" else "") + (os.altsep or ""))
+    # "link/", "link/.", "link/./" and "link/sub/.." all name the link: the
+    # name is normalised without resolving links before it is judged
     try:
-        return bool(bare) and os.path.islink(bare) and os.path.isdir(text)
+        _normalised, refusal = shred_target(path)
+        return refusal is not None and os.path.isdir(os.fspath(path))
     except (OSError, ValueError):
         return False
 

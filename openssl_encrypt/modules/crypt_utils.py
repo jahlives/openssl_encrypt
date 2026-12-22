@@ -957,7 +957,41 @@ def _unlink_symlink(path, quiet):
     return True
 
 
-def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
+_SHRED_IS_A_LINK = "it is a symbolic link"
+
+
+def shred_target(path):
+    """The entry a shred request names, and why it is not shredded (gitlab#421).
+
+    The path is made absolute and normalised WITHOUT resolving links, so
+    ``link/.``, ``link/./`` and ``link/sub/..`` name the link itself and not
+    the directory behind it - ``os.path.islink`` answers for those spellings
+    what it answers for the target, and a walk then descends into the tree
+    the link points to. A path whose ``..`` steps back out of a link is
+    refused as well: normalising it would name another entry than the
+    operating system reaches.
+
+    Args:
+        path: The path as the caller gave it.
+
+    Returns:
+        ``(normalised path, reason)``; ``reason`` is None when the entry may
+        be shredded and a short text (no path) when it must not.
+    """
+    text = os.fspath(path)
+    absolute = os.path.abspath(text)  # abspath normalises: no "." or ".." left
+    try:
+        if os.path.islink(absolute):
+            return absolute, _SHRED_IS_A_LINK
+        literal = os.path.join(os.getcwd(), text) if not os.path.isabs(text) else text
+        if os.path.lexists(literal) and os.path.realpath(literal) != os.path.realpath(absolute):
+            return absolute, "it steps back ('..') out of a symbolic link"
+    except (OSError, ValueError):
+        return absolute, "it cannot be examined"
+    return absolute, None
+
+
+def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False, own_input=False):
     """
     Securely delete a file by overwriting its contents multiple times with random data
     before unlinking it from the filesystem.
@@ -966,6 +1000,9 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
         file_path: Path to the file to securely delete
         passes: Number of overwrite passes (default: 3)
         quiet: Suppress output messages (default: False)
+        own_input: True when the file is the input of the running encrypt or
+            decrypt (``--shred``); a file with other names is then wiped
+            without the hard-link rule
         secure_mode: Retained for API compatibility and propagated to the
             recursive directory shred; the overwrite itself always opens with
             O_NOFOLLOW and a symbolic link given as the target is refused
@@ -1008,14 +1045,22 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
     # encrypted with --shred. A link given as the target is refused; shred the
     # target explicitly if that is what is meant. (lexists: a dangling link
     # is a link too.)
-    if os.path.islink(file_path):
+    # gitlab#421: judged on the normalised name - "link/." and "link/sub/.."
+    # are that link, although islink() of those spellings says otherwise.
+    named = file_path
+    file_path, refusal = shred_target(file_path)
+    if refusal:
         if not quiet:
+            what = (
+                "Refusing to shred a symbolic link: "
+                if refusal == _SHRED_IS_A_LINK
+                else f"Refusing to shred a path where {refusal}: "
+            )
             eprint(
-                f"Refusing to shred a symbolic link: {sanitize_for_display(str(file_path))} "
+                f"{what}{sanitize_for_display(str(named))} "
                 "(shred its target explicitly if that is intended)"
             )
         return False
-    file_path = os.path.abspath(file_path)
 
     if not os.path.exists(file_path):
         if not quiet:
@@ -1114,6 +1159,13 @@ def secure_shred_file(file_path, passes=3, quiet=False, secure_mode=False):
                         f"{sanitize_for_display(str(file_path))}"
                     )
                 return False
+            if entry.st_nlink > 1 and not own_input:
+                # 1.4 line: release 1.4.9 wiped such a file, so it still is
+                # wiped - but not silently (gitlab#421). 1.5 refuses.
+                eprint(
+                    f"WARNING: {sanitize_for_display(str(file_path))} has other names "
+                    "(hard links); they keep pointing at the overwritten content."
+                )
             file_size = entry.st_size
             # Make the file owner-readable and -writable for the overwrite (on
             # the descriptor): the overwrite below opens it read-write
