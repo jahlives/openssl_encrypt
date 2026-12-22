@@ -274,10 +274,59 @@ def setup_whirlpool(make_link: bool = False):
         logger.debug("whirlpool_py311 module found and aliased as whirlpool")
         return True
     except ImportError:
-        if not make_link:
-            return False
-        # Need to create the symlink
-        return create_whirlpool_symlink()
+        pass
+
+    # The pinned requirement installs its extension under a file name this
+    # interpreter does not import by itself (whirlpool-py311.<abi>.so). A
+    # build made for THIS interpreter is loaded from that file, in memory:
+    # nothing is installed, downloaded or written (gitlab#419).
+    if _load_installed_build():
+        return True
+    if not make_link:
+        return False
+    # Need to create the symlink
+    return create_whirlpool_symlink()
+
+
+def _load_installed_build() -> bool:
+    """Load an installed Whirlpool build for this interpreter as ``whirlpool``.
+
+    Only a file inside a site-packages directory (see
+    :func:`find_whirlpool_modules`) whose name carries one of this
+    interpreter's own extension suffixes is loaded; a build for another
+    interpreter is left alone. The file system is not changed.
+
+    Returns:
+        bool: True when a build was loaded and registered as ``whirlpool``.
+    """
+    from importlib.machinery import EXTENSION_SUFFIXES, ExtensionFileLoader
+
+    # ".so" alone would accept a build for any interpreter
+    own_suffixes = {suffix for suffix in EXTENSION_SUFFIXES if suffix.count(".") > 1}
+    try:
+        candidates = sorted(set(find_whirlpool_modules()))
+    except Exception as e:  # a broken site configuration must not stop the import
+        logger.debug(f"Looking for an installed Whirlpool build failed: {e}")
+        return False
+    for path in candidates:
+        base = os.path.basename(path)
+        dot = base.find(".")
+        if dot < 0 or base[dot:] not in own_suffixes:
+            continue
+        try:
+            loader = ExtensionFileLoader("whirlpool", path)
+            spec = importlib.util.spec_from_file_location("whirlpool", path, loader=loader)
+            if spec is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            loader.exec_module(module)
+        except Exception as e:  # ImportError, or a build that does not load
+            logger.debug(f"Installed Whirlpool build {base} could not be loaded: {e}")
+            continue
+        sys.modules["whirlpool"] = module
+        logger.debug(f"Loaded the installed Whirlpool build {base} as whirlpool")
+        return True
+    return False
 
 
 def main() -> int:
@@ -287,9 +336,9 @@ def main() -> int:
         int: 0 when ``whirlpool`` can be imported afterwards, 1 otherwise.
     """
     if setup_whirlpool(make_link=True):
-        print("Whirlpool module is available.")
+        print("Whirlpool module is available.", file=sys.stderr)
         return 0
-    print(WHIRLPOOL_INSTALL_HINT)
+    print(WHIRLPOOL_INSTALL_HINT, file=sys.stderr)
     return 1
 
 

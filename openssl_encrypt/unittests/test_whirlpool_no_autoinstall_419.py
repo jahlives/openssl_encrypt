@@ -33,6 +33,7 @@ PROBE = textwrap.dedent("""
     # let through; anything else - an installer above all - is recorded and
     # not started.
     real_popen = subprocess.Popen
+    approved = []
     def expected(argv):
         name = os.path.basename(argv[0]) if argv else ""
         if name in ("ldconfig", "gcc", "cc", "ld", "objdump", "pkg-config", "uname"):
@@ -49,10 +50,18 @@ PROBE = textwrap.dedent("""
             if not expected(argv):
                 calls.append(["subprocess"] + argv)
                 raise OSError("blocked by the test")
-            super().__init__(cmd, *a, **k)
+            # Popen itself may start the child through os.posix_spawn
+            # (Python 3.13): that is this approved call, not a way around it
+            approved.append(1)
+            try:
+                super().__init__(cmd, *a, **k)
+            finally:
+                approved.pop()
     subprocess.Popen = guarded_popen
     # ... and the ways around Popen: os.system, os.exec*, os.spawn*, os.posix_spawn
     def audit(event, args):
+        if event == "os.posix_spawn" and approved:
+            return
         if event in ("os.system", "os.exec", "os.spawn", "os.posix_spawn"):
             calls.append(["os", event, str(args)[:200]])
             raise OSError("blocked by the test")
@@ -157,6 +166,8 @@ class TestTheSetupModule(unittest.TestCase):
 
     def test_setup_whirlpool_links_nothing_unless_asked(self):
         with self._without_whirlpool(), mock.patch.object(
+            setup_whirlpool, "find_whirlpool_modules", return_value=[]
+        ), mock.patch.object(
             setup_whirlpool, "create_whirlpool_symlink", return_value=True
         ) as link:
             self.assertFalse(setup_whirlpool.setup_whirlpool())
@@ -207,3 +218,69 @@ class TestWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAnInstalledBuildIsLoadedWithoutALink(unittest.TestCase):
+    """The pinned requirement's file name is not importable by itself: it is loaded in memory."""
+
+    def _fake_site(self, tmp, suffix):
+        import importlib.machinery
+
+        real = None
+        for found in setup_whirlpool.find_whirlpool_modules():
+            base = os.path.basename(found)
+            if base[base.find(".") :] in importlib.machinery.EXTENSION_SUFFIXES:
+                real = found
+                break
+        if real is None:
+            self.skipTest("no Whirlpool build for this interpreter is installed")
+        import shutil
+
+        target = Path(tmp) / ("whirlpool-py311" + suffix)
+        shutil.copy(real, target)
+        return str(target)
+
+    def _run(self, path):
+        saved = {n: sys.modules.get(n, "absent") for n in ("whirlpool", "whirlpool_py311")}
+        try:
+            for name in saved:
+                sys.modules[name] = None
+            with mock.patch.object(
+                setup_whirlpool, "find_whirlpool_modules", return_value=[path]
+            ), mock.patch.object(setup_whirlpool.os, "symlink") as link, mock.patch.object(
+                setup_whirlpool, "create_whirlpool_symlink"
+            ) as create:
+                result = setup_whirlpool.setup_whirlpool()
+                loaded = sys.modules.get("whirlpool")
+            link.assert_not_called()
+            create.assert_not_called()
+            return result, loaded
+        finally:
+            for name, value in saved.items():
+                if value == "absent":
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = value
+
+    def test_a_build_for_this_interpreter_is_loaded_and_hashes(self):
+        import importlib.machinery
+        import tempfile
+
+        own = [s for s in importlib.machinery.EXTENSION_SUFFIXES if s.count(".") > 1][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._fake_site(tmp, own)
+            result, loaded = self._run(path)
+            self.assertTrue(result)
+            self.assertIsNotNone(loaded)
+            digest = loaded.new(b"abc").hexdigest()
+            self.assertTrue(digest.lower().startswith("4e2448a4c6f486bb"), digest)
+            self.assertEqual(sorted(os.listdir(tmp)), [os.path.basename(path)])
+
+    def test_a_build_named_for_another_interpreter_is_not_loaded(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._fake_site(tmp, ".cpython-39-x86_64-linux-gnu.so")
+            result, loaded = self._run(path)
+            self.assertFalse(result)
+            self.assertIsNone(loaded)
