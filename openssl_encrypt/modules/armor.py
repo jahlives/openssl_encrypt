@@ -362,5 +362,11 @@ def run_armor_cli(args) -> int:
 
     if not quiet and not is_stream:
         verb = "Armored" if action == "armor" else "De-armored"
-        print(f"{verb} {in_path} -> {out_path}", file=sys.stderr)
+        from .crypt_utils import sanitize_for_display
+
+        print(
+            f"{verb} {sanitize_for_display(str(in_path))} -> "
+            f"{sanitize_for_display(str(out_path))}",
+            file=sys.stderr,
+        )
     return 0

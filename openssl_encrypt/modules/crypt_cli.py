@@ -5544,6 +5544,13 @@ def _claim_explicit_output(args, second_password=None) -> Optional[str]:
             "remove it first or choose another name (--overwrite encrypts the "
             "input in place)"
         )
+        if os.path.islink(out_s):
+            # a link - also one that leads nowhere - is never written through
+            message = (
+                f"output file already exists: {shown} is a symbolic link -- it is not "
+                "written through, even if it leads nowhere; remove it first or choose "
+                "another name"
+            )
         if getattr(args, "json", False):
             from .json_output import emit_json_error
 
@@ -14100,7 +14107,7 @@ def main_with_args(args=None):
                         eprint(
                             f"File size: {result['original_size']} bytes → {result['encrypted_size']} bytes (encrypted)"
                         )
-                        eprint(f"Encrypted file: {output_file}")
+                        eprint(f"Encrypted file: {sanitize_for_display(str(output_file))}")
 
                     # Shred original if requested
                     # gitlab#349: never shred the path that now holds the
@@ -15185,8 +15192,10 @@ def main_with_args(args=None):
                         if os.path.exists(temp_output):
                             os.remove(temp_output)
                             temp_files_to_cleanup.remove(temp_output)
-                except Exception as e:
-                    # Clean up the temp file in case of any error
+                except BaseException as e:
+                    # Clean up the temp file whatever ends the block: an error, an exit
+                    # or a failed branch that raises _DispatchFailed (no Exception) - the
+                    # latter two used to leave the temp file to the cleanup at exit
                     if os.path.exists(temp_output):
                         os.remove(temp_output)
                         if temp_output in temp_files_to_cleanup:
@@ -15846,7 +15855,9 @@ def main_with_args(args=None):
                 if not args.quiet:
                     # Skip leading newline for stdout/stderr to avoid blank line
                     prefix = "" if output_file in ("/dev/stdout", "/dev/stderr") else "\n"
-                    eprint(f"{prefix}File encrypted successfully: {output_file}")
+                    eprint(
+                        f"{prefix}File encrypted successfully: {sanitize_for_display(str(output_file))}"
+                    )
                 if getattr(args, "json", False):
                     from .json_output import emit_json
 
@@ -16841,8 +16852,10 @@ def main_with_args(args=None):
                         if os.path.exists(temp_output):
                             os.remove(temp_output)
                             temp_files_to_cleanup.remove(temp_output)
-                except Exception as e:
-                    # Clean up the temp file in case of any error
+                except BaseException as e:
+                    # Clean up the temp file whatever ends the block: an error, an exit
+                    # or a failed branch that raises _DispatchFailed (no Exception) - the
+                    # latter two used to leave the temp file to the cleanup at exit
                     if os.path.exists(temp_output):
                         os.remove(temp_output)
                         if temp_output in temp_files_to_cleanup:
@@ -17080,7 +17093,9 @@ def main_with_args(args=None):
                     if not args.quiet:
                         # Skip leading newline for stdout/stderr to avoid blank line
                         prefix = "" if args.output in ("/dev/stdout", "/dev/stderr") else "\n"
-                        eprint(f"{prefix}File decrypted successfully: {args.output}")
+                        eprint(
+                            f"{prefix}File decrypted successfully: {sanitize_for_display(str(args.output))}"
+                        )
                     if getattr(args, "json", False):
                         from .json_output import emit_json
 

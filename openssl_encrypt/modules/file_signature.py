@@ -441,10 +441,11 @@ def sign_file_cli(args) -> None:
 
     if not getattr(args, "quiet", False):
         eprint(
-            f"✅ Signed '{input_file}' as '{sanitize_for_display(signer.name)}' "
+            f"✅ Signed '{sanitize_for_display(str(input_file))}' as "
+            f"'{sanitize_for_display(signer.name)}' "
             f"({sig['algorithm']})"
         )
-        eprint(f"   Signature:          {output_file}")
+        eprint(f"   Signature:          {sanitize_for_display(str(output_file))}")
         eprint(f"   Signer fingerprint: {sanitize_for_display(signer.fingerprint)}")
 
 

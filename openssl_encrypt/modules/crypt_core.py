@@ -8824,7 +8824,7 @@ def decrypt_file_asymmetric(
             set_secure_permissions(output_file)
 
             if not quiet:
-                eprint(f"File decrypted successfully: {output_file} ✅")
+                eprint(f"File decrypted successfully: {sanitize_for_display(str(output_file))} ✅")
                 eprint(
                     f"File size: {len(encrypted_data)} bytes (encrypted) → {len(plaintext)} bytes"
                 )
@@ -9284,7 +9284,7 @@ def encrypt_file_asymmetric(
                 eprint(f"Warning: could not restrict permissions of the output: {perm_err}")
 
             if not quiet:
-                eprint(f"File encrypted successfully: {output_file} ✅")
+                eprint(f"File encrypted successfully: {sanitize_for_display(str(output_file))} ✅")
 
             # Store sizes before cleanup
             original_size = len(plaintext)
@@ -11027,7 +11027,7 @@ def encrypt_file(
             eprint(f"Reading {len(data)} bytes from memory")
     else:
         if not quiet:
-            eprint(f"Reading file: {input_file}")
+            eprint(f"Reading file: {sanitize_for_display(str(input_file))}")
         with safe_open_file(input_file, "rb", secure_mode=secure_mode) as file:
             data = file.read()
 
@@ -12214,7 +12214,7 @@ def encrypt_file(
 
     # Write the metadata and encrypted data to the output file
     if not quiet:
-        eprint(f"Writing encrypted file: {output_file}", end=" ")
+        eprint(f"Writing encrypted file: {sanitize_for_display(str(output_file))}", end=" ")
 
     # Identity is tested BEFORE the stream names: with fd 1 redirected to the
     # input, /dev/stdout resolves back to it, so testing the names first would
@@ -16454,7 +16454,7 @@ def decrypt_file(
 
     # Read the encrypted file
     if not quiet:
-        eprint(f"\nReading encrypted file: {input_file}")
+        eprint(f"\nReading encrypted file: {sanitize_for_display(str(input_file))}")
 
     # Detect and peel a hidden-format file before reading metadata. For a hidden
     # file this returns the metadata (base64) plus the offset where the raw body
@@ -18337,7 +18337,7 @@ def decrypt_file(
 
     # Write the decrypted data to file
     if not quiet:
-        eprint(f"Writing decrypted file: {output_file}")
+        eprint(f"Writing decrypted file: {sanitize_for_display(str(output_file))}")
 
     # /dev/stdout and /dev/stderr are streams, not files to replace: the
     # shared writer would refuse them as non-regular same-file targets, and

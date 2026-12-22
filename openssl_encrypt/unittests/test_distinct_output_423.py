@@ -614,6 +614,86 @@ class TestCommandLine(unittest.TestCase):
 
 
 @unittest.skipUnless(POSIX, "POSIX file semantics")
+class TestClosingReviewNits(TestCommandLine):
+    locals().update({name: None for name in dir(TestCommandLine) if name.startswith("test_")})
+
+    def test_a_link_that_leads_nowhere_is_called_a_link(self):
+        out = os.path.join(self.tmp, "dangling.enc")
+        os.symlink(os.path.join(self.tmp, "nowhere"), out)
+        done = self._run(
+            "encrypt", "-i", self.src, "-o", out, *self.KDF, "--password-file", self.pw, "-q"
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("symbolic link", done.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "nowhere")))
+
+    def test_output_names_are_shown_escaped(self):
+        out = os.path.join(self.tmp, "odd\x1b[31mname.enc")
+        done = self._run(
+            "encrypt", "-i", self.src, "-o", out, *self.KDF, "--password-file", self.pw
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        self.assertNotIn("\x1b[31m", done.stderr)
+        back = os.path.join(self.tmp, "back\x1b[31m.txt")
+        done = self._run("decrypt", "-i", out, "-o", back, "--password-file", self.pw)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        self.assertNotIn("\x1b[31m", done.stderr)
+        asc = os.path.join(self.tmp, "odd\x1b[31m.asc")
+        done = self._run("armor", "-i", out, "-o", asc)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        self.assertNotIn("\x1b[31m", done.stderr)
+
+    def test_a_failed_hide_in_place_leaves_no_temporary_file(self):
+        """The branch ends with _DispatchFailed, which is no Exception: the
+        local cleanup of the --overwrite block was skipped."""
+        import contextlib
+        import io
+
+        if "stego_hide" not in inspect.getsource(crypt_cli.main_with_args):
+            self.skipTest("no steganography on this line")
+        target = os.path.join(self.tmp, "inplace.txt")
+        shutil.copyfile(self.src, target)
+        cover = os.path.join(self.tmp, "cover.png")
+        with open(cover, "wb") as handle:
+            handle.write(b"cover")
+        plugin = mock.Mock()
+        plugin.hide_data.return_value = mock.Mock(success=False, message="no room")
+        argv = [
+            "openssl-encrypt",
+            "encrypt",
+            "-i",
+            target,
+            "--overwrite",
+            "--stego-hide",
+            cover,
+            *self.KDF,
+            "--quiet",
+        ]
+        code = 0
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(
+            os.environ, {"CRYPT_PASSWORD": PASSWORD}
+        ), mock.patch.object(
+            crypt_cli, "_get_steganography_plugin", return_value=plugin
+        ), contextlib.redirect_stderr(
+            io.StringIO()
+        ), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            try:
+                code = crypt_cli.main() or 0
+            except SystemExit as leaving:
+                code = leaving.code or 0
+        self.assertEqual(code, 1)
+        self.assertTrue(plugin.hide_data.called)
+        with open(target, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "gitlab#423\n")  # the input is untouched
+        self.assertEqual(
+            sorted(os.listdir(self.tmp)),
+            sorted(["cover.png", "inplace.txt", "pw", "report.txt", "victim"]),
+        )
+
+
+@unittest.skipUnless(POSIX, "POSIX file semantics")
 class TestClaimsOfTheCommandLine(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
