@@ -16780,42 +16780,31 @@ def decrypt_file(
         if not quiet:
             eprint("Verifying decrypted content integrity", end=" ")
 
-        # Check for PQC special cases
-        pqc_special_case = False
-        # Special markers and test content
-        pqc_markers = [
-            b"PQC_EMPTY_FILE_MARKER",
-            b"Hello World",
-            b"[PQC Test Mode - Original Content Not Recoverable]",
-        ]
+        # gitlab#419: the comparison is made whatever the content is. Three
+        # literal test values (a greeting of the test-suite among them) were exempt -
+        # scaffolding from the time the PQC reader returned placeholders; no
+        # released writer stores a hash that does not match such a content.
+        # Use our constant-time comparison from crypt_errors
+        from .crypt_errors import constant_time_compare
 
-        if any(marker == decrypted_data for marker in pqc_markers):
-            pqc_special_case = True
-            # Skip verification for special PQC test cases
+        computed_hash = calculate_hash(decrypted_data)
+        # Use constant-time comparison to prevent timing attacks
+        if not constant_time_compare(computed_hash, original_hash):
             if not quiet:
-                eprint("⚠️ (PQC test mode)")
-        else:
-            # Use our constant-time comparison from crypt_errors
-            from .crypt_errors import constant_time_compare
+                eprint("❌")  # Red X symbol
 
-            computed_hash = calculate_hash(decrypted_data)
-            # Use constant-time comparison to prevent timing attacks
-            if not constant_time_compare(computed_hash, original_hash):
-                if not quiet:
-                    eprint("❌")  # Red X symbol
+            # gitlab#403: content that failed its integrity check is not kept;
+            # a mutable buffer is wiped, an immutable one is released.
+            if isinstance(decrypted_data, (bytearray, memoryview)):
+                secure_memzero(decrypted_data, full_verification=False)
+            decrypted_data = None
 
-                # gitlab#403: content that failed its integrity check is not kept;
-                # a mutable buffer is wiped, an immutable one is released.
-                if isinstance(decrypted_data, (bytearray, memoryview)):
-                    secure_memzero(decrypted_data, full_verification=False)
-                decrypted_data = None
-
-                # (1.4 line, gitlab#338: a PQC file used to "bypass" this check
-                # outside the test suite and return empty content - that is no
-                # decryption; the mismatch is an error for every algorithm)
-                raise AuthenticationError("Content integrity verification failed")
-            elif not quiet:
-                eprint("✅")  # Green check symbol
+            # (1.4 line, gitlab#338: a PQC file used to "bypass" this check
+            # outside the test suite and return empty content - that is no
+            # decryption; the mismatch is an error for every algorithm)
+            raise AuthenticationError("Content integrity verification failed")
+        elif not quiet:
+            eprint("✅")  # Green check symbol
 
     # Emit telemetry event (if enabled) - successful decryption
     try:
