@@ -6274,26 +6274,35 @@ def _settle_requested_algorithm(args) -> None:
         from .json_output import add_warning
 
         add_warning(text)
-    if action == "encrypt" and getattr(args, "for_identity", None) and requested:
-        # exactly what the writer will use: --encryption-data, or the default
-        # the argument step derives from the algorithm when none was given
-        from .crypt_cli_helper import get_default_encryption_data
-
-        written = getattr(args, "encryption_data", None) or get_default_encryption_data(requested)
-        # (also a typed "fernet": --for never writes it)
-        if requested != written:
+    if action == "encrypt" and getattr(args, "for_identity", None):
+        # gitlab#425: recipient mode has ONE data cipher. --algorithm and
+        # --encryption-data only ever became a label in the header there; a
+        # request for another cipher cannot be honoured (a typed "fernet" as
+        # well). The sub-command has no default for --encryption-data, and the
+        # legacy parser's default is the cipher that is used anyway.
+        asked = []
+        if requested and requested != "aes-gcm":
+            asked.append(f"--algorithm {shown}")
+        data = getattr(args, "encryption_data", None)
+        if data is not None and data != "aes-gcm":
+            asked.append(f"--encryption-data {sanitize_for_display(str(data))[:60]}")
+        if asked:
             text = (
-                f"--algorithm {shown} is not what encryption to a recipient (--for) "
-                f"writes: the data cipher is {written}. It is chosen with "
-                "--encryption-data."
+                f"{' and '.join(asked)} cannot be honoured: encryption to a recipient "
+                "(--for-identity) always encrypts the content with AES-256-GCM."
             )
             if EXPLICIT_ALGORITHM_WITH_FOR_REFUSED:
-                _refuse_request(args, text + " Remove --algorithm, or name that cipher there.")
+                _refuse_request(args, text + " Remove the option.")
             # not gated on --quiet: the file is not what the command line reads
-            eprint(f"Note: {text} (Release 1.5.0 refuses this command line.)")
+            eprint(
+                f"Note: {text} AES-256-GCM is used and recorded in the file. "
+                "(Release 1.5.0 refuses this command line.)"
+            )
             from .json_output import add_warning
 
             add_warning(text)
+            # the writer is not asked again (it would say the same)
+            args.encryption_data = None
 
 
 # gitlab#411: options the default profile does not look at. It is chosen when
@@ -13231,7 +13240,9 @@ def main_with_args(args=None):
                         recipients=recipients,
                         sender=sender,
                         hash_config=hash_config if hash_config else None,
-                        algorithm=getattr(args, "encryption_data", "aes-gcm"),
+                        # gitlab#425: no cipher label is passed on; the mode
+                        # has one cipher and the settlement answered any
+                        # request for another
                         quiet=args.quiet,
                         progress=args.progress,
                         verbose=args.verbose,

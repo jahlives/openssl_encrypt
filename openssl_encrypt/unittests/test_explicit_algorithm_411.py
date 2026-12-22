@@ -621,9 +621,13 @@ class TestWithoutLiboqs(_Case):
 
 
 class TestEncryptForARecipient(unittest.TestCase):
-    """S7: --for writes the cipher of --encryption-data, whatever --algorithm says."""
+    """S7, corrected by gitlab#425: encryption to a recipient has one data cipher,
+    AES-256-GCM. --algorithm and --encryption-data select nothing there (the
+    earlier statement that the cipher "is chosen with --encryption-data" was
+    wrong: both only became a label in the header)."""
 
     REFUSED = crypt_cli.EXPLICIT_ALGORITHM_WITH_FOR_REFUSED
+    SAYS = "always encrypts the content with AES-256-GCM"
 
     def _settle(self, **given):
         from openssl_encrypt.modules import json_output
@@ -650,21 +654,35 @@ class TestEncryptForARecipient(unittest.TestCase):
                 code = exc.code
         return code, err.getvalue(), json_output.pending_warnings()
 
-    def test_an_algorithm_that_is_not_the_cipher_written(self):
-        # encryption_data None: the sub-command parser has no default, the
-        # writer takes the default that belongs to the algorithm
-        for given, written in (
-            (dict(algorithm="xchacha20-poly1305", algorithm_explicit=True), "chacha20-poly1305"),
-            (dict(algorithm="aes-gcm-siv", algorithm_explicit=True), "aes-gcm"),
-            # a typed fernet as well: --for never writes it (and no word about a cascade)
-            (dict(algorithm="fernet", algorithm_explicit=True), "aes-gcm"),
+    def test_a_cipher_recipient_mode_does_not_have(self):
+        for given, named in (
+            (
+                dict(algorithm="xchacha20-poly1305", algorithm_explicit=True),
+                ["--algorithm xchacha"],
+            ),
+            (dict(algorithm="aes-gcm-siv", algorithm_explicit=True), ["--algorithm aes-gcm-siv"]),
+            # gitlab#425: before, this one was "what --for writes" - it never was
+            (
+                dict(algorithm="chacha20-poly1305", algorithm_explicit=True),
+                ["--algorithm chacha20-poly1305"],
+            ),
+            # a typed fernet as well (and no word about a cascade)
+            (dict(algorithm="fernet", algorithm_explicit=True), ["--algorithm fernet"]),
             (
                 dict(
                     algorithm="aes-gcm",
                     algorithm_explicit=True,
                     encryption_data="chacha20-poly1305",
                 ),
-                "chacha20-poly1305",
+                ["--encryption-data chacha20-poly1305"],
+            ),
+            (
+                dict(
+                    algorithm="chacha20-poly1305",
+                    algorithm_explicit=True,
+                    encryption_data="chacha20-poly1305",
+                ),
+                ["--algorithm chacha20-poly1305", "--encryption-data chacha20-poly1305"],
             ),
             (
                 dict(
@@ -672,34 +690,31 @@ class TestEncryptForARecipient(unittest.TestCase):
                     algorithm_explicit=True,
                     encryption_data="aes-gcm",
                 ),
-                "aes-gcm",
+                ["--algorithm xchacha20-poly1305"],
             ),
         ):
             with self.subTest(given=given):
                 code, err, warnings = self._settle(**given)
-                self.assertIn("is not what encryption to a recipient (--for) writes", err)
-                self.assertIn(f"the data cipher is {written}.", err)
-                self.assertIn("--encryption-data", err)
+                self.assertIn(self.SAYS, err)
+                for name in named:
+                    self.assertIn(name, err)
+                self.assertNotIn("is chosen with", err)
+                self.assertNotIn("cascade", err)
                 if self.REFUSED:
                     self.assertEqual(code, 1, err)
                 else:
-                    # the 1.4 line writes what release 1.4.9 wrote - and says so,
-                    # also under --quiet and in the --json document
+                    # the 1.4 line accepts the command line as release 1.4.9
+                    # did - and says so, also under --quiet and in the --json
+                    # document
                     self.assertEqual(code, 0, err)
-                    self.assertTrue(any(f"the data cipher is {written}." in t for t in warnings))
+                    self.assertTrue(any(self.SAYS in t for t in warnings))
 
-    def test_nothing_is_said_when_they_agree_or_nothing_was_asked_for(self):
+    def test_nothing_is_said_when_aes_gcm_or_nothing_was_asked_for(self):
         for given in (
             dict(),
             dict(algorithm="aes-gcm", algorithm_explicit=True),
-            # ChaCha20-Poly1305 is what --for writes for this algorithm: no
-            # refusal and no note that names aes-gcm
-            dict(algorithm="chacha20-poly1305", algorithm_explicit=True),
-            dict(
-                algorithm="chacha20-poly1305",
-                algorithm_explicit=True,
-                encryption_data="chacha20-poly1305",
-            ),
+            dict(algorithm="aes-gcm", algorithm_explicit=True, encryption_data="aes-gcm"),
+            dict(encryption_data="aes-gcm"),
         ):
             with self.subTest(given=given):
                 code, err, warnings = self._settle(**given)

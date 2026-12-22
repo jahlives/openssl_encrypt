@@ -959,7 +959,9 @@ def setup_encrypt_parser(subparser):
         action="append",
         metavar="IDENTITY",
         help="Encrypt for recipient identity (can be specified multiple times for multiple recipients). "
-        "Switches to asymmetric mode with post-quantum ML-KEM-768 key encapsulation.",
+        "Switches to asymmetric mode with post-quantum ML-KEM-768 key encapsulation. The content "
+        "is always encrypted with AES-256-GCM in this mode; --algorithm and --encryption-data "
+        "select nothing here.",
     )
     asymmetric_group.add_argument(
         "--sign-with",
@@ -1050,7 +1052,8 @@ def setup_encrypt_parser(subparser):
         "--encryption-data",
         action=ExplicitValueAction,  # gitlab#411: "given" is recorded
         choices=list(PQC_SUBPARSER_DATA_CIPHERS),  # gitlab#363: single definition in pqc.py
-        help="Symmetric data cipher for post-quantum hybrid modes (default: aes-gcm)",
+        help="Symmetric data cipher for post-quantum hybrid modes (default: aes-gcm). Not for "
+        "--for-identity: encryption to a recipient always uses AES-256-GCM",
     )
 
     # Steganography options

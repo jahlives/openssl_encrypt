@@ -8472,6 +8472,45 @@ def decrypt_file_asymmetric(
             secure_memzero(plaintext)
 
 
+# gitlab#425: recipient mode encrypts the content with AES-256-GCM, always.
+# ``algorithm`` / ``encryption_data`` were written into the header as labels and
+# never selected anything. A request for another cipher is refused on the 1.5
+# line; the 1.4 line accepts the call as release 1.4.9 did, says what is used
+# and records that.
+RECIPIENT_MODE_OTHER_CIPHER_REFUSED = False
+RECIPIENT_MODE_CIPHER = "aes-gcm"
+RECIPIENT_MODE_CIPHER_NOTE = (
+    "encryption to a recipient always encrypts the content with AES-256-GCM; "
+    "no other data cipher can be selected in this mode"
+)
+
+
+def _recipient_mode_cipher_request(algorithm, encryption_data) -> None:
+    """Answer a request for a data cipher recipient mode does not have (gitlab#425).
+
+    Args:
+        algorithm: The ``algorithm`` argument of the writer.
+        encryption_data: Its ``encryption_data`` argument.
+
+    Raises:
+        ValueError: On the line that refuses the request.
+    """
+    asked = [
+        str(getattr(value, "value", value))
+        for value in (algorithm, encryption_data)
+        if value is not None and getattr(value, "value", value) != RECIPIENT_MODE_CIPHER
+    ]
+    if not asked:
+        return
+    if RECIPIENT_MODE_OTHER_CIPHER_REFUSED:
+        raise ValueError(f"Refusing to encrypt: {RECIPIENT_MODE_CIPHER_NOTE}.")
+    from .json_output import add_warning
+
+    # not gated on quiet: the file is not what the call reads
+    eprint(f"WARNING: {RECIPIENT_MODE_CIPHER_NOTE}. AES-256-GCM is used.")
+    add_warning(RECIPIENT_MODE_CIPHER_NOTE)
+
+
 def encrypt_file_asymmetric(
     input_file: str,
     output_file: str,
@@ -8503,8 +8542,10 @@ def encrypt_file_asymmetric(
         recipients: List of Identity objects (must have encryption_public_key)
         sender: Identity object with private signing key
         hash_config: Hash configuration dict
-        algorithm: Encryption algorithm (default: aes-gcm)
-        encryption_data: Data encryption algorithm
+        algorithm: Kept for callers of earlier releases. The content is
+            always encrypted with AES-256-GCM (gitlab#425); another value
+            is refused on the 1.5 line and warned about on the 1.4 line.
+        encryption_data: As ``algorithm``.
         quiet: Suppress output
         progress: Show progress bar
         verbose: Verbose output
@@ -8516,6 +8557,7 @@ def encrypt_file_asymmetric(
         ValueError: If parameters invalid or recipients/sender missing keys
         EncryptionError: If encryption fails
     """
+    _recipient_mode_cipher_request(algorithm, encryption_data)
     from .asymmetric_core import MetadataCanonicalizer, PasswordWrapper
     from .identity import Identity
     from .pqc_signing import PQCSigner
@@ -8667,9 +8709,10 @@ def encrypt_file_asymmetric(
                 "hashes": {
                     "encrypted_hash": encrypted_hash,
                 },
+                # gitlab#425: what was used, not what was asked for
                 "encryption": {
-                    "algorithm": algorithm,
-                    "encryption_data": encryption_data,
+                    "algorithm": RECIPIENT_MODE_CIPHER,
+                    "encryption_data": RECIPIENT_MODE_CIPHER,
                 },
             }
 
