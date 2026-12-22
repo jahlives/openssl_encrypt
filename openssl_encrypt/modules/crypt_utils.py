@@ -960,6 +960,37 @@ def _unlink_symlink(path, quiet):
 _SHRED_IS_A_LINK = "it is a symbolic link"
 
 
+def _dotdot_leaves_a_link(literal: str) -> bool:
+    """Whether a ``..`` of a path removes a component that is a symbolic link.
+
+    Normalising ``a/link/../x`` to ``a/x`` is only the same entry if ``link``
+    is no link: the operating system goes to the parent of the link's TARGET.
+    Each prefix that a ``..`` removes is looked at with ``lstat``.
+
+    Args:
+        literal: An absolute path as given, not normalised.
+
+    Returns:
+        bool: True when the normalised name is not what the system reaches.
+    """
+    drive, rest = os.path.splitdrive(literal)
+    if os.altsep:
+        rest = rest.replace(os.altsep, os.sep)
+    kept: list = []
+    for part in rest.split(os.sep):
+        if part in ("", "."):
+            continue
+        if part != "..":
+            kept.append(part)
+            continue
+        if not kept:
+            continue
+        if os.path.islink(drive + os.sep + os.sep.join(kept)):
+            return True
+        kept.pop()
+    return False
+
+
 def shred_target(path):
     """The entry a shred request names, and why it is not shredded (gitlab#421).
 
@@ -984,6 +1015,11 @@ def shred_target(path):
         if os.path.islink(absolute):
             return absolute, _SHRED_IS_A_LINK
         literal = os.path.join(os.getcwd(), text) if not os.path.isabs(text) else text
+        if _dotdot_leaves_a_link(literal):
+            # whether or not the name the system would reach exists: with
+            # link -> /elsewhere/d and no /elsewhere/x, "link/../x" must not
+            # become "./x" (gitlab#421 review)
+            return absolute, "it steps back ('..') out of a symbolic link"
         if os.path.lexists(literal) and os.path.realpath(literal) != os.path.realpath(absolute):
             return absolute, "it steps back ('..') out of a symbolic link"
     except (OSError, ValueError):

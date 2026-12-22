@@ -145,6 +145,35 @@ class TestShredDirectoryWithoutRecursive(unittest.TestCase):
         self.assertTrue(os.path.isdir(elsewhere))
         self.assertTrue(os.path.exists(os.path.join(holder, "mine.txt")))
 
+    def test_stepping_back_out_of_a_link_to_a_name_that_exists_only_here(self):
+        """link -> elsewhere/d, no elsewhere/x: the system reaches nothing with
+        ``link/../x``, the normalised name is the user's own ``./x`` - which
+        was wiped."""
+        from openssl_encrypt.modules import crypt_utils
+
+        work = os.path.join(self.tmp, "work")
+        os.makedirs(os.path.join(self.tmp, "elsewhere", "d"))
+        os.mkdir(work)
+        mine = os.path.join(work, "x")
+        with open(mine, "w", encoding="utf-8") as handle:
+            handle.write("keep me\n")
+        try:
+            os.symlink(os.path.join(self.tmp, "elsewhere", "d"), os.path.join(work, "link"))
+        except (OSError, NotImplementedError):
+            self.skipTest("no symbolic links here")
+        spelling = os.path.join(work, "link", "..", "x")
+        self.assertFalse(os.path.lexists(spelling))
+        _path, reason = crypt_utils.shred_target(spelling)
+        self.assertIsNotNone(reason)
+        self.assertFalse(crypt_utils.secure_shred_file(spelling, 1, True))
+        done = _shred("-i", spelling, "--quiet")
+        self.assertNotEqual(done.returncode, 0)
+        with open(mine, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "keep me\n")
+        # a ".." that removes an ordinary directory is fine
+        os.mkdir(os.path.join(work, "plain"))
+        self.assertIsNone(crypt_utils.shred_target(os.path.join(work, "plain", "..", "x"))[1])
+
     def test_dot_spellings_of_a_real_directory_still_work(self):
         done = _shred("-i", os.path.join(self.tree, "."), "--recursive", "--quiet")
         self.assertEqual(done.returncode, 0, done.stderr)
