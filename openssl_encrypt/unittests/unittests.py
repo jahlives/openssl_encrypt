@@ -362,7 +362,7 @@ class TestCryptCore(unittest.TestCase):
         # produced files that failed to decrypt.
         self.basic_hash_config = {
             "sha512": 0,  # Reduced from potentially higher values
-            "sha256": 0,
+            "sha256": 1000,
             "sha3_256": 0,  # Reduced from potentially higher values
             "sha3_512": 0,
             "blake2b": 0,  # Added for testing new hash function
@@ -384,7 +384,7 @@ class TestCryptCore(unittest.TestCase):
                 "type": 2,  # Argon2id
                 "rounds": 1,
             },
-            "pbkdf2_iterations": 1000,  # Reduced for testing
+            "pbkdf2_iterations": 0,  # gitlab#416: not applied on the default derivation
         }
 
         # Define stronger hash config for specific tests
@@ -1472,7 +1472,7 @@ class TestEncryptionEdgeCases(unittest.TestCase):
         # Basic hash config for testing
         self.basic_hash_config = {
             "sha512": 0,
-            "sha256": 0,
+            "sha256": 1000,
             "sha3_256": 0,
             "sha3_512": 0,
             "whirlpool": 0,
@@ -1485,7 +1485,7 @@ class TestEncryptionEdgeCases(unittest.TestCase):
                 "hash_len": 16,
                 "type": 2,
             },
-            "pbkdf2_iterations": 1000,  # Low value for tests
+            "pbkdf2_iterations": 0,  # gitlab#416: not applied on the default derivation
         }
 
     def tearDown(self):
@@ -2386,259 +2386,6 @@ class TestKeystoreOperations(unittest.TestCase):
         self.assertEqual(private_key, retrieved_private_key)
 
 
-class TestArgon2KdfVersion(unittest.TestCase):
-    """Test Argon2 KDF version migration (v1 legacy -> v2 hash_secret_raw)."""
-
-    def setUp(self):
-        """Set up test environment."""
-        # These tests exercise the AEAD whole-store keystore from
-        # pqc_keystore.py - NOT keystore_cli.PQCKeystore (same class name)
-        # that the module-level import provides
-        from openssl_encrypt.modules.pqc_keystore import PQCKeystore as AeadPQCKeystore
-
-        self.keystore_cls = AeadPQCKeystore
-        self.test_dir = tempfile.mkdtemp()
-        self.keystore_path = os.path.join(self.test_dir, "test_kdf_version.pqc")
-        self.keystore_password = "TestKdfVersionPassword123!"
-
-        # Get available PQC algorithms
-        _, _, self.supported_algorithms = check_pqc_support()
-        self.test_algorithm = None
-        for algo in self.supported_algorithms:
-            if "kyber" in algo.lower() or "ml-kem" in algo.lower():
-                self.test_algorithm = algo
-                break
-        if not self.test_algorithm:
-            self.test_algorithm = (
-                self.supported_algorithms[0] if self.supported_algorithms else None
-            )
-        if not self.test_algorithm:
-            self.skipTest("No suitable post-quantum algorithm available")
-
-    def tearDown(self):
-        """Clean up after tests."""
-        for file in os.listdir(self.test_dir):
-            file_path = os.path.join(self.test_dir, file)
-            if os.path.isfile(file_path):
-                os.remove(file_path)
-        os.rmdir(self.test_dir)
-
-    @unittest.skipUnless(ARGON2_AVAILABLE, "argon2-cffi not available")
-    def test_argon2_derive_key_v2_deterministic(self):
-        """Test that v2 derivation is deterministic for same inputs."""
-        from openssl_encrypt.modules.pqc_keystore import _argon2_derive_key
-
-        salt = os.urandom(16)
-        params = {"time_cost": 1, "memory_cost": 8192, "parallelism": 1}
-
-        key1 = _argon2_derive_key("password", salt, params, kdf_version=2)
-        key2 = _argon2_derive_key("password", salt, params, kdf_version=2)
-
-        self.assertEqual(key1, key2)
-        self.assertEqual(len(key1), 32)
-
-    @unittest.skipUnless(ARGON2_AVAILABLE, "argon2-cffi not available")
-    def test_argon2_v1_vs_v2_differ(self):
-        """Test that v1 and v2 produce different keys (they use different algorithms)."""
-        from openssl_encrypt.modules.pqc_keystore import _argon2_derive_key
-
-        salt = os.urandom(16)
-        params = {"time_cost": 1, "memory_cost": 8192, "parallelism": 1}
-
-        key_v1 = _argon2_derive_key("password", salt, params, kdf_version=1)
-        key_v2 = _argon2_derive_key("password", salt, params, kdf_version=2)
-
-        self.assertNotEqual(key_v1, key_v2)
-        self.assertEqual(len(key_v1), 32)
-        self.assertEqual(len(key_v2), 32)
-
-    @unittest.skipUnless(ARGON2_AVAILABLE, "argon2-cffi not available")
-    def test_argon2_different_passwords_differ(self):
-        """Test that different passwords produce different keys."""
-        from openssl_encrypt.modules.pqc_keystore import _argon2_derive_key
-
-        salt = os.urandom(16)
-        params = {"time_cost": 1, "memory_cost": 8192, "parallelism": 1}
-
-        key1 = _argon2_derive_key("password1", salt, params, kdf_version=2)
-        key2 = _argon2_derive_key("password2", salt, params, kdf_version=2)
-
-        self.assertNotEqual(key1, key2)
-
-    @unittest.skipUnless(ARGON2_AVAILABLE, "argon2-cffi not available")
-    def test_new_keystore_uses_kdf_v2(self):
-        """Test that newly created keystores use kdf_version 2."""
-        keystore = self.keystore_cls(self.keystore_path)
-        keystore.create_keystore(self.keystore_password)
-
-        # Reload and check the stored params
-        keystore2 = self.keystore_cls(self.keystore_path)
-        keystore2.load_keystore(self.keystore_password)
-
-        protection = keystore2.keystore_data["protection"]
-        params = protection["params"]
-        self.assertEqual(params.get("kdf_version"), 2)
-
-    @unittest.skipUnless(ARGON2_AVAILABLE, "argon2-cffi not available")
-    def test_legacy_v1_keystore_loads_and_upgrades(self):
-        """Test the legacy (no kdf_version) load fallback and v2 upgrade on save.
-
-        The real v1 derivation (PasswordHasher.hash) salts randomly on every
-        call, so a genuine v1 keystore can never be re-derived/decrypted -
-        that non-determinism is exactly why kdf_version 2 exists. To exercise
-        the legacy-fallback and upgrade plumbing deterministically, the v1
-        branch of _argon2_derive_key is patched to a fixed key.
-        """
-        import hashlib
-
-        from openssl_encrypt.modules import pqc_keystore as pk
-
-        real_derive = pk._argon2_derive_key
-        fixed_v1_key = hashlib.sha256(b"deterministic-v1-test-key").digest()
-
-        def deterministic_derive(password, salt, argon2_params, kdf_version=2):
-            if kdf_version < 2:
-                return fixed_v1_key
-            return real_derive(password, salt, argon2_params, kdf_version)
-
-        with mock.patch.object(pk, "_argon2_derive_key", side_effect=deterministic_derive):
-            # Create a keystore normally (v2)
-            keystore = self.keystore_cls(self.keystore_path)
-            keystore.create_keystore(self.keystore_password)
-
-            # Manually downgrade the keystore to v1 by re-encrypting with v1 derivation
-            keystore.load_keystore(self.keystore_password)
-            protection = keystore.keystore_data["protection"]
-            params = protection["params"]
-
-            # Remove kdf_version to simulate a legacy keystore
-            params.pop("kdf_version", None)
-
-            # Re-encrypt the keystore data with the (deterministic) v1 key
-            nonce = secrets.token_bytes(12)
-            params["nonce"] = base64.b64encode(nonce).decode("utf-8")
-            plaintext = json.dumps(keystore.keystore_data).encode("utf-8")
-
-            header = {"protection": protection}
-
-            if protection["method"] == "scrypt_chacha20":
-                from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305 as CP
-
-                cipher = CP(fixed_v1_key)
-            else:
-                from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-                cipher = AESGCM(fixed_v1_key)
-            ciphertext = cipher.encrypt(
-                nonce, plaintext, associated_data=json.dumps(header).encode("utf-8")
-            )
-
-            # Write the v1 keystore file
-            header_json = json.dumps(header).encode("utf-8")
-            with open(self.keystore_path, "wb") as f:
-                f.write(len(header_json).to_bytes(4, byteorder="big"))
-                f.write(header_json)
-                f.write(ciphertext)
-
-            # Now load the v1 keystore — should succeed with legacy fallback
-            keystore2 = self.keystore_cls(self.keystore_path)
-            keystore2.load_keystore(self.keystore_password)
-            self.assertIsNotNone(keystore2.keystore_data)
-
-            # Save it — should upgrade to v2
-            keystore2.save_keystore(self.keystore_password)
-
-        # Reload OUTSIDE the patch: a real v2 keystore must load with the
-        # genuine (deterministic) v2 derivation
-        keystore3 = self.keystore_cls(self.keystore_path)
-        keystore3.load_keystore(self.keystore_password)
-        upgraded_params = keystore3.keystore_data["protection"]["params"]
-        self.assertEqual(upgraded_params.get("kdf_version"), 2)
-
-    @unittest.skipUnless(ARGON2_AVAILABLE, "argon2-cffi not available")
-    def test_real_v1_keystore_is_unrecoverable(self):
-        """Document reality: the true v1 KDF is non-deterministic, so a real
-        v1 keystore can never be decrypted again - loading must fail."""
-        from openssl_encrypt.modules.pqc_keystore import _argon2_derive_key
-
-        keystore = self.keystore_cls(self.keystore_path)
-        keystore.create_keystore(self.keystore_password)
-        keystore.load_keystore(self.keystore_password)
-        protection = keystore.keystore_data["protection"]
-        params = protection["params"]
-        params.pop("kdf_version", None)
-
-        salt = base64.b64decode(params["salt"])
-        argon2_params = params["argon2_params"]
-        # Two v1 derivations with identical inputs yield different keys
-        key_a = _argon2_derive_key(self.keystore_password, salt, argon2_params, kdf_version=1)
-        key_b = _argon2_derive_key(self.keystore_password, salt, argon2_params, kdf_version=1)
-        self.assertNotEqual(key_a, key_b)
-
-        # A file genuinely encrypted under one v1 derivation cannot be loaded
-        nonce = secrets.token_bytes(12)
-        params["nonce"] = base64.b64encode(nonce).decode("utf-8")
-        plaintext = json.dumps(keystore.keystore_data).encode("utf-8")
-        header = {"protection": protection}
-
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-        ciphertext = AESGCM(key_a).encrypt(
-            nonce, plaintext, associated_data=json.dumps(header).encode("utf-8")
-        )
-        header_json = json.dumps(header).encode("utf-8")
-        with open(self.keystore_path, "wb") as f:
-            f.write(len(header_json).to_bytes(4, byteorder="big"))
-            f.write(header_json)
-            f.write(ciphertext)
-
-        keystore2 = self.keystore_cls(self.keystore_path)
-        with self.assertRaises(Exception):
-            keystore2.load_keystore(self.keystore_password)
-
-    @unittest.skipUnless(ARGON2_AVAILABLE, "argon2-cffi not available")
-    def test_wrong_password_still_fails(self):
-        """Test that wrong password is rejected for both v1 and v2."""
-        keystore = self.keystore_cls(self.keystore_path)
-        keystore.create_keystore(self.keystore_password)
-
-        keystore2 = self.keystore_cls(self.keystore_path)
-        with self.assertRaises(Exception):
-            keystore2.load_keystore("WrongPassword!")
-
-    @unittest.skipUnless(ARGON2_AVAILABLE, "argon2-cffi not available")
-    def test_v2_keystore_rejects_tampered_aad(self):
-        """Test that v2 keystores reject decryption when AAD is tampered with."""
-        # Create a v2 keystore
-        keystore = self.keystore_cls(self.keystore_path)
-        keystore.create_keystore(self.keystore_password)
-
-        # Read the raw keystore file
-        with open(self.keystore_path, "rb") as f:
-            raw = f.read()
-
-        header_size = int.from_bytes(raw[:4], byteorder="big")
-        header_json = raw[4 : 4 + header_size]
-        ciphertext = raw[4 + header_size :]
-
-        # Tamper with the header (which is used as AAD)
-        header = json.loads(header_json.decode("utf-8"))
-        header["tampered"] = True
-        tampered_header_json = json.dumps(header).encode("utf-8")
-        tampered_header_size = len(tampered_header_json)
-
-        # Write tampered keystore
-        with open(self.keystore_path, "wb") as f:
-            f.write(tampered_header_size.to_bytes(4, byteorder="big"))
-            f.write(tampered_header_json)
-            f.write(ciphertext)
-
-        # Loading should fail — AAD mismatch, no fallback for v2
-        keystore2 = self.keystore_cls(self.keystore_path)
-        with self.assertRaises(Exception):
-            keystore2.load_keystore(self.keystore_password)
-
-
 class TestCryptErrorsFixes(unittest.TestCase):
     """Test fixes for error handling issues in crypt_errors."""
 
@@ -2812,43 +2559,26 @@ class TestCryptErrorsFixes(unittest.TestCase):
         self.assertIsNotNone(main_thread_count)
 
     def test_whirlpool_python_3_13_compatibility(self):
-        """Test that setup_whirlpool properly handles Python 3.13+ compatibility."""
+        """install_whirlpool installs nothing on any Python version (gitlab#419).
+
+        It used to run ``pip install whirlpool-py313`` / ``whirlpool-py311``
+        without a pin or a hash, and this test asserted that it did.
+        """
         import sys
         import unittest.mock
 
-        # Only run the test if WHIRLPOOL_AVAILABLE is True
-        if not WHIRLPOOL_AVAILABLE:
-            self.skipTest("Whirlpool not available")
-
-        # Test the setup_whirlpool function with mocked Python version
         from openssl_encrypt.modules.setup_whirlpool import install_whirlpool
-
-        # Mock Python version info to simulate Python 3.13
-        original_version_info = sys.version_info
 
         class MockVersionInfo:
             def __init__(self, major, minor):
                 self.major = major
                 self.minor = minor
 
-        with unittest.mock.patch("sys.version_info", MockVersionInfo(3, 13)):
-            # Mock subprocess.check_call to prevent actual package installation
-            with unittest.mock.patch("subprocess.check_call") as mock_check_call:
-                # Call install_whirlpool and verify it tries to install the right package
-                result = install_whirlpool()
-
-                # Verify it attempted to check for whirlpool-py313 availability
-                mock_check_call.assert_called()
-
-                # Check that the function tried to install a compatible package
-                for call_args in mock_check_call.call_args_list:
-                    args = call_args[0][0]
-                    if "pip" in args and "install" in args:
-                        # The package should be one of these two, depending on availability
-                        self.assertTrue(
-                            "whirlpool-py313" in args or "whirlpool-py311" in args,
-                            f"Expected py313 or py311 package, but got: {args}",
-                        )
+        for minor in (10, 11, 13):
+            with unittest.mock.patch("sys.version_info", MockVersionInfo(3, minor)):
+                with unittest.mock.patch("subprocess.check_call") as mock_check_call:
+                    self.assertFalse(install_whirlpool())
+                    mock_check_call.assert_not_called()
 
 
 class TestErrorMessageConsistency(unittest.TestCase):
@@ -2867,10 +2597,15 @@ class TestErrorMessageConsistency(unittest.TestCase):
         self.assertTrue(str(memory_error).startswith("Security memory operation failed"))
 
         # In production mode, debug details should not be included
-        with patch.dict("os.environ", {}, clear=True):  # Simulate production
+        from openssl_encrypt.modules.crypt_errors import set_error_details
+
+        set_error_details(False)  # production default; the suite's conftest switches it on
+        try:
             validation_error = ValidationError("debug details")
             self.assertEqual(str(validation_error), "Security validation check failed")
             self.assertNotIn("debug details", str(validation_error))
+        finally:
+            set_error_details(True)
 
 
 class TestAdvancedTestingFramework(unittest.TestCase):

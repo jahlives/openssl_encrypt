@@ -418,19 +418,10 @@ class TestUSBDriveEncryption(unittest.TestCase):
         os.makedirs(usb_path)
 
         # Create hash configuration
-        hash_config = {
-            "sha256": 1,
-            "argon2": {
-                "enabled": True,
-                "time_cost": 2,
-                "memory_cost": 4096,
-                "parallelism": 2,
-                "hash_len": 32,
-                "type": 2,
-                "rounds": 1,
-            },
-            "pbkdf2_iterations": 0,
-        }
+        # Hash rounds only: the drive's key derivation runs nothing else. The
+        # Argon2 entry this test used to carry was silently ignored (gitlab#399)
+        # and is refused at creation now.
+        hash_config = {"sha256": 1, "sha512": 2, "pbkdf2_iterations": 0}
 
         creator = self.USBDriveCreator()
         password = "hash_chain_test_password"

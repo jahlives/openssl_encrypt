@@ -27,11 +27,11 @@ build:linux:
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
     - source $HOME/.cargo/env
     # Install maturin
-    - pip install maturin
+    - pip install maturin==1.16.0  # gitlab#373: same pin as the Flatpak manifest
     # Build for multiple Python versions
     - cd threefish_native
     - for PYVER in cp310 cp311 cp312 cp313; do
-        maturin build --release --strip -i /opt/python/${PYVER}-${PYVER}/bin/python -o dist;
+        maturin build --release --strip --locked -i /opt/python/${PYVER}-${PYVER}/bin/python -o dist;
       done
     - ls -la dist/
   artifacts:
@@ -48,9 +48,9 @@ build:macos-x86:
   script:
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
     - source $HOME/.cargo/env
-    - pip3 install maturin
+    - pip3 install maturin==1.16.0  # gitlab#373: same pin as the Flatpak manifest
     - cd threefish_native
-    - maturin build --release --strip -o dist
+    - maturin build --release --strip --locked -o dist
     - ls -la dist/
   artifacts:
     paths:
@@ -70,9 +70,9 @@ build:macos-arm:
   script:
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
     - source $HOME/.cargo/env
-    - pip3 install maturin
+    - pip3 install maturin==1.16.0  # gitlab#373: same pin as the Flatpak manifest
     - cd threefish_native
-    - maturin build --release --strip -o dist
+    - maturin build --release --strip --locked -o dist
     - ls -la dist/
   artifacts:
     paths:
@@ -91,9 +91,9 @@ build:windows:
     - choco install rustup.install -y
     - refreshenv
     - rustup default stable
-    - pip install maturin
+    - pip install maturin==1.16.0  # gitlab#373: same pin as the Flatpak manifest
     - cd threefish_native
-    - maturin build --release --strip -o dist
+    - maturin build --release --strip --locked -o dist
     - dir dist
   artifacts:
     paths:
@@ -114,8 +114,8 @@ test:rust:
   image: rust:latest
   script:
     - cd threefish_native
-    - cargo test --release --verbose
-    - cargo bench --no-run  # Just compile benchmarks
+    - cargo test --release --verbose --locked
+    - cargo bench --no-run --locked  # Just compile benchmarks
 
 test:python:
   stage: test

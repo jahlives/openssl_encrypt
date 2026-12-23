@@ -62,6 +62,7 @@ class SecureJSONValidator:
     MAX_STRING_LENGTH = 65536  # Maximum string length (64KB for PQC keys)
     MAX_ARRAY_LENGTH = 1000  # Maximum array length
     MAX_OBJECT_PROPERTIES = 1000  # Maximum object properties
+    MAX_TOTAL_NODES = 200000  # gitlab#372: bound the whole walk, not only depth/width
 
     def __init__(self):
         """Initialize the JSON validator with schema loading."""
@@ -74,6 +75,14 @@ class SecureJSONValidator:
             # Get the directory containing this module
             current_dir = os.path.dirname(os.path.abspath(__file__))
             schemas_dir = os.path.join(os.path.dirname(current_dir), "schemas")
+            # gitlab#372 review: the schema carries the template bounds; a
+            # group/other-writable schema dir would let a local user replace it
+            try:
+                from .file_permissions import harden_directory_permissions
+
+                harden_directory_permissions(schemas_dir)
+            except Exception:  # pragma: no cover - best effort, same as the template dir
+                pass
 
             # Schema file mappings
             schema_files = {
@@ -187,7 +196,9 @@ class SecureJSONValidator:
             elif char in "}]" and depth > 0:
                 depth -= 1
 
-    def validate_json_structure(self, data: Any, path: str = "root", depth: int = 0) -> None:
+    def validate_json_structure(
+        self, data: Any, path: str = "root", depth: int = 0, _budget: Optional[list] = None
+    ) -> None:
         """
         Recursively validate JSON structure against security limits.
 
@@ -195,10 +206,20 @@ class SecureJSONValidator:
             data: JSON data to validate
             path: Current path in the structure (for error messages)
             depth: Current nesting depth
+            _budget: Internal node counter shared by the recursion; a parsed
+                object that is a DAG (YAML aliases) is walked as a tree, so the
+                total number of visits is bounded too (gitlab#372 review).
 
         Raises:
             JSONSecurityError: If structure violates security constraints
         """
+        if _budget is None:
+            _budget = [0]
+        _budget[0] += 1
+        if _budget[0] > self.MAX_TOTAL_NODES:
+            raise JSONSecurityError(
+                f"JSON structure exceeds the maximum of {self.MAX_TOTAL_NODES} nodes"
+            )
         # Depth limit check
         if depth > self.MAX_NESTING_DEPTH:
             raise JSONSecurityError(
@@ -224,7 +245,7 @@ class SecureJSONValidator:
                     raise JSONSecurityError(f"Key too long at {path}: {len(key)} characters")
 
                 # Recursively validate value
-                self.validate_json_structure(value, f"{path}.{key}", depth + 1)
+                self.validate_json_structure(value, f"{path}.{key}", depth + 1, _budget)
 
         elif isinstance(data, list):
             # Array length limit check
@@ -236,7 +257,7 @@ class SecureJSONValidator:
 
             # Recursively validate array items
             for i, item in enumerate(data):
-                self.validate_json_structure(item, f"{path}[{i}]", depth + 1)
+                self.validate_json_structure(item, f"{path}[{i}]", depth + 1, _budget)
 
         elif isinstance(data, str):
             # String length limit check
@@ -331,6 +352,8 @@ class SecureJSONValidator:
         """
         # Parse and perform basic security validation
         data = self.parse_and_validate_json(json_string)
+        if not isinstance(data, dict):
+            raise JSONValidationError("Metadata must be a JSON object")
 
         # Determine format version and validate against the version-specific
         # schema. The schema name is derived from the version so any registered
@@ -355,7 +378,14 @@ class SecureJSONValidator:
         # path) are still accepted under the generic security limits already
         # enforced by parse_and_validate_json - this preserves backward
         # compatibility for old files.
-        if format_version in (None, 1, 2):
+        # Structural check (gitlab#304 review): only a real int 1/2 (or an absent
+        # field) is a pre-schema document. `in (1, 2)` alone is ==-based, so a
+        # bool (True == 1) or a float (1.0) would otherwise bypass validation.
+        if format_version is None or (
+            isinstance(format_version, int)
+            and not isinstance(format_version, bool)
+            and format_version in (1, 2)
+        ):
             eprint(
                 f"Warning: metadata format version {format_version} predates schema "
                 f"validation; applying generic security limits only"
@@ -390,6 +420,30 @@ class SecureJSONValidator:
         # Validate against configuration template schema
         self.validate_against_schema(data, "config_template")
 
+        return data
+
+    def validate_config_template_data(self, data: Any) -> Dict[str, Any]:
+        """Validate an already-parsed configuration template (gitlab#372).
+
+        YAML templates are parsed by ``yaml.safe_load`` and used to be applied
+        with none of the checks the JSON branch performs. This applies the same
+        structure limits and the same schema to a parsed object, so both
+        template formats are held to one rule.
+
+        Args:
+            data: The parsed template (must be a mapping).
+
+        Returns:
+            Dict[str, Any]: The validated template.
+
+        Raises:
+            JSONSecurityError: If the structure violates the security limits.
+            JSONValidationError: If the template does not match the schema.
+        """
+        if not isinstance(data, dict):
+            raise JSONValidationError("Configuration template must be a mapping at the top level")
+        self.validate_json_structure(data)
+        self.validate_against_schema(data, "config_template")
         return data
 
     def validate_keystore(self, json_string: str) -> Dict[str, Any]:
@@ -487,6 +541,24 @@ def secure_template_loads(json_string: str) -> Dict[str, Any]:
     """
     validator = get_json_validator()
     return validator.validate_config_template(json_string)
+
+
+def secure_template_validate(data: Any) -> Dict[str, Any]:
+    """
+    Validate an already-parsed configuration template (YAML path, gitlab#372).
+
+    Args:
+        data: Parsed template object
+
+    Returns:
+        Dict[str, Any]: Validated configuration template
+
+    Raises:
+        JSONSecurityError: If the structure violates security constraints
+        JSONValidationError: If the template doesn't match the schema
+    """
+    validator = get_json_validator()
+    return validator.validate_config_template_data(data)
 
 
 def secure_keystore_loads(json_string: str) -> Dict[str, Any]:

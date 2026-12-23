@@ -140,7 +140,7 @@ This document analyzes the existing `algorithm_registry_plan.md` against the cur
 | **SLH-DSA-SHA2-256F** | 5 (256-bit) | 49856 bytes | 64 bytes | 128 bytes | ✅ Active | FIPS 205 |
 | **MAYO-1** | 1 (128-bit) | ~321 bytes | 1168 bytes | 24 bytes | ✅ Active | Round 2 |
 | **MAYO-3** | 3 (192-bit) | ~577 bytes | 2656 bytes | 32 bytes | ✅ Active | Round 2 |
-| **MAYO-5** | 5 (256-bit) | ~838 bytes | 5488 bytes | 40 bytes | ✅ Active | Round 2 |
+| **MAYO-5** | 5 (256-bit) | ~838 bytes | 5008 bytes | 40 bytes | ✅ Active | Round 2 |
 | **CROSS-128** | 1 (128-bit) | ~12000 bytes | ~15000 bytes | 32 bytes | ✅ Active | Round 2 |
 | **CROSS-192** | 3 (192-bit) | ~24000 bytes | ~30000 bytes | 48 bytes | ✅ Active | Round 2 |
 | **CROSS-256** | 5 (256-bit) | ~40000 bytes | ~50000 bytes | 64 bytes | ✅ Active | Round 2 |

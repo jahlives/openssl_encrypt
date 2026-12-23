@@ -17,9 +17,10 @@ from .algorithm_warnings import (
     is_deprecated,
     warn_deprecated_algorithm,
 )
-from .crypt_utils import eprint
+from .crypt_utils import eprint, sanitize_for_display
+from .pqc import PQC_DATA_CIPHERS, W24_AES_GCM_ALIAS_LABELS
 from .pqc import PQCAlgorithm as CorePQCAlgorithm
-from .pqc import PQCipher, normalize_algorithm_name
+from .pqc import PQCipher, normalize_algorithm_name, unknown_label_warning
 from .pqc_liboqs import (
     LIBOQS_AVAILABLE,
     PQAlgorithm,
@@ -146,6 +147,18 @@ SECURITY_LEVEL_MAP = {
 }
 
 
+# gitlab#356: the data ciphers this adapter can dispatch. Anything else is refused at
+# construction and in encrypt/decrypt — never silently substituted with AES-GCM.
+# gitlab#363: defined once in pqc.py; this name is kept for existing importers.
+SUPPORTED_DATA_CIPHERS = PQC_DATA_CIPHERS
+
+# Labels that the 1.4.x PQC writer records while actually encrypting with AES-GCM
+# (WRITER_SPEC_RESOLUTION.md W-24). THIS line still produces such files, so here
+# they are explicit aliases of AES-GCM (gitlab#380); 1.5.x refuses them with a
+# pointed hint instead. Unknown labels stay refused (gitlab#356).
+_MISLABELLED_14X_DATA_CIPHERS = W24_AES_GCM_ALIAS_LABELS
+
+
 class ExtendedPQCipher(PQCipher):
     """
     Extended Post-Quantum Cipher implementation that supports both our native
@@ -154,6 +167,18 @@ class ExtendedPQCipher(PQCipher):
     This class extends PQCipher to provide a unified interface for all post-quantum
     algorithms, whether they are implemented natively or via liboqs.
     """
+
+    @staticmethod
+    def _dispatch_cipher_for(label):
+        """The cipher actually dispatched for a data-cipher label (W-24 aliases -> aes-gcm)."""
+        if isinstance(label, str) and label in _MISLABELLED_14X_DATA_CIPHERS:
+            return "aes-gcm"
+        return label
+
+    @property
+    def _dispatch_cipher(self):
+        """Dispatch key derived from the CURRENT label (gitlab#380); unknown labels stay refused."""
+        return self._dispatch_cipher_for(self.encryption_data)
 
     def __init__(
         self,
@@ -179,6 +204,31 @@ class ExtendedPQCipher(PQCipher):
             ValueError: If algorithm not supported
             ImportError: If required dependencies are missing
         """
+        # gitlab#356: cipher dispatch fails closed. An unknown label is refused
+        # here, before any key material exists, instead of silently becoming
+        # AES-GCM in encrypt()/decrypt(). The label may come from a file header.
+        # gitlab#380: a W-24 label is AES-GCM on this line. The recorded label is
+        # kept in self.encryption_data (the core compares it with the file
+        # header); only the cipher DISPATCH is normalised via _dispatch_cipher.
+        dispatch = self._dispatch_cipher_for(encryption_data)
+        if dispatch != encryption_data and not quiet:
+            eprint(
+                f"Note: PQC data cipher label '{sanitize_for_display(encryption_data)[:40]}' is "
+                "AES-GCM on 1.4.x (W-24)"
+            )
+        # A label that is no string is never a label of a file. An unknown
+        # STRING label is not refused here any more: the object is built for
+        # decryption too, and releases up to 1.4.9 read such a file as AES-GCM
+        # (maintainer rule 2026-12-20: nothing 1.4.9 decrypts may stop
+        # decrypting on this line). encrypt() refuses it, decrypt() reads it
+        # as AES-GCM with a warning.
+        if not isinstance(dispatch, str):
+            shown = sanitize_for_display(str(encryption_data))[:40]
+            raise ValueError(
+                f"Unsupported encryption_data cipher '{shown}' for PQC hybrid encryption; "
+                f"supported: {', '.join(SUPPORTED_DATA_CIPHERS)}"
+            )
+
         # Convert algorithm to string if it's an enum
         if isinstance(algorithm, (PQAlgorithm, CorePQCAlgorithm)):
             algorithm_str = algorithm.value
@@ -300,46 +350,53 @@ class ExtendedPQCipher(PQCipher):
         if not self.is_kem:
             raise ValueError("This method is only supported for KEM algorithms")
 
-        # Use liboqs KEM for encapsulation
+        # Use liboqs KEM for encapsulation. The binding returns the shared
+        # secret as immutable bytes: that first object cannot be wiped in place
+        # and is an unavoidable residual (gitlab#329); it is copied into a
+        # SecureBytes container at once and the reference dropped.
         ciphertext, shared_secret = self.liboqs_kem.encapsulate(public_key)
 
         # Use secure memory for sensitive operations
         secure_shared_secret = SecureBytes(shared_secret)
+        del shared_secret
         try:
-            # Derive symmetric key using secure memory
+            # Derive symmetric key using secure memory. The KDF (HKDF / SHA-256)
+            # accepts the bytearray-backed container directly; the former
+            # bytes(secure_shared_secret) made another unwiped heap copy of the
+            # shared secret (gitlab#329). The KDF output is bytes (residual) and
+            # is wrapped in SecureBytes immediately.
             symmetric_key = SecureBytes(
-                self._derive_symmetric_key(bytes(secure_shared_secret), kem_ciphertext=ciphertext)
+                self._derive_symmetric_key(secure_shared_secret, kem_ciphertext=ciphertext)
             )
 
             # Select the appropriate cipher based on encryption_data
-            if self.encryption_data == "aes-gcm":
+            if self._dispatch_cipher == "aes-gcm":
                 cipher = self.AESGCM(symmetric_key)
-            elif self.encryption_data == "chacha20-poly1305":
+            elif self._dispatch_cipher == "chacha20-poly1305":
                 cipher = self.ChaCha20Poly1305(symmetric_key)
-            elif self.encryption_data == "xchacha20-poly1305":
+            elif self._dispatch_cipher == "xchacha20-poly1305":
                 try:
                     from .crypt_core import XChaCha20Poly1305
 
                     cipher = XChaCha20Poly1305(symmetric_key)
-                except ImportError:
-                    if not self.quiet:
-                        logger.warning(
-                            "XChaCha20Poly1305 not available, falling back to ChaCha20Poly1305"
-                        )
-                    cipher = self.ChaCha20Poly1305(symmetric_key)
-            elif self.encryption_data == "aes-gcm-siv":
+                except ImportError as e:
+                    # gitlab#356: never substitute another cipher under this label
+                    secure_memzero(symmetric_key)
+                    raise ValueError("XChaCha20Poly1305 implementation is unavailable") from e
+            elif self._dispatch_cipher == "aes-gcm-siv":
                 cipher = self.AESGCMSIV(symmetric_key)
-            elif self.encryption_data == "aes-siv":
+            elif self._dispatch_cipher == "aes-siv":
                 cipher = self.AESSIV(symmetric_key)
-            elif self.encryption_data == "aes-ocb3":
+            elif self._dispatch_cipher == "aes-ocb3":
                 cipher = self.AESOCB3(symmetric_key)
             else:
-                # Default to AES-GCM for unknown algorithms
-                if not self.quiet:
-                    logger.warning(
-                        f"Unknown encryption algorithm {self.encryption_data}, falling back to aes-gcm"
-                    )
-                cipher = self.AESGCM(symmetric_key)
+                # gitlab#356: fail closed — never substitute AES-GCM for a label
+                # this adapter does not know (cf. gitlab#295 in pqc.py).
+                raise ValueError(
+                    "Unsupported encryption_data cipher "
+                    f"'{sanitize_for_display(str(self.encryption_data))[:40]}' for PQC "
+                    f"hybrid operation; supported: {', '.join(SUPPORTED_DATA_CIPHERS)}"
+                )
 
             # Generate nonce
             nonce = secrets.token_bytes(12)  # 96 bits for AES-GCM
@@ -348,7 +405,7 @@ class ExtendedPQCipher(PQCipher):
             # Same two-argument API on the way in (gitlab#120): without this
             # the adapter could decrypt an aes-siv file written natively but
             # not write one itself.
-            if self.encryption_data == "aes-siv":
+            if self._dispatch_cipher == "aes-siv":
                 aad_list = [nonce]
                 if aad:
                     aad_list.append(aad)
@@ -418,15 +475,19 @@ class ExtendedPQCipher(PQCipher):
             nonce = remaining_data[:12]
             ciphertext = remaining_data[12:]
 
-            # Decapsulate shared secret
+            # Decapsulate shared secret. As in encrypt(): the binding's bytes
+            # result is an unavoidable residual; copy it into SecureBytes at
+            # once and drop the reference (gitlab#329).
             shared_secret = self.liboqs_kem.decapsulate(encapsulated_key, private_key)
+            secure_shared_secret = SecureBytes(shared_secret)
+            del shared_secret
 
             from cryptography.exceptions import InvalidTag
 
             from .crypt_errors import AuthenticationError
 
             # Use secure memory for sensitive operations
-            with SecureBytes(shared_secret) as secure_shared_secret:
+            with secure_shared_secret:
                 # Mirror PQCipher.decrypt: files written by 1.4.x releases
                 # <= 1.4.7 carry v12/v13 format_version but used the legacy
                 # bare-SHA256 KEM key. When HKDF-key authentication fails for
@@ -440,47 +501,54 @@ class ExtendedPQCipher(PQCipher):
                     attempts.append(True)
                 last_auth_error = None
                 for legacy_kem_kdf in attempts:
+                    # Both KDFs take the bytearray-backed container directly;
+                    # the former bytes(secure_shared_secret) calls made unwiped
+                    # heap copies of the shared secret (gitlab#329).
                     if legacy_kem_kdf:
-                        symmetric_key = SecureBytes(
-                            hashlib.sha256(bytes(secure_shared_secret)).digest()
-                        )
+                        symmetric_key = SecureBytes(hashlib.sha256(secure_shared_secret).digest())
                     else:
                         symmetric_key = SecureBytes(
                             self._derive_symmetric_key(
-                                bytes(secure_shared_secret),
+                                secure_shared_secret,
                                 kem_ciphertext=encapsulated_key,
                             )
                         )
 
                     # Select the appropriate cipher based on encryption_data
-                    if self.encryption_data == "aes-gcm":
+                    if self._dispatch_cipher == "aes-gcm":
                         cipher = self.AESGCM(symmetric_key)
-                    elif self.encryption_data == "chacha20-poly1305":
+                    elif self._dispatch_cipher == "chacha20-poly1305":
                         cipher = self.ChaCha20Poly1305(symmetric_key)
-                    elif self.encryption_data == "xchacha20-poly1305":
+                    elif self._dispatch_cipher == "xchacha20-poly1305":
                         try:
                             from .crypt_core import XChaCha20Poly1305
 
                             cipher = XChaCha20Poly1305(symmetric_key)
-                        except ImportError:
-                            if not self.quiet:
-                                logger.warning(
-                                    "XChaCha20Poly1305 not available, falling back to ChaCha20Poly1305"
-                                )
-                            cipher = self.ChaCha20Poly1305(symmetric_key)
-                    elif self.encryption_data == "aes-gcm-siv":
+                        except ImportError as e:
+                            # gitlab#356: never substitute another cipher under this label
+                            secure_memzero(symmetric_key)
+                            raise ValueError(
+                                "XChaCha20Poly1305 implementation is unavailable"
+                            ) from e
+                    elif self._dispatch_cipher == "aes-gcm-siv":
                         cipher = self.AESGCMSIV(symmetric_key)
-                    elif self.encryption_data == "aes-siv":
+                    elif self._dispatch_cipher == "aes-siv":
                         cipher = self.AESSIV(symmetric_key)
-                    elif self.encryption_data == "aes-ocb3":
+                    elif self._dispatch_cipher == "aes-ocb3":
                         cipher = self.AESOCB3(symmetric_key)
-                    else:
-                        # Default to AES-GCM for unknown algorithms
-                        if not self.quiet:
-                            logger.warning(
-                                f"Unknown encryption algorithm {self.encryption_data}, falling back to aes-gcm"
-                            )
+                    elif isinstance(self.encryption_data, str):
+                        # Decryption on the 1.4 line: an unknown label is read
+                        # as AES-GCM, as releases up to 1.4.9 did (see __init__).
+                        # The AEAD still authenticates the bytes.
+                        unknown_label_warning(self.encryption_data)
                         cipher = self.AESGCM(symmetric_key)
+                    else:
+                        secure_memzero(symmetric_key)
+                        raise ValueError(
+                            "Unsupported encryption_data cipher "
+                            f"'{sanitize_for_display(str(self.encryption_data))[:40]}' for PQC "
+                            f"hybrid operation; supported: {', '.join(SUPPORTED_DATA_CIPHERS)}"
+                        )
 
                     # Decrypt data using secure memory
                     with SecureBytes() as secure_plaintext:
@@ -491,7 +559,7 @@ class ExtendedPQCipher(PQCipher):
                             # the same way, so an aes-siv file reaching the
                             # adapter (liboqs-KEM) path raised TypeError
                             # instead of decrypting (gitlab#120).
-                            if self.encryption_data == "aes-siv":
+                            if self._dispatch_cipher == "aes-siv":
                                 aad_list = [nonce]
                                 if aad:
                                     aad_list.append(aad)

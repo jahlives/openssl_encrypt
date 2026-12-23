@@ -6,11 +6,20 @@ This module provides a secure, capability-based plugin architecture for
 extending OpenSSL Encrypt functionality without compromising security.
 
 Key Security Features:
-- Zero-trust architecture: plugins never access sensitive data
-- Capability-based security model with explicit permissions
-- Sandboxed execution with resource limits
+- Plugins are not handed passwords, keys or plaintext by the plugin interfaces
+- Signature gate: by default only plugins signed by an enrolled key are loaded
+- Capability model; for pre-/post-processor plugins the capabilities are
+  enforced on the worker process by the kernel on Linux (Landlock and a
+  seccomp filter, ``os_sandbox``)
+- Resource limits for the worker process
 - Configuration isolation and validation
-- Comprehensive audit logging
+
+What this is NOT (gitlab#303): a sandbox for untrusted code. Plugin code
+that is loaded runs as the user. Every plugin type other than pre- and
+post-processors, every plugin's ``initialize()`` and a plugin's
+module-level code at load time execute inside the host process; the in-interpreter guards (patched ``open``, import
+guard, AST scan) can be bypassed by plugin code and only stop accidents.
+Whether a plugin is trusted is decided by the signature gate.
 
 Plugin Types:
 - PreProcessorPlugin: Process files before encryption
@@ -49,21 +58,25 @@ Example Usage:
         eprint("Plugin executed successfully")
 
 Security Architecture:
-    The plugin system maintains strict security boundaries:
+    The trust boundary is the signature gate (which code is loaded at all);
+    the rest limits what a loaded plugin does by accident or is handed:
 
     1. Sensitive Data Isolation:
-       - Plugins NEVER receive passwords, encryption keys, or plaintext
-       - All plugin operations work with encrypted files or safe metadata
+       - The plugin interfaces do not pass passwords, encryption keys or
+         plaintext to plugins (code running in the host process could
+         still reach them - see "What this is NOT" above)
+       - Plugin operations work with encrypted files or safe metadata
 
     2. Capability-based Security:
        - Plugins must declare required capabilities
        - Capabilities are validated before execution
-       - Fine-grained permissions (file access, network, etc.)
+       - For pre-/post-processor plugins (run in a worker process) the
+         file, network and process capabilities the plugin declared are
+         enforced by the kernel on Linux (``os_sandbox``); elsewhere by
+         in-interpreter guards only
 
-    3. Resource Sandboxing:
+    3. Resource limits (worker process):
        - Memory and execution time limits
-       - Restricted file system access
-       - Network access controls
 
     4. Configuration Security:
        - Plugin configs isolated from system config
@@ -103,7 +116,6 @@ from .plugin_config import (
 )
 from .plugin_manager import PluginManager, PluginRegistration
 from .plugin_sandbox import (
-    IsolatedPluginExecutor,
     PluginSandbox,
     ResourceMonitor,
     SandboxViolationError,
@@ -136,7 +148,6 @@ __all__ = [
     # Security components
     "PluginSandbox",
     "ResourceMonitor",
-    "IsolatedPluginExecutor",
     # Exceptions
     "SandboxViolationError",
     "ConfigValidationError",

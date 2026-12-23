@@ -17,6 +17,7 @@ Security Features:
 import json
 import logging
 import os
+import re
 import stat
 import sys
 import threading
@@ -196,6 +197,81 @@ def ensure_plugin_data_dir(plugin_id: str, subdir: str = "") -> Optional[Path]:
         return None
 
 
+# gitlab#367 -- keys whose VALUE is a credential (refused) vs. keys that merely
+# reference one (allowed): a reference suffix wins.
+_CREDENTIAL_KEY_RE = re.compile(
+    r"(?:^|_)(?:password|passphrase|secret|api_?key|access_token|refresh_token|token|"
+    r"private_key|(?:secret|signing|encryption|master|hmac|session|client|auth)_key|"
+    r"credential)s?$"
+)
+_REFERENCE_SUFFIXES = (
+    "_file",
+    "_path",
+    "_dir",
+    "_env",
+    "_id",
+    "_name",
+    "_url",
+    "_hash",
+    "_ttl",
+    "_length",
+    "_len",
+    "_size",
+    "_count",
+    "_timeout",
+    "_required",
+    "_enabled",
+    "_type",
+    "_algorithm",
+    "_format",
+    "_mode",
+)
+
+
+def _is_credential_key(key: str) -> bool:
+    """True if ``key`` names a credential value rather than a reference to one."""
+    # camelCase and kebab-case spell the same words: normalise to snake_case
+    key_l = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).replace("-", "_").lower()
+    if key_l.endswith(_REFERENCE_SUFFIXES):
+        return False
+    return _CREDENTIAL_KEY_RE.search(key_l) is not None
+
+
+def _refuse_credential_values(config: Any, path: str = "") -> None:
+    """Raise ConfigValidationError if a credential value is about to be stored.
+
+    Walks nested dicts and lists. Only a non-empty string (or bytes) value
+    under a credential-named key counts; an empty placeholder, a number or a
+    boolean is not a secret. The message names the key, never the value.
+
+    Args:
+        config: The configuration (or a nested part of it).
+        path: Dotted location for the message.
+
+    Raises:
+        ConfigValidationError: A credential value was found.
+    """
+    if isinstance(config, dict):
+        for key, value in config.items():
+            here = f"{path}.{key}" if path else str(key)
+            if (
+                isinstance(key, str)
+                and _is_credential_key(key)
+                and isinstance(value, (str, bytes))
+                and len(value) > 0
+            ):
+                shown = here.encode("unicode_escape").decode("ascii")[:80]
+                raise ConfigValidationError(
+                    f"Configuration key '{shown}' holds a credential; plugin configuration "
+                    "is stored as plaintext JSON. Keep the secret in an owner-only file and "
+                    "reference it with a *_file key instead"
+                )
+            _refuse_credential_values(value, here)
+    elif isinstance(config, list):
+        for index, item in enumerate(config):
+            _refuse_credential_values(item, f"{path}[{index}]")
+
+
 class PluginConfigManager:
     """
     Manages configuration for plugins with security and validation.
@@ -247,7 +323,9 @@ class PluginConfigManager:
             self.schemas[plugin_id] = schema
             logger.info(f"Registered configuration schema for plugin: {plugin_id}")
 
-    def set_plugin_config(self, plugin_id: str, config: Dict[str, Any]) -> None:
+    def set_plugin_config(
+        self, plugin_id: str, config: Dict[str, Any], *, _allow_stored_credentials: bool = False
+    ) -> None:
         """
         Set configuration for plugin.
 
@@ -262,9 +340,19 @@ class PluginConfigManager:
             # Validate against schema if available
             if plugin_id in self.schemas:
                 config = self.schemas[plugin_id].validate(config)
+                # gitlab#367: a schema does not exempt a config from the credential rule
+                if _allow_stored_credentials:
+                    try:
+                        _refuse_credential_values(config)
+                    except ConfigValidationError as e:
+                        logger.warning(f"{e} (stored before this rule; kept)")
+                else:
+                    _refuse_credential_values(config)
             else:
                 # Basic security validation without schema
-                config = self._basic_validate_config(config)
+                config = self._basic_validate_config(
+                    config, refuse_credentials=not _allow_stored_credentials
+                )
 
             # Store configuration
             self.configs[plugin_id] = config
@@ -306,9 +394,13 @@ class PluginConfigManager:
             updates: Dictionary of field updates
         """
         with self.lock:
+            # gitlab#367: the invariant is 'never WRITE a new credential'. The
+            # incoming fields are checked; a credential a plugin stored before
+            # the rule existed must not lock the plugin out of enable/disable.
+            _refuse_credential_values(updates)
             current_config = self.get_plugin_config(plugin_id)
             current_config.update(updates)
-            self.set_plugin_config(plugin_id, current_config)
+            self.set_plugin_config(plugin_id, current_config, _allow_stored_credentials=True)
 
     def delete_plugin_config(self, plugin_id: str) -> bool:
         """
@@ -499,8 +591,18 @@ class PluginConfigManager:
 
         return default_config
 
-    def _basic_validate_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
-        """Basic validation for configs without schema."""
+    def _basic_validate_config(
+        self, config: Dict[str, Any], refuse_credentials: bool = True
+    ) -> Dict[str, Any]:
+        """Basic validation for configs without schema.
+
+        Args:
+            config: The configuration to validate.
+            refuse_credentials: Refuse credential values (gitlab#367). The update
+                path checks its incoming fields itself and passes False so a
+                credential stored before the rule existed is kept (and warned
+                about) instead of locking the plugin out of enable/disable.
+        """
         if not isinstance(config, dict):
             raise ConfigValidationError("Configuration must be a dictionary")
 
@@ -517,6 +619,17 @@ class PluginConfigManager:
             "api_key",
             "access_token",
         ]
+
+        # gitlab#367: a key that IS a credential is refused, not just flagged --
+        # this file is plaintext JSON. Secrets belong in owner-only files that
+        # the configuration references (``*_file`` / ``*_path`` keys).
+        if refuse_credentials:
+            _refuse_credential_values(config)
+        else:
+            try:
+                _refuse_credential_values(config)
+            except ConfigValidationError as e:
+                logger.warning(f"{e} (stored before this rule; kept)")
 
         for key, value in config.items():
             # Check key names

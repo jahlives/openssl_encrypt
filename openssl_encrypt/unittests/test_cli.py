@@ -621,7 +621,8 @@ class TestCLIKDFConfiguration(CLITestBase):
                 "--argon2-rounds",
                 "3",  # Should implicitly enable Argon2
                 "--scrypt-rounds",
-                "2",  # Should implicitly enable Scrypt
+                "1",  # Should implicitly enable Scrypt (gitlab#337: > 1 is refused on the
+                # independent path, which runs scrypt once)
                 "--balloon-rounds",
                 "1",  # Should implicitly enable Balloon
                 "--randomx-rounds",

@@ -442,14 +442,6 @@ class SecureHeap:
                 f"{self.max_size // 10}",
             )
 
-        # Check if adding this block would exceed the heap size limit
-        if self.current_size + size > self.max_size:
-            raise SecureMemoryError(
-                "Memory allocation would exceed heap limit",
-                f"Allocation would exceed secure heap size limit "
-                f"({self.current_size + size} > {self.max_size})",
-            )
-
         # Advisory-only tracer notice (#105): informational, never blocks
         if self._detect_debugger() and not self.quiet:
             eprint(
@@ -458,6 +450,17 @@ class SecureHeap:
             )
 
         with self.lock:
+            # Check if adding this block would exceed the heap size limit.
+            # Under the lock (gitlab#339): checked outside it, two threads
+            # could both pass against the same current_size and together
+            # allocate past the limit.
+            if self.current_size + size > self.max_size:
+                raise SecureMemoryError(
+                    "Memory allocation would exceed heap limit",
+                    f"Allocation would exceed secure heap size limit "
+                    f"({self.current_size + size} > {self.max_size})",
+                )
+
             # Create a new secure block
             block = SecureHeapBlock(size)
 

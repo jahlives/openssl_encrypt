@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from .crypt_utils import eprint, prompt_and_read, sanitize_for_display
+from .crypt_utils import eprint, prompt_and_read, prompt_password, sanitize_for_display
 from .identity import (
     Identity,
     IdentityError,
@@ -136,14 +136,53 @@ def prompt_passphrase(prompt: str = "Passphrase: ", confirm: bool = False) -> st
     Raises:
         ValueError: If passphrases don't match
     """
-    passphrase = getpass.getpass(prompt)
+    passphrase = prompt_password(prompt)
 
     if confirm:
-        confirm_passphrase = getpass.getpass("Confirm passphrase: ")
+        confirm_passphrase = prompt_password("Confirm passphrase: ")
         if passphrase != confirm_passphrase:
             raise ValueError("Passphrases do not match")
 
     return passphrase
+
+
+def recipient_mode_note(kem_algorithm, sig_algorithm):
+    """What to say when a new identity cannot be used for file encryption (gitlab#427).
+
+    Args:
+        kem_algorithm: The key-encapsulation algorithm of the new identity.
+        sig_algorithm: Its signature algorithm.
+
+    Returns:
+        Optional[str]: One line, or None for an ML-KEM-768 / ML-DSA-65 identity.
+    """
+    from .crypt_core import (
+        RECIPIENT_MODE_KEM,
+        RECIPIENT_MODE_SIGNATURE,
+        _known_kem_algorithm,
+        _known_signature_algorithm,
+    )
+    from .crypt_utils import sanitize_for_display
+
+    limits = []
+    if _known_kem_algorithm(kem_algorithm) != RECIPIENT_MODE_KEM:
+        limits.append(
+            f"files cannot be encrypted to it (--for-identity needs {RECIPIENT_MODE_KEM}, "
+            f"not {sanitize_for_display(str(kem_algorithm).strip())[:40]})"
+        )
+    if _known_signature_algorithm(sig_algorithm) != RECIPIENT_MODE_SIGNATURE:
+        limits.append(
+            f"it cannot sign encrypted files (--sign-with needs {RECIPIENT_MODE_SIGNATURE}, "
+            f"not {sanitize_for_display(str(sig_algorithm).strip())[:40]})"
+        )
+    if not limits:
+        return None
+    return (
+        "this identity will be of limited use for file encryption: "
+        + " and ".join(limits)
+        + f". Use {RECIPIENT_MODE_KEM} and {RECIPIENT_MODE_SIGNATURE} (the defaults) for "
+        "identities that exchange encrypted files."
+    )
 
 
 def cmd_create(args) -> int:
@@ -286,6 +325,11 @@ def cmd_create(args) -> int:
         hsm_slot_arg = getattr(args, "hsm_slot", None)
         require_touch = not getattr(args, "no_touch", False)
 
+        _note = recipient_mode_note(kem_algo, sig_algo)
+        if _note:
+            # gitlab#427: said before the keys are generated; not an error
+            eprint(f"Note: {_note}")
+
         identity = Identity.generate(
             name=args.name,
             email=args.email,
@@ -414,6 +458,11 @@ def cmd_list(args) -> int:
                 ensure_ascii=True,
             )
             print(listing_json)
+            # Bare document: record emission so a dispatch-level
+            # document_emitted() guard stays truthful (gitlab#280 review F2).
+            from .json_output import mark_emitted
+
+            mark_emitted()
             return 0
 
         # A store written before gitlab#173 can carry a name that exists as
@@ -540,6 +589,22 @@ def cmd_show(args) -> int:
             )
             return 1
 
+        if getattr(args, "json", False):
+            from .json_output import emit_json
+
+            # Raw values, deliberately unsanitized (gitlab#183): display
+            # safety is the consumer's decode-boundary job. Public metadata
+            # only - never key material.
+            emit_json(
+                {
+                    "name": identity.name,
+                    "email": identity.email,
+                    "fingerprint": identity.fingerprint,
+                    "created_at": getattr(identity, "created_at", None),
+                }
+            )
+            return 0
+
         # Display information
         eprint("Identity Information:")
         eprint("=" * 80)
@@ -647,7 +712,7 @@ def cmd_export(args) -> int:
         with open(output_file, "w", encoding="utf-8") as f:
             json.dump(public_data, f, indent=2)
 
-        eprint(f"Public identity exported to: {output_file}")
+        eprint(f"Public identity exported to: {sanitize_for_display(str(output_file))}")
         eprint(f"Fingerprint: {sanitize_for_display(identity.fingerprint)}")
 
         return 0
@@ -969,6 +1034,18 @@ def cmd_change_password(args) -> int:
                 f"'{sanitize_for_display(args.identity_name)}' (no private keys)"
             )
             eprint(error_msg, file=sys.stderr)
+            return 1
+
+        # gitlab#339: an identity protected by the hardware key alone has no
+        # passphrase. The command used to ask for two, ignore both and report
+        # success; say what is the case instead.
+        protection = getattr(identity_check, "protection", None)
+        if protection is not None and protection.level == ProtectionLevel.HSM_ONLY:
+            print(
+                f"ERROR: Identity '{sanitize_for_display(args.identity_name)}' is protected "
+                "by its hardware key only and has no passphrase to change",
+                file=sys.stderr,
+            )
             return 1
 
         # Get old passphrase

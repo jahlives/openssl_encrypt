@@ -29,6 +29,12 @@ def run_derive_password(extra_args, password="testpassword123!", env=None):
         "crypt.py",
         "--quiet",
         "derive-password",
+        # a password-stretching stage: derive-password refuses to run without one on 1.5 (gitlab#397)
+        "--enable-scrypt",
+        "--scrypt-rounds",
+        "1",
+        "--scrypt-n",
+        "16384",
         "--force-password",
     ]
     sys.argv = base_args + extra_args
@@ -139,6 +145,12 @@ class TestDerivePasswordAction(unittest.TestCase):
             "crypt.py",
             "--quiet",
             "derive-password",
+            # a password-stretching stage: derive-password refuses to run without one on 1.5 (gitlab#397)
+            "--enable-scrypt",
+            "--scrypt-rounds",
+            "1",
+            "--scrypt-n",
+            "16384",
             "--force-password",
             "--password",
             "testpassword123!",
@@ -391,10 +403,8 @@ class TestDerivePasswordKDFIntegration(unittest.TestCase):
                 "--enable-argon2",
                 "--argon2-rounds",
                 "1",
-                "--argon2-time",
-                "1",
-                "--argon2-memory",
-                "1024",
+                # no --argon2-time / --argon2-memory: derive-password never applied
+                # them and refuses them now (gitlab#395)
             ]
         )
         self.assertEqual(exit_code, 0, f"stderr: {stderr}")
@@ -430,10 +440,8 @@ class TestDerivePasswordKDFIntegration(unittest.TestCase):
                 "--enable-argon2",
                 "--argon2-rounds",
                 "1",
-                "--argon2-time",
-                "1",
-                "--argon2-memory",
-                "1024",
+                # no --argon2-time / --argon2-memory: derive-password never applied
+                # them and refuses them now (gitlab#395)
             ]
         )
         self.assertNotEqual(
@@ -504,6 +512,12 @@ class TestDerivePasswordConfirm(unittest.TestCase):
             "crypt.py",
             "--quiet",
             "derive-password",
+            # a password-stretching stage: derive-password refuses to run without one on 1.5 (gitlab#397)
+            "--enable-scrypt",
+            "--scrypt-rounds",
+            "1",
+            "--scrypt-n",
+            "16384",
             "--force-password",
             "--confirm",
             "--salt",
@@ -549,6 +563,12 @@ class TestDerivePasswordConfirm(unittest.TestCase):
             "crypt.py",
             "--quiet",
             "derive-password",
+            # a password-stretching stage: derive-password refuses to run without one on 1.5 (gitlab#397)
+            "--enable-scrypt",
+            "--scrypt-rounds",
+            "1",
+            "--scrypt-n",
+            "16384",
             "--force-password",
             "--confirm",
             "--password",
@@ -602,6 +622,12 @@ class TestDerivePasswordHsm(unittest.TestCase):
             "crypt.py",
             "--quiet",
             "derive-password",
+            # a password-stretching stage: derive-password refuses to run without one on 1.5 (gitlab#397)
+            "--enable-scrypt",
+            "--scrypt-rounds",
+            "1",
+            "--scrypt-n",
+            "16384",
             "--force-password",
             "--password",
             password,
@@ -610,10 +636,8 @@ class TestDerivePasswordHsm(unittest.TestCase):
             "--enable-argon2",
             "--argon2-rounds",
             "1",
-            "--argon2-time",
-            "1",
-            "--argon2-memory",
-            "8",
+            # no --argon2-time / --argon2-memory: derive-password never applied
+            # them and refuses them now (gitlab#395)
             "--argon2-parallelism",
             "1",
         ]
@@ -739,6 +763,12 @@ class TestDerivePasswordHsmRandomSaltReminder(unittest.TestCase):
             "crypt.py",
             "--quiet",
             "derive-password",
+            # a password-stretching stage: derive-password refuses to run without one on 1.5 (gitlab#397)
+            "--enable-scrypt",
+            "--scrypt-rounds",
+            "1",
+            "--scrypt-n",
+            "16384",
             "--force-password",
             "--password",
             "testpassword123!",

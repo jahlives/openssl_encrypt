@@ -18,7 +18,7 @@ import hashlib
 import json
 import logging
 import secrets
-from typing import Dict, Tuple
+from typing import Dict, Tuple, Union
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -35,6 +35,10 @@ class PasswordWrapperError(Exception):
     """Base exception for password wrapping operations"""
 
     pass
+
+
+# The shortest shared secret a supported KEM produces (ML-KEM: 32 bytes).
+MIN_SHARED_SECRET_BYTES = 32
 
 
 class PasswordWrapper:
@@ -96,7 +100,51 @@ class PasswordWrapper:
         if not quiet:
             logger.debug(f"Initialized PasswordWrapper with {kem_algorithm}")
 
-    def encapsulate(self, recipient_public_key: bytes) -> Tuple[bytes, bytes]:
+    # per algorithm, read once per process (a probe object, no key involved)
+    _KEY_LENGTHS: Dict[str, Tuple[int, int, int]] = {}
+
+    def key_lengths(self) -> Tuple[int, int, int]:
+        """Lengths the native KEM reads and writes (gitlab#427).
+
+        Returns:
+            Tuple[int, int, int]: Public key, private key and encapsulated key
+            length in bytes, as the loaded liboqs build reports them.
+        """
+        name = self.cipher.algorithm_name
+        if name not in PasswordWrapper._KEY_LENGTHS:
+            import oqs
+
+            with oqs.KeyEncapsulation(name) as kem:
+                details = kem.details
+            PasswordWrapper._KEY_LENGTHS[name] = (
+                int(details["length_public_key"]),
+                int(details["length_secret_key"]),
+                int(details["length_ciphertext"]),
+            )
+        return PasswordWrapper._KEY_LENGTHS[name]
+
+    def _require_length(self, what: str, value, expected: int) -> None:
+        """Refuse a value the native call would read past or reject (gitlab#427).
+
+        The native functions read exactly the algorithm's key size from the
+        pointer they are given: a shorter key from an identity of another
+        algorithm must never reach them.
+
+        Args:
+            what: What the value is, for the message.
+            value: The bytes about to be handed to liboqs.
+            expected: The length the algorithm defines.
+
+        Raises:
+            PasswordWrapperError: If the length differs.
+        """
+        if len(value) != expected:
+            raise PasswordWrapperError(
+                f"The {what} is not an {self.kem_algorithm} one: {len(value)} bytes, "
+                f"{expected} expected"
+            )
+
+    def encapsulate(self, recipient_public_key: bytes) -> Tuple[bytes, bytearray]:
         """
         Perform KEM encapsulation to generate shared secret.
 
@@ -117,6 +165,7 @@ class PasswordWrapper:
         """
         if not isinstance(recipient_public_key, bytes):
             raise TypeError("Recipient public key must be bytes")
+        self._require_length("recipient's public key", recipient_public_key, self.key_lengths()[0])
 
         try:
             # Use PQCipher's encapsulate_only method
@@ -135,7 +184,7 @@ class PasswordWrapper:
             logger.error(f"KEM encapsulation failed: {e}")
             raise PasswordWrapperError(f"Failed to encapsulate: {e}")
 
-    def decapsulate(self, encapsulated_key: bytes, recipient_private_key: bytes) -> bytes:
+    def decapsulate(self, encapsulated_key: bytes, recipient_private_key: bytes) -> bytearray:
         """
         Perform KEM decapsulation to recover shared secret.
 
@@ -158,6 +207,9 @@ class PasswordWrapper:
             raise TypeError("Encapsulated key must be bytes")
         if not isinstance(recipient_private_key, bytes):
             raise TypeError("Recipient private key must be bytes")
+        _public, _private, _ciphertext = self.key_lengths()
+        self._require_length("encapsulated key", encapsulated_key, _ciphertext)
+        self._require_length("recipient's private key", recipient_private_key, _private)
 
         try:
             # Use PQCipher's decapsulate_only method
@@ -195,7 +247,11 @@ class PasswordWrapper:
         )
 
     def wrap_password(
-        self, password: bytes, shared_secret: bytes, *, encapsulated_key: bytes = None
+        self,
+        password: bytes,
+        shared_secret: Union[bytes, bytearray],
+        *,
+        encapsulated_key: bytes = None,
     ) -> bytes:
         """
         Wrap password using shared secret with AES-256-GCM.
@@ -224,10 +280,15 @@ class PasswordWrapper:
         """
         if not isinstance(password, bytes):
             raise TypeError("Password must be bytes")
-        if not isinstance(shared_secret, bytes):
-            raise TypeError("Shared secret must be bytes")
+        # gitlab#379: the KEM hands back a wipeable bytearray (SecureBytes);
+        # forcing bytes() here would create one more unwipeable copy
+        if not isinstance(shared_secret, (bytes, bytearray)):
+            raise TypeError("Shared secret must be bytes or bytearray")
         if encapsulated_key is not None and not isinstance(encapsulated_key, bytes):
             raise TypeError("Encapsulated key must be bytes")
+        # gitlab#381: never derive a wrap key from a truncated or empty secret
+        if len(shared_secret) < MIN_SHARED_SECRET_BYTES:
+            raise PasswordWrapperError("Shared secret is too short to wrap a password")
 
         # Derive AES-256 key from shared secret
         # Use HKDF-style derivation with domain separation
@@ -289,7 +350,7 @@ class PasswordWrapper:
     def unwrap_password(
         self,
         encrypted_password: bytes,
-        shared_secret: bytes,
+        shared_secret: Union[bytes, bytearray],
         *,
         encapsulated_key: bytes = None,
         wrap_version: int = None,
@@ -325,8 +386,8 @@ class PasswordWrapper:
         """
         if not isinstance(encrypted_password, bytes):
             raise TypeError("Encrypted password must be bytes")
-        if not isinstance(shared_secret, bytes):
-            raise TypeError("Shared secret must be bytes")
+        if not isinstance(shared_secret, (bytes, bytearray)):
+            raise TypeError("Shared secret must be bytes or bytearray")
 
         # Validate the wrap_version marker BEFORE touching key material.
         # The marker comes from parsed file metadata, so treat it as
@@ -602,7 +663,7 @@ def wrap_password_for_recipient(
         # Wrap shared secret in SecureBytes
         with SecureBytes(shared_secret_raw) as shared_secret:
             # Wrap password
-            encrypted_password = wrapper.wrap_password(password, bytes(shared_secret))
+            encrypted_password = wrapper.wrap_password(password, shared_secret)
 
         return encapsulated_key, encrypted_password
 
@@ -645,7 +706,7 @@ def unwrap_password_for_recipient(
         # Wrap shared secret in SecureBytes
         with SecureBytes(shared_secret_raw) as shared_secret:
             # Unwrap password
-            password = wrapper.unwrap_password(encrypted_password, bytes(shared_secret))
+            password = wrapper.unwrap_password(encrypted_password, shared_secret)
 
         return password
 
@@ -678,7 +739,7 @@ if __name__ == "__main__":
         encapsulated_key, shared_secret_raw = wrapper.encapsulate(recipient_pubkey)
 
         with SecureBytes(shared_secret_raw) as shared_secret:
-            encrypted_password = wrapper.wrap_password(bytes(secure_password), bytes(shared_secret))
+            encrypted_password = wrapper.wrap_password(bytes(secure_password), shared_secret)
 
     eprint(f"Encapsulated key: {len(encapsulated_key)} bytes")
     eprint(f"Encrypted password: {len(encrypted_password)} bytes")
@@ -688,7 +749,7 @@ if __name__ == "__main__":
         shared_secret_raw2 = wrapper.decapsulate(encapsulated_key, priv_crypto.get_bytes())
 
         with SecureBytes(shared_secret_raw2) as shared_secret2:
-            password_recovered = wrapper.unwrap_password(encrypted_password, bytes(shared_secret2))
+            password_recovered = wrapper.unwrap_password(encrypted_password, shared_secret2)
 
     # Verify (wrap recovered password in SecureBytes for secure cleanup)
     with SecureBytes(password_recovered) as recovered:

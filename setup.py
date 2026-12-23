@@ -1,6 +1,7 @@
 """Setup script for the openssl-encrypt package."""
 
 import os
+import re
 import shutil
 import subprocess  # nosec B404
 import sys
@@ -8,11 +9,17 @@ from typing import List
 
 from setuptools import Command, find_packages, setup
 
-# Dependencies are now specified in pyproject.toml
+# Published dependency metadata is declared in INSTALL_REQUIRES below and
+# kept in sync with requirements-prod.in by test_install_requires_metadata.py.
 
 # Required versions for external dependencies
 REQUIRED_LIBOQS_VERSION = "0.12.0"
 REQUIRED_LIBOQS_PYTHON_VERSION = "0.12.0"
+# Immutable commit pins for the versions above (gitlab#252/#253, CWE-494):
+# printed install guidance must show the pinned form, never a mutable tag.
+# Keep in sync with scripts/build_local_deps.sh and .gitlab-ci.yml.
+REQUIRED_LIBOQS_COMMIT = "f4b96220e4bd208895172acc4fedb5a191d9f5b1"
+REQUIRED_LIBOQS_PYTHON_COMMIT = "7906e7879a099fa34217035957d977314f99757d"
 
 
 # Read the contents of your README file
@@ -20,7 +27,7 @@ this_directory = os.path.abspath(os.path.dirname(__file__))
 with open(os.path.join(this_directory, "README.md"), encoding="utf-8") as f:
     long_description = f.read()
 
-VERSION = "1.4.9"  # Define version in a variable for reuse
+VERSION = "1.4.10"  # Define version in a variable for reuse
 
 # Get git commit hash
 git_hash = "unknown"
@@ -138,7 +145,7 @@ def build_local_dependencies():
             f"  liboqs {REQUIRED_LIBOQS_VERSION}: https://github.com/open-quantum-safe/liboqs/releases/tag/{REQUIRED_LIBOQS_VERSION}"
         )
         print(
-            f"  liboqs-python {REQUIRED_LIBOQS_PYTHON_VERSION}: pip install git+https://github.com/open-quantum-safe/liboqs-python.git@{REQUIRED_LIBOQS_PYTHON_VERSION}"
+            f"  liboqs-python {REQUIRED_LIBOQS_PYTHON_VERSION}: pip install git+https://github.com/open-quantum-safe/liboqs-python.git@{REQUIRED_LIBOQS_PYTHON_COMMIT}"
         )
         print("=" * 60 + "\n")
         return False
@@ -186,14 +193,15 @@ def build_local_dependencies():
         print("  1. Install build tools: cmake, ninja, git")
         print(f"  2. Build liboqs {REQUIRED_LIBOQS_VERSION}:")
         print(
-            f"     git clone --branch {REQUIRED_LIBOQS_VERSION} https://github.com/open-quantum-safe/liboqs.git"
+            f"     git clone --recurse-submodules --branch {REQUIRED_LIBOQS_VERSION} https://github.com/open-quantum-safe/liboqs.git"
         )
+        print(f"     git -C liboqs checkout {REQUIRED_LIBOQS_COMMIT}  # immutable pin for the tag")
         print("     cd liboqs && mkdir build && cd build")
         print("     cmake -GNinja -DCMAKE_INSTALL_PREFIX=$HOME/.local ..")
         print("     ninja && ninja install")
         print(f"  3. Install liboqs-python {REQUIRED_LIBOQS_PYTHON_VERSION}:")
         print(
-            f"     pip install git+https://github.com/open-quantum-safe/liboqs-python.git@{REQUIRED_LIBOQS_PYTHON_VERSION}"
+            f"     pip install git+https://github.com/open-quantum-safe/liboqs-python.git@{REQUIRED_LIBOQS_PYTHON_COMMIT}"
         )
         print("=" * 60 + "\n")
         return False
@@ -232,7 +240,87 @@ class PostInstallCommand(Command):
             )
         except Exception as e:
             print(f"Warning: Failed to run post-install setup: {e}")
-            print("You may need to manually install Whirlpool: pip install whirlpool-py311")
+            print(
+                "Whirlpool is a pinned requirement of this package (whirlpool-py311, see "
+                "requirements-prod.txt): install the package with its requirements, e.g. "
+                "pip install --require-hashes -r requirements-prod.txt, then run "
+                "whirlpool-setup."
+            )
+
+
+# Published dependency metadata is declared explicitly instead of being
+# derived from the pip-compile lockfile (gitlab#283): the lockfile carries a
+# direct-URL git requirement for the aarch64 RandomX fork (gitlab#282), which
+# PyPI rejects in Requires-Dist and which must not become install-time trust
+# for published packages. test_install_requires_metadata.py keeps this list in
+# sync with requirements-prod.in.
+INSTALL_REQUIRES = [
+    "cryptography>=50.0.0,<51.0.0",
+    "argon2-cffi>=23.1.0,<24.0.0",
+    "whirlpool-py311>=1.0.0,<2.0.0; python_version >= '3.11'",
+    "PyYAML>=6.0.2,<7.0.0",
+    "blake3>=1.0.0,<2.0.0",
+    "jsonschema>=4.0.0,<5.0.0",
+    "requests>=2.31.0,<3.0.0",
+    "urllib3>=2.8.0,<3.0",  # 2.x pool API for certificate pinning (gitlab#323); 2.8.0 fixes three CVEs
+    "certifi>=2026.10.18",  # CA bundle used by requests (CVE-2026-144304)
+    "Pillow>=13.0.0,<14.0.0",
+    "numpy>=2.1.0,<3.0.0",
+    "qrcode[pil]>=7.0.0,<9.0.0",
+    "pyzbar>=0.1.9,<1.0.0",
+    "pywin32>=306,<307; sys_platform == 'win32'",
+    # Project-owned RandomX binding, every arch (gitlab#285/#293; replaces
+    # the abandoned PyPI RandomX package and the aarch64 fork workaround).
+    "openssl-encrypt-randomx>=1.0.0,<2.0.0",
+]
+
+
+def read_requirements(path: str, skip_direct_urls: bool = False) -> List[str]:
+    """Read requirement strings from a requirements file for extras metadata.
+
+    Skips blank lines, comments (including pip-compile's indented "# via ..."
+    lines and inline "pkg>=1.0  # rationale" comments) and pip option lines —
+    none of which may appear in published package metadata.
+
+    Args:
+        path: Path to the requirements file, relative to the repo root.
+        skip_direct_urls: When True, PEP 508 direct-URL references are
+            silently excluded (the pip-compile lockfiles legitimately carry
+            the commit-pinned aarch64 RandomX fork, which must never reach
+            published metadata). When False, a direct URL is a hard build
+            error so a dependency cannot silently vanish from an extra.
+
+    Returns:
+        List of requirement strings safe to expose as Requires-Dist.
+    """
+    requirements = []
+    with open(path) as req_file:
+        for raw_line in req_file:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith("-"):
+                continue
+            line = line.split(" #", 1)[0].strip()
+            # pip-compile --generate-hashes writes each requirement as
+            # "name==ver \" with indented --hash= continuation lines
+            # (gitlab#300); the option lines are skipped above, but the
+            # trailing continuation marker must not reach the metadata.
+            line = line.rstrip("\\").strip()
+            if not line:
+                continue
+            if "://" in line or "git+" in line:
+                if skip_direct_urls:
+                    continue
+                raise ValueError(
+                    f"direct-URL requirement not allowed in published metadata ({path}): {line}"
+                )
+            requirements.append(line)
+    return requirements
+
+
+def requirement_name(line: str) -> str:
+    """PEP 503-normalized project name of a requirement line."""
+    name = re.split(r"[\s;\[<>=!~@]", line, maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 setup(
@@ -241,41 +329,27 @@ setup(
     },
     name="openssl_encrypt",
     version=VERSION,
-    # Read requirements from requirements-prod.txt
-    install_requires=[
-        line.strip()
-        for line in open("requirements-prod.txt")
-        if line.strip() and not line.startswith("#") and not line.startswith("-")
-    ],
+    install_requires=INSTALL_REQUIRES,
     entry_points={
         "console_scripts": [
             "openssl-encrypt=openssl_encrypt.cli:main",
-            "whirlpool-setup=openssl_encrypt.modules.setup_whirlpool:setup_whirlpool",
+            "whirlpool-setup=openssl_encrypt.modules.setup_whirlpool:main",
             "openssl-encrypt-check-deps=openssl_encrypt.versions:main",
         ],
     },
-    # Read dev requirements from requirements-dev.txt
     extras_require={
+        # Subtract on normalized names, not raw lines: the two lockfiles'
+        # pins drift, and a drifted prod pin must not leak into [dev].
         "dev": [
-            line.strip()
-            for line in open("requirements-dev.txt")
-            if line.strip()
-            and not line.startswith("#")
-            and not line.startswith("-")
-            and line.strip()
-            not in [
-                prod_line.strip()
-                for prod_line in open("requirements-prod.txt")
-                if prod_line.strip()
-                and not prod_line.startswith("#")
-                and not prod_line.startswith("-")
-            ]
+            line
+            for line in read_requirements("requirements-dev.txt", skip_direct_urls=True)
+            if requirement_name(line)
+            not in {
+                requirement_name(prod_line)
+                for prod_line in read_requirements("requirements-prod.txt", skip_direct_urls=True)
+            }
         ],
-        "hsm": [
-            line.strip()
-            for line in open("requirements-hsm.txt")
-            if line.strip() and not line.startswith("#") and not line.startswith("-")
-        ],
+        "hsm": read_requirements("requirements-hsm.txt"),
         "threefish": [
             "openssl-encrypt-threefish>=1.0.0",
         ],
@@ -326,5 +400,10 @@ setup(
         "Topic :: Utilities",
         "Operating System :: OS Independent",
     ],
-    python_requires=">=3.11",
+    # gitlab#344: upper bound = newest classifier. The pinned production wheels
+    # (blake3 1.0.5 <= cp313, rpds-py 0.30.0 <= cp314, openssl-encrypt-randomx
+    # 1.0.0 cp313) have no 3.15 builds and their sdist backends do not support
+    # 3.15 yet, so pip must refuse up front instead of aborting mid-install.
+    # Raise the bound together with the classifiers once the wheels catch up.
+    python_requires=">=3.11,<3.15",
 )

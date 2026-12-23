@@ -9,16 +9,21 @@ that ensure key IDs are properly stored in metadata for keystore integration.
 import base64
 import json
 import os
+import tempfile
 from typing import Any, Dict, Optional, Tuple, Union
 
 from .crypt_core import decrypt_file as original_decrypt_file
 from .crypt_core import encrypt_file as original_encrypt_file
-from .crypt_utils import eprint
+from .crypt_utils import eprint, prompt_password, sanitize_for_display
 from .keystore_utils import (
     _coerce_format_version,
     extract_key_id_from_metadata,
     get_pqc_key_for_decryption,
 )
+
+
+class _KeyNotCopied(Exception):
+    """The embedded key did not reach the keystore; leave the file's header alone."""
 
 
 def encrypt_file_with_keystore(
@@ -35,17 +40,27 @@ def encrypt_file_with_keystore(
     key_id: Optional[str] = None,
     dual_encryption: bool = False,
     pqc_dual_encryption: bool = False,  # For backward compatibility, prefer using dual_encryption
+    force_password: bool = False,
+    keystore_policy_args: Any = None,
     **kwargs,
 ) -> bool:
     """
     Enhanced version of encrypt_file that ensures key ID is properly stored in metadata
+
+    When the written file embeds its (encrypted) private key, a copy of that
+    key is put into the keystore. The copy is a convenience: when it is
+    refused or fails (the new keystore's password does not meet the policy,
+    the keystore is busy, changed on disk or would not load again), the file
+    is left exactly as it was written and still holds the key; no success is
+    reported for the copy.
 
     Args:
         input_file: Path to input file
         output_file: Path to output file
         password: Password for encryption
         hash_config: Hash configuration
-        pbkdf2_iterations: Number of PBKDF2 iterations
+        pbkdf2_iterations: PBKDF2 iterations of the sequential chain (xor_mode="sequential"); the
+            default independent-XOR derivation never runs PBKDF2 and ignores it
         quiet: Whether to suppress output
         algorithm: Encryption algorithm
         pqc_keypair: PQC key pair (public_key, private_key)
@@ -54,14 +69,68 @@ def encrypt_file_with_keystore(
         key_id: ID of the key to use from keystore
         dual_encryption: Whether to use dual encryption (requires both keystore and file passwords)
         pqc_dual_encryption: Whether to use dual encryption for PQC keys (requires both keystore and file passwords)
+        force_password: Accept a password for a keystore that the key copy
+            CREATES although it fails the password policy (the encrypt run's
+            ``--force-password``)
+        keystore_policy_args: The parsed command line of the encrypt run; its
+            password-policy options select the policy for that check
         **kwargs: Additional arguments for encrypt_file
 
     Returns:
         bool: Success or failure
     """
-    # Create a copy of hash_config or initialize it with required fields
-    if hash_config is None:
-        hash_config = {
+    # gitlab#410: dual encryption with a keystore key ID means "the private
+    # key is the keystore's, protected by both passwords". Without the key
+    # pair of that key there is nothing to encrypt to: the call used to
+    # return True for a file whose header named a keystore key that did not
+    # exist and carried no usable private key - nobody could decrypt it.
+    _algorithm_name = getattr(algorithm, "value", algorithm)
+    if (
+        (dual_encryption or pqc_dual_encryption)
+        and key_id is not None
+        and not (pqc_keypair and pqc_keypair[0])
+        and isinstance(_algorithm_name, str)
+        and _algorithm_name.startswith(("ml-kem-", "kyber", "hqc-"))
+    ):
+        from .crypt_errors import UserFacingRefusal
+
+        raise UserFacingRefusal(
+            f"Refusing to encrypt with {_algorithm_name}: dual encryption with a keystore "
+            "key ID needs the key pair of that keystore key (pqc_keypair=(public_key, "
+            "private_key)); none was given, so the file could not be decrypted. Read the "
+            "key from the keystore first, or leave key_id out to have a pair generated "
+            "and its private key stored in the file."
+        )
+
+    # gitlab#416: this function used to build a configuration of its own when
+    # it was given none - every stage off, plus the PBKDF2 count of its
+    # signature (default 100000). The independent-XOR derivation, which is
+    # what a keystore encryption writes unless the caller asks for the
+    # sequential chain, never runs PBKDF2: the file got an unstretched key
+    # under a header that recorded 100000 PBKDF2 rounds. Now no configuration
+    # means the default of encrypt_file, and a configuration the caller gives
+    # reaches encrypt_file as it is - with the checks a direct call gets. The
+    # caller's dict is never changed.
+    from .crypt_core import (
+        LATEST_STABLE_FORMAT_VERSION,
+        _default_writer_hash_config,
+        _routes_independent_xor,
+    )
+
+    _xor_mode = kwargs.get("xor_mode")
+    _format_version = kwargs.get("format_version")
+    if _format_version is None:
+        _format_version = 13 if _xor_mode == "sequential" else LATEST_STABLE_FORMAT_VERSION
+    # The sequential chain really runs PBKDF2: there the count of the
+    # signature keeps the meaning it always had.
+    _chain_runs_pbkdf2 = not _routes_independent_xor(_format_version, _xor_mode)
+
+    if hash_config is not None:
+        hash_config_copy = dict(hash_config)
+        if _chain_runs_pbkdf2 and "pbkdf2_iterations" not in hash_config_copy:
+            hash_config_copy["pbkdf2_iterations"] = pbkdf2_iterations
+    elif _chain_runs_pbkdf2 and pbkdf2_iterations > 0:
+        hash_config_copy = {
             "sha256": 0,
             "sha512": 0,
             "sha3_256": 0,
@@ -73,15 +142,16 @@ def encrypt_file_with_keystore(
             "argon2": {"enabled": False},
             "pbkdf2_iterations": pbkdf2_iterations,
         }
-    elif "pbkdf2_iterations" not in hash_config:
-        hash_config["pbkdf2_iterations"] = pbkdf2_iterations
-
-    hash_config_copy = hash_config.copy()
+    elif key_id is not None:
+        # the key ID travels in the configuration: the default, spelled out
+        hash_config_copy = _default_writer_hash_config(_format_version, _xor_mode)
+    else:
+        hash_config_copy = None  # encrypt_file applies its default
 
     # If we're using a keystore key, ensure the key ID is in hash_config
     if key_id is not None:
         if not quiet:
-            eprint(f"Storing key ID in metadata: {key_id}")
+            eprint(f"Storing key ID in metadata: {sanitize_for_display(str(key_id))[:120]}")
         hash_config_copy["pqc_keystore_key_id"] = key_id
 
         # If dual encryption is enabled, set the flag in the metadata
@@ -128,6 +198,10 @@ def encrypt_file_with_keystore(
 
     # If dual encryption is enabled for PQC keys, store the key in keystore and remove from metadata
     # Skip this when the keypair was provided (key is already in keystore, not in metadata)
+    # gitlab#410: for the KEM algorithms this branch is not reached any more -
+    # the call is refused above when the key pair of the keystore key is
+    # missing. It is kept as a second line of defence for whatever else may
+    # come here without a pair.
     if use_dual_encryption and key_id is not None and keystore_file is not None and not pqc_keypair:
         if not quiet:
             eprint("Storing PQC key in keystore and removing from metadata")
@@ -166,13 +240,20 @@ def encrypt_file_with_keystore(
                         from .keystore_utils import store_pqc_key_in_keystore
 
                         # Store the key in the keystore - passing the complete metadata
-                        store_pqc_key_in_keystore(
+                        stored_key_id = store_pqc_key_in_keystore(
                             metadata,
                             keystore_file,
                             keystore_password,
                             key_id=key_id,
                             quiet=quiet,
+                            force_password=force_password,
+                            args=keystore_policy_args,
                         )
+                        if stored_key_id is None:
+                            # refused or failed (the reason is already
+                            # printed): the embedded key is the only copy,
+                            # so the header must stay as it was written
+                            raise _KeyNotCopied()
 
                         # Create a clean copy of the metadata to avoid any reference issues
                         import copy
@@ -277,14 +358,24 @@ def encrypt_file_with_keystore(
                         new_metadata_json = json.dumps(clean_metadata)
                         new_metadata_b64 = base64.b64encode(new_metadata_json.encode("utf-8"))
 
-                        tmp_output = f"{output_file}.tmp"
+                        # gitlab#423: an exclusive, owner-only sibling with a random
+                        # name. The predictable "<output>.tmp" was opened with a
+                        # plain open(): a link planted there took the ciphertext,
+                        # and the file had the mode the umask gives.
+                        _tmp_fd, tmp_output = tempfile.mkstemp(
+                            prefix="." + os.path.basename(output_file) + ".",
+                            suffix=".tmp",
+                            dir=os.path.dirname(os.path.abspath(output_file)),
+                        )
                         try:
-                            with open(tmp_output, "wb") as f:
+                            with os.fdopen(_tmp_fd, "wb") as f:
                                 f.write(new_metadata_b64)
                                 f.write(encrypted_data)
+                                f.flush()
+                                os.fsync(f.fileno())
                             os.replace(tmp_output, output_file)
                         finally:
-                            if os.path.exists(tmp_output):
+                            if os.path.lexists(tmp_output):
                                 try:
                                     os.remove(tmp_output)
                                 except OSError:
@@ -323,12 +414,22 @@ def encrypt_file_with_keystore(
                                 eprint(
                                     "Successfully stored PQC key in keystore and removed from metadata"
                                 )
+                except _KeyNotCopied:
+                    if not quiet:
+                        eprint(
+                            "The PQC key was not copied to the keystore; "
+                            "the file keeps its embedded (encrypted) key"
+                        )
                 except Exception as e:
                     if not quiet:
-                        eprint(f"Warning: Error processing metadata: {e}")
+                        eprint(
+                            f"Warning: Error processing metadata: {sanitize_for_display(str(e))}"
+                        )
         except Exception as e:
             if not quiet:
-                eprint(f"Warning: Error storing PQC key in keystore: {e}")
+                eprint(
+                    f"Warning: Error storing PQC key in keystore: {sanitize_for_display(str(e))}"
+                )
                 eprint("Continuing with the private key stored in metadata for safety")
 
     # Verify that the key ID and dual encryption flag are in the metadata
@@ -444,7 +545,12 @@ def encrypt_file_with_keystore(
                         with open(output_file, "rb") as f:
                             full_content = f.read()
 
-                        with open(output_file, "wb") as f:
+                        # gitlab#423: the output was re-opened by path with a
+                        # plain open(); it goes through the writer of every
+                        # other output (the user's own regular file, no link)
+                        from .crypt_utils import open_distinct_output
+
+                        with open_distinct_output(output_file) as f:
                             f.write(new_metadata_b64)
                             f.write(full_content[colon_pos:])
 
@@ -458,14 +564,14 @@ def encrypt_file_with_keystore(
                         eprint("Warning: Could not parse metadata as JSON")
             except Exception as e:
                 if not quiet:
-                    eprint(f"Warning: Error checking metadata: {e}")
+                    eprint(f"Warning: Error checking metadata: {sanitize_for_display(str(e))}")
 
     # Verify with our extract function
     extracted_key_id = extract_key_id_from_metadata(output_file, False)
     if key_id is not None and extracted_key_id != key_id and not quiet:
         eprint(
-            f"Warning: Key ID in metadata ({extracted_key_id}) "
-            + f"doesn't match original key ID ({key_id})"
+            f"Warning: Key ID in metadata ({sanitize_for_display(str(extracted_key_id))[:120]}) "
+            + f"doesn't match original key ID ({sanitize_for_display(str(key_id))[:120]})"
         )
 
     return True
@@ -661,7 +767,7 @@ def decrypt_file_with_keystore(
             raise ve
         except Exception as e:
             if not quiet:
-                eprint(f"Warning: Error in password verification: {e}")
+                eprint(f"Warning: Error in password verification: {sanitize_for_display(str(e))}")
 
     # If key_id is not provided, try to extract it from metadata
     if key_id is None and keystore_file is not None:
@@ -669,7 +775,9 @@ def decrypt_file_with_keystore(
 
         if extracted_key_id:
             if not quiet:
-                eprint(f"Using key ID from metadata: {extracted_key_id}")
+                eprint(
+                    f"Using key ID from metadata: {sanitize_for_display(str(extracted_key_id))[:120]}"
+                )
             key_id = extracted_key_id
 
     # Try to get the PQC key using our improved helper function
@@ -725,7 +833,7 @@ def decrypt_file_with_keystore(
 
                 # If no keystore password provided, prompt for it
                 if keystore_password is None:
-                    keystore_password = getpass.getpass("Enter keystore password: ")
+                    keystore_password = prompt_password("Enter keystore password: ")
 
                 keystore.load_keystore(keystore_password)
 
@@ -736,15 +844,19 @@ def decrypt_file_with_keystore(
                         if not quiet:
                             eprint(f"Keys in keystore: {len(keys)}")
                             for k in keys:
-                                eprint(f"  - {k['key_id']} ({k.get('algorithm', 'unknown')})")
+                                eprint(
+                                    f"  - {sanitize_for_display(str(k['key_id']))[:120]} ({k.get('algorithm', 'unknown')})"
+                                )
 
                         # Check if key ID exists
                         if key_id not in [k["key_id"] for k in keys]:
                             if not quiet:
-                                eprint(f"Key ID {key_id} not found in keystore")
+                                eprint(
+                                    f"Key ID {sanitize_for_display(str(key_id))[:120]} not found in keystore"
+                                )
                     except Exception as le:
                         if not quiet and kwargs.get("verbose", False):
-                            eprint(f"Error listing keys: {le}")
+                            eprint(f"Error listing keys: {sanitize_for_display(str(le))}")
 
                 # Determine if we need to pass the file password for dual encryption
                 file_password_for_key = None
@@ -781,7 +893,9 @@ def decrypt_file_with_keystore(
                     ):
                         # This is an expected error for incorrect file passwords with dual encryption
                         if not quiet:
-                            eprint(f"Dual encryption verification failed: {e}")
+                            eprint(
+                                f"Dual encryption verification failed: {sanitize_for_display(str(e))}"
+                            )
                         raise ValueError(
                             "Invalid password for dual-encrypted key - password authentication failed"
                         )
@@ -790,14 +904,16 @@ def decrypt_file_with_keystore(
                         raise
 
                 if not quiet:
-                    eprint(f"Retrieved private key for key ID {key_id} from keystore")
+                    eprint(
+                        f"Retrieved private key for key ID {sanitize_for_display(str(key_id))[:120]} from keystore"
+                    )
                     if dual_encryption:
                         eprint("Key successfully decrypted with both keystore and file passwords")
 
                 pqc_private_key = private_key
             except Exception as e:
                 if not quiet:
-                    eprint(f"Error retrieving key from keystore: {e}")
+                    eprint(f"Error retrieving key from keystore: {sanitize_for_display(str(e))}")
                 # Re-raise for dual-encrypted files that require keystore access
                 if dual_encryption:
                     raise ValueError("Failed to retrieve key from keystore for dual-encrypted file")
@@ -882,7 +998,9 @@ def decrypt_file_with_keystore(
             or "verification" in error_msg
         ):
             if not quiet:
-                eprint(f"Decryption failed - possible invalid file password: {e}")
+                eprint(
+                    f"Decryption failed - possible invalid file password: {sanitize_for_display(str(e))}"
+                )
             raise ValueError("Password verification failed for decryption - invalid password")
         else:
             # Re-raise the original error

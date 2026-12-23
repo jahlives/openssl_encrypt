@@ -85,13 +85,11 @@ All post-quantum algorithms are implemented in hybrid mode, combining PQ KEMs wi
 
 ### ML-KEM CLI Implementation
 
-The library includes transparent ML-KEM naming support in the command-line interface through an automatic conversion patch. This allows users to use standardized ML-KEM algorithm names while maintaining compatibility with the existing validation logic.
+The command-line interface takes the standardized ML-KEM algorithm names directly. The legacy Kyber names in the table are the older spelling of the same algorithms; files written under them are still read.
 
 #### Algorithm Name Mapping
 
-The CLI automatically converts ML-KEM names to their internal Kyber equivalents:
-
-| ML-KEM Name | Internal Name | NIST Standard |
+| ML-KEM Name | Legacy Name | NIST Standard |
 |-------------|---------------|---------------|
 | `ml-kem-512-hybrid` | `kyber512-hybrid` | FIPS 203 Level 1 |
 | `ml-kem-768-hybrid` | `kyber768-hybrid` | FIPS 203 Level 3 |
@@ -100,23 +98,22 @@ The CLI automatically converts ML-KEM names to their internal Kyber equivalents:
 #### Usage Examples
 
 ```bash
-# Encryption with standardized ML-KEM names
+# Encryption with standardized ML-KEM names (prompts for the password)
+# --pqc-store-key keeps the private key in the file, encrypted with the password;
+# without it, a key file or a keystore the command is refused (nobody could
+# decrypt the result)
 python -m openssl_encrypt.crypt encrypt -i input.txt -o output.enc \
-  --algorithm ml-kem-1024-hybrid --password test1234
+  --algorithm ml-kem-1024-hybrid --pqc-store-key
 
-# Decryption with ML-KEM names
-python -m openssl_encrypt.crypt decrypt -i output.enc -o decrypted.txt \
-  --algorithm ml-kem-1024-hybrid --password test1234
+# Decryption (the algorithm is read from the file)
+python -m openssl_encrypt.crypt decrypt -i output.enc -o decrypted.txt
 ```
 
 #### Implementation Details
 
-- **Transparent Conversion**: ML-KEM names are automatically converted before validation
-- **Non-Invasive**: No changes to core validation or encryption logic
-- **Compatibility**: Both ML-KEM and legacy Kyber names work in CLI
-- **Future-Proof**: Enables migration to standardized naming convention
-
-This implementation is provided by the `ml_kem_patch.py` module and applied automatically in the CLI interface.
+- **No conversion**: the CLI accepts the names directly; no name is rewritten (gitlab#383)
+- **ML-KEM for new files**: use the `ml-kem-*` names for encryption
+- **Decryption**: the algorithm is read from the file; `decrypt` has no `--algorithm` option
 
 ### Security Analysis
 
@@ -336,6 +333,6 @@ Research → Evaluation → Implementation → Standardization → Deployment �
 
 ---
 
-This algorithm reference provides comprehensive information about all cryptographic algorithms in OpenSSL Encrypt. For implementation details, see the [Security Documentation](security.md).
+This algorithm reference provides comprehensive information about all cryptographic algorithms in OpenSSL Encrypt. For the security policy and advisories, see [SECURITY.md](../../SECURITY.md).
 
 **Last updated**: June 16, 2025

@@ -58,6 +58,7 @@ class TestHiddenHeaderCLI(unittest.TestCase):
             self.enc,
             "--password",
             PASSWORD,
+            "--force-password",  # a fixture password, not a policy test
             "--algorithm",
             "aes-gcm",
             "--quick",

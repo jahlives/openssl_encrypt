@@ -18,7 +18,8 @@ def main():
     try:
         from openssl_encrypt.modules.setup_whirlpool import setup_whirlpool
 
-        result = setup_whirlpool()
+        # explicit setup step: may link an installed build; installs nothing (gitlab#419)
+        result = setup_whirlpool(make_link=True)
         if result:
             logger.info("Whirlpool module setup completed successfully.")
         else:

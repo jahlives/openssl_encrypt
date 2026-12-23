@@ -2,14 +2,19 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://opensslencrypt.com/schemas/config-template.json",
   "title": "OpenSSL Encrypt Configuration Template Schema",
-  "description": "Schema for validating OpenSSL Encrypt configuration template files",
+  "description": "Schema for validating OpenSSL Encrypt configuration template files (JSON and YAML templates are both validated against it, gitlab#372)",
   "type": "object",
-  "required": ["hash_config"],
+  "required": [
+    "hash_config"
+  ],
   "additionalProperties": true,
   "properties": {
     "hash_config": {
       "type": "object",
-      "required": ["pbkdf2_iterations", "type", "algorithm"],
+      "required": [
+        "type",
+        "algorithm"
+      ],
       "additionalProperties": true,
       "properties": {
         "sha512": {
@@ -18,17 +23,23 @@
           "maximum": 1000000,
           "description": "SHA-512 rounds (0 = disabled)"
         },
+        "sha384": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 0,
+          "description": "sha384 rounds are recorded but not applied by the core (gitlab#294); only 0 is accepted"
+        },
         "sha256": {
           "type": "integer",
           "minimum": 0,
           "maximum": 1000000,
           "description": "SHA-256 rounds (0 = disabled)"
         },
-        "sha3_256": {
+        "sha224": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 1000000,
-          "description": "SHA3-256 rounds (0 = disabled)"
+          "maximum": 0,
+          "description": "sha224 rounds are recorded but not applied by the core (gitlab#294); only 0 is accepted"
         },
         "sha3_512": {
           "type": "integer",
@@ -36,17 +47,47 @@
           "maximum": 1000000,
           "description": "SHA3-512 rounds (0 = disabled)"
         },
+        "sha3_384": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 0,
+          "description": "sha3_384 rounds are recorded but not applied by the core (gitlab#294); only 0 is accepted"
+        },
+        "sha3_256": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000,
+          "description": "SHA3-256 rounds (0 = disabled)"
+        },
+        "sha3_224": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 0,
+          "description": "sha3_224 rounds are recorded but not applied by the core (gitlab#294); only 0 is accepted"
+        },
         "blake2b": {
           "type": "integer",
           "minimum": 0,
           "maximum": 1000000,
           "description": "BLAKE2b rounds (0 = disabled)"
         },
+        "blake3": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000,
+          "description": "BLAKE3 rounds (0 = disabled)"
+        },
         "shake256": {
           "type": "integer",
           "minimum": 0,
           "maximum": 1000000,
           "description": "SHAKE256 rounds (0 = disabled)"
+        },
+        "shake128": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 0,
+          "description": "shake128 rounds are recorded but not applied by the core (gitlab#294); only 0 is accepted"
         },
         "whirlpool": {
           "type": "integer",
@@ -56,7 +97,9 @@
         },
         "scrypt": {
           "type": "object",
-          "required": ["enabled"],
+          "required": [
+            "enabled"
+          ],
           "additionalProperties": true,
           "properties": {
             "enabled": {
@@ -91,7 +134,9 @@
         },
         "argon2": {
           "type": "object",
-          "required": ["enabled"],
+          "required": [
+            "enabled"
+          ],
           "additionalProperties": true,
           "properties": {
             "enabled": {
@@ -136,15 +181,135 @@
             }
           }
         },
+        "balloon": {
+          "type": "object",
+          "required": [
+            "enabled"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Whether Balloon hashing is enabled"
+            },
+            "time_cost": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "description": "Time cost (rounds over the buffer)"
+            },
+            "space_cost": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000,
+              "description": "Buffer size in blocks (the implementation caps at 1,000,000)"
+            },
+            "parallelism": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 256,
+              "description": "Parallel lanes"
+            },
+            "hash_len": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 64,
+              "description": "Hash output length in bytes"
+            },
+            "rounds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000,
+              "description": "Number of Balloon rounds"
+            }
+          }
+        },
+        "hkdf": {
+          "type": "object",
+          "required": [
+            "enabled"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Whether the HKDF stage is enabled"
+            },
+            "rounds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000,
+              "description": "Number of HKDF rounds"
+            },
+            "algorithm": {
+              "type": "string",
+              "enum": [
+                "sha256",
+                "sha384",
+                "sha512",
+                "sha224"
+              ],
+              "description": "HKDF hash function"
+            },
+            "info": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "HKDF info string"
+            }
+          }
+        },
+        "randomx": {
+          "type": "object",
+          "required": [
+            "enabled"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Whether the RandomX stage is enabled"
+            },
+            "rounds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000,
+              "description": "Number of RandomX rounds"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "light",
+                "fast"
+              ],
+              "description": "RandomX VM mode"
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "description": "Block height mixed into the seed"
+            },
+            "hash_len": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 64,
+              "description": "Hash output length in bytes"
+            }
+          }
+        },
         "pbkdf2_iterations": {
           "type": "integer",
           "minimum": 0,
           "maximum": 10000000,
-          "description": "PBKDF2 iteration count (minimum 1000 for security)"
+          "description": "PBKDF2 iteration count of the sequential chain (--use-xor-composition) only. The default independent-XOR key derivation never runs PBKDF2: a count above 0 is refused there. Use 0 and enable Argon2, scrypt, Balloon or RandomX"
         },
         "type": {
           "type": "string",
-          "enum": ["id", "hash", "key"],
+          "enum": [
+            "id",
+            "hash",
+            "key"
+          ],
           "description": "Configuration type identifier"
         },
         "algorithm": {
@@ -161,6 +326,12 @@
             "ml-kem-1024-hybrid"
           ],
           "description": "Encryption algorithm to use"
+        },
+        "blake2s": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 0,
+          "description": "blake2s rounds are recorded but not applied by the core (gitlab#294); only 0 is accepted"
         }
       }
     },

@@ -10,7 +10,9 @@ argparse rejected the run with "the following arguments are required:
 action" (gitlab#197).
 """
 
+import sys
+
 from .cli import main
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())  # gitlab#420: the result is the exit status

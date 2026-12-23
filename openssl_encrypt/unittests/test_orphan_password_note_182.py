@@ -19,16 +19,32 @@ from contextlib import redirect_stderr
 
 
 class TestOrphanNoteHelper(unittest.TestCase):
-    def _run(self, random_password_out, ciphertext_maybe_written=True):
+    def _run(self, random_password_out, ciphertext_maybe_written=True, written_by_this_run=True):
         from openssl_encrypt.modules.crypt_cli import _warn_orphan_random_password
 
+        # gitlab#411: the note is about a file THIS run wrote; the run records
+        # that where it writes the file (see the last test of this class)
+        args = argparse.Namespace(random_password_out=random_password_out)
+        if written_by_this_run:
+            args._random_password_file_written = True
         err = io.StringIO()
         with redirect_stderr(err):
-            _warn_orphan_random_password(
-                argparse.Namespace(random_password_out=random_password_out),
-                ciphertext_maybe_written=ciphertext_maybe_written,
-            )
+            _warn_orphan_random_password(args, ciphertext_maybe_written=ciphertext_maybe_written)
         return err.getvalue()
+
+    def test_a_file_of_an_earlier_run_is_never_called_removable(self):
+        # gitlab#411 review: a file that is already at the path when this run
+        # ends before writing its own (a refusal, Ctrl-C during option
+        # handling) may hold the password of an earlier encryption
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "pw.txt")
+            with open(path, "w") as f:
+                f.write("yesterday\n")
+            for maybe_written in (True, False):
+                out = self._run(
+                    path, ciphertext_maybe_written=maybe_written, written_by_this_run=False
+                )
+                self.assertEqual(out, "")
 
     def test_note_fires_when_the_file_exists(self):
         with tempfile.TemporaryDirectory() as d:
@@ -114,8 +130,11 @@ class TestEarlyExitPathsCallTheHelper(unittest.TestCase):
         ]
         # finally + the pre-dispatch password-write-failure handler + the
         # signal handler (a signal death runs neither the finally nor
-        # atexit). More sites means scattered wiring is creeping back in.
-        self.assertEqual(len(calls), 3)
+        # atexit) + the two usage errors of the configuration step that sit
+        # after the password-file write and before the dispatch try
+        # (gitlab#337 / gitlab#391 refusals; gitlab#411 review). More sites
+        # means scattered wiring is creeping back in.
+        self.assertEqual(len(calls), 5)
 
 
 if __name__ == "__main__":

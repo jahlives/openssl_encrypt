@@ -158,6 +158,10 @@ def mix(
                                 )
                         else:
                             raise ValueError("Hash function returned insufficient bytes")
+                    except MemoryError:
+                        # not a property of the parameters: never to be read
+                        # as a parameter error (and a dropped stage)
+                        raise
                     except Exception as e:
                         raise ValueError(f"Error processing random index in mix function: {str(e)}")
             else:

@@ -16,6 +16,8 @@ KEM machinery that ``PasswordWrapper`` instantiates.
 Wrapped format: ``[nonce:12][ciphertext:32][tag:16]`` = 60 bytes for a 32-byte DEK.
 """
 
+import base64
+import binascii
 import copy
 import json
 import secrets
@@ -57,7 +59,17 @@ _AAD_EXCLUDED_TOP = ("derivation_config",)
 # while still failing closed when an attacker strips the slots (the password
 # unwrap uses wrapped_dek_aad(count) with no legacy fallback, so a stripped or
 # zeroed count no longer authenticates the retained wrapped_dek).
-_AAD_EXCLUDED_ENCRYPTION = ("wrapped_dek", "dek_slots", "dek_slots_mac", "dek_slot_count")
+# cascade_wrap_salt (gitlab#319): the per-wrap salt of a cascade DEK wrap is
+# redrawn on every rewrap (slot add/remove, rekey) exactly like wrapped_dek, so
+# it is excluded for the same reason. Tampering with it only makes the unwrap
+# fail (the salt is an AEAD derivation input, not a trust decision).
+_AAD_EXCLUDED_ENCRYPTION = (
+    "wrapped_dek",
+    "dek_slots",
+    "dek_slots_mac",
+    "dek_slot_count",
+    "cascade_wrap_salt",
+)
 
 # Domain-separated label for the wrapped-DEK slot-count binding. Bumping the
 # version invalidates every prior binding, so it is pinned across the 1.4.x /
@@ -72,13 +84,23 @@ _WRAP_INFO = b"openssl_encrypt.envelope.dek-wrap.v1"
 
 # Cascade DEK-wrap parameters. When the bulk is a cascade chain, the DEK is
 # wrapped under the SAME chain so the envelope is never the weak link (breaking
-# the wrap requires breaking every layer, matching the bulk's guarantee). A
-# FIXED wrap salt is safe: the wrap key (HKDF(KEK)) is unique per file and wraps
-# the DEK exactly once, so per-layer (key, nonce) pairs never repeat; a rekey
-# rolls the KEK and therefore the whole derivation. The format_version is pinned
-# so wrap/unwrap agree and stay interoperable across the 1.4.x / 1.5.x lines.
-_CASCADE_WRAP_SALT = b"oesc.envelope.cascade-wrap.salt1"  # exactly 32 bytes
+# the wrap requires breaking every layer, matching the bulk's guarantee).
+#
+# Every cascade layer derives its key AND its nonce from HKDF(wrap_key, salt);
+# wrap_key is a pure function of the KEK. Pre-gitlab#319 files used the FIXED
+# salt below on the assumption that a DEK is wrapped exactly once per KEK --
+# but recovery-slot add/remove re-wrap the same DEK under the same KEK with a
+# different AAD, which reused every layer's (key, nonce) and let an attacker
+# holding two header versions recover the layer authentication keys and forge
+# a wrap for dek_slot_count 0. Each wrap therefore now draws its own random
+# 32-byte salt (``generate_cascade_wrap_salt``), stored as
+# ``encryption.cascade_wrap_salt``; the fixed value survives ONLY to read legacy
+# files that carry no such field (``wrap_salt=None`` on unwrap). The
+# format_version is pinned so wrap/unwrap agree across the 1.4.x / 1.5.x lines.
+_CASCADE_WRAP_SALT = b"oesc.envelope.cascade-wrap.salt1"  # legacy (pre-#319), exactly 32 bytes
 _CASCADE_WRAP_FORMAT_VERSION = 12
+# Length of the per-wrap cascade salt written to encryption.cascade_wrap_salt.
+CASCADE_WRAP_SALT_SIZE = 32
 
 
 def generate_dek() -> bytearray:
@@ -89,6 +111,66 @@ def generate_dek() -> bytearray:
         ``secure_memzero`` it after use).
     """
     return bytearray(secrets.token_bytes(DEK_SIZE))
+
+
+def generate_cascade_wrap_salt() -> bytes:
+    """Draw a fresh random salt for one cascade DEK wrap (gitlab#319).
+
+    Returns:
+        ``CASCADE_WRAP_SALT_SIZE`` random bytes. Callers write it to
+        ``encryption.cascade_wrap_salt`` next to the ``wrapped_dek`` it belongs
+        to and MUST draw a new one for every wrap of the DEK.
+    """
+    return secrets.token_bytes(CASCADE_WRAP_SALT_SIZE)
+
+
+def _check_cascade_wrap_salt(wrap_salt, *, allow_none: bool) -> bytes:
+    """Validate a cascade wrap salt; ``None`` selects the legacy fixed salt."""
+    if wrap_salt is None:
+        if allow_none:
+            return _CASCADE_WRAP_SALT
+        raise ValidationError(
+            "wrap_salt is required: every cascade DEK wrap needs its own random salt "
+            "(generate_cascade_wrap_salt)"
+        )
+    if not isinstance(wrap_salt, (bytes, bytearray)) or isinstance(wrap_salt, bool):
+        raise ValidationError("wrap_salt must be bytes")
+    if len(wrap_salt) != CASCADE_WRAP_SALT_SIZE:
+        raise ValidationError(f"wrap_salt must be exactly {CASCADE_WRAP_SALT_SIZE} bytes")
+    return bytes(wrap_salt)
+
+
+def cascade_wrap_salt_from_metadata(encryption: dict):
+    """Decode ``encryption.cascade_wrap_salt`` for :func:`unwrap_dek_cascade`.
+
+    Args:
+        encryption: The file's ``encryption`` metadata sub-dict.
+
+    Returns:
+        The 32-byte salt, or ``None`` when the field is absent (legacy file
+        wrapped with the fixed salt).
+
+    Raises:
+        ValidationError: If the field is present but is not the base64 text of
+            exactly ``CASCADE_WRAP_SALT_SIZE`` bytes (fail closed; never fall
+            back to the legacy salt for a malformed value).
+    """
+    if not isinstance(encryption, dict):
+        raise ValidationError("encryption metadata must be a dict")
+    if "cascade_wrap_salt" not in encryption:
+        return None
+    raw = encryption.get("cascade_wrap_salt")
+    if not isinstance(raw, str):
+        raise ValidationError("encryption.cascade_wrap_salt must be a base64 string")
+    try:
+        salt = base64.b64decode(raw, validate=True)
+    except (ValueError, binascii.Error) as e:
+        raise ValidationError("encryption.cascade_wrap_salt is not valid base64") from e
+    if len(salt) != CASCADE_WRAP_SALT_SIZE:
+        raise ValidationError(
+            f"encryption.cascade_wrap_salt must decode to {CASCADE_WRAP_SALT_SIZE} bytes"
+        )
+    return salt
 
 
 def envelope_aad(metadata: dict) -> bytes:
@@ -263,6 +345,7 @@ def wrap_dek_cascade(
     hkdf_hash: str = "sha256",
     xchacha_nonce_format: int = 1,
     aad: bytes = None,
+    wrap_salt: bytes = None,
 ) -> bytes:
     """Wrap a DEK under the same cascade chain that protects the bulk data.
 
@@ -283,12 +366,19 @@ def wrap_dek_cascade(
             for passing the value the file's metadata declares (absent => 1).
             Defaults to 1 so any caller that does not opt in stays byte-for-byte
             on the legacy derivation.
+        aad: Optional associated data (see :func:`wrapped_dek_aad`).
+        wrap_salt: REQUIRED. The fresh random salt for THIS wrap, from
+            :func:`generate_cascade_wrap_salt`; the caller stores it as
+            ``encryption.cascade_wrap_salt``. Every layer's key and nonce are
+            derived from it, so reusing a salt under the same KEK reuses every
+            layer's (key, nonce) (gitlab#319). There is deliberately no default.
 
     Returns:
         The cascade-wrapped DEK bytes.
 
     Raises:
-        ValidationError: If inputs are the wrong type or too short.
+        ValidationError: If inputs are the wrong type or too short, or
+            ``wrap_salt`` is missing or not ``CASCADE_WRAP_SALT_SIZE`` bytes.
     """
     from .cascade import CascadeConfig, CascadeEncryption
 
@@ -298,6 +388,7 @@ def wrap_dek_cascade(
         raise ValidationError(f"kek must be at least {_MIN_KEK_SIZE} bytes")
     if not cipher_names:
         raise ValidationError("cipher_names must be a non-empty cascade chain")
+    salt = _check_cascade_wrap_salt(wrap_salt, allow_none=False)
 
     config = CascadeConfig(cipher_names=list(cipher_names), hkdf_hash=hkdf_hash)
     enc = CascadeEncryption(
@@ -307,7 +398,7 @@ def wrap_dek_cascade(
     )
     wrap_key = _derive_wrap_key(kek)
     try:
-        return enc.encrypt(bytes(dek), bytes(wrap_key), _CASCADE_WRAP_SALT, associated_data=aad)
+        return enc.encrypt(bytes(dek), bytes(wrap_key), salt, associated_data=aad)
     finally:
         secure_memzero(wrap_key)
 
@@ -319,6 +410,7 @@ def unwrap_dek_cascade(
     hkdf_hash: str = "sha256",
     xchacha_nonce_format: int = 1,
     aad: bytes = None,
+    wrap_salt: bytes = None,
 ) -> bytearray:
     """Unwrap a DEK produced by :func:`wrap_dek_cascade`.
 
@@ -332,13 +424,19 @@ def unwrap_dek_cascade(
             => legacy 1, as written by pre-backport 1.4.x); passing the wrong
             value makes the DEK unrecoverable. Defaults to 1 so legacy files
             unwrap unchanged.
+        aad: The associated data the DEK was wrapped with.
+        wrap_salt: The file's ``encryption.cascade_wrap_salt`` (decoded, 32
+            bytes), or ``None`` for a legacy file that carries no such field
+            and was wrapped with the historical fixed salt. There is NO fallback
+            the other way: a salted wrap never unwraps under the fixed salt.
 
     Returns:
         The recovered DEK as a mutable ``bytearray``.
 
     Raises:
         ValidationError: If inputs are the wrong type/size.
-        DecryptionError: If authentication fails (wrong KEK or tampering).
+        DecryptionError: If authentication fails (wrong KEK, wrong salt, or
+            tampering).
     """
     from .cascade import CascadeConfig, CascadeEncryption
 
@@ -348,6 +446,7 @@ def unwrap_dek_cascade(
         raise ValidationError(f"kek must be at least {_MIN_KEK_SIZE} bytes")
     if not cipher_names:
         raise ValidationError("cipher_names must be a non-empty cascade chain")
+    salt = _check_cascade_wrap_salt(wrap_salt, allow_none=True)
 
     config = CascadeConfig(cipher_names=list(cipher_names), hkdf_hash=hkdf_hash)
     dec = CascadeEncryption(
@@ -357,9 +456,7 @@ def unwrap_dek_cascade(
     )
     wrap_key = _derive_wrap_key(kek)
     try:
-        plaintext = dec.decrypt(
-            bytes(wrapped), bytes(wrap_key), _CASCADE_WRAP_SALT, associated_data=aad
-        )
+        plaintext = dec.decrypt(bytes(wrapped), bytes(wrap_key), salt, associated_data=aad)
         return bytearray(plaintext)
     except (DecryptionError, ValidationError):
         raise

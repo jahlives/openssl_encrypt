@@ -183,6 +183,10 @@ class TestKeyfileEndToEnd(unittest.TestCase):
     """
 
     def _run(self, *extra):
+        # fixture passwords, not policy tests (the suite no longer runs with
+        # the password policy switched off, gitlab#351)
+        if "--force-password" not in extra:
+            extra = extra + ("--force-password",)
         return self._run_raw("encrypt", *extra)
 
     def _run_raw(self, *argv):

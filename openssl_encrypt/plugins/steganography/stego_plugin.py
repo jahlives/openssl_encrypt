@@ -66,9 +66,10 @@ class SteganographyPlugin(BasePlugin):
         """Return human-readable description."""
         return (
             "Steganography plugin for hiding encrypted data in media files. "
-            "Supports multiple image formats (PNG, JPEG, TIFF, WEBP) and "
-            "audio formats (WAV, FLAC, MP3) with error correction and "
-            "security analysis capabilities."
+            "Hiding works for PNG, BMP, TIFF, lossless WEBP, FLAC and MP3 covers; "
+            "the result is read back before it is written. JPEG and WAV covers do "
+            "not pass that check, so hiding in them is refused; extraction from "
+            "JPEG and WAV media is still attempted."
         )
 
     def get_utility_functions(self) -> Dict[str, callable]:

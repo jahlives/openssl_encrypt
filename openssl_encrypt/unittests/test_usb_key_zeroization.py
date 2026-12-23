@@ -103,8 +103,8 @@ class TestTheFailurePathWipesToo(unittest.TestCase):
         captured = []
         real_derive = self.creator._derive_encryption_key
 
-        def capturing(password, hash_config, salt):
-            key = real_derive(password, hash_config, salt)
+        def capturing(password, hash_config, salt, **kw):
+            key = real_derive(password, hash_config, salt, **kw)
             captured.append(key)
             return key
 

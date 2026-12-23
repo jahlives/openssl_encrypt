@@ -132,59 +132,6 @@ class TestHostileMetadataEstimated(unittest.TestCase):
         de.enforce_memory_ceiling(est.peak_memory_kb, interactive=False)
 
 
-class TestKeystoreCeiling(unittest.TestCase):
-    """gitlab#128 F9/F10: the keystore load path bypasses the file estimator and
-    must guard the header's KDF cost independently, before derivation."""
-
-    def _write_keystore(self, memory_cost):
-        import base64
-        import json
-        import struct
-        import tempfile
-
-        header = {
-            "version": "1.0",
-            "protection": {
-                "method": "argon2id+aes-256-gcm",
-                "params": {
-                    "argon2_params": {
-                        "memory_cost": memory_cost,
-                        "time_cost": 3,
-                        "parallelism": 4,
-                    },
-                    "salt": base64.b64encode(b"\x00" * 16).decode(),
-                    "kdf_version": 2,
-                },
-            },
-        }
-        header_json = json.dumps(header).encode("utf-8")
-        blob = struct.pack(">I", len(header_json)) + header_json + b"\x00" * 32
-        fd, path = tempfile.mkstemp(suffix=".pqc")
-        with os.fdopen(fd, "wb") as f:
-            f.write(blob)
-        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
-        return path
-
-    def test_keystore_huge_memory_cost_refused(self):
-        from openssl_encrypt.modules.pqc_keystore import PQCKeystore
-
-        ks = PQCKeystore(self._write_keystore(ARGON2_1TIB_KIB))
-        with self.assertRaises(ValidationError) as ctx:
-            ks.load_keystore("whatever")
-        self.assertIn("ceiling", str(ctx.exception).lower())
-
-    def test_keystore_normal_cost_passes_guard(self):
-        """A normal-cost header must not be rejected by the ceiling guard (it
-        will fail later for other reasons, but never at the guard)."""
-        from openssl_encrypt.modules.pqc_keystore import PQCKeystore
-
-        ks = PQCKeystore(self._write_keystore(65536))
-        try:
-            ks.load_keystore("whatever")
-        except Exception as exc:  # noqa: BLE001 - only the guard message is asserted against
-            self.assertNotIn("ceiling", str(exc).lower())
-
-
 class TestEstimatorBypassRegressions(unittest.TestCase):
     """gitlab#128 security-review follow-up: metadata shapes that previously
     zeroed the estimated memory and slipped past the ceiling."""

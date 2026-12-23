@@ -9,6 +9,8 @@ can replace file I/O operations.
 
 import logging
 import os
+import stat
+import tempfile
 from typing import Optional
 
 from .core import CapacityError, CoverMediaError, SteganographyConfig, SteganographyError
@@ -226,14 +228,143 @@ class SteganographyTransport:
             # Hide data
             stego_data = self.stego.hide_data(cover_data, encrypted_data)
 
-            # Write output
-            with open(output_media_path, "wb") as f:
-                f.write(stego_data)
+            # Read it back before anything is written (gitlab#388): a cover the
+            # data does not survive in (samples compressed again, a sample
+            # format the hiding does not take, the end marker inside the data)
+            # must not end as a file that looks like a success.
+            self._verify_hidden_data(stego_data, encrypted_data)
+
+            # Write output: complete or not at all
+            self._write_output(output_media_path, stego_data)
 
         except Exception as e:
             if isinstance(e, (SteganographyError, CoverMediaError, CapacityError)):
                 raise
             raise SteganographyError(f"Failed to hide data in media: {e}")
+
+    def _verify_hidden_data(self, stego_data: bytes, expected: bytes) -> None:
+        """Extract from freshly written media and compare with what was hidden.
+
+        Works the way ``extract_data_from_media`` does: the format is detected
+        from the bytes and a new instance is built for it.
+
+        Args:
+            stego_data: The media as it would be written.
+            expected: The data that was hidden.
+
+        Raises:
+            SteganographyError: The data does not come back unchanged. The
+                message names neither data.
+        """
+        refusal = (
+            "the hidden data could not be read back from the result; nothing was "
+            "written. Use another cover (a lossless format such as PNG, or another file)"
+        )
+        hiding_instance = self.stego
+        try:
+            media_format = self._detect_media_format(stego_data)
+            if media_format == "UNKNOWN":
+                raise SteganographyError(refusal)
+            self._create_stego_instance(media_format)
+            try:
+                recovered = self.stego.extract_data(stego_data)
+            except Exception as error:
+                raise SteganographyError(f"{refusal} ({type(error).__name__})") from None
+            if not isinstance(recovered, (bytes, bytearray)) or bytes(recovered) != expected:
+                marker = getattr(hiding_instance, "eof_marker", None)
+                if marker and marker in expected:
+                    # nothing is wrong with the cover: the data itself holds
+                    # the byte sequence that marks its end
+                    raise SteganographyError(
+                        "the encrypted data happens to contain the byte sequence that "
+                        "marks the end of hidden data and would be cut short on "
+                        "extraction; nothing was written. Encrypt the file again (a new "
+                        "salt and nonce give different data) and hide that result"
+                    )
+                raise SteganographyError(refusal)
+        finally:
+            self.stego = hiding_instance
+
+    @staticmethod
+    def _write_output(output_media_path: str, stego_data: bytes) -> None:
+        """Write the media so that a failure leaves an earlier file as it was.
+
+        A temporary file beside the target (created exclusively, owner-only
+        until it is complete), flushed to disk, given the mode of the file it
+        replaces - or the mode a newly created file would have had - and
+        renamed over the target. A symbolic link at the target is refused
+        (gitlab#423: it used to be resolved, and the media was renamed into
+        the directory of whatever the link pointed to). A target that is no
+        regular file (a pipe, a device) is written through the output writer
+        of the package, which takes it only where the run claimed a stream.
+
+        Args:
+            output_media_path: Where the media goes.
+            stego_data: Its bytes.
+
+        Raises:
+            SteganographyError: The target is a symbolic link.
+            OSError: The file could not be written; the target is unchanged.
+        """
+        from ...modules.crypt_utils import (
+            OUTPUT_FILE,
+            open_distinct_output,
+            output_claim,
+            remember_output_claim,
+        )
+
+        target = os.fspath(output_media_path)
+        try:
+            existing = os.lstat(target)  # the entry itself, never its target
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and stat.S_ISLNK(existing.st_mode):
+            raise SteganographyError(
+                "the output is a symbolic link; the media is not written through it "
+                "(name the target itself if that is intended)"
+            )
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            with open_distinct_output(target, owner_only=False) as handle:
+                handle.write(stego_data)
+            return
+        if existing is not None:
+            mode = stat.S_IMODE(existing.st_mode)
+        else:
+            current = os.umask(0)
+            os.umask(current)
+            mode = 0o666 & ~current
+        directory = os.path.dirname(target) or "."
+        fd, temporary = tempfile.mkstemp(prefix=".stego_", suffix=".part", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(stego_data)
+                handle.flush()
+                os.fsync(handle.fileno())
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), mode)
+            if not hasattr(os, "fchmod"):
+                os.chmod(temporary, mode)  # pragma: no cover - Windows
+            os.replace(temporary, target)
+            if output_claim(target) is not None:
+                # the name now leads to the file this run wrote: a later
+                # rewrite of the output finds that file, not the reservation
+                remember_output_claim(target, OUTPUT_FILE)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+        try:
+            directory_fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(directory_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(directory_fd)
 
     def extract_data_from_media(self, stego_media_path: str) -> bytes:
         """

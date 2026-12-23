@@ -1,5 +1,11 @@
 # Plugin Security Unit Tests
 
+> **Status note (2026-12, gitlab#303 / ADVISORY 2026-54).** These tests exercise the in-interpreter guards and the
+> data the plugin interfaces hand out. They do not show that plugin code is contained: the guards can be bypassed by
+> plugin code. Containment, where it exists, is the kernel confinement of the worker process for pre- and
+> post-processor plugins on Linux (`test_plugin_worker_confinement_303.py`); every other plugin type runs in the
+> main process. Treat plugins as trusted code.
+
 ## Overview
 
 The `test_plugin_security.py` file contains comprehensive unit tests that verify the plugin system's security boundaries remain intact. These tests use **malicious plugin patterns** to ensure that security features are not accidentally broken in future updates.

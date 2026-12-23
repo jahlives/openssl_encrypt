@@ -33,6 +33,7 @@ from ..core import (
     SteganographyConfig,
     SteganographyUtils,
 )
+from ..core.limits import STEGO_EXTRACT_MAX_PIXELS, refuse_oversized_image  # noqa: F401
 
 # Set up module logger
 logger = logging.getLogger(__name__)
@@ -78,6 +79,10 @@ class ImageSteganography(SteganographyBase):
             return Image.open(io.BytesIO(image_data))
         except Exception as e:
             raise CoverMediaError(f"Invalid image data: {e}")
+
+    def _refuse_oversized_image(self, image: Image.Image) -> None:
+        """Refuse an image over the extraction pixel limit (gitlab#419, core.limits)."""
+        refuse_oversized_image(image)
 
     def _image_to_bytes(self, image: Image.Image, format: str = "PNG") -> bytes:
         """Convert PIL Image to bytes"""
@@ -269,6 +274,7 @@ class LSBImageStego(ImageSteganography):
         # Load image
         image = self._load_image_from_bytes(stego_data)
         self._validate_image_format(image)
+        self._refuse_oversized_image(image)
 
         # Get pixel data
         pixels = self._get_image_pixels(image)

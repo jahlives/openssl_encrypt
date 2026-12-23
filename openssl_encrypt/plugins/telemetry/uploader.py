@@ -20,6 +20,8 @@ from typing import Dict, List, Optional
 
 import requests
 
+from .server_url import validate_server_url
+
 
 class TelemetryUploader:
     """
@@ -42,7 +44,8 @@ class TelemetryUploader:
         """
         self.config = config
         self.key_manager = key_manager
-        self.server_url = config.server_url
+        # gitlab#366: never post a bearer token to a non-https server
+        self.server_url = validate_server_url(config.server_url)
         self.batch_size = config.batch_size
         self.max_retries = 3
         self.timeout = 30  # seconds
@@ -70,6 +73,9 @@ class TelemetryUploader:
         if not api_key:
             # Failed to get API key (registration failed)
             return None
+
+        # gitlab#366: re-check at use (the attribute is plain state)
+        self.server_url = validate_server_url(self.server_url)
 
         # Prepare request
         headers = {
@@ -149,7 +155,8 @@ class TelemetryUploader:
 
         if retry_after:
             try:
-                return int(retry_after)
+                # the server is not trusted to park the upload thread: clamp
+                return min(max(int(retry_after), 0), 300)
             except ValueError:
                 pass
 
@@ -181,7 +188,9 @@ class TelemetryUploader:
             bool: True if server is reachable, False otherwise
         """
         try:
-            response = requests.get(f"{self.server_url}/health", timeout=10, verify=True)
+            response = requests.get(
+                f"{validate_server_url(self.server_url)}/health", timeout=10, verify=True
+            )
             return response.status_code == 200
         except requests.RequestException:
             return False

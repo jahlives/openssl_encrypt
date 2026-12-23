@@ -52,12 +52,22 @@ logger = logging.getLogger(__name__)
 # the plugin root (top-level plugins/*.py) or inside ANY other subdirectory —
 # the advertised user/community/official third-party drop dirs, or a brand-new
 # directory an attacker creates — must pass the full gate. Matching is
-# case-insensitive (see _BUILTIN_PLUGIN_PACKAGES_CF) so a variant casing
-# (plugins/HSM) resolves the same on a case-insensitive filesystem. A denylist
+# by exact on-disk package name (a variant casing such as plugins/HSM is a
+# different, untrusted directory on a case-sensitive filesystem). A denylist
 # fails open the moment a shipped-looking name that is not on it appears; adding
 # a genuinely new built-in package is a deliberate code change here.
+#
+# gitlab#376: this tuple is a per-line CODE FACT -- exactly the packages this
+# maintenance line ships under openssl_encrypt/plugins. It is deliberately NOT
+# derived from the directory it protects: a probe of the plugins tree would be
+# satisfied by the very directory an attacker plants there (review of
+# gitlab#376). ``steganography`` ships on 1.4.x only and is absent from the
+# 1.5.x tuple; test_plugin_builtin_allowlist_376 pins the tuple to the shipped
+# tree so a drift is a test failure, not a runtime guess.
+# ``examples`` is deliberately NOT listed: it has no __init__.py, is not an
+# installed package and is not auto-discovered, so an example loaded via
+# --plugin-dir is signed like any third-party plugin (review).
 _BUILTIN_PLUGIN_PACKAGES = (
-    "examples",
     "hsm",
     "integrity",
     "keyserver",
@@ -65,7 +75,6 @@ _BUILTIN_PLUGIN_PACKAGES = (
     "steganography",
     "telemetry",
 )
-_BUILTIN_PLUGIN_PACKAGES_CF = frozenset(s.casefold() for s in _BUILTIN_PLUGIN_PACKAGES)
 
 
 class PluginRegistration:
@@ -101,7 +110,12 @@ class PluginManager:
     Manages plugin discovery, loading, validation, and execution.
 
     Security Architecture:
-    - All plugins run in isolated sandboxes
+    - Which plugin code is loaded is decided by the signature gate
+      (``_validate_plugin_file``); loaded code runs as the user
+    - Pre-/post-processor plugins execute in a worker process that the
+      kernel confines to the capabilities they declared, on Linux
+      (gitlab#303); every other plugin type and every plugin's
+      ``initialize()`` run in the host process, unconfined
     - Capabilities are validated before plugin execution
     - Resource usage is monitored and limited
     - Audit trail is maintained for all operations
@@ -414,6 +428,35 @@ class PluginManager:
 
         return PluginResult.success_result(f"Plugin {plugin_id} unloaded successfully")
 
+    def _verified_plugin_source(self, file_path: str):
+        """The plugin file's bytes for the worker, checked against the pinned hash.
+
+        The worker compiles and executes exactly these bytes (as the host did
+        when it loaded the plugin), not whatever is on disk - or in a cached
+        ``.pyc`` - when it starts.
+
+        Args:
+            file_path: The registered plugin file.
+
+        Returns:
+            tuple: (real path, bytes).
+
+        Raises:
+            ValueError: The file changed since it was validated.
+            OSError: The file cannot be read.
+        """
+        import hashlib as _hashlib
+
+        real_path = os.path.realpath(file_path)
+        with open(real_path, "rb") as handle:
+            raw = handle.read()
+        expected = self._validated_source_hashes.get(real_path)
+        if expected is not None and _hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError("the plugin file was modified after it was validated")
+        if expected is None and not self._is_builtin_plugin(real_path):
+            raise ValueError("the plugin file has no validated hash")
+        return real_path, raw
+
     def execute_plugin(
         self,
         plugin_id: str,
@@ -442,13 +485,10 @@ class PluginManager:
 
         plugin = registration.plugin
 
-        # Set plugin file directory in context if not already set
-        # This allows the sandbox to determine which code directory the plugin can read from
-        if not context.plugin_file_directory:
-            context.plugin_file_directory = registration.file_directory
-            logger.debug(
-                f"Set plugin_file_directory for {plugin_id}: {registration.file_directory}"
-            )
+        # (The plugin's code directory is set on the sandbox's own copy of
+        # the context below - never on the caller's: the encrypt / decrypt
+        # pipeline shares one context among its plugins, and the first
+        # plugin's directory would become every later plugin's, gitlab#303.)
 
         # Validate security context
         if not plugin.validate_security_context(context):
@@ -493,12 +533,41 @@ class PluginManager:
         try:
             self._audit_log(f"Executing plugin: {plugin_id}")
 
+            # gitlab#303: the sandbox enforces what THIS plugin declared -
+            # not what the caller's context offers (the encrypt / decrypt
+            # pipeline shares one context, with every capability a plugin
+            # could ask for, among all its plugins) - under the plugin's own
+            # id, and the worker runs the verified bytes of the plugin file.
+            import copy as _copy
+
+            sandbox_context = _copy.copy(context)
+            sandbox_context.capabilities = set(registration.capabilities) & set(
+                context.capabilities or ()
+            )
+            sandbox_context.sandbox_plugin_id = plugin_id
+            sandbox_context.plugin_file_directory = registration.file_directory
+            # what the worker may read of the plugin: a package's directory,
+            # or the single file of a one-file plugin
+            if os.path.basename(registration.file_path) == "__init__.py":
+                sandbox_context.plugin_code_paths = [registration.file_directory]
+            else:
+                sandbox_context.plugin_code_paths = [os.path.realpath(registration.file_path)]
+            plugin_source = None
+            if use_process_isolation:
+                try:
+                    plugin_source = self._verified_plugin_source(registration.file_path)
+                except (OSError, ValueError) as source_error:
+                    return PluginResult.error_result(
+                        f"Plugin {plugin_id} not executed: {source_error}"
+                    )
+
             result = self.sandbox.execute_plugin(
                 plugin,
-                context,
+                sandbox_context,
                 max_execution_time=self.max_execution_time,
                 max_memory_mb=self.max_memory_mb,
                 use_process_isolation=use_process_isolation,
+                plugin_source=plugin_source,
             )
 
             execution_time = time.time() - start_time
@@ -641,6 +710,17 @@ class PluginManager:
         """
         with self.lock:
             if plugin.plugin_id in self.plugins:
+                existing = self.plugins[plugin.plugin_id]
+                if type(existing.plugin) is type(plugin):
+                    # gitlab#342: the same plugin class reached again through a
+                    # second discovery path (a package AND one of its modules
+                    # both listed as plugin directories). Nothing changes; keep
+                    # the live registration instead of re-initializing it.
+                    logger.debug(
+                        f"Plugin {plugin.plugin_id} already registered from "
+                        f"{existing.file_path}; ignoring duplicate load of {file_path}"
+                    )
+                    return existing
                 logger.warning(f"Plugin {plugin.plugin_id} already registered, replacing")
 
             config = self.config_manager.get_plugin_config(plugin.plugin_id)
@@ -1159,8 +1239,9 @@ class PluginManager:
         writable-location check).
 
         Trust is an ALLOWLIST (gitlab#231, scan F10): only a file INSIDE one of
-        the shipped built-in package directories (``_BUILTIN_PLUGIN_PACKAGES``)
-        is built-in. Everything else under the root goes through the full
+        the shipped built-in package directories of this line
+        (``_BUILTIN_PLUGIN_PACKAGES``, a per-line code fact; gitlab#376) is
+        built-in. Everything else under the root goes through the full
         signature + AST + TOCTOU gate:
 
         - a file dropped directly in the root (top-level ``plugins/*.py``) — the
@@ -1187,9 +1268,12 @@ class PluginManager:
         parts = rel.split(os.sep, 1)
         if len(parts) < 2:
             return False
-        # Trust ONLY the shipped built-in packages. Case-insensitive so a variant
-        # casing (plugins/HSM) resolves the same on a case-insensitive filesystem.
-        return parts[0].casefold() in _BUILTIN_PLUGIN_PACKAGES_CF
+        # Trust ONLY the shipped built-in packages of this line (gitlab#376),
+        # by exact on-disk name: the loader derives paths from os.listdir, so a
+        # shipped package is always spelled as on disk, while a variant-cased
+        # directory planted next to it (plugins/HSM on a case-sensitive
+        # filesystem) is a different directory and gets the full gate.
+        return parts[0] in _BUILTIN_PLUGIN_PACKAGES
 
     def _validate_plugin_file(self, file_path: str) -> bool:
         """

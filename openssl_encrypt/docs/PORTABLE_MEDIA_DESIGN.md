@@ -2,6 +2,8 @@
 
 *Air-Gapped Security Features for OpenSSL Encrypt*
 
+> **Note:** this is a design document; the command lines in it are sketches. The shipped commands are `create-usb` / `verify-usb` and the keystore tool's `export-qr` / `import-qr`.
+
 ## Overview
 
 This document outlines the design for secure offline distribution and portable media integration, maintaining strict air-gapped operation principles.

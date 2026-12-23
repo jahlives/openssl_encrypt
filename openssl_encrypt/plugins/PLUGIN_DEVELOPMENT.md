@@ -1,6 +1,8 @@
 # Plugin Development Guide
 
-This guide covers how to develop secure plugins for the OpenSSL Encrypt plugin system. The plugin system implements a zero-trust architecture where plugins never access sensitive data such as passwords, keys, or plaintext content.
+This guide covers how to develop secure plugins for the OpenSSL Encrypt plugin system. The plugin interfaces never hand a plugin sensitive data such as passwords, keys, or plaintext content.
+
+> **Plugins are trusted code.** A plugin that is loaded runs with the user's privileges. The signature gate (see "Plugin signing") decides which code is loaded; the capability model and the worker confinement described below limit what a loaded plugin does, and they are not a sandbox for code you do not trust (gitlab#303). Only enroll signing keys of plugin authors you trust, and keep the signature policy at its default `enforce`.
 
 ## Table of Contents
 
@@ -21,7 +23,9 @@ The plugin system implements a zero-trust security model with the following prin
 
 - **No Access to Sensitive Data**: Plugins never access passwords, encryption keys, or plaintext content
 - **Capability-Based Security**: Plugins must declare required capabilities and are granted only necessary permissions
-- **Sandboxed Execution**: All plugins run in a security sandbox with resource limits
+- **Confined worker for processor plugins**: pre- and post-processor plugins run in a separate worker process with limits on CPU time, file size and open files that the plugin cannot raise (the run as a whole is bounded by the host's timeout). On Linux the kernel confines that process to the capabilities the plugin declared, before the plugin's module is loaded into it. Without `READ_FILES` it can touch only its scratch directory (also `tempfile`'s default there), its own data directory `~/.openssl_encrypt/plugins/<plugin id>` and (read-only) the plugin's own file or package directory and the Python runtime; it cannot change permissions, ownership, attributes or timestamps of files by path either, so use `shutil.copyfile` rather than `copy2` there. Without `EXECUTE_PROCESSES` it cannot execute programs or create processes (threads are fine). Without `NETWORK_ACCESS` it cannot create sockets, and with it IPv4 / IPv6 sockets only - never unix sockets. It can never signal, trace or change the limits of other processes, has no terminal (what it prints is shown by the host as `[plugin <id>] ...`, escaped), no inherited file descriptors, no kernel keyrings and no System V IPC. Without `READ_FILES` and `EXECUTE_PROCESSES` only the device-control requests (`ioctl`) the Python runtime itself makes are answered - terminal attributes and window size, bytes waiting, non-blocking mode, close-on-exec, and with `NETWORK_ACCESS` the lookups between an interface's name and its index; any other request fails with `PermissionError`. The worker process is not dumpable: it leaves no core file, the user's other processes cannot read its memory, and it cannot open files such as its own `/proc/self/environ`. That holds for the worker only - a program started by a plugin with `EXECUTE_PROCESSES` is dumpable again. A plugin cannot disarm the signal that ends the worker when the host dies (setting it to `SIGKILL` again is allowed), and cannot make the worker a subreaper. `READ_FILES` means unrestricted file access, reading and writing - declare it only if the plugin needs files outside its own directories. Declare every capability the plugin uses: the worker is confined to what the plugin declares, not to what the calling pipeline offers. The file rules need Landlock (kernel 5.13 or newer), the rest a syscall filter that exists for x86-64 and aarch64; elsewhere only in-interpreter guards apply, which plugin code can bypass. `OPENSSL_ENCRYPT_PLUGIN_OS_SANDBOX=require` refuses to run a processor plugin when the kernel confinement is unavailable; `=off` disables it.
+- **What changes for an existing processor plugin**: a single-file plugin can read its own file only - a helper module next to it cannot be imported in the worker (make the plugin a package; the helper was never covered by the plugin's signature). `multiprocessing` locks and semaphores do not work in the worker (`/dev/shm` is not writable). A plugin with `EXECUTE_PROCESSES` can start programs but cannot signal them (`terminate()`, `kill()`, a `subprocess` timeout) or put them into a new session or process group. Scheduling calls on individual threads are refused.
+- **Not confined**: every other plugin type (HSM, pepper, keyserver, telemetry, ...), every plugin's `initialize()` and a plugin's module-level code at load time run inside the main process.
 - **Metadata Isolation**: Sensitive metadata is filtered before being passed to plugins
 - **Secure Communication**: All plugin communication goes through secure interfaces
 
@@ -434,15 +438,16 @@ def test_plugin_integration(self):
 
 ```
 openssl_encrypt/plugins/
-├── examples/
+├── examples/                  # shipped with the tool (built-in)
 │   ├── file_analyzer.py
 │   ├── backup_plugin.py
 │   ├── format_converter.py
 │   └── audit_logger.py
-├── your_organization/
-│   ├── __init__.py
-│   ├── custom_analyzer.py
-│   └── special_formatter.py
+├── user/                      # third-party plugins go here (never a new top-level directory)
+│   └── your_plugin/
+│       ├── __init__.py
+│       ├── custom_analyzer.py
+│       └── special_formatter.py
 └── PLUGIN_DEVELOPMENT.md
 ```
 

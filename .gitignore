@@ -8,6 +8,7 @@
 !/openssl_encrypt/templates/paranoid.yml
 !/openssl_encrypt/templates/__init__.py
 /openssl_encrypt/version.py
+randomx_native/
 
 CLAUDE.md
 test.results
@@ -244,6 +245,8 @@ openssl_encrypt/plugins/*.json
 # Rust
 target/
 Cargo.lock
+# gitlab#388: the Threefish extension's lockfile IS tracked (maturin builds are locked)
+!threefish_native/Cargo.lock
 **/*.rs.bk
 
 # Secrets / credentials (never commit)
@@ -262,3 +265,13 @@ test-logs/
 # unittest workflow logs (CLAUDE.md baseline/after comparison)
 
 test_*.log
+
+# Python virtual environments (per-machine; never portable across hosts/containers)
+.venv/
+venv/
+
+# Node tooling (never commit; not a project dependency)
+node_modules/
+
+# clean-room decryptor --dump-intermediates output (key material in the clear)
+*.intermediates.json

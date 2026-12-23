@@ -491,9 +491,12 @@ class TimeoutPlugin(PreProcessorPlugin):
             )
             elapsed = time.time() - start_time
 
-            # Should fail due to timeout
+            # Should fail due to timeout. ("timed out", not just "timeout":
+            # the plugin's id contains that word, and for a long time this
+            # assertion was satisfied by an unrelated error naming the
+            # plugin - the worker could not even load it, gitlab#303.)
             self.assertFalse(result.success)
-            self.assertIn("timeout", result.message.lower())
+            self.assertIn("timed out", result.message.lower())
 
             # Should terminate around the timeout limit (with some tolerance)
             self.assertLess(elapsed, 5.0, "Plugin should be terminated by timeout")

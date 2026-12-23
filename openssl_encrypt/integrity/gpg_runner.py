@@ -13,6 +13,7 @@ can fail closed (decision Q8) instead of silently skipping verification.
 """
 
 import os
+import re
 import shutil
 import subprocess  # nosec B404 - gpg is invoked with an argument list, never a shell
 import tempfile
@@ -36,6 +37,38 @@ class SignatureResult:
     good: bool
     fingerprint: Optional[str]
     summary: str
+
+
+# Full OpenPGP primary-key fingerprint lengths in hex characters: v4 = SHA-1
+# (160 bit, 40), v5 = SHA-256 (256 bit, 64). Anything shorter is a key id.
+_FULL_FINGERPRINT_HEX_LENGTHS = (40, 64)
+_HEX_RE = re.compile(r"[0-9A-F]+")  # used with fullmatch: no trailing-newline leniency
+
+
+def _normalize_fingerprint(value) -> Optional[str]:
+    """Canonical upper-case hex of a FULL fingerprint, or None if ``value`` is
+    not one (wrong type, non-hex, or key-id length)."""
+    if not isinstance(value, str):
+        return None
+    canon = value.replace(" ", "").replace(":", "").upper()
+    if len(canon) not in _FULL_FINGERPRINT_HEX_LENGTHS or not _HEX_RE.fullmatch(canon):
+        return None
+    return canon
+
+
+def _fingerprint_matches(expected, got) -> bool:
+    """Exact, full-length fingerprint equality (gitlab#318, GHSA-g775-3c2p-qpcp).
+
+    The former suffix tolerance (either value accepted as a suffix of the
+    other) let a 16-character key id bind -- a tractable collision target: a key ground so that
+    its fingerprint ends in a trusted anchor's short id produced a valid
+    GOODSIG/VALIDSIG that passed the anchor check, for plugin signatures and
+    for the source-integrity manifest alike. Both values must now be full
+    fingerprints and identical; two equal short ids are still rejected.
+    """
+    exp = _normalize_fingerprint(expected)
+    fpr = _normalize_fingerprint(got)
+    return exp is not None and fpr is not None and exp == fpr
 
 
 def _resolve_gpg(gpg_binary: Optional[str]) -> str:
@@ -189,9 +222,11 @@ def verify_detached(
         data: The signed bytes (the manifest).
         signature: The detached signature bytes.
         public_key: ASCII-armored public key to verify against.
-        expected_fingerprint: If given, the signing fingerprint must match this
-            (case-insensitive, suffix match tolerant of 40/16-char forms) or the
-            result is reported as not good.
+        expected_fingerprint: If given, must be the FULL primary-key fingerprint
+            (40 hex chars for v4 keys, 64 for v5); it is compared for exact
+            equality after stripping spaces/colons and upper-casing. Key ids
+            and other partial forms never match (gitlab#318) and the result is
+            reported as not good.
         gpg_binary: Override the gpg executable (mainly for tests).
 
     Returns:
@@ -271,9 +306,20 @@ def verify_detached(
             return SignatureResult(False, reported_fpr, "signature is not valid")
 
         if expected_fingerprint is not None:
-            exp = expected_fingerprint.replace(" ", "").upper()
-            got = (primary_fpr or "").upper()
-            if not (got == exp or got.endswith(exp) or exp.endswith(got)):
-                return SignatureResult(False, primary_fpr, f"signing key {got} != expected {exp}")
+            # gitlab#318: exact FULL-fingerprint equality; no suffix tolerance.
+            if not _fingerprint_matches(expected_fingerprint, primary_fpr):
+                # Echo only a normalised full fingerprint; anything else is
+                # reported as malformed rather than copied to the terminal.
+                exp = (
+                    _normalize_fingerprint(expected_fingerprint)
+                    or "<malformed expected fingerprint>"
+                )
+                got = _normalize_fingerprint(primary_fpr) or "<no full primary fingerprint>"
+                return SignatureResult(
+                    False,
+                    primary_fpr,
+                    f"signing key {got} != expected {exp} "
+                    f"(full primary-key fingerprint, exact match required)",
+                )
 
         return SignatureResult(True, primary_fpr, "signature valid")

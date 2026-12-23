@@ -6,13 +6,14 @@ no --debug, no --unsafe-show-secrets, and not through the debug_secret()
 redaction chokepoint. Hardware peppers are key material / KDF intermediates
 and must never be emitted in cleartext.
 
-The original H1 fix covered only modules/hsm_cli.py, which is not wired into
+The original H1 fix covered only modules/hsm_cli.py (a module that was never
+reachable and is removed since 1.4.10, gitlab#338), which was not wired into
 the `openssl-encrypt` entry point (cli.py dispatches `hsm` to
 crypt_cli.handle_hsm_command), so the live `fido2-test`/`onlykey-test`
 handlers in crypt_cli.py kept hex-dumping the pepper (gitlab#121). These
 tests guard every known secret-print site:
 
-- hsm_cli.py and crypt_cli.py: no print/echo of pepper/secret/response hex
+- crypt_cli.py: no print/echo of pepper/secret/response hex
   (the `derive-key` command's `print(derived.hex())` is intentional output —
   emitting the derived key is that command's documented purpose — and is
   deliberately not matched here);
@@ -29,7 +30,6 @@ from pathlib import Path
 MODULES = Path(__file__).resolve().parent.parent / "modules"
 PLUGINS = Path(__file__).resolve().parent.parent / "plugins"
 
-HSM_CLI = MODULES / "hsm_cli.py"
 CRYPT_CLI = MODULES / "crypt_cli.py"
 ASYMMETRIC_CORE = MODULES / "asymmetric_core.py"
 FIDO2_PEPPER_PLUGIN = PLUGINS / "hsm" / "fido2_pepper" / "__init__.py"
@@ -69,15 +69,6 @@ def _offenders(path: Path, pattern: re.Pattern) -> list:
 
 
 class TestNoPepperHexLeak(unittest.TestCase):
-    def test_no_secret_hex_dump_in_hsm_cli(self) -> None:
-        offenders = _offenders(HSM_CLI, SECRET_HEX_ECHO)
-        self.assertEqual(
-            offenders,
-            [],
-            "hsm_cli.py must not print secret material (pepper/key/response) in "
-            "cleartext hex; route through debug_secret() or print only the length:\n"
-            + "\n".join(offenders),
-        )
 
     def test_no_secret_hex_dump_in_crypt_cli(self) -> None:
         """gitlab#121: the LIVE hsm handlers are in crypt_cli.handle_hsm_command."""

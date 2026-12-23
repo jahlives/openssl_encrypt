@@ -109,6 +109,31 @@ def _init_debug_state():
         _debug_state.initialized = True
 
 
+# Detailed error text without raw-exception passthrough. Off unless a caller
+# switches it on by calling set_error_details(): the test suite does (its
+# assertions read the details), a program embedding this module may. Never
+# from the environment - the PYTEST_CURRENT_TEST switch this replaces made
+# any process with that variable set behave differently (gitlab#338).
+_error_details = [False]
+
+
+def set_error_details(enabled) -> None:
+    """Include the detail text in SecureError messages (process-wide).
+
+    Unlike ``set_debug_mode`` this does not make exceptions pass through
+    unwrapped; it only decides whether the message carries the details.
+
+    Args:
+        enabled (bool): Whether messages carry their details.
+    """
+    _error_details[0] = bool(enabled)
+
+
+def error_details_enabled() -> bool:
+    """True when messages carry their details (``set_error_details`` or debug mode)."""
+    return bool(_error_details[0]) or get_debug_mode()
+
+
 def set_debug_mode(enabled):
     """
     Enable or disable debug mode for raw exception passthrough.
@@ -127,6 +152,17 @@ def set_debug_mode(enabled):
         _debug_state.debug_mode = bool(enabled)
 
 
+def reset_debug_mode():
+    """Forget an explicit set_debug_mode() call (back to the default, off).
+
+    Thread-local like set_debug_mode(); intended for tests and for callers
+    that enable debug mode for one operation only.
+    """
+    with _debug_mutex:
+        _init_debug_state()
+        _debug_state.debug_mode = None
+
+
 def get_debug_mode():
     """
     Get current debug mode state.
@@ -134,23 +170,16 @@ def get_debug_mode():
     Returns:
         bool: True if debug mode is enabled, False otherwise
 
-    Priority order:
-    1. Thread-local state (if explicitly set via set_debug_mode())
-    2. DEBUG environment variable (for backward compatibility)
-    3. Default to False
+    Debug mode is ON only after an explicit set_debug_mode(True) in this
+    thread -- the CLI does that for ``--debug``. gitlab#343: the former
+    fallback to a ``DEBUG=1`` environment variable is gone; a variable
+    exported for some unrelated tool must not switch this one to detailed
+    error text and raw-exception passthrough.
     """
-    # Check thread-local state first (takes priority over environment)
     with _debug_mutex:
         _init_debug_state()
-        # Check if debug_mode was explicitly set (not None)
         if _debug_state.debug_mode is not None:
             return _debug_state.debug_mode
-
-    # Fall back to environment variable for backward compatibility
-    if os.environ.get("DEBUG") == "1":
-        return True
-
-    # Default to False
     return False
 
 
@@ -279,13 +308,19 @@ class SecureError(Exception):
         self.details = details
         self.original_exception = original_exception
 
-        # Determine if we're in test/debug mode
-        self.debug_mode = (
-            os.environ.get("PYTEST_CURRENT_TEST") is not None or os.environ.get("DEBUG") == "1"
+        # Detailed text only with an explicit --debug (set_debug_mode) or an
+        # explicit set_error_details(True); never from an environment
+        # variable (gitlab#343; the PYTEST_CURRENT_TEST switch is gone,
+        # gitlab#338 - the test suite calls set_error_details).
+        self.debug_mode = error_details_enabled() or bool(
+            getattr(type(self), "ALWAYS_DETAILED", False)
         )
 
         # Build the error message based on environment
-        if self.debug_mode and details:
+        if self.debug_mode and details and getattr(type(self), "PLAIN_DETAILS", False):
+            # gitlab#403: a refusal the user has to act on is its own text
+            message = str(details)
+        elif self.debug_mode and details:
             message = DEBUG_ERROR_MESSAGES[category].format(details=details)
         else:
             message = STANDARD_ERROR_MESSAGES[category]
@@ -330,6 +365,31 @@ class RekeyError(SecureError):
         super().__init__(ErrorCategory.ENCRYPTION, details, original_exception)
 
 
+class RekeyRefusal(RekeyError):
+    """A rekey refused on the request alone, before the old password is tried.
+
+    gitlab#403: the reason (a target no reader accepts, a stage that is never
+    run) is a fact about the request, so it is the message - without
+    --debug and under --quiet.
+    """
+
+    ALWAYS_DETAILED = True
+    PLAIN_DETAILS = True
+
+
+def is_refusal(error: BaseException) -> bool:
+    """Whether error is a refusal whose text is the reason the user must act on.
+
+    Args:
+        error: Any exception.
+
+    Returns:
+        True for the refusal classes (their message carries no secret-dependent
+        information and is shown even under --quiet).
+    """
+    return bool(getattr(type(error), "PLAIN_DETAILS", False))
+
+
 class AuthenticationError(SecureError):
     """Exception for authentication/integrity failures."""
 
@@ -342,6 +402,43 @@ class KeyDerivationError(SecureError):
 
     def __init__(self, details=None, original_exception=None):
         super().__init__(ErrorCategory.KEY_DERIVATION, details, original_exception)
+
+
+class UserFacingRefusal(ValueError):
+    """A request that is refused for a reason the user has to act on.
+
+    gitlab#403. Raised for facts about the REQUEST (an option that no reader
+    would honour, a stage that is never run) - never for anything that
+    depends on a password or on key material. The error handlers turn it into
+    :class:`RefusalError`, whose text is shown without ``--debug``; a plain
+    ``ValueError`` keeps ending as the generic validation message.
+    """
+
+
+class RefusalError(ValidationError):
+    """A refused request; the reason is always part of the message."""
+
+    ALWAYS_DETAILED = True
+    PLAIN_DETAILS = True
+
+
+class KeyDerivationRefusal(KeyDerivationError):
+    """A key derivation that is refused before any secret is tested.
+
+    Used for conditions of the environment or of data received from a server
+    (a missing library, a downgraded pepper blob) - facts that are the same
+    for every password, so showing them is no oracle (gitlab#403).
+    """
+
+    ALWAYS_DETAILED = True
+    PLAIN_DETAILS = True
+
+
+class DecryptionRefusal(DecryptionError):
+    """A decryption refused on the header alone, before any key is derived."""
+
+    ALWAYS_DETAILED = True
+    PLAIN_DETAILS = True
 
 
 class MemoryError(SecureError):
@@ -423,74 +520,26 @@ def secure_error_handler(func=None, error_category=None):
                 raise
 
             except ValueError as e:
-                # Special handling for test cases, but with timing protections
-                if os.environ.get(
-                    "PYTEST_CURRENT_TEST"
-                ) is not None and "Invalid file format:" in str(e):
-                    # Add consistent timing jitter to mask any timing differences
-                    # This ensures even test cases don't leak timing information
-                    add_timing_jitter()
-                    # Create a new standardized error that's safe for tests
-                    error_message = "Invalid file format detected"
-                    # In test mode, we'll wrap the original exception in a ValidationError
-                    # This maintains compatibility while ensuring consistent handling
-                    if os.environ.get("PASS_THROUGH_TEST_ERRORS") == "1":
-                        # Only if explicitly requested will we pass through raw errors
-                        raise
-                    # Otherwise use secure error handling even in tests
-                    raise ValidationError(error_message, original_exception=e)
-
                 # Otherwise, assume validation error for ValueError
                 # Add jitter before raising standardized error
                 add_timing_jitter()
 
+                if isinstance(e, UserFacingRefusal):
+                    # gitlab#403: the reason of a refused request reaches the user
+                    raise RefusalError(details=str(e), original_exception=e)
+
                 # Get details only in debug mode
-                details = (
-                    str(e)
-                    if (
-                        os.environ.get("PYTEST_CURRENT_TEST") is not None
-                        or os.environ.get("DEBUG") == "1"
-                    )
-                    else None
-                )
+                details = str(e) if error_details_enabled() else None
 
                 raise ValidationError(details=details, original_exception=e)
 
             except Exception as e:
-                # Special handling for test environment with improved security
-                if os.environ.get("PYTEST_CURRENT_TEST") is not None:
-                    # Secure handling of InvalidToken for wrong password tests
-                    if e.__class__.__name__ == "InvalidToken":
-                        # Add consistent timing jitter
-                        add_timing_jitter()
-                        # Create a standardized authentication error for consistency
-                        # This better masks timing differences between error paths
-                        if os.environ.get("PASS_THROUGH_TEST_ERRORS") == "1":
-                            # Only pass through raw errors if explicitly requested
-                            raise
-                        # Otherwise wrap in a secure authentication error
-                        raise AuthenticationError("Authentication failed", original_exception=e)
-
-                    # Allow FileNotFoundError to pass through for directory tests
-                    if isinstance(e, FileNotFoundError):
-                        # Add jitter before re-raising
-                        add_timing_jitter()
-                        # Re-raise the original exception for test compatibility
-                        raise
-
                 # Generic exception handling with appropriate categorization
                 # Add jitter before raising standardized error
                 add_timing_jitter()
 
                 # Get details only in debug mode
-                details = (
-                    str(e)
-                    if (
-                        os.environ.get("PYTEST_CURRENT_TEST") is not None
-                        or os.environ.get("DEBUG") == "1"
-                    )
-                    else None
-                )
+                details = str(e) if error_details_enabled() else None
 
                 # Choose the appropriate error type based on the provided category
                 # or infer it from context

@@ -37,6 +37,16 @@ module_under_test = sys.modules[__name__]
 # tripped the lint that exists to guard exactly that. Line drift also forced a
 # manual re-anchor on almost every commit touching a whitelisted file.
 STDOUT_WHITELIST = [
+    # json_output.py — THE stdout emitters for the total-json envelope
+    # (gitlab#268). Machine output is stdout's purpose; everything human goes
+    # through eprint(). These two calls are the funnel all new --json
+    # endpoints share, so nothing else needs whitelisting per endpoint.
+    (
+        "modules/json_output.py",
+        "print(json.dumps(document), flush=True)",
+        2,
+        "total-json success and error envelope (gitlab#409: with a warnings member)",
+    ),
     # crypt_cli.py — JSON data outputs
     (
         "modules/crypt_cli.py",
@@ -74,11 +84,31 @@ STDOUT_WHITELIST = [
         1,
         "check-password JSON report",
     ),
+    (
+        "modules/crypt_cli.py",
+        "print(manifest_json(parser, commands=KNOWN_COMMANDS, extra_parsers=_extra))",
+        1,
+        "capabilities JSON manifest (machine-readable, public names only)",
+    ),
     # crypt_cli.py — analyze-security / smart-recommendations / telemetry status
     # machine-readable output (gitlab#162). The human report stays on stderr; the
     # JSON documents carry only algorithm/config metadata, scores and advice text
     # (telemetry status exposes has_api_key as a boolean, not the key) — no
     # credential or key material. Security-reviewed 2026-08-09.
+    # keystore tool (gitlab#404): the --json key list went to stderr on this
+    # line; the list holds IDs, algorithm, dates, description and tags only.
+    (
+        "modules/keystore_cli.py",
+        "print(json.dumps(keys, indent=2))",
+        1,
+        "keystore key listing --json",
+    ),
+    (
+        "modules/keystore_cli.py",
+        "print(key_id)",
+        1,
+        "keystore add-key: the ID of the new key (gitlab#404); never key material",
+    ),
     (
         "modules/crypt_cli.py",
         "print(json.dumps(result, indent=2, ensure_ascii=False, default=str))",
@@ -129,15 +159,8 @@ STDOUT_WHITELIST = [
         1,
         "template compare JSON output",
     ),
-    # crypt_cli.py — decrypted plaintext outputs. One shape, four call sites
-    # (asymmetric and asymmetric-path-2, each with a quiet variant): the calls
-    # are textually identical, so one entry authorizes exactly that shape.
-    (
-        "modules/crypt_cli.py",
-        'print(plaintext.decode("utf-8", errors="replace"))',
-        4,
-        "asymmetric decrypted plaintext (2 paths x quiet/non-quiet)",
-    ),
+    # crypt_cli.py — decrypted plaintext outputs (the asymmetric route no
+    # longer prints any: gitlab#321).
     (
         "modules/crypt_cli.py",
         "print(decrypted.decode().rstrip())",
@@ -198,11 +221,14 @@ STDOUT_WHITELIST = [
     # 0600 file via --recovery-code-out, and only that path appears in the
     # JSON. These four entries are exactly why the tolerance mattered — under
     # the old anchors their windows merged over the credential-printing code.
+    # Since gitlab#278/#279 the listing payload is built outside this call
+    # text — the exact-payload property this whitelist normally gives is
+    # restored by SLOT_DOC_KEYS in recovery_slots.py (the per-slot builder
+    # filters through it) plus TestUnauthenticatedMarker (pins the
+    # document's top-level keys) in test_stdout_payload_pinning_280.py.
     (
         "modules/recovery_slots.py",
-        'print(json.dumps({"slots": [{"id": _capped(s.get("id")), '
-        '"type": _capped(s.get("type")), "key_id": _capped(s.get("key_id"))} '
-        "for s in slots]}, indent=2))",
+        "print(json.dumps(listing_doc, indent=2))",
         1,
         "list-recovery JSON slot list",
     ),
@@ -227,9 +253,9 @@ STDOUT_WHITELIST = [
     # crypt_core.py — JSON data output
     (
         "modules/crypt_core.py",
-        "print(json.dumps(metadata, indent=2, ensure_ascii=True))",
+        "print(json.dumps(document, indent=2, ensure_ascii=True))",
         1,
-        "print_file_info JSON output",
+        "print_file_info JSON output (+ header-only compatibility key, gitlab#298)",
     ),
     # crypt_core.py — protected DO NOT CHANGE block
     (
@@ -419,9 +445,12 @@ def _get_source_files() -> list:
     package_root = os.path.join(os.path.dirname(__file__), "..")
 
     for root, dirs, files in os.walk(package_root):
-        # Skip test directories and cache
+        # Skip test directories, cache and the standalone documentation
+        # examples (docs/examples/cleanroom_decryptor.py prints its own
+        # conformance report by design; aligned with the 1.5.x lint).
+        dirs[:] = [d for d in dirs if d not in ("unittests", "__pycache__", ".git", "examples")]
         basename = os.path.basename(root)
-        if basename in ("unittests", "__pycache__", ".git"):
+        if basename in ("unittests", "__pycache__", ".git", "examples"):
             continue
 
         for f in files:

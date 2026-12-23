@@ -1,0 +1,45 @@
+# Flatpak Python closure (gitlab#378).
+#
+# flatpak/requirements-flatpak.txt is the ONE hash-pinned lockfile of runtime packages the
+# Flatpak installs (--require-hashes --no-deps --ignore-installed, wheels only except the
+# source builds the manifest names with --no-binary, which use --no-build-isolation). It must be complete
+# for the runtime interpreter: ../requirements-prod.txt is compiled on the maintainers'
+# Python (3.14) and therefore lacks the marker-gated dependencies of Python 3.12 (e.g.
+# typing-extensions, which referencing needs on python_version < "3.13"); installing that
+# file with --no-deps into org.freedesktop.Platform 24.08 (Python 3.12) breaks
+# `import jsonschema`. This file re-resolves the production set for 3.12 instead:
+#   -r ../requirements-prod.in           the declared production dependencies
+#   --constraint requirements-prod.txt   (command line) keeps every shared pin identical
+#                                        to the project lockfile
+#   -c ../requirements-hsm.txt           the HSM libraries' ranges -- single source of
+#                                        truth, never retype a range here
+#   yubikey-manager, fido2               the HSM plugin libraries shipped in the Flatpak
+# python-pkcs11 (PIV backend) is intentionally not shipped in the Flatpak (it never was):
+# PIV needs a PKCS#11 module passed via --hsm-pkcs11-lib that the Flatpak does not
+# bundle; use the pip install for PIV (see docs/PIV_BACKEND.md).
+# Build backends live in requirements-flatpak-build.in and are installed first.
+#
+# Regenerate from the repository root (Python 3.12 = org.freedesktop.Platform 24.08):
+#   uv pip compile --no-config --generate-hashes --python-version 3.12 \
+#       --python-platform linux --exclude-newer 2026-12-21T14:00:00Z \
+#       --constraint requirements-prod.txt \
+#       --output-file flatpak/requirements-flatpak.txt flatpak/requirements-flatpak.in
+# The cut-off below makes the resolution reproducible: the resolver ignores every file
+# uploaded to the index after it, so the same command yields the same lockfile later and
+# scripts/check_flatpak_locks.py (CI job flatpak-lock-check) can re-derive and compare.
+# When regenerating, set it to the current UTC time here AND in the command:
+# resolved-before: 2026-12-21T14:00:00Z
+# (Use uv: test_flatpak_pin_consistency.py parses uv's "# via" annotations.)
+#
+# After ANY change to ../requirements-hsm.txt, ../requirements-prod.in or a prod pin:
+# regenerate, re-review the HSM pins and refresh this marker (date + first 16 hex digits
+# of sha256(requirements-hsm.txt)); test_flatpak_pin_consistency.py fails until you do.
+# The marker is a re-review gate for changes to requirements-hsm.txt, NOT a staleness or
+# vulnerability signal: a new release or CVE of yubikey-manager, fido2 or one of their
+# own dependencies (keyring, pyscard, ...) changes nothing here - check them at release
+# time (pip-audit -r flatpak/requirements-flatpak.txt) and regenerate to pick up fixes:
+# pinned-reviewed: 2026-12-16 requirements-hsm.txt sha256:a769a8dc7eb555b1
+-r ../requirements-prod.in
+-c ../requirements-hsm.txt
+yubikey-manager
+fido2

@@ -185,9 +185,10 @@ class TestPasswordWrapper(unittest.TestCase):
         """Test KEM encapsulation"""
         encapsulated_key, shared_secret = self.wrapper.encapsulate(self.public_key)
 
-        # Check types
+        # Check types -- the shared secret is a wipeable bytearray (SecureBytes)
+        # since gitlab#379; bytes is still accepted by every consumer
         self.assertIsInstance(encapsulated_key, bytes)
-        self.assertIsInstance(shared_secret, bytes)
+        self.assertIsInstance(shared_secret, (bytes, bytearray))
 
         # Check approximate sizes for ML-KEM-768
         self.assertGreater(len(encapsulated_key), 1000)  # ~1088 bytes

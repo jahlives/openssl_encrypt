@@ -1,5 +1,12 @@
 """
 Module to handle the compatibility of Whirlpool hash library across Python versions.
+
+gitlab#419: importing the package never installs, downloads or links anything.
+:func:`setup_whirlpool` only imports (and aliases) what is installed. A link
+to a build made for another interpreter is created by the explicit
+``whirlpool-setup`` command (:func:`main`) alone, and nothing here starts an
+installer or contacts a server: :func:`install_whirlpool` names the pinned
+requirement to install.
 """
 
 import glob
@@ -8,7 +15,6 @@ import logging
 import os
 import platform
 import site
-import subprocess
 import sys
 import sysconfig
 from pathlib import Path
@@ -69,7 +75,8 @@ def find_whirlpool_modules():
             real_path = os.path.realpath(fpath)
             # Verify the resolved path is within a known site-packages directory
             in_known_path = any(
-                real_path.startswith(os.path.realpath(sp))
+                os.path.dirname(real_path) == os.path.realpath(sp)
+                or real_path.startswith(os.path.realpath(sp) + os.sep)
                 for sp in site_packages
                 if sp and os.path.exists(sp)
             )
@@ -95,13 +102,8 @@ def create_whirlpool_symlink():
     logger.debug(f"Found Whirlpool modules: {whirlpool_modules}")
 
     if not whirlpool_modules:
-        logger.warning("No Whirlpool modules found. Attempting to install...")
+        # gitlab#419: nothing is installed from here; say what to install
         install_whirlpool()
-        # Refresh the list after installation
-        whirlpool_modules = find_whirlpool_modules()
-
-    if not whirlpool_modules:
-        logger.warning("Failed to find or install any Whirlpool modules")
         return False
 
     # Get Python version
@@ -217,60 +219,44 @@ def is_flatpak_environment():
     )
 
 
+#: What to install when no Whirlpool build is present (gitlab#419).
+WHIRLPOOL_INSTALL_HINT = (
+    "No Whirlpool module is installed. Files that use the Whirlpool hash cannot be "
+    "read or written until it is. Install the pinned requirement of this release: "
+    "pip install --require-hashes -r requirements-prod.txt (from the source tree; it "
+    "lists whirlpool-py311 with its hash). Nothing is installed automatically."
+)
+
+
 def install_whirlpool():
-    """Attempt to install the appropriate Whirlpool package."""
-    # Don't attempt installation in Flatpak environment
-    if is_flatpak_environment():
-        logger.debug("Running in Flatpak environment, skipping auto-installation")
-        return False
+    """Say what to install; never install anything (gitlab#419).
 
-    python_version = sys.version_info
+    This function used to run ``pip install whirlpool-py313`` /
+    ``whirlpool-py311`` / ``Whirlpool`` - without a version, a hash or a
+    question, and for Python 3.13 after asking the package index without a timeout -
+    and it was reached by merely importing the package. Whoever controls the
+    newest release of one of these names would have run code as the user.
 
-    try:
-        # For Python 3.13+, install the compatible fork specifically for 3.13
-        if python_version.major > 3 or (python_version.major == 3 and python_version.minor >= 13):
-            # Check if whirlpool-py313 is available in PyPI
-            try:
-                logger.debug("Checking for whirlpool-py313 package in PyPI")
-                import pip._vendor.requests as requests
-
-                response = requests.get("https://pypi.org/pypi/whirlpool-py313/json")
-                if response.status_code == 200:
-                    logger.info("Installing whirlpool-py313 for Python 3.13+")
-                    subprocess.check_call(
-                        [sys.executable, "-m", "pip", "install", "whirlpool-py313"]
-                    )
-                else:
-                    # If whirlpool-py313 doesn't exist, try py311 version which may be compatible
-                    logger.info("whirlpool-py313 not found, installing whirlpool-py311 as fallback")
-                    subprocess.check_call(
-                        [sys.executable, "-m", "pip", "install", "whirlpool-py311"]
-                    )
-            except Exception:
-                # If package checking fails, try the py311 version
-                logger.info(
-                    "Failed to check whirlpool-py313, installing whirlpool-py311 for Python 3.13+"
-                )
-                subprocess.check_call([sys.executable, "-m", "pip", "install", "whirlpool-py311"])
-
-        # For Python 3.11-3.12, install the 3.11 compatible fork
-        elif python_version.major == 3 and python_version.minor >= 11:
-            logger.info("Installing whirlpool-py311 for Python 3.11-3.12")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "whirlpool-py311"])
-
-        else:
-            # For older Python versions, install the original package
-            logger.info("Installing Whirlpool for Python 3.10 and below")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "Whirlpool"])
-
-        return True
-    except subprocess.SubprocessError as e:
-        logger.error(f"Failed to install Whirlpool package: {e}")
-        return False
+    Returns:
+        bool: Always False: nothing was installed.
+    """
+    logger.warning(WHIRLPOOL_INSTALL_HINT)
+    return False
 
 
-def setup_whirlpool():
-    """Main function to set up Whirlpool compatibility."""
+def setup_whirlpool(make_link: bool = False):
+    """Make an installed Whirlpool module importable as ``whirlpool``.
+
+    Args:
+        make_link: Whether a build made for another interpreter may be linked
+            (or copied) under the name this interpreter imports. That changes
+            site-packages, so only the explicit ``whirlpool-setup`` command
+            and the post-install step ask for it; importing the package does
+            not (gitlab#419).
+
+    Returns:
+        bool: True when ``whirlpool`` can be imported now.
+    """
     try:
         # First try to import normally
         import whirlpool
@@ -289,9 +275,137 @@ def setup_whirlpool():
         logger.debug("whirlpool_py311 module found and aliased as whirlpool")
         return True
     except ImportError:
-        # Need to create the symlink
-        return create_whirlpool_symlink()
+        pass
+
+    # The pinned requirement installs its extension under a file name this
+    # interpreter does not import by itself (whirlpool-py311.<abi>.so). A
+    # build made for THIS interpreter is loaded from that file, in memory:
+    # nothing is installed, downloaded or written (gitlab#419).
+    if _load_installed_build():
+        return True
+    if not make_link:
+        return False
+    # Need to create the symlink
+    return create_whirlpool_symlink()
+
+
+def _import_directories() -> dict:
+    """Site-packages directories this interpreter itself imports from.
+
+    A file is only loaded from a directory an ``import`` would also have
+    searched: the interpreter's purelib / platlib (in a Flatpak also the
+    application's own site-packages), and the user's
+    site-packages only where the interpreter enabled it (not under ``-s`` /
+    ``-I`` / ``PYTHONNOUSERSITE``, not in a virtual environment without it).
+    Each has to be on ``sys.path``.
+
+    Returns:
+        dict: Resolved directory -> rank (0 interpreter, 1 user site).
+    """
+    on_path = {os.path.realpath(entry) for entry in sys.path if entry}
+    ranked = {}
+    for name in ("purelib", "platlib"):
+        directory = sysconfig.get_path(name)
+        if directory:
+            ranked.setdefault(os.path.realpath(directory), 0)
+    if is_flatpak_environment():
+        for minor in (11, 12, 13, 14):
+            ranked.setdefault(os.path.realpath(f"/app/lib/python3.{minor}/site-packages"), 0)
+    if site.ENABLE_USER_SITE is True:
+        user_site = site.getusersitepackages()
+        for directory in [user_site] if isinstance(user_site, str) else list(user_site or []):
+            ranked.setdefault(os.path.realpath(directory), 1)
+    return {directory: rank for directory, rank in ranked.items() if directory in on_path}
+
+
+def _owner_only_writable(path: str) -> bool:
+    """Whether only this user or the administrator can change ``path`` and its directory.
+
+    Args:
+        path: Resolved path of a regular file.
+
+    Returns:
+        bool: False when the file or its directory belongs to somebody else
+        or is writable by group or others. Where the platform has no numeric
+        owner the answer is True.
+    """
+    if not hasattr(os, "geteuid"):
+        return True
+    import stat as _stat
+
+    owners = {0, os.geteuid()}
+    try:
+        for entry in (path, os.path.dirname(path)):
+            status = os.stat(entry)
+            if status.st_uid not in owners or status.st_mode & (_stat.S_IWGRP | _stat.S_IWOTH):
+                return False
+        return _stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _load_installed_build() -> bool:
+    """Load an installed Whirlpool build for this interpreter as ``whirlpool``.
+
+    Only a file directly inside a site-packages directory this interpreter
+    imports from (see :func:`_import_directories`), changeable by nobody but
+    this user or the administrator, whose name carries one of this
+    interpreter's own extension suffixes is loaded; a build for another
+    interpreter is left alone. The file system is not changed.
+
+    Returns:
+        bool: True when a build was loaded and registered as ``whirlpool``.
+    """
+    from importlib.machinery import EXTENSION_SUFFIXES, ExtensionFileLoader
+
+    # ".so" alone would accept a build for any interpreter
+    own_suffixes = {suffix for suffix in EXTENSION_SUFFIXES if suffix.count(".") > 1}
+    try:
+        trusted = _import_directories()
+        candidates = sorted(
+            set(find_whirlpool_modules()),
+            # the interpreter's own directories before the user's
+            key=lambda found: (trusted.get(os.path.dirname(found), 2), found),
+        )
+    except Exception as e:  # a broken site configuration must not stop the import
+        logger.debug(f"Looking for an installed Whirlpool build failed: {e}")
+        return False
+    for path in candidates:
+        base = os.path.basename(path)
+        dot = base.find(".")
+        if dot < 0 or base[dot:] not in own_suffixes:
+            continue
+        if os.path.dirname(path) not in trusted or not _owner_only_writable(path):
+            logger.debug(f"Whirlpool build {base} is not in a directory this interpreter imports")
+            continue
+        try:
+            loader = ExtensionFileLoader("whirlpool", path)
+            spec = importlib.util.spec_from_file_location("whirlpool", path, loader=loader)
+            if spec is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            loader.exec_module(module)
+        except Exception as e:  # ImportError, or a build that does not load
+            logger.debug(f"Installed Whirlpool build {base} could not be loaded: {e}")
+            continue
+        sys.modules["whirlpool"] = module
+        logger.debug(f"Loaded the installed Whirlpool build {base} as whirlpool")
+        return True
+    return False
+
+
+def main() -> int:
+    """The ``whirlpool-setup`` command: link an installed build if that is needed.
+
+    Returns:
+        int: 0 when ``whirlpool`` can be imported afterwards, 1 otherwise.
+    """
+    if setup_whirlpool(make_link=True):
+        print("Whirlpool module is available.", file=sys.stderr)
+        return 0
+    print(WHIRLPOOL_INSTALL_HINT, file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
-    setup_whirlpool()
+    sys.exit(main())

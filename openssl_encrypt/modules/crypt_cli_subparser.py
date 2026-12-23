@@ -10,6 +10,8 @@ import argparse
 
 from .crypt_cli_helper import add_extended_algorithm_help
 from .crypt_core import EncryptionAlgorithm
+from .crypt_utils import ExplicitAlgorithmAction, ExplicitValueAction
+from .pqc import PQC_SUBPARSER_DATA_CIPHERS
 
 # Cascade presets for multi-layer encryption
 CASCADE_PRESETS = {
@@ -79,13 +81,36 @@ def _piv_slot_arg(value):
     return parsed
 
 
-def _add_piv_hsm_arguments(group):
-    """Add PIV/PKCS#11 backend arguments to an existing HSM argument group.
+def _hsm_serial_arg(text):
+    """argparse type for ``--hsm-serial``; the message never repeats the input."""
+    from .hsm_cr_pepper import parse_serial_text
 
-    These apply only when ``--hsm piv`` is selected. For PIV, ``--hsm-slot`` is
+    try:
+        return parse_serial_text(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "a device serial is a non-negative decimal number"
+        ) from None
+
+
+def _add_piv_hsm_arguments(group):
+    """Add the device choice and the PIV/PKCS#11 backend arguments to an HSM argument group.
+
+    ``--hsm-serial`` applies to the challenge-response tokens. The PIV
+    arguments apply only when ``--hsm piv`` is selected. For PIV, ``--hsm-slot`` is
     reused as the PKCS#11 slot index. The PIN is never a CLI argument -- it is
     prompted interactively with getpass, or supplied by a Bio key's fingerprint.
     """
+    group.add_argument(
+        "--hsm-serial",
+        type=_hsm_serial_arg,
+        metavar="SERIAL",
+        help="Use the challenge-response token with this serial number. Needed "
+        "only when several tokens are connected and the file does not name "
+        "one of them; a token that exposes no serial (OnlyKey) cannot be "
+        "chosen this way. The environment variable OPENSSL_ENCRYPT_HSM_SERIAL "
+        "does the same.",
+    )
     group.add_argument(
         "--hsm-pkcs11-lib",
         metavar="PATH",
@@ -99,7 +124,10 @@ def _add_piv_hsm_arguments(group):
         default=0x9A,
         help="PIV key slot to sign with: 9a (Authentication, default), 9d (Key "
         "Management), or 9e (Card Authentication). Slot 9c is not supported "
-        "(it requires per-signature re-authentication this backend does not do).",
+        "(it requires per-signature re-authentication this backend does not do). "
+        "Use a key that serves nothing else: the pepper is derived from a signature "
+        "over a value computed from the file's public salt, so a key that also "
+        "signs for SSH, TLS or other applications can be made to reveal it.",
     )
     group.add_argument(
         "--hsm-biometric",
@@ -121,7 +149,9 @@ def _add_keyring_arguments(subparser):
     keyring_group.add_argument(
         "--keyring-store",
         metavar="LABEL",
-        help="Store the password in the OS keyring under LABEL after successful operation",
+        help="Store the password in the OS keyring under LABEL once the operation has "
+        "succeeded: a run that is refused or fails stores nothing, a decryption stores "
+        "only a password that opened the file, and rekey stores the new password.",
     )
     keyring_group.add_argument(
         "--keyring-load",
@@ -151,7 +181,11 @@ def _add_hash_kdf_arguments(subparser):
         "--kdf-rounds",
         type=int,
         default=0,
-        help="Default number of rounds for all KDFs when enabled without specific rounds (overrides the default of 10)",
+        help=(
+            "Default number of rounds for all KDFs when enabled without specific rounds (overrides the default of 10). Scrypt and Balloon "
+            "take it only on the sequential chain: the default independent-XOR derivation runs "
+            "them once (gitlab#337)"
+        ),
     )
 
     # SHA family arguments
@@ -261,7 +295,11 @@ def _add_hash_kdf_arguments(subparser):
         "--scrypt-rounds",
         type=int,
         default=0,
-        help="Use scrypt rounds for iterating (default when enabled: 10)",
+        help=(
+            "Scrypt rounds. The independent-XOR derivation (the default) runs scrypt once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--scrypt-n instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     scrypt_group.add_argument("--scrypt-n", type=int, help="Scrypt N parameter (CPU/memory cost)")
     scrypt_group.add_argument(
@@ -359,7 +397,7 @@ def _add_hash_kdf_arguments(subparser):
         "--randomx-hash-len",
         type=int,
         default=32,
-        help="RandomX output hash length in bytes (default: 32)",
+        help="RandomX output hash length in bytes (default: 32; minimum 32: a shorter output is warned about and refused by release 1.5.0)",
     )
 
     # PBKDF2 options
@@ -368,7 +406,9 @@ def _add_hash_kdf_arguments(subparser):
         "--pbkdf2-iterations",
         type=int,
         default=0,
-        help="Number of PBKDF2 iterations (default: 100000)",
+        help="PBKDF2 iterations of the sequential chain. Deprecated: 'encrypt' refuses the "
+        "option; 'rekey --use-xor-composition' still applies it. The default key "
+        "derivation never runs PBKDF2, and 'rekey' refuses the option there.",
     )
 
     # Balloon Hashing options
@@ -400,7 +440,11 @@ def _add_hash_kdf_arguments(subparser):
         "--balloon-rounds",
         type=int,
         default=0,
-        help="Number of rounds for Balloon hashing (default when enabled: 10). More rounds increase security but also processing time.",
+        help=(
+            "Balloon rounds. The independent-XOR derivation (the default) runs Balloon once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--balloon-time-cost instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     balloon_group.add_argument(
         "--balloon-hash-len",
@@ -428,13 +472,20 @@ def _add_hash_kdf_arguments(subparser):
         "--hkdf-rounds",
         type=int,
         default=1,
-        help="Number of HKDF chained rounds (default: 1)",
+        help=(
+            "HKDF rounds (default: 1). The independent-XOR derivation (the default) runs HKDF "
+            "once and refuses a value above 1 (gitlab#337); only the sequential chain iterates it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-algorithm",
         choices=["sha224", "sha256", "sha384", "sha512"],
         default="sha256",
-        help="Hash algorithm for HKDF (default: sha256)",
+        help=(
+            "Hash algorithm for HKDF (default: sha256). The independent-XOR derivation (the "
+            "default) always uses HKDF-SHA256 and refuses another value (gitlab#387); only the "
+            "sequential chain honours it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-info",
@@ -497,6 +548,154 @@ def _add_hidden_header_args(subparser):
     )
 
 
+_POLICY_LEVELS = ("minimal", "basic", "standard", "paranoid")
+
+
+def _policy_level_choice(value: str) -> str:
+    """argparse type for ``--password-policy`` that never echoes the token.
+
+    A mis-ordered ``-p`` password would otherwise be printed back by the
+    standard "invalid choice: '...'" message (same hazard the project avoids
+    for ``--threshold``).
+    """
+    if value in _POLICY_LEVELS:
+        return value
+    raise argparse.ArgumentTypeError("expected one of: " + ", ".join(_POLICY_LEVELS))
+
+
+def _policy_level_or_none(value: str) -> str:
+    """Like :func:`_policy_level_choice` but also accepts ``none`` (report-only
+    evaluation in check-password)."""
+    if value == "none" or value in _POLICY_LEVELS:
+        return value
+    raise argparse.ArgumentTypeError("expected one of: none, " + ", ".join(_POLICY_LEVELS))
+
+
+def _non_echoing_int(value: str) -> int:
+    """``type=int`` for a policy minimum: positive, never echoing the token.
+
+    Zero or a negative value would silently disable the check it configures.
+    """
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
+    if parsed < 1 or parsed > 100_000:
+        raise argparse.ArgumentTypeError("expected a positive integer (1-100000)")
+    return parsed
+
+
+def _non_echoing_float(value: str) -> float:
+    """``type=float`` for a policy minimum: finite and positive, never echoing."""
+    import math
+
+    try:
+        parsed = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive number") from None
+    if not math.isfinite(parsed) or parsed <= 0 or parsed > 100_000:
+        raise argparse.ArgumentTypeError("expected a positive number (finite)")
+    return parsed
+
+
+def _ignored_policy_level(value: str) -> str:
+    """derive-password on the 1.4 line: any level 1.4.9 accepted, never echoing.
+
+    The action never applied a password policy; release 1.4.9 accepted the
+    option (including the former ``strict``) and ignored it (gitlab#401).
+    """
+    lowered = str(value).strip().lower()
+    if lowered in ("none", "strict") or lowered in _POLICY_LEVELS:
+        return lowered
+    raise argparse.ArgumentTypeError("expected a password policy level")
+
+
+def _ignored_int(value: str) -> int:
+    """An ignored integer option: any integer, never echoing the token."""
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected an integer") from None
+
+
+def _ignored_float(value: str) -> float:
+    """An ignored number option: any number, never echoing the token."""
+    try:
+        return float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a number") from None
+
+
+def _shred_passes_type(value: str) -> int:
+    """``type=`` for ``--shred-passes``: an integer between 1 and 100 (gitlab#350).
+
+    ``--shred-passes 0`` (or a negative value) used to be accepted and made
+    ``secure_shred_file`` run zero overwrite passes before truncating and
+    unlinking -- the data stayed recoverable while the run reported success.
+    The upper bound stops a typo from turning the shred into a disk-burning
+    loop (review); the sibling ``_non_echoing_int`` is bounded the same way.
+    """
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "expected an integer between 1 and 100 overwrite passes"
+        ) from None
+    if parsed < 1 or parsed > 100:
+        raise argparse.ArgumentTypeError("must be between 1 and 100 overwrite passes")
+    return parsed
+
+
+def _add_password_policy_arguments(subparser, *, default: str = "standard") -> None:
+    """Add the password-policy option group shared by encrypt and rekey.
+
+    gitlab#322: the encrypt subparser declared ``--force-password`` but none
+    of the policy options, and the compatibility layer then set the policy to
+    ``none`` for it, so the default encrypt route never checked a password.
+    ``none`` is deliberately not a choice: ``--force-password`` is the single,
+    documented override (same reasoning as add-recovery, gitlab#149).
+
+    Args:
+        subparser: The subcommand parser to extend.
+        default: Policy level applied when ``--password-policy`` is absent.
+    """
+    policy_group = subparser.add_argument_group("Password Policy")
+    policy_group.add_argument(
+        "--password-policy",
+        default=default,
+        type=_policy_level_choice,
+        metavar="LEVEL",
+        help=f"Password policy level to enforce: {', '.join(_POLICY_LEVELS)} "
+        f"(default: {default}); --force-password accepts a password the policy refuses",
+    )
+    policy_group.add_argument(
+        "--min-password-length",
+        type=_non_echoing_int,
+        metavar="N",
+        help="Minimum password length (overrides policy level)",
+    )
+    policy_group.add_argument(
+        "--min-password-entropy",
+        type=_non_echoing_float,
+        metavar="BITS",
+        help="Minimum password entropy in bits (overrides policy level)",
+    )
+    policy_group.add_argument(
+        "--strict-strength",
+        action="store_true",
+        help="Gate on the pattern-aware strength estimate instead of raw entropy",
+    )
+    policy_group.add_argument(
+        "--disable-common-password-check",
+        action="store_true",
+        help="Disable checking against common password lists",
+    )
+    policy_group.add_argument(
+        "--custom-password-list",
+        help="Path to a custom common-password list (augments the built-in list)",
+    )
+
+
 def setup_encrypt_parser(subparser):
     """Set up arguments specific to the encrypt command."""
     # Get only algorithms available in 1.0.0
@@ -544,11 +743,11 @@ def setup_encrypt_parser(subparser):
         elif algo == "ml-kem-1024-chacha20":
             description = "ML-KEM-1024 with ChaCha20-Poly1305 (post-quantum)"
         elif algo == "hqc-128-hybrid":
-            description = "HQC-128 hybrid mode (post-quantum)"
+            description = "HQC-128 hybrid mode (historical files only: encrypting is refused)"
         elif algo == "hqc-192-hybrid":
-            description = "HQC-192 hybrid mode (post-quantum)"
+            description = "HQC-192 hybrid mode (historical files only: encrypting is refused)"
         elif algo == "hqc-256-hybrid":
-            description = "HQC-256 hybrid mode (post-quantum)"
+            description = "HQC-256 hybrid mode (historical files only: encrypting is refused)"
         elif algo == EncryptionAlgorithm.THREEFISH_512.value:
             description = "Threefish-512 with Poly1305 (256-bit PQ security, high security)"
         elif algo == EncryptionAlgorithm.THREEFISH_1024.value:
@@ -557,9 +756,16 @@ def setup_encrypt_parser(subparser):
             description = "encryption algorithm"
         algorithm_help_text += f"  {algo}: {description}\n"
 
+    algorithm_help_text += (
+        "\nWithout a key-derivation option the default profile applies: its key "
+        "derivation, and its two-layer cascade (aes-256-gcm, then chacha20-poly1305) "
+        "when no algorithm is given. An algorithm given here is used as it is; only "
+        "'fernet' (the parser default) is still replaced by that cascade.\n"
+    )
     subparser.add_argument(
         "--algorithm",
         type=str,
+        action=ExplicitAlgorithmAction,  # gitlab#411: "given" is recorded by the parser
         # Note: choices validation removed to allow comma-separated algorithms for cascade mode
         # Validation is performed in CLI logic for both cascade and non-cascade modes
         default=EncryptionAlgorithm.FERNET.value,
@@ -577,7 +783,9 @@ def setup_encrypt_parser(subparser):
     template_group.add_argument(
         "--standard",
         action="store_true",
-        help="Use standard security configuration (default)",
+        help="Use standard security configuration (default). Its two-layer cascade "
+        "(aes-256-gcm, then chacha20-poly1305) is used unless --algorithm names an "
+        "algorithm other than 'fernet' (the parser default, which the cascade replaces).",
     )
     template_group.add_argument(
         "--paranoid", action="store_true", help="Use maximum security configuration"
@@ -629,6 +837,8 @@ def setup_encrypt_parser(subparser):
         action="store_true",
         help="Force acceptance of weak passwords (use with caution)",
     )
+    # gitlab#322: the policy the password above is checked against.
+    _add_password_policy_arguments(subparser)
 
     _add_hidden_header_args(subparser)
 
@@ -639,7 +849,12 @@ def setup_encrypt_parser(subparser):
         required=True,
         help="Input file to encrypt",
     )
-    subparser.add_argument("--output", "-o", help="Output file (optional)")
+    subparser.add_argument(
+        "--output",
+        "-o",
+        help="Output file (optional). An existing file other than the input is refused, "
+        "not replaced.",
+    )
     subparser.add_argument(
         "--armor",
         "-a",
@@ -661,7 +876,7 @@ def setup_encrypt_parser(subparser):
     )
     subparser.add_argument(
         "--shred-passes",
-        type=int,
+        type=_shred_passes_type,
         default=3,
         help="Number of passes for secure deletion (default: 3)",
     )
@@ -750,7 +965,9 @@ def setup_encrypt_parser(subparser):
         action="append",
         metavar="IDENTITY",
         help="Encrypt for recipient identity (can be specified multiple times for multiple recipients). "
-        "Switches to asymmetric mode with post-quantum ML-KEM-768 key encapsulation.",
+        "Switches to asymmetric mode with post-quantum ML-KEM-768 key encapsulation. The content "
+        "is always encrypted with AES-256-GCM in this mode; --algorithm and --encryption-data "
+        "select nothing here.",
     )
     asymmetric_group.add_argument(
         "--sign-with",
@@ -796,21 +1013,53 @@ def setup_encrypt_parser(subparser):
 
     # Keystore options
     keystore_group = subparser.add_argument_group("Keystore options")
+    # gitlab#382: these used to be parsed into names nothing reads
+    # (--keystore-path) or with another meaning than on the single-parser
+    # form (--dual-encrypt-key took a value), so `encrypt --keystore-path K`
+    # silently encrypted to a throw-away key that was stored nowhere.
     keystore_group.add_argument(
+        "--keystore",
         "--keystore-path",
-        help="Path to the keystore file for PQC keys",
+        dest="keystore",
+        help="Path to the keystore file for PQC (ML-KEM) keys",
     )
     keystore_group.add_argument(
         "--keystore-password",
         help="Password for the keystore (will prompt if not provided)",
     )
     keystore_group.add_argument(
+        "--keystore-password-file", help="File containing the keystore password"
+    )
+    keystore_group.add_argument("--key-id", help="ID of the key to use from keystore")
+    keystore_group.add_argument(
         "--dual-encrypt-key",
-        help="PQC key identifier for dual encryption",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="IGNORED",
+        help="Use dual encryption for the keystore key (the file then needs both the "
+        "keystore password and the file password). A value after the option is "
+        "accepted for compatibility and ignored (with a note). At most 8 existing "
+        "dual-encrypted keys are tried with the file password; when none opens, a "
+        "new key is added on every run unless --key-id names one.",
+    )
+    keystore_group.add_argument(
+        "--auto-generate-key",
+        action="store_true",
+        help="Explicitly request to generate and store a PQC key in the keystore "
+        "(happens automatically for ML-KEM algorithms)",
+    )
+    keystore_group.add_argument(
+        "--auto-create-keystore",
+        action="store_true",
+        help="Automatically create the keystore if it does not exist",
     )
     keystore_group.add_argument(
         "--encryption-data",
-        help="Additional data to be encrypted alongside the file",
+        action=ExplicitValueAction,  # gitlab#411: "given" is recorded
+        choices=list(PQC_SUBPARSER_DATA_CIPHERS),  # gitlab#363: single definition in pqc.py
+        help="Symmetric data cipher for post-quantum hybrid modes (default: aes-gcm). Not for "
+        "--for-identity: encryption to a recipient always uses AES-256-GCM",
     )
 
     # Steganography options
@@ -818,7 +1067,7 @@ def setup_encrypt_parser(subparser):
     stego_group.add_argument(
         "--stego-hide",
         metavar="COVER_MEDIA",
-        help="Hide encrypted data in cover media instead of writing to file (supports PNG, BMP, JPEG, TIFF, WAV, FLAC, MP3 formats)",
+        help="Hide encrypted data in cover media instead of writing to file (PNG, BMP, TIFF with 8-bit or 16-bit samples, lossless WEBP, FLAC, MP3). The result is read back before it is written, and nothing is written when the data does not come back. JPEG and WAV covers do not pass this check (data hidden in them could not be read back, gitlab#408), so hiding in them ends with that refusal; extraction is unchanged",
     )
     stego_group.add_argument(
         "--stego-method",
@@ -833,7 +1082,7 @@ def setup_encrypt_parser(subparser):
             "multi_level",
         ],
         default="lsb",
-        help="Steganographic method to use (default: lsb). For JPEG: f5, outguess, or basic. For images (TIFF/PNG/BMP): lsb or adaptive. For audio (WAV/FLAC/MP3): lsb",
+        help="Steganographic method to use (default: lsb). For images (TIFF/PNG/BMP): lsb or adaptive. For audio (FLAC/MP3): lsb. f5, outguess and basic are the JPEG methods (hiding in JPEG covers does not pass the read-back check, see --stego-hide)",
     )
     stego_group.add_argument(
         "--stego-bits-per-channel",
@@ -937,6 +1186,34 @@ def setup_encrypt_parser(subparser):
         "Requires integrity plugin configuration at ~/.openssl_encrypt/plugins/integrity/config.json",
     )
 
+    # Streaming options (gitlab#404): the encrypt action reads these three,
+    # but only the legacy single parser defined them, so the sub-command
+    # refused them as unrecognized arguments.
+    streaming_group = subparser.add_argument_group(
+        "Streaming options", "Chunked encryption of large files"
+    )
+    streaming_group.add_argument(
+        "--chunk-size",
+        type=str,
+        default=None,
+        metavar="SIZE",
+        help="Chunk size for streaming encryption (e.g. '512K', '1M', '4M'). "
+        "Default: 1M. Only used for files above the streaming threshold.",
+    )
+    streaming_group.add_argument(
+        "--no-streaming",
+        action="store_true",
+        help="Disable streaming mode and load the entire file into memory.",
+    )
+    streaming_group.add_argument(
+        "--streaming-threshold",
+        type=str,
+        default=None,
+        metavar="SIZE",
+        help="File size from which streaming mode is used (e.g. '10M', '100M'). "
+        "Default: 10M. Smaller files are encrypted in one piece.",
+    )
+
 
 def setup_decrypt_parser(subparser):
     """Set up arguments specific to the decrypt command."""
@@ -974,7 +1251,12 @@ def setup_decrypt_parser(subparser):
         required=True,
         help="Input file to decrypt",
     )
-    subparser.add_argument("--output", "-o", help="Output file (optional)")
+    subparser.add_argument(
+        "--output",
+        "-o",
+        help="Output file (optional). An existing regular file of your own is replaced, "
+        "with a note; a link, a hard-linked file or another user's file is refused.",
+    )
     subparser.add_argument(
         "--overwrite",
         "-f",
@@ -989,7 +1271,7 @@ def setup_decrypt_parser(subparser):
     )
     subparser.add_argument(
         "--shred-passes",
-        type=int,
+        type=_shred_passes_type,
         default=3,
         help="Number of passes for secure deletion (default: 3)",
     )
@@ -1009,6 +1291,31 @@ def setup_decrypt_parser(subparser):
     )
 
     # PQC options for decryption
+    # Keystore options (gitlab#382: a file encrypted to a keystore key could
+    # be decrypted through the single-parser form only)
+    keystore_group = subparser.add_argument_group("Keystore options")
+    keystore_group.add_argument(
+        "--keystore",
+        "--keystore-path",
+        dest="keystore",
+        help="Path to the keystore file holding the PQC key",
+    )
+    keystore_group.add_argument(
+        "--keystore-password",
+        help="Password for the keystore (will prompt if not provided)",
+    )
+    keystore_group.add_argument(
+        "--keystore-password-file", help="File containing the keystore password"
+    )
+    keystore_group.add_argument(
+        "--key-id", help="ID of the keystore key (default: the ID recorded in the file)"
+    )
+    keystore_group.add_argument(
+        "--dual-encrypt-key",
+        action="store_true",
+        help="The key is dual-encrypted (normally detected from the file)",
+    )
+
     pqc_group = subparser.add_argument_group("Post-Quantum Cryptography options")
     pqc_group.add_argument("--pqc-keyfile", help="Path to load the PQC key file for decryption")
     pqc_group.add_argument(
@@ -1193,7 +1500,8 @@ def setup_rekey_parser(subparser):
     subparser.add_argument(
         "--output",
         "-o",
-        help="Output file (optional, default: rekey in-place)",
+        help="Output file (optional, default: rekey in-place). An existing file other than "
+        "the input is refused, not replaced.",
     )
 
     # Template selection group
@@ -1204,7 +1512,9 @@ def setup_rekey_parser(subparser):
     template_group.add_argument(
         "--standard",
         action="store_true",
-        help="Use standard security configuration (default)",
+        help="Use standard security configuration (default). Its two-layer cascade "
+        "(aes-256-gcm, then chacha20-poly1305) is used unless --algorithm names an "
+        "algorithm other than 'fernet' (the parser default, which the cascade replaces).",
     )
     template_group.add_argument(
         "--paranoid", action="store_true", help="Use maximum security configuration"
@@ -1221,8 +1531,18 @@ def setup_rekey_parser(subparser):
     subparser.add_argument(
         "--algorithm",
         type=str,
+        action=ExplicitAlgorithmAction,  # gitlab#411
         default=None,
-        help="New encryption algorithm (default: inherit from file). "
+        help="New encryption algorithm. Given here it is used as it is, also with "
+        "--standard or without any key-derivation option - except 'fernet', which a "
+        "profile or template replaces as on encrypt (the cascade under the default "
+        "profile and --standard, the template's cipher under --quick / --paranoid / "
+        "--template; with a key-derivation option Fernet is written). Without it and without a "
+        "key-derivation option the default profile decides: its two-layer cascade "
+        "(aes-256-gcm, then chacha20-poly1305) and its key derivation are written, "
+        "whatever the source used; with a key-derivation option the source's algorithm "
+        "is kept. rekey writes symmetric files only: a post-quantum hybrid is refused "
+        "as target, and a hybrid source needs an explicit --algorithm. "
         "Choices: " + ", ".join(sorted(all_algorithms)),
     )
 
@@ -1240,7 +1560,8 @@ def setup_rekey_parser(subparser):
         help=(
             "Enable cascade encryption. Use with --algorithm for custom chain "
             "(e.g., --cascade --algorithm aes-256-gcm,chacha20-poly1305), "
-            "or specify preset: 'standard' (AES+ChaCha), 'paranoia' (AES+ChaCha+Threefish)"
+            "or specify preset: 'standard' (AES+ChaCha), 'paranoia' (AES+ChaCha+Threefish). "
+            "For rekey, --cascade without a preset and without a chain means 'standard'."
         ),
     )
     cascade_group.add_argument(
@@ -1279,7 +1600,11 @@ def setup_rekey_parser(subparser):
         "--kdf-rounds",
         type=int,
         default=0,
-        help="Default number of rounds for all KDFs when enabled without specific rounds",
+        help=(
+            "Default number of rounds for all KDFs when enabled without specific rounds. Scrypt and Balloon "
+            "take it only on the sequential chain: the default independent-XOR derivation runs "
+            "them once (gitlab#337)"
+        ),
     )
     hash_group.add_argument(
         "--sha512-rounds",
@@ -1387,7 +1712,11 @@ def setup_rekey_parser(subparser):
         "--scrypt-rounds",
         type=int,
         default=0,
-        help="Use scrypt rounds for iterating (default when enabled: 10)",
+        help=(
+            "Scrypt rounds. The independent-XOR derivation (the default) runs scrypt once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--scrypt-n instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     scrypt_group.add_argument("--scrypt-n", type=int, help="Scrypt N parameter (CPU/memory cost)")
     scrypt_group.add_argument(
@@ -1480,7 +1809,7 @@ def setup_rekey_parser(subparser):
         "--randomx-hash-len",
         type=int,
         default=32,
-        help="RandomX output hash length in bytes (default: 32)",
+        help="RandomX output hash length in bytes (default: 32; minimum 32: a shorter output is warned about and refused by release 1.5.0)",
     )
 
     # PBKDF2 options
@@ -1489,7 +1818,9 @@ def setup_rekey_parser(subparser):
         "--pbkdf2-iterations",
         type=int,
         default=0,
-        help="Number of PBKDF2 iterations (default: 100000)",
+        help="PBKDF2 iterations of the sequential chain. Deprecated: 'encrypt' refuses the "
+        "option; 'rekey --use-xor-composition' still applies it. The default key "
+        "derivation never runs PBKDF2, and 'rekey' refuses the option there.",
     )
 
     # Balloon Hashing options
@@ -1521,7 +1852,11 @@ def setup_rekey_parser(subparser):
         "--balloon-rounds",
         type=int,
         default=0,
-        help="Number of rounds for Balloon hashing (default when enabled: 10)",
+        help=(
+            "Balloon rounds. The independent-XOR derivation (the default) runs Balloon once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--balloon-time-cost instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     balloon_group.add_argument(
         "--balloon-hash-len",
@@ -1549,13 +1884,20 @@ def setup_rekey_parser(subparser):
         "--hkdf-rounds",
         type=int,
         default=1,
-        help="Number of HKDF chained rounds (default: 1)",
+        help=(
+            "HKDF rounds (default: 1). The independent-XOR derivation (the default) runs HKDF "
+            "once and refuses a value above 1 (gitlab#337); only the sequential chain iterates it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-algorithm",
         choices=["sha224", "sha256", "sha384", "sha512"],
         default="sha256",
-        help="Hash algorithm for HKDF (default: sha256)",
+        help=(
+            "Hash algorithm for HKDF (default: sha256). The independent-XOR derivation (the "
+            "default) always uses HKDF-SHA256 and refuses another value (gitlab#387); only the "
+            "sequential chain honours it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-info",
@@ -1576,6 +1918,22 @@ def setup_rekey_parser(subparser):
         help="Permit decryption even when the file's key-derivation parameters "
         "would exceed the memory safety ceiling (a crafted file can otherwise "
         "OOM the host). Only use for files you trust.",
+    )
+    subparser.add_argument(
+        "--allow-drop-recovery",
+        action="store_true",
+        help="Confirm a rekey that re-encrypts an envelope file in full: the result "
+        "does not carry the file's recovery slots (recovery codes, passphrases, "
+        "shares). Without this flag such a rekey is refused; add new slots "
+        "afterwards with add-recovery.",
+    )
+    subparser.add_argument(
+        "--allow-drop-second-factor",
+        action="store_true",
+        help="Confirm a rekey of a file that is bound to a hardware token or a remote "
+        "pepper without giving that factor again: the result opens with the new "
+        "password alone. Without this flag such a rekey is refused; give --hsm (the "
+        "token) or --pepper (a new pepper) instead to bind the new file to a factor.",
     )
 
     # HSM plugin arguments
@@ -1602,12 +1960,17 @@ def setup_rekey_parser(subparser):
     pepper_group.add_argument(
         "--pepper",
         action="store_true",
-        help="Enable remote pepper storage for re-encrypted file.",
+        help="Bind the re-encrypted file to a NEW remote pepper, sealed under the new "
+        "password and stored on the pepper server. This is how a file that has a "
+        "remote pepper keeps one: its old pepper is sealed under the old password "
+        "and cannot be taken over (it stays on the server).",
     )
     pepper_group.add_argument(
         "--pepper-name",
         metavar="NAME",
-        help="Use an existing named pepper from the remote server.",
+        help="Use an existing named pepper from the remote server. It has to be "
+        "sealed under the NEW password; the pepper the file names is sealed under "
+        "the old one and is refused here.",
     )
 
     # Format version options
@@ -1616,7 +1979,12 @@ def setup_rekey_parser(subparser):
         "--use-xor-composition",
         action="store_true",
         default=False,
-        help="Enable XOR composition key derivation (format v10).",
+        help=(
+            "Write the re-encrypted file on the sequential XOR chain (format 13), where "
+            "scrypt/balloon/hkdf rounds are real loops. Without it a rekey with custom KDF "
+            "options, --quick or --template keeps the source file's format and topology; "
+            "the default, --standard and --paranoid templates write the latest format."
+        ),
     )
     format_group.add_argument(
         "--independent-xor",
@@ -1640,38 +2008,10 @@ def setup_rekey_parser(subparser):
     )
 
     # Password policy options
-    policy_group = subparser.add_argument_group("Password Policy")
-    policy_group.add_argument(
-        "--password-policy",
-        default="standard",
-        choices=["none", "basic", "standard", "strict"],
-        help="Password policy level for new password (default: standard)",
-    )
-    policy_group.add_argument(
-        "--min-password-length",
-        type=int,
-        help="Minimum password length override",
-    )
-    policy_group.add_argument(
-        "--min-password-entropy",
-        type=float,
-        help="Minimum password entropy override",
-    )
-    policy_group.add_argument(
-        "--strict-strength",
-        action="store_true",
-        help="Gate on the pattern-aware strength estimate instead of raw entropy",
-    )
-    policy_group.add_argument(
-        "--disable-common-password-check",
-        action="store_true",
-        help="Disable common password list check",
-    )
-    policy_group.add_argument(
-        "--custom-password-list",
-        metavar="FILE",
-        help="Path to custom common password list",
-    )
+    # gitlab#322: the new password is validated against this policy (the
+    # former group offered "strict", a level PasswordPolicy did not know, and
+    # "none"; it was also never consulted).
+    _add_password_policy_arguments(subparser)
 
     # Add keyring arguments
     _add_keyring_arguments(subparser)
@@ -1687,7 +2027,7 @@ def setup_shred_parser(subparser):
     )
     subparser.add_argument(
         "--shred-passes",
-        type=int,
+        type=_shred_passes_type,
         default=3,
         help="Number of passes for secure deletion (default: 3)",
     )
@@ -1695,7 +2035,8 @@ def setup_shred_parser(subparser):
         "--recursive",
         "-r",
         action="store_true",
-        help="Process directories recursively when shredding",
+        help="Shred a directory with its content. Without it an empty directory is removed "
+        "and a directory that is not empty is refused.",
     )
 
 
@@ -1715,8 +2056,11 @@ def setup_check_password_parser(subparser):
     subparser.add_argument(
         "--password-policy",
         default="standard",
-        choices=["none", "minimal", "basic", "standard", "paranoid"],
-        help="Policy level to evaluate against (default: standard; 'none' reports strength only)",
+        type=_policy_level_or_none,
+        metavar="LEVEL",
+        help="Policy level to evaluate against: none, minimal, basic, standard, paranoid "
+        "(default: standard; 'none' reports strength only). An invalid value is never "
+        "echoed (gitlab#322): a mis-ordered password must not land in the error text",
     )
     subparser.add_argument(
         "--strict-strength",
@@ -1742,6 +2086,15 @@ def setup_generate_password_parser(subparser):
         default=argparse.SUPPRESS,
         help="Emit the generated password as JSON on stdout instead of the "
         "on-screen display (the password is the payload; it never goes to stderr)",
+    )
+    # gitlab#322: the generated password is checked against the policy (the
+    # compat default used to be "none"); --force-password keeps a shorter
+    # requested length.
+    _add_password_policy_arguments(subparser)
+    subparser.add_argument(
+        "--force-password",
+        action="store_true",
+        help="Keep a requested length below the policy minimum (use with caution)",
     )
     subparser.add_argument(
         "length",
@@ -1864,7 +2217,11 @@ def setup_derive_password_parser(subparser):
         "HSM Options",
         "Mix a hardware-derived pepper into the KDF cascade. Reproducing "
         "the output then requires the same password, the same salt, AND "
-        "the same secret loaded on the hardware token.",
+        "the same secret loaded on the hardware token. derive-password uses the "
+        "token's response as it is (not the HKDF-normalised pepper that "
+        "encrypt records in a file), and neither the slot nor the device is "
+        "stored anywhere: note them yourself. With several tokens connected, "
+        "name one with --hsm-serial.",
     )
     hsm_group.add_argument(
         "--hsm",
@@ -1925,19 +2282,24 @@ def setup_derive_password_parser(subparser):
     # Password policy options
     subparser.add_argument(
         "--password-policy",
-        choices=["none", "basic", "standard", "strict"],
+        type=_ignored_policy_level,
+        metavar="LEVEL",
         default="none",
-        help="Password policy level (default: none for derive-password)",
+        help="No effect in derive-password (accepted for command lines written for earlier "
+        "releases; a warning is printed)",
     )
+    # 1.4 line (gitlab#401): derive-password never applied a password policy;
+    # release 1.4.9 accepted these three options with any value and ignored
+    # them. They are still accepted and ignored - the action warns.
     subparser.add_argument(
         "--min-password-length",
-        type=int,
+        type=_ignored_int,
         default=None,
         help=argparse.SUPPRESS,
     )
     subparser.add_argument(
         "--min-password-entropy",
-        type=float,
+        type=_ignored_float,
         default=None,
         help=argparse.SUPPRESS,
     )
@@ -2018,6 +2380,13 @@ def setup_recover_parser(subparser):
         "(or set OPENSSL_ENCRYPT_RECOVERY_PASSPHRASE to supply it non-interactively)",
     )
     subparser.add_argument(
+        "--allow-high-kdf-cost",
+        action="store_true",
+        help="Permit a recovery whose key-derivation parameters (summed over the "
+        "file's recovery-passphrase slots) exceed the time or memory safety "
+        "ceiling. Only use for files you trust.",
+    )
+    subparser.add_argument(
         "--json",
         action="store_true",
         help="Emit the result as JSON on stdout (human output otherwise goes to stderr)",
@@ -2051,9 +2420,38 @@ def setup_add_recovery_parser(subparser):
         # "none" is deliberately absent: it would be a second, silent bypass
         # alongside --force-password, which the refusal message actually names.
         # One documented, auditable override is enough (gitlab#149 review).
-        choices=["minimal", "basic", "standard", "paranoid"],
+        type=_policy_level_choice,
+        metavar="LEVEL",
         default="standard",
         help="Policy level the new recovery passphrase must meet (default: standard)",
+    )
+    # gitlab#405: the options that adjust the level, as on encrypt and rekey
+    # (the level alone was applied to a recovery passphrase before).
+    subparser.add_argument(
+        "--min-password-length",
+        type=_non_echoing_int,
+        metavar="N",
+        help="Minimum recovery passphrase length (may only tighten the policy level)",
+    )
+    subparser.add_argument(
+        "--min-password-entropy",
+        type=_non_echoing_float,
+        metavar="BITS",
+        help="Minimum recovery passphrase entropy in bits (may only tighten the policy level)",
+    )
+    subparser.add_argument(
+        "--strict-strength",
+        action="store_true",
+        help="Gate on the pattern-aware strength estimate instead of raw entropy",
+    )
+    subparser.add_argument(
+        "--disable-common-password-check",
+        action="store_true",
+        help="Refused for recovery passphrases (it would weaken the check); --force-password is the one override",
+    )
+    subparser.add_argument(
+        "--custom-password-list",
+        help="Path to a custom common-password list (augments the built-in list)",
     )
     subparser.add_argument("--input", "-i", required=True, help="Existing envelope file")
     subparser.add_argument("--output", "-o", required=True, help="Output file with the new slot")
@@ -2148,6 +2546,24 @@ def setup_simple_parser(subparser):
     """Set up arguments for simple commands (security-info, check-argon2, check-pqc, version)."""
     # These commands don't need any special arguments
     pass
+
+
+def _add_json_flag(subparser):
+    """Add the total-json ``--json`` flag (gitlab#268) to a converted command.
+
+    Deliberately opt-in per command, NOT part of setup_simple_parser: a
+    command that has no JSON emitter yet must keep REJECTING --json
+    (fail-closed) instead of accepting and ignoring it.
+    """
+    subparser.add_argument(
+        "--json",
+        action="store_true",
+        # SUPPRESS, not a False default: `json` is also a global option dest
+        # and argparse copies the subcommand namespace back over the parent's
+        # (same reasoning as the hand-written --json declarations above).
+        default=argparse.SUPPRESS,
+        help="Machine-readable JSON output on stdout (envelope: status/data)",
+    )
 
 
 def setup_analyze_security_parser(subparser):
@@ -2273,13 +2689,20 @@ def setup_analyze_security_parser(subparser):
         "--hkdf-rounds",
         type=int,
         default=0,
-        help="HKDF rounds (default: 1)",
+        help=(
+            "HKDF rounds (default: 1). The independent-XOR derivation (the default) runs HKDF "
+            "once and refuses a value above 1 (gitlab#337); only the sequential chain iterates it"
+        ),
     )
     kdf_group.add_argument(
         "--hkdf-hash-algorithm",
         choices=["sha256", "sha512", "sha224", "sha384"],
         default="sha256",
-        help="Hash algorithm for HKDF (default: sha256)",
+        help=(
+            "Hash algorithm for HKDF (default: sha256). The independent-XOR derivation (the "
+            "default) always uses HKDF-SHA256 and refuses another value (gitlab#387); only the "
+            "sequential chain honours it"
+        ),
     )
 
     # Encryption algorithm options
@@ -2370,6 +2793,13 @@ def setup_template_parser(subparser):
 
     # List templates
     list_parser = template_subparsers.add_parser("list", help="List available templates")
+    # --json is the total-json alias for the pre-existing --format json
+    # (gitlab#268); the emitted document keeps its frozen shape.
+    list_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Machine-readable JSON output on stdout (same document as --format json)",
+    )
     list_parser.add_argument(
         "--use-case",
         choices=["personal", "business", "compliance", "archival"],
@@ -2809,6 +3239,7 @@ def setup_identity_parser(subparser):
 
     # Show identity details
     show_parser = identity_subparsers.add_parser("show", help="Show identity details")
+    _add_json_flag(show_parser)
     show_parser.add_argument("identity_name", help="Identity name to show")
 
     # Export public identity
@@ -2978,6 +3409,13 @@ def setup_list_algorithms_parser(subparser):
         default="detailed",
         help="Output format (default: detailed)",
     )
+    subparser.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit with status 1 if any supported algorithm is unavailable in this "
+        "environment (lists the missing package and install step for each). "
+        "File-independent: validates a fresh installation.",
+    )
 
 
 def setup_hsm_parser(subparser):
@@ -3013,6 +3451,7 @@ def setup_hsm_parser(subparser):
         "fido2-status",
         help="Show FIDO2 registration status and list registered credentials",
     )
+    _add_json_flag(fido2_status_parser)
     fido2_status_parser.add_argument(
         "--rp-id",
         help="Custom Relying Party ID (default: openssl-encrypt.local)",
@@ -3099,7 +3538,10 @@ def setup_keyserver_parser(subparser):
     keyserver_subparsers.add_parser("disable", help="Disable keyserver plugin")
 
     # Status subcommand
-    keyserver_subparsers.add_parser("status", help="Show keyserver status and configuration")
+    keyserver_status_parser = keyserver_subparsers.add_parser(
+        "status", help="Show keyserver status and configuration"
+    )
+    _add_json_flag(keyserver_status_parser)
 
     # Register subcommand (no auth required)
     register_parser = keyserver_subparsers.add_parser(
@@ -3123,6 +3565,27 @@ def setup_keyserver_parser(subparser):
         "--server",
         help="Specific keyserver URL to login to (default: first configured server)",
     )
+    # gitlab#374: the account password is read from a file or prompted for;
+    # it is never taken from argv and never stored without --remember-password.
+    login_parser.add_argument(
+        "--password-file",
+        dest="keyserver_password_file",
+        metavar="PATH",
+        help="Read the account password from PATH (first line). Without it, the stored "
+        "refresh token is used, then a stored password, then an interactive prompt.",
+    )
+    login_parser.add_argument(
+        "--remember-password",
+        dest="remember_password",
+        action="store_true",
+        # gitlab#377: the flag is re-decided on every login; its absence means
+        # "forget", so a password left behind by an older build does not
+        # outlive the next login.
+        help="Store the account password (owner-only file) for later logins. Default: off. "
+        "Decided anew on every login: without this flag a previously stored password is "
+        "removed after a successful password login, even when this login used it. A login "
+        "served from the stored refresh token verifies no password and leaves it unchanged.",
+    )
 
     # Search subcommand (public, no auth)
     search_parser = keyserver_subparsers.add_parser(
@@ -3136,11 +3599,6 @@ def setup_keyserver_parser(subparser):
         "import", help="Import public key from keyserver to local store"
     )
     import_parser.add_argument("identifier", help="Fingerprint, name, or email to import")
-    import_parser.add_argument(
-        "--no-trust-prompt",
-        action="store_true",
-        help="Skip trust confirmation (dangerous)",
-    )
 
     # Upload subcommand (requires API token)
     upload_parser = keyserver_subparsers.add_parser(
@@ -3162,7 +3620,25 @@ def setup_keyserver_parser(subparser):
 
     keyserver_subparsers.add_parser("show-token", help="Show current API token (masked)")
 
-    keyserver_subparsers.add_parser("clear-token", help="Delete API token")
+    keyserver_subparsers.add_parser(
+        "clear-token",
+        help="Delete the API access token only (use 'logout' to remove everything)",
+    )
+
+    # gitlab#377: a real logout -- access token, refresh token and (by
+    # default) the stored account password; the only CLI path that reaches
+    # clear_refresh_token() / clear_password().
+    logout_parser = keyserver_subparsers.add_parser(
+        "logout",
+        help="Remove the stored access token, refresh token and account password",
+    )
+    logout_parser.add_argument(
+        "--keep-password",
+        dest="keep_password",
+        action="store_true",
+        help="Keep the stored account password (if any); remove only the tokens.",
+    )
+    _add_json_flag(logout_parser)
 
     # Cache management
     cache_clear_parser = keyserver_subparsers.add_parser(
@@ -3170,7 +3646,10 @@ def setup_keyserver_parser(subparser):
     )
     cache_clear_parser.add_argument("--force", action="store_true", help="Skip confirmation prompt")
 
-    keyserver_subparsers.add_parser("cache-stats", help="Show cache statistics")
+    keyserver_cache_stats_parser = keyserver_subparsers.add_parser(
+        "cache-stats", help="Show cache statistics"
+    )
+    _add_json_flag(keyserver_cache_stats_parser)
 
 
 def setup_telemetry_parser(subparser):
@@ -3416,6 +3895,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_encrypt_parser(encrypt_parser)
+    _add_json_flag(encrypt_parser)
 
     decrypt_parser = subparsers.add_parser(
         "decrypt",
@@ -3423,6 +3903,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_decrypt_parser(decrypt_parser)
+    _add_json_flag(decrypt_parser)
 
     rekey_parser = subparsers.add_parser(
         "rekey",
@@ -3430,6 +3911,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_rekey_parser(rekey_parser)
+    _add_json_flag(rekey_parser)
 
     armor_parser = subparsers.add_parser(
         "armor",
@@ -3437,6 +3919,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_armor_parser(armor_parser)
+    _add_json_flag(armor_parser)
 
     dearmor_parser = subparsers.add_parser(
         "dearmor",
@@ -3444,6 +3927,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_armor_parser(dearmor_parser)
+    _add_json_flag(dearmor_parser)
 
     shred_parser = subparsers.add_parser(
         "shred",
@@ -3451,6 +3935,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_shred_parser(shred_parser)
+    _add_json_flag(shred_parser)
 
     generate_password_parser = subparsers.add_parser(
         "generate-password",
@@ -3465,6 +3950,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_derive_password_parser(derive_password_parser)
+    _add_json_flag(derive_password_parser)
 
     security_info_parser = subparsers.add_parser(
         "security-info",
@@ -3472,6 +3958,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_simple_parser(security_info_parser)
+    _add_json_flag(security_info_parser)
 
     analyze_security_parser = subparsers.add_parser(
         "analyze-security",
@@ -3504,6 +3991,9 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_analyze_config_parser(analyze_config_parser)
+    # --json is the total-json alias for the pre-existing --output-format json
+    # (gitlab#268); the emitted document keeps its frozen shape.
+    _add_json_flag(analyze_config_parser)
 
     template_parser = subparsers.add_parser(
         "template",
@@ -3539,6 +4029,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_simple_parser(check_argon2_parser)
+    _add_json_flag(check_argon2_parser)
 
     check_pqc_parser = subparsers.add_parser(
         "check-pqc",
@@ -3546,6 +4037,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_simple_parser(check_pqc_parser)
+    _add_json_flag(check_pqc_parser)
 
     check_password_parser = subparsers.add_parser(
         "check-password",
@@ -3560,6 +4052,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_simple_parser(version_parser)
+    _add_json_flag(version_parser)
 
     show_version_file_parser = subparsers.add_parser(
         "show-version-file",
@@ -3567,6 +4060,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_simple_parser(show_version_file_parser)
+    _add_json_flag(show_version_file_parser)
 
     # Registry-based algorithm listing command
     if REGISTRY_AVAILABLE:
@@ -3576,6 +4070,7 @@ def build_subparser():
             formatter_class=argparse.RawTextHelpFormatter,
         )
         setup_list_algorithms_parser(list_algorithms_parser)
+        _add_json_flag(list_algorithms_parser)
 
     # Algorithm availability information (JSON output for GUI)
     if REGISTRY_AVAILABLE:
@@ -3698,6 +4193,7 @@ def build_subparser():
         formatter_class=argparse.RawTextHelpFormatter,
     )
     setup_sign_parser(sign_parser)
+    _add_json_flag(sign_parser)
 
     # Verify-signature command — verify a detached signature
     verify_signature_parser = subparsers.add_parser(

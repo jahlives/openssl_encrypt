@@ -11,6 +11,7 @@ All code in English as per project requirements.
 from typing import Dict, List, Tuple
 
 from .cipher_registry import CipherRegistry
+from .dependencies import missing_dependency_note
 from .hash_registry import HashRegistry
 from .kdf_registry import KDFRegistry
 from .kem_registry import KEMRegistry
@@ -165,9 +166,9 @@ def format_algorithm_help(category: str) -> str:
         elif info.security_level.name == "PARANOID":
             line += " [PARANOID]"
 
-        # Add unavailability note
+        # Add unavailability note naming the package and install step (gitlab#341)
         if not is_available:
-            line += " (requires additional package)"
+            line += " " + missing_dependency_note(name, category)
 
         lines.append(line)
 
@@ -259,7 +260,7 @@ def validate_algorithm_name(name: str, category: str) -> Tuple[bool, str]:
     if not registry.is_available(name):
         return (
             False,
-            f"Algorithm '{name}' is not available (requires additional package)",
+            f"Algorithm '{name}' is not available {missing_dependency_note(name, category)}",
         )
 
     return True, ""

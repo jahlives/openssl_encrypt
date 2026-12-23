@@ -333,7 +333,7 @@ class TestBufferOverflowProtection(unittest.TestCase):
         # Define basic hash config for testing
         self.basic_hash_config = {
             "sha512": 0,
-            "sha256": 0,
+            "sha256": 1000,
             "sha3_256": 0,
             "sha3_512": 0,
             "blake2b": 0,
@@ -348,7 +348,7 @@ class TestBufferOverflowProtection(unittest.TestCase):
                 "hash_len": 16,
                 "type": 2,  # Argon2id
             },
-            "pbkdf2_iterations": 1000,  # Use low value for faster tests
+            "pbkdf2_iterations": 0,  # gitlab#416: not applied on the default derivation
         }
 
     def tearDown(self):

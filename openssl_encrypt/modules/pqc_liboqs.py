@@ -89,9 +89,10 @@ class PQAlgorithm(Enum):
 # Mapping from our enum values to liboqs algorithm names
 LIBOQS_ALGORITHM_MAPPING: Dict[str, str] = {
     # KEMs
-    "ML-KEM-512": "ML_KEM_512",
-    "ML-KEM-768": "ML_KEM_768",
-    "ML-KEM-1024": "ML_KEM_1024",
+    # gitlab#365: liboqs enables the hyphenated FIPS names, not ML_KEM_*/ML_DSA_*
+    "ML-KEM-512": "ML-KEM-512",
+    "ML-KEM-768": "ML-KEM-768",
+    "ML-KEM-1024": "ML-KEM-1024",
     "Kyber512": "Kyber512",  # Legacy names still supported in liboqs
     "Kyber768": "Kyber768",
     "Kyber1024": "Kyber1024",
@@ -99,12 +100,13 @@ LIBOQS_ALGORITHM_MAPPING: Dict[str, str] = {
     "HQC-192": "HQC-192",
     "HQC-256": "HQC-256",
     # Signatures
-    "ML-DSA-44": "ML_DSA_44",
-    "ML-DSA-65": "ML_DSA_65",
-    "ML-DSA-87": "ML_DSA_87",
-    "SLH-DSA-SHA2-128F": "SLH-DSA-SHA2-128F",
-    "SLH-DSA-SHA2-192F": "SLH-DSA-SHA2-192F",
-    "SLH-DSA-SHA2-256F": "SLH-DSA-SHA2-256F",
+    "ML-DSA-44": "ML-DSA-44",
+    "ML-DSA-65": "ML-DSA-65",
+    "ML-DSA-87": "ML-DSA-87",
+    # liboqs still ships SLH-DSA under the SPHINCS+ round-3 "simple" names
+    "SLH-DSA-SHA2-128F": "SPHINCS+-SHA2-128f-simple",
+    "SLH-DSA-SHA2-192F": "SPHINCS+-SHA2-192f-simple",
+    "SLH-DSA-SHA2-256F": "SPHINCS+-SHA2-256f-simple",
     "FN-DSA-512": "Falcon-512",
     "FN-DSA-1024": "Falcon-1024",
     # MAYO and CROSS signature algorithms
@@ -325,19 +327,24 @@ class PQEncapsulator:
             )
             # Create a new KEM instance with the secret key for decapsulation
             # Use a completely isolated approach to prevent segfaults
+            kem_with_secret = None
+            freed = False
             try:
                 kem_with_secret = oqs.KeyEncapsulation(self.liboqs_algorithm, secret_key)
                 shared_secret = kem_with_secret.decap_secret(ciphertext)
+                freed = True
                 kem_with_secret.free()
                 return shared_secret
-            except Exception as original_error:
+            except Exception:
                 # Clean up and raise a completely new exception without any references
-                # to the original oqs objects that might cause segfaults
-                error_msg = str(original_error)
-                try:
-                    kem_with_secret.free()
-                except Exception:
-                    pass
+                # to the original oqs objects that might cause segfaults.
+                # OQS_KEM_free is not idempotent: never free twice (gitlab#369 review)
+                if kem_with_secret is not None and not freed:
+                    freed = True
+                    try:
+                        kem_with_secret.free()
+                    except Exception:  # nosec B110 - cleanup on the error path
+                        pass
                 # Create a clean RuntimeError without chaining to avoid oqs object references
                 raise RuntimeError("Can not decapsulate secret")
         else:
@@ -345,10 +352,36 @@ class PQEncapsulator:
             shared_secret = self.kem.decap_secret(ciphertext)
             return shared_secret
 
-    def __del__(self):
+    def close(self) -> None:
+        """Free the native KEM object exactly once (gitlab#381).
+
+        ``generate_keypair`` leaves the secret key in the binding's buffer
+        for as long as this object lives; ``free()`` cleanses it.
+        ``OQS_KEM_free`` is not idempotent, so the attribute is cleared
+        before the call and a second ``close()`` does nothing.
+        """
+        # pop is one step: two threads closing at once cannot both free it
+        kem = self.__dict__.pop("kem", None)
+        self.__dict__.setdefault("kem", None)
+        if kem is None:
+            return
+        try:
+            kem.free()
+        except Exception:  # nosec B110 - cleanup must not raise
+            pass
+
+    def __enter__(self) -> "PQEncapsulator":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
         """Clean up resources when the object is destroyed."""
-        if hasattr(self, "kem") and self.kem is not None:
-            self.kem.free()
+        try:
+            self.close()
+        except Exception:  # nosec B110 - interpreter shutdown
+            pass
 
 
 class PQSigner:
@@ -439,9 +472,13 @@ class PQSigner:
                 secret_key,
                 _expected_length(self.sig.details, "length_secret_key"),
             )
-            # Set the secret key if provided
-            self.sig.import_secret_key(secret_key)
-
+            # liboqs-python takes the secret key at construction; the old
+            # import_secret_key() no longer exists (gitlab#365)
+            signer = oqs.Signature(self.liboqs_algorithm, secret_key)
+            try:
+                return signer.sign(message)
+            finally:
+                signer.free()  # cleanse the key copy inside the binding
         signature = self.sig.sign(message)
         return signature
 
@@ -476,10 +513,36 @@ class PQSigner:
         )
         return self.sig.verify(message, signature, public_key)
 
-    def __del__(self):
+    def close(self) -> None:
+        """Free the native signature object exactly once (gitlab#381).
+
+        ``generate_keypair`` leaves the secret key in the binding's buffer
+        for as long as this object lives; ``free()`` cleanses it.
+        ``OQS_SIG_free`` is not idempotent, so the attribute is cleared
+        before the call and a second ``close()`` does nothing.
+        """
+        # pop is one step: two threads closing at once cannot both free it
+        sig = self.__dict__.pop("sig", None)
+        self.__dict__.setdefault("sig", None)
+        if sig is None:
+            return
+        try:
+            sig.free()
+        except Exception:  # nosec B110 - cleanup must not raise
+            pass
+
+    def __enter__(self) -> "PQSigner":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
         """Clean up resources when the object is destroyed."""
-        if hasattr(self, "sig") and self.sig is not None:
-            self.sig.free()
+        try:
+            self.close()
+        except Exception:  # nosec B110 - interpreter shutdown
+            pass
 
 
 # Simple usage example

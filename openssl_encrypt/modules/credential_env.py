@@ -38,6 +38,7 @@ import getpass
 import os
 from typing import Dict, Optional
 
+from .crypt_utils import prompt_password
 from .security_logger import register_consumed_secret
 
 
@@ -169,4 +170,4 @@ def resolve_credential(
     # Validated like every other channel: pressing Enter at the prompt
     # would otherwise proceed with "" while the env channel hard-errors
     # on the same value. reject_newline=False -- getpass cannot return one.
-    return validated(getpass.getpass(prompt), "interactive prompt", reject_newline=False)
+    return validated(prompt_password(prompt), "interactive prompt", reject_newline=False)

@@ -7,7 +7,6 @@ It's automatically imported by the crypt module.
 
 import logging
 import re
-import sys
 from typing import Optional
 
 # Configure logger
@@ -58,33 +57,18 @@ def apply_patches():
         original_main = crypt_cli.main
 
         def patched_main():
-            """Patched main function that handles ML-KEM algorithm names"""
-            # Store original ML-KEM algorithm name for deprecation logic
-            original_ml_kem_algorithm = None
+            """The entry point; ML-KEM names are passed on as they were typed.
 
-            # Convert ML-KEM algorithm names in command-line arguments
-            if len(sys.argv) > 1:
-                for i, arg in enumerate(sys.argv):
-                    if arg == "--algorithm" and i + 1 < len(sys.argv):
-                        algorithm = sys.argv[i + 1]
-                        if algorithm.lower().startswith("ml-kem-"):
-                            kyber_algorithm = convert_ml_kem_to_kyber(algorithm)
-                            if kyber_algorithm != algorithm:
-                                logger.info(
-                                    f"Converting '{algorithm}' to '{kyber_algorithm}' for CLI compatibility"
-                                )
-                                # Store the original ML-KEM name
-                                original_ml_kem_algorithm = algorithm
-                                sys.argv[i + 1] = kyber_algorithm
-
-            # Set the original ML-KEM algorithm as an environment variable or module attribute
-            # so the main function can access it
-            if original_ml_kem_algorithm:
-                import os
-
-                os.environ["OPENSSL_ENCRYPT_ORIGINAL_MLKEM_ALGORITHM"] = original_ml_kem_algorithm
-
-            # Call the original main function
+            gitlab#383: this wrapper used to rewrite a space-separated
+            ``--algorithm ml-kem-N-hybrid`` to the legacy ``kyberN-hybrid``
+            before the parser saw it (the ``--algorithm=NAME`` form was never
+            matched). The command line understands the ML-KEM names itself -
+            the ``=`` form has always gone through unchanged - while the
+            rewritten name was refused by the core's deprecation gate on some
+            routes (``--quick`` and the other templates), so the standard
+            spelling failed in its most common form. Nothing is rewritten any
+            more; both spellings take the route the ``=`` form always took.
+            """
             return original_main()
 
         # Apply the patch

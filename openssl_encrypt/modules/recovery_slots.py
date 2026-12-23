@@ -29,13 +29,14 @@ import json
 import os
 import secrets
 import sys
-from typing import List
+from typing import List, Optional
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .credential_env import consume_env as _shared_consume_env
-from .crypt_utils import eprint
+from .crypt_utils import eprint, prompt_password, sanitize_for_display
+from .json_output import mark_emitted
 from .secure_memory import secure_memzero
 from .secure_ops import constant_time_compare
 from .security_logger import register_consumed_secret
@@ -422,6 +423,78 @@ def unlock_passphrase_slot(slot: dict, passphrase: bytes) -> bytearray:
         secure_memzero(kek)
 
 
+def passphrase_slot_cost(slots) -> tuple:
+    """Estimate the work of trying a recovery passphrase against a slot set.
+
+    A recovery passphrase is tried against every passphrase slot in turn until
+    one unwraps, so the worst case is the SUM of the slots' Argon2id runs
+    (memory is used by one run at a time, so the peak is the maximum). The
+    parameters come from the unauthenticated header. Slots whose parameters
+    :func:`_validate_argon2_params` refuses never reach the KDF and count as
+    nothing.
+
+    Args:
+        slots: The file's ``dek_slots`` list (untrusted).
+
+    Returns:
+        tuple: ``(time_seconds, peak_memory_kb)`` over all passphrase slots.
+    """
+    from .decryption_estimator import estimate_standalone_kdf
+
+    total_seconds = 0.0
+    peak_memory_kb = 0
+    for slot in slots if isinstance(slots, list) else []:
+        if not isinstance(slot, dict) or slot.get("type") != "passphrase":
+            continue
+        params = slot.get("params")
+        argon2_params = params.get("argon2") if isinstance(params, dict) else None
+        if not isinstance(argon2_params, dict):
+            continue
+        try:
+            _validate_argon2_params(
+                argon2_params.get("time_cost"),
+                argon2_params.get("memory_cost"),
+                argon2_params.get("parallelism"),
+            )
+        except Exception:  # noqa: BLE001 - refused before the KDF, costs nothing
+            continue
+        seconds, memory_kb = estimate_standalone_kdf("argon2", argon2_params)
+        total_seconds += seconds
+        peak_memory_kb = max(peak_memory_kb, memory_kb)
+    return (total_seconds, peak_memory_kb)
+
+
+def enforce_passphrase_slot_cost(
+    slots, allow_high_kdf_cost: bool = False, interactive: Optional[bool] = None
+) -> None:
+    """Refuse a recovery-passphrase unlock whose slot set costs too much.
+
+    gitlab#339: the per-slot bounds and the slot-count cap still allow a
+    crafted file to ask for minutes of Argon2id before the slot-set MAC can
+    reject it. The summed cost goes through the same ceilings, with the same
+    override and the same interactive confirmation, as the main key
+    derivation. A set written by this program (default parameters) is far
+    below them.
+
+    Args:
+        slots: The file's ``dek_slots`` list (untrusted).
+        allow_high_kdf_cost: Explicit override (``--allow-high-kdf-cost``).
+        interactive: Whether to ask; ``None`` resolves to ``sys.stdin.isatty()``.
+
+    Raises:
+        ValidationError: Over a ceiling and neither overridden nor confirmed.
+    """
+    from .decryption_estimator import enforce_memory_ceiling, enforce_time_ceiling
+
+    total_seconds, peak_memory_kb = passphrase_slot_cost(slots)
+    enforce_memory_ceiling(
+        peak_memory_kb, allow_high_kdf_cost=allow_high_kdf_cost, interactive=interactive
+    )
+    enforce_time_ceiling(
+        total_seconds, allow_high_kdf_cost=allow_high_kdf_cost, interactive=interactive
+    )
+
+
 # --- PQC recipient recovery slots ----------------------------------------
 #
 # Wrap the DEK under a recovery recipient's ML-KEM public key (e.g. an offline
@@ -438,7 +511,9 @@ def _pqc_kek(shared_secret: bytes, salt: bytes) -> bytes:
         length=32,
         salt=bytes(salt),
         info=_PQC_INFO,
-    ).derive(bytes(shared_secret))
+    ).derive(
+        shared_secret
+    )  # gitlab#381: accepts the wipeable buffer, no copy
 
 
 def build_pqc_slot(
@@ -465,14 +540,13 @@ def build_pqc_slot(
 
     wrapper = PasswordWrapper(kem_algorithm, quiet=True)
     encapsulated_key, shared_secret = wrapper.encapsulate(recipient_public_key)
-    shared = bytearray(shared_secret)
     kek = None
     try:
         salt = secrets.token_bytes(_RECOVERY_SLOT_SALT_BYTES)
-        kek = bytearray(_pqc_kek(bytes(shared), salt))
+        kek = bytearray(_pqc_kek(shared_secret, salt))
         wrapped = wrap_dek(bytes(dek), kek)
     finally:
-        secure_memzero(shared)
+        secure_memzero(shared_secret)  # gitlab#379: the KEM result is wipeable now
         if kek is not None:
             secure_memzero(kek)
     params = {
@@ -516,13 +590,12 @@ def unlock_pqc_slot(slot: dict, recipient_private_key: bytes) -> bytearray:
     shared_secret = wrapper.decapsulate(
         base64.b64decode(params["encapsulated_key"]), recipient_private_key
     )
-    shared = bytearray(shared_secret)
     kek = None
     try:
-        kek = bytearray(_pqc_kek(bytes(shared), base64.b64decode(params["salt"])))
+        kek = bytearray(_pqc_kek(shared_secret, base64.b64decode(params["salt"])))
         return unwrap_dek(base64.b64decode(slot["wrap"]), kek)
     finally:
-        secure_memzero(shared)
+        secure_memzero(shared_secret)  # gitlab#379: the KEM result is wipeable now
         if kek is not None:
             secure_memzero(kek)
 
@@ -655,7 +728,7 @@ def _read_password(args, env_pw, prompt="Password: "):
         # supplied" here; only the new recovery channels treat blank as an error.
         pw = env_pw
     if pw is None:
-        pw = getpass.getpass(prompt)
+        pw = prompt_password(prompt)
     # surrogateescape round-trips bytes that os.environ decoded the same way, so
     # a non-UTF-8 password neither crashes nor echoes its bytes in the traceback.
     # A lone HIGH surrogate is still outside that range; refuse it value-free
@@ -727,7 +800,7 @@ def _read_recovery_passphrase(env_name, env_value, prompt):
         validated = _validated_passphrase(env_value, f"${env_name}")
         eprint(f"Using recovery passphrase from ${env_name}.")
         return validated
-    return _validated_passphrase(getpass.getpass(prompt), "interactive prompt")
+    return _validated_passphrase(prompt_password(prompt), "interactive prompt")
 
 
 def _capped(value, limit=256):
@@ -852,6 +925,51 @@ def _validated_passphrase(value, source):
     return value
 
 
+def recovery_policy_options_that_loosen(args) -> list:
+    """Policy options of an ``add-recovery`` run that weaken the selected level.
+
+    Looks only at the numeric options and the common-password switch, and
+    builds no policy (so no word list is read and nothing is printed).
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        list: Descriptions, empty when the options only tighten the level.
+    """
+    from .password_policy import PasswordPolicy
+
+    level = getattr(args, "password_policy", None) or "standard"
+    if not isinstance(level, str) or level == "none":
+        level = "standard"
+    try:
+        # the level's own values, without building a policy (no list is
+        # read, no note is printed)
+        base = PasswordPolicy.__new__(PasswordPolicy)
+        base._apply_policy_level(level)
+        common_by_default = base
+    except Exception:  # an unknown level is reported where the policy is built
+        return []
+    found = []
+    length = getattr(args, "min_password_length", None)
+    if isinstance(length, int) and not isinstance(length, bool) and length < base.min_length:
+        found.append(f"--min-password-length {length} is below the level's {base.min_length}")
+    entropy = getattr(args, "min_password_entropy", None)
+    if (
+        isinstance(entropy, (int, float))
+        and not isinstance(entropy, bool)
+        and entropy < base.min_entropy
+    ):
+        found.append(
+            f"--min-password-entropy {entropy:g} is below the level's {base.min_entropy:g}"
+        )
+    if getattr(args, "disable_common_password_check", False) is True and getattr(
+        common_by_default, "check_common_passwords", False
+    ):
+        found.append("--disable-common-password-check switches a check of the level off")
+    return found
+
+
 def _policy_checked_passphrase(value, source, args=None):
     """Blank check plus the password policy, for a passphrase being CREATED.
 
@@ -897,15 +1015,13 @@ def _policy_checked_passphrase(value, source, args=None):
     if args is None or getattr(args, "force_password", False):
         return value
 
-    from .password_policy import validate_password
-
     level = getattr(args, "password_policy", None) or "standard"
     # "none" is treated as "standard", not as an escape hatch. main_with_args
-    # back-fills password_policy="none" for namespaces that lack the
-    # attribute, so honouring it would make this check a silent no-op the day
-    # --password-policy is renamed or dropped from the subparser -- a fix that
-    # fails OPEN with nothing to notice (gitlab#149 review). --force-password
-    # is the one documented override.
+    # back-fills password_policy="standard" for namespaces that lack the
+    # attribute (it was "none" before gitlab#322); the legacy parser can still
+    # pass "none", and honouring it would make this check a silent no-op -- a
+    # fix that fails OPEN with nothing to notice (gitlab#149 review).
+    # --force-password is the one documented override.
     if level == "none":
         level = "standard"
 
@@ -915,11 +1031,55 @@ def _policy_checked_passphrase(value, source, args=None):
     # figure is raw search space while the gate is character classes. Telling
     # someone their passphrase is strong and refusing it in the same breath
     # points them straight at --force-password.
-    valid, messages = validate_password(value, policy_level=level, quiet=True)
-    if valid:
-        return value
+    # gitlab#405: the level alone used to be applied; the options that adjust
+    # it (--min-password-length, --min-password-entropy, --strict-strength,
+    # --disable-common-password-check, --custom-password-list) are honoured
+    # like they are for the main password.
+    import types
 
     from .crypt_errors import ValidationError
+    from .password_policy import policy_from_args
+
+    selected = types.SimpleNamespace(
+        password_policy=level,
+        **{
+            name: getattr(args, name, None)
+            for name in (
+                "min_password_length",
+                "min_password_entropy",
+                "strict_strength",
+                "disable_common_password_check",
+                "custom_password_list",
+            )
+        },
+    )
+    try:
+        policy = policy_from_args(selected)
+    except ValidationError:
+        # e.g. a custom common-password list that cannot be used; the reason
+        # was printed where it was found
+        eprint(
+            f"Recovery passphrase ({source}) cannot be checked: the selected password "
+            "policy cannot be applied"
+        )
+        eprint("  Use --force-password to add it anyway (not recommended).")
+        raise
+    # The options may tighten the level, never loosen it: a recovery slot
+    # opens the file like the password does, and --force-password is the one
+    # documented way to add a weaker passphrase.
+    if policy.loosened:
+        eprint(
+            f"Recovery passphrase ({source}): the password-policy options would weaken "
+            f"the {level} level ({'; '.join(policy.loosened)})."
+        )
+        eprint(
+            "  For a recovery passphrase they may only tighten it. Use --force-password "
+            "to add a passphrase the policy refuses (not recommended)."
+        )
+        raise ValidationError("Recovery passphrase policy options weaken the policy")
+    valid, messages = policy.validate_password(value, quiet=True)
+    if valid:
+        return value
 
     # Unconditional, including under --quiet: a refusal the user cannot see
     # the reason for is a refusal they will bypass. The messages are canned
@@ -929,7 +1089,8 @@ def _policy_checked_passphrase(value, source, args=None):
     # on a stream that reaches scrollback and the GUI's debug log.
     eprint(f"Recovery passphrase ({source}) does not meet the {level} password policy:")
     for message in messages:
-        eprint(f"  - {message}")
+        if not message.startswith(("Password strength:", "Password weakness:")):
+            eprint(f"  - {message}")
     eprint(
         "  A recovery slot is another wrapping of the same file key, so the "
         "file is only as strong as its weakest slot."
@@ -979,47 +1140,149 @@ def _recover_kwargs_from_args(args):
     return {}
 
 
+# The complete stdout payload of the credential-free `list-recovery --json`
+# listing. The stdout-leak lint (test_no_stdout_leaks.py) authorizes the
+# print() call by its exact source text, but since gitlab#278 the payload is
+# built in _slot_doc, outside that text — so the field set is pinned here
+# instead: _slot_doc filters its output through this tuple, and
+# test_stdout_payload_pinning_280.py pins the tuple's contents. Growing the
+# listing's payload therefore always shows up as an edit to this constant
+# (a reviewable security decision), never as a silent ride-along (gitlab#280).
+SLOT_DOC_KEYS = ("id", "id_truncated", "type", "key_id", "threshold", "num_shares")
+
+
+# The complete top-level key set of the list-recovery --json document,
+# fail-closed like the per-slot SLOT_DOC_KEYS: a conditional key added under
+# a branch the tests don't exercise is filtered out unless pinned here
+# (gitlab#280 confirmation review, F5).
+LISTING_DOC_KEYS = ("metadata_authenticated", "slots", "truncated")
+
+
+def _kofn_int(value) -> bool:
+    """True if a K-of-N header value is a plain int in the format's range.
+
+    list_recovery_slots already validates these, but this module's rendering
+    convention is that the output boundary de-fangs untrusted header data
+    itself — a future producer, a second caller, or a partial revert of the
+    core validation must not put an unsanitized header string (or an absurd
+    numeric literal) straight into --json or a terminal line (gitlab#280).
+    Bools are excluded (int subclass, wrong shape); the 2..255 bound is the
+    creation invariant the core check enforces.
+    """
+    return isinstance(value, int) and not isinstance(value, bool) and 2 <= value <= 255
+
+
+def _kofn_pair(s) -> bool:
+    """True if slot ``s`` carries a renderable K-of-N pair (K <= N)."""
+    threshold, num_shares = s.get("threshold"), s.get("num_shares")
+    return _kofn_int(threshold) and _kofn_int(num_shares) and threshold <= num_shares
+
+
+def _slot_doc(s):
+    """Build the --json document for one slot, filtered through SLOT_DOC_KEYS.
+
+    Args:
+        s: One slot dict as surfaced by list_recovery_slots (untrusted
+            header data, already value-validated there).
+
+    Returns:
+        dict: The stdout-safe slot document; never carries a key outside
+            SLOT_DOC_KEYS.
+    """
+    # Full key_id, not the 16-char display truncation of the human view: a
+    # machine consumer needs the whole value.
+    raw_id = s.get("id")
+    doc = {
+        "id": _capped(raw_id),
+        "type": _capped(s.get("type")),
+        "key_id": _capped(s.get("key_id")),
+    }
+    # gitlab#256 (F6): a consumer must be able to tell a truncated id from a
+    # full one — remove-recovery accepts exactly this 256-char listed form
+    # for a longer stored id, refusing prefix collisions as ambiguous.
+    if isinstance(raw_id, str) and len(raw_id) > 256:
+        doc["id_truncated"] = True
+    # Present only for shamir slots (creatable on the 1.5.x line, listable
+    # here). Re-validated as plain ints at this boundary (gitlab#280); both
+    # keys required so a future producer setting one alone cannot emit a
+    # partial pair from attacker-authored input.
+    if _kofn_pair(s):
+        doc["threshold"] = s["threshold"]
+        doc["num_shares"] = s["num_shares"]
+    # Fail closed: whatever the builder above comes to hold, only pinned
+    # keys leave this function (gitlab#280).
+    return {k: doc[k] for k in SLOT_DOC_KEYS if k in doc}
+
+
 def list_recovery_cli(args) -> None:
     """`list-recovery`: print the recovery slots in a file (no credential)."""
     from .crypt_core import list_recovery_slots
 
     slots = list_recovery_slots(args.input)
     if getattr(args, "json", False):
-        # Full key_id, not the 16-char display truncation below: a machine
-        # consumer needs the whole value.
-        print(
-            json.dumps(
-                {
-                    "slots": [
-                        {
-                            "id": _capped(s.get("id")),
-                            "type": _capped(s.get("type")),
-                            "key_id": _capped(s.get("key_id")),
-                        }
-                        for s in slots
-                    ]
-                },
-                indent=2,
-            )
-        )
+        # metadata_authenticated: the listing is credential-free, so nothing
+        # in it is verified until decrypt (the slot set incl. K-of-N is
+        # MAC-bound to the DEK). The human view says so in prose; the machine
+        # document says so in-band, so a consumer can gate destructive advice
+        # (e.g. "discard surplus shares") on it — a tampered header that
+        # under-reports N must not cost a user their remaining shares
+        # (gitlab#280). Slots are capped at the format's MAX_DEK_SLOTS bound
+        # with an explicit marker, so a capped listing can never read as
+        # complete (gitlab#279). Top-level keys are pinned by
+        # TestUnauthenticatedMarker, per-slot keys by SLOT_DOC_KEYS; all are
+        # declared in the capabilities manifest json_fields.
+        listing_doc = {
+            "metadata_authenticated": False,
+            "slots": [_slot_doc(s) for s in slots[:MAX_DEK_SLOTS]],
+        }
+        if len(slots) > MAX_DEK_SLOTS:
+            listing_doc["truncated"] = True
+        # Fail closed at the top level too (mirrors _slot_doc's per-slot
+        # filter): only pinned keys leave this function (review F5).
+        listing_doc = {k: listing_doc[k] for k in LISTING_DOC_KEYS if k in listing_doc}
+        print(json.dumps(listing_doc, indent=2))
+        mark_emitted()
         sys.stdout.flush()
         return
     if not slots:
         eprint("No recovery slots on this file.")
         return
-    eprint(f"{len(slots)} recovery slot(s):")
+    if len(slots) > MAX_DEK_SLOTS:
+        # Same bound as the JSON path and the unlock paths (which refuse
+        # >MAX_DEK_SLOTS): a crafted header must not flood the terminal
+        # either (gitlab#279). The core listing caps materialization at
+        # MAX_DEK_SLOTS + 1, so the exact claimed count is unknown here —
+        # never present the capped length as the file's slot count
+        # (review F1).
+        eprint(
+            f"more than {MAX_DEK_SLOTS} recovery slot(s); " f"showing the first {MAX_DEK_SLOTS}:"
+        )
+        slots = slots[:MAX_DEK_SLOTS]
+    else:
+        eprint(f"{len(slots)} recovery slot(s):")
+    # The listing needs no credential, so nothing below is authenticated: the
+    # slot set (incl. K-of-N) is MAC-bound to the DEK and checked only when
+    # the file is actually unlocked (gitlab#278 review).
+    eprint("  (slot metadata is read from the unauthenticated file header;")
+    eprint("   it is verified only when the file is decrypted)")
     for s in slots:
         # These come verbatim from the plaintext file header, i.e. from whoever
         # authored the file. Listing a file requires no credential, so raw
         # output here would let a crafted file emit ANSI escapes and newlines
         # into the operator's terminal, and an over-long or non-string value
-        # would garble or crash the listing.
+        # would garble or crash the listing. _display_safe strips controls but
+        # keeps spaces, so the values are additionally quoted with json.dumps
+        # (escapes embedded quotes) — otherwise an id like
+        # 'x  type=shamir (2 of 3)' would forge the structured suffix.
         slot_id = _display_safe(s.get("id"))
         slot_type = _display_safe(s.get("type"))
         key_id = _display_safe(s.get("key_id"))
-        line = f"  id={slot_id}  type={slot_type}"
+        line = f"  id={json.dumps(slot_id)}  type={json.dumps(slot_type)}"
+        if _kofn_pair(s):
+            # Re-validated as plain ints at this boundary (gitlab#280).
+            line += f" ({s['threshold']} of {s['num_shares']})"
         if key_id:
-            line += f"  key_id={key_id[:16]}..."
+            line += f"  key_id={json.dumps(key_id[:16] + '...')}"
         eprint(line)
 
 
@@ -1038,13 +1301,16 @@ def recover_cli(args) -> None:
         input_file=args.input,
         output_file=args.output,
         quiet=getattr(args, "quiet", False),
+        # gitlab#339: the refusal of an expensive slot set names this flag
+        allow_high_kdf_cost=bool(getattr(args, "allow_high_kdf_cost", False)),
         **kwargs,
     )
     if getattr(args, "json", False):
         print(json.dumps({"output": args.output}, indent=2))
+        mark_emitted()
         sys.stdout.flush()
     else:
-        eprint(f"Recovered to: {args.output}")
+        eprint(f"Recovered to: {sanitize_for_display(str(args.output))}")
 
 
 def add_recovery_cli(args) -> None:
@@ -1072,6 +1338,14 @@ def add_recovery_cli(args) -> None:
     # (indefinitely, for a GUI subprocess) only to fail with a usage error
     # afterwards.
     code_out = getattr(args, "recovery_code_out", None)
+    if add_passphrase and not getattr(args, "force_password", False):
+        _weaker = recovery_policy_options_that_loosen(args)
+        if _weaker:
+            raise ValueError(
+                "the password-policy options would weaken the policy for the recovery "
+                f"passphrase ({'; '.join(_weaker)}); they may only tighten it. Use "
+                "--force-password to add a passphrase the policy refuses"
+            )
     if add_code and add_passphrase:
         raise ValueError("Specify only one of --add-code or --add-passphrase")
     if not add_code and not add_passphrase:
@@ -1131,8 +1405,8 @@ def add_recovery_cli(args) -> None:
             phrase = _policy_checked_passphrase(env_phrase, f"${ADD_RECOVERY_PASSPHRASE_ENV}", args)
             slot_source = f"passphrase from ${ADD_RECOVERY_PASSPHRASE_ENV}"
         else:
-            p1 = getpass.getpass("New recovery passphrase: ")
-            p2 = getpass.getpass("Confirm recovery passphrase: ")
+            p1 = prompt_password("New recovery passphrase: ")
+            p2 = prompt_password("Confirm recovery passphrase: ")
             if p1 != p2:
                 raise ValueError("Recovery passphrases do not match")
             # Same validation as the env path: two Enter presses would otherwise
@@ -1187,12 +1461,13 @@ def add_recovery_cli(args) -> None:
         if generated_code is not None:
             doc["recovery_code_written_to"] = code_out
         print(json.dumps(doc, indent=2))
+        mark_emitted()
         sys.stdout.flush()
         return
 
     # Name the credential source: an unintended env-driven path must be visible
     # rather than reported as a bare "slot added".
-    eprint(f"Recovery slot added ({slot_source}); wrote: {args.output}")
+    eprint(f"Recovery slot added ({slot_source}); wrote: {sanitize_for_display(str(args.output))}")
     if generated_code is not None:
         if code_out:
             # The caller named a private destination, which is the strongest
@@ -1234,6 +1509,10 @@ def remove_recovery_cli(args) -> None:
     )
     if getattr(args, "json", False):
         print(json.dumps({"output": args.output, "removed_slot_id": args.slot_id}, indent=2))
+        mark_emitted()
         sys.stdout.flush()
     else:
-        eprint(f"Removed recovery slot {args.slot_id!r}; wrote: {args.output}")
+        eprint(
+            f"Removed recovery slot {args.slot_id!r}; wrote: "
+            f"{sanitize_for_display(str(args.output))}"
+        )

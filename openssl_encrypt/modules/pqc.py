@@ -23,11 +23,71 @@ from .algorithm_warnings import (
     is_deprecated,
     warn_deprecated_algorithm,
 )
-from .crypt_utils import eprint
+from .crypt_utils import eprint, sanitize_for_display
+from .debug_redaction import debug_secret
 from .secure_memory import SecureBytes, secure_memzero, secure_string
 
 # Set up module-level logger
 logger = logging.getLogger(__name__)
+
+#: gitlab#363: the ONE definition of the symmetric data ciphers the PQC hybrid
+#: path dispatches (``PQCipher.encrypt``/``decrypt`` and the liboqs adapter).
+#: ``pqc_adapter.SUPPORTED_DATA_CIPHERS``, the refusal texts and both
+#: ``--encryption-data`` parsers derive from it.
+#: Adding a name here without a dispatch branch does not enable it: the
+#: dispatch still fails closed (gitlab#295 / gitlab#356).
+PQC_DATA_CIPHERS: Tuple[str, ...] = (
+    "aes-gcm",
+    "chacha20-poly1305",
+    "xchacha20-poly1305",
+    "aes-gcm-siv",
+    "aes-siv",
+    "aes-ocb3",
+)
+
+#: The ``--encryption-data`` choices of the main parser, sorted by name (the
+#: order that parser has always listed them in).
+PQC_CLI_DATA_CIPHERS: Tuple[str, ...] = tuple(sorted(PQC_DATA_CIPHERS))
+
+#: The ``encrypt`` subparser never offered the deprecated aes-ocb3 and still
+#: does not.
+PQC_SUBPARSER_DATA_CIPHERS: Tuple[str, ...] = tuple(
+    cipher for cipher in PQC_CLI_DATA_CIPHERS if cipher != "aes-ocb3"
+)
+
+#: gitlab#385: text of the refusal when the XChaCha20-Poly1305 implementation
+#: cannot be loaded (it used to be replaced by ChaCha20-Poly1305 silently).
+_XCHACHA_UNAVAILABLE = (
+    "The xchacha20-poly1305 data cipher is not available in this installation; "
+    "refusing to substitute ChaCha20-Poly1305 for it"
+)
+
+#: Labels a 1.4.x PQC writer could record while the bytes were AES-GCM
+#: (WRITER_SPEC_RESOLUTION.md W-24).
+W24_MISLABELLED_14X_LABELS = frozenset(
+    {"threefish-512", "threefish-1024", "fernet", "camellia", "aes-ocb3"}
+)
+
+#: The W-24 labels that are NOT a real cipher on this line: they are explicit
+#: aliases of AES-GCM here (gitlab#380), in the adapter and in the native
+#: ``PQCipher`` dispatch alike. (aes-ocb3 is a real cipher on 1.4.x.)
+W24_AES_GCM_ALIAS_LABELS = W24_MISLABELLED_14X_LABELS - frozenset(PQC_DATA_CIPHERS)
+
+
+def unknown_label_warning(label) -> None:
+    """Say that a PQC data-cipher label is read as AES-GCM (1.4 line, decryption only).
+
+    Args:
+        label: The label from the file header (untrusted: escaped and cut).
+    """
+    message = (
+        "WARNING: this file records the PQC data cipher "
+        f"'{sanitize_for_display(str(label)):.40}', which this release does not "
+        "know; reading it as AES-GCM, as releases up to 1.4.9 did. Re-encrypt the "
+        "file (release 1.5 refuses such a label)."
+    )
+    logger.warning(message)
+    eprint(message)
 
 
 def public_key_part(private_key: bytes) -> bytes:
@@ -526,9 +586,46 @@ class PQCipher:
         # All Kyber/ML-KEM/HQC algorithms are KEM algorithms
         self.is_kem = any(x in self.algorithm_name.lower() for x in ["kyber", "ml-kem", "hqc"])
 
+    def _aes_gcm_for_w24_alias_or_refuse(self, symmetric_key, operation: str):
+        """Return AES-GCM for a W-24 alias label; refuse every other unknown label.
+
+        The native dispatch used to substitute AES-GCM for ANY label it did not
+        know (gitlab#363, the 1.4.x half of gitlab#295): bytes that disagree
+        with the cipher the metadata records. The W-24 labels are the one
+        documented exception on this line (gitlab#380).
+
+        Args:
+            symmetric_key: The derived symmetric key.
+            operation: "encryption" or "decryption", for the message.
+
+        Returns:
+            An AES-GCM cipher object for a W-24 alias label.
+
+        Raises:
+            ValueError: If the label is not a W-24 alias.
+        """
+        if isinstance(self.encryption_data, str) and (
+            self.encryption_data in W24_AES_GCM_ALIAS_LABELS
+        ):
+            return self.AESGCM(symmetric_key)
+        if operation == "decryption" and isinstance(self.encryption_data, str):
+            # 1.4 line (maintainer rule 2026-12-20: nothing 1.4.9 decrypts may
+            # stop decrypting here). Releases up to 1.4.9 READ any label they
+            # did not know as AES-GCM, and wrote AES-GCM bytes under it, so a
+            # file whose header carries such a label (written through the API)
+            # decrypted there. AES-GCM authenticates: bytes that are not
+            # AES-GCM under this key still fail. Encryption stays refused.
+            unknown_label_warning(self.encryption_data)
+            return self.AESGCM(symmetric_key)
+        shown = sanitize_for_display(str(self.encryption_data))[:40]
+        raise ValueError(
+            f"Unsupported encryption_data cipher '{shown}' for PQC hybrid {operation}; "
+            f"supported: {', '.join(PQC_DATA_CIPHERS)}"
+        )
+
     def _derive_symmetric_key(
         self,
-        shared_secret: bytes,
+        shared_secret: Union[bytes, bytearray],
         key_length: int = 32,
         kem_ciphertext: bytes = None,
     ) -> bytes:
@@ -559,6 +656,9 @@ class PQCipher:
 
         Args:
             shared_secret: Raw shared secret from KEM encapsulation/decapsulation.
+                HKDF and SHA-256 accept the bytearray-backed SecureBytes
+                container directly, so callers pass it without a bytes() copy
+                (gitlab#379).
             key_length: Desired key length in bytes (default 32 for AES-256).
             kem_ciphertext: The KEM encapsulation ciphertext; required for
                 format_version >= 14, ignored below.
@@ -638,7 +738,7 @@ class PQCipher:
                     eprint(f"Available methods: {dir(kem)}")
             raise
 
-    def encapsulate_only(self, public_key: bytes) -> Tuple[bytes, bytes]:
+    def encapsulate_only(self, public_key: bytes) -> Tuple[bytearray, bytes]:
         """
         Perform KEM encapsulation only (without data encryption).
 
@@ -649,11 +749,13 @@ class PQCipher:
             public_key (bytes): Recipient's public key
 
         Returns:
-            Tuple[bytes, bytes]: (shared_secret, encapsulated_key)
+            Tuple[bytearray, bytes]: (shared_secret, encapsulated_key). The
+            shared secret is a wipeable SecureBytes (bytearray subclass):
+            secure_memzero() on it is a real in-place wipe (gitlab#379).
 
         Note:
-            Caller is responsible for secure memory handling of shared_secret.
-            Use SecureBytes and call secure_memzero() after use.
+            Caller is responsible for secure memory handling of shared_secret:
+            call secure_memzero() on it after use.
         """
         if not self.is_kem:
             raise ValueError("This method is only supported for KEM algorithms")
@@ -662,8 +764,13 @@ class PQCipher:
 
         try:
             with oqs.KeyEncapsulation(self.algorithm_name) as kem:
-                # Encapsulate to get shared secret
-                encapsulated_key, shared_secret = kem.encap_secret(public_key)
+                # Encapsulate to get shared secret. The binding returns it as
+                # immutable bytes - that first object cannot be wiped in place
+                # and is an unavoidable residual (gitlab#329); copy it into a
+                # SecureBytes at once and drop the bytes reference (gitlab#379).
+                encapsulated_key, raw_shared_secret = kem.encap_secret(public_key)
+                shared_secret = SecureBytes(raw_shared_secret)
+                del raw_shared_secret
 
                 if self.debug:
                     logger.debug(
@@ -682,7 +789,7 @@ class PQCipher:
                 secure_memzero(shared_secret)
             raise ValueError(f"KEM encapsulation failed: {e}")
 
-    def decapsulate_only(self, encapsulated_key: bytes, private_key: bytes) -> bytes:
+    def decapsulate_only(self, encapsulated_key: bytes, private_key: bytes) -> bytearray:
         """
         Perform KEM decapsulation only (without data decryption).
 
@@ -694,11 +801,13 @@ class PQCipher:
             private_key (bytes): Recipient's private key
 
         Returns:
-            bytes: Shared secret
+            bytearray: Shared secret as a wipeable SecureBytes (bytearray
+            subclass): secure_memzero() on it is a real in-place wipe
+            (gitlab#379).
 
         Note:
-            Caller is responsible for secure memory handling.
-            Use SecureBytes and call secure_memzero() after use.
+            Caller is responsible for secure memory handling: call
+            secure_memzero() on the result after use.
         """
         if not self.is_kem:
             raise ValueError("This method is only supported for KEM algorithms")
@@ -708,8 +817,13 @@ class PQCipher:
         try:
             # Create KeyEncapsulation with private key
             with oqs.KeyEncapsulation(self.algorithm_name, private_key) as kem:
-                # Decapsulate to recover shared secret (only takes encapsulated_key)
-                shared_secret = kem.decap_secret(encapsulated_key)
+                # Decapsulate to recover shared secret (only takes encapsulated_key).
+                # As in encapsulate_only(): the binding's bytes result is an
+                # unavoidable residual; copy it into SecureBytes at once and drop
+                # the bytes reference (gitlab#379).
+                raw_shared_secret = kem.decap_secret(encapsulated_key)
+                shared_secret = SecureBytes(raw_shared_secret)
+                del raw_shared_secret
 
                 if self.debug:
                     logger.debug(f"KEM decapsulation: shared_secret={len(shared_secret)} bytes")
@@ -746,6 +860,20 @@ class PQCipher:
             logger.debug(f"ENCRYPT:PQC_KEM Input data length: {len(data)} bytes")
             logger.debug(f"ENCRYPT:PQC_KEM Symmetric encryption: {self.encryption_data}")
 
+        # gitlab#385: a label that encryption will refuse is refused before the
+        # KEM step instead of after it. Encryption only: decryption keeps
+        # reading every label releases up to 1.4.9 read (see
+        # _aes_gcm_for_w24_alias_or_refuse).
+        if not isinstance(self.encryption_data, str) or (
+            self.encryption_data not in PQC_DATA_CIPHERS
+            and self.encryption_data not in W24_AES_GCM_ALIAS_LABELS
+        ):
+            raise ValueError(
+                "Unsupported encryption_data cipher "
+                f"'{sanitize_for_display(str(self.encryption_data)):.40}' for PQC hybrid "
+                f"encryption; supported: {', '.join(PQC_DATA_CIPHERS)}"
+            )
+
         # SECURITY (CRIT-1): Test environment detection has been removed.
         # All encryptions now use real PQC KEM regardless of environment.
         shared_secret = None
@@ -754,14 +882,22 @@ class PQCipher:
         try:
             # Use PQC KEM to establish a shared secret
             with oqs.KeyEncapsulation(self.algorithm_name) as kem:
-                # Encapsulate a shared secret with the public key
-                encapsulated_key, shared_secret = kem.encap_secret(public_key)
+                # Encapsulate a shared secret with the public key. The binding
+                # returns the shared secret as immutable bytes: that first
+                # object cannot be wiped in place and is an unavoidable
+                # residual (gitlab#329); copy it into a SecureBytes at once and
+                # drop the bytes reference so the `finally` wipe below is a
+                # real in-place wipe (gitlab#379).
+                encapsulated_key, raw_shared_secret = kem.encap_secret(public_key)
+                shared_secret = SecureBytes(raw_shared_secret)
+                del raw_shared_secret
 
                 # Derive symmetric key from shared secret. M2 [MEM-1]: hold it in
                 # SecureBytes (as the decrypt path already does) so secure_memzero
                 # in `finally` wipes the actual AES key rather than a copy — the
                 # bytes returned by _derive_symmetric_key are immutable and cannot
-                # be wiped in place.
+                # be wiped in place. HKDF / SHA-256 take the bytearray-backed
+                # container directly (gitlab#379).
                 symmetric_key = SecureBytes(
                     self._derive_symmetric_key(shared_secret, kem_ciphertext=encapsulated_key)
                 )
@@ -775,12 +911,14 @@ class PQCipher:
                 elif self.encryption_data == "chacha20-poly1305":
                     cipher = self.ChaCha20Poly1305(symmetric_key)
                 elif self.encryption_data == "xchacha20-poly1305":
+                    # gitlab#385: no silent substitution. If the XChaCha
+                    # implementation cannot be loaded, writing ChaCha20-Poly1305
+                    # bytes under this label is refused.
                     try:
                         from openssl_encrypt.modules.crypt_core import XChaCha20Poly1305
-
-                        cipher = XChaCha20Poly1305(symmetric_key)
-                    except ImportError:
-                        cipher = self.ChaCha20Poly1305(symmetric_key)
+                    except ImportError as import_error:
+                        raise ValueError(_XCHACHA_UNAVAILABLE) from import_error
+                    cipher = XChaCha20Poly1305(symmetric_key)
                 elif self.encryption_data == "aes-gcm-siv":
                     cipher = self.AESGCMSIV(symmetric_key)
                 elif self.encryption_data == "aes-siv":
@@ -788,7 +926,10 @@ class PQCipher:
                 elif self.encryption_data == "aes-ocb3":
                     cipher = self.AESOCB3(symmetric_key)
                 else:
-                    cipher = self.AESGCM(symmetric_key)
+                    # gitlab#363: fail closed. Only the W-24 labels are AES-GCM
+                    # here, and explicitly so (gitlab#380); any other unknown
+                    # label used to be encrypted with AES-GCM silently.
+                    cipher = self._aes_gcm_for_w24_alias_or_refuse(symmetric_key, "encryption")
 
                 # AES-SIV has a different API: encrypt(data, [associated_data])
                 if self.encryption_data == "aes-siv":
@@ -901,10 +1042,14 @@ class PQCipher:
                 legacy bare-SHA256 scheme regardless of format_version (used
                 by the compatibility retry in decrypt()).
         """
-        logger.debug(
-            f"DECRYPT:PQC_KEM decrypt() called with encrypted_data length: {len(encrypted_data)}"
-        )
-        logger.debug(f"DECRYPT:PQC_KEM encrypted_data starts with: {encrypted_data[:50]}")
+        if self.debug:
+            logger.debug(
+                f"DECRYPT:PQC_KEM decrypt() called with encrypted_data length: {len(encrypted_data)}"
+            )
+            # The payload head can contain plaintext for legacy TESTDATA-form
+            # files: render it through the redaction chokepoint only
+            # (gitlab#304 security review, finding 4).
+            logger.debug(debug_secret("DECRYPT:PQC_KEM encrypted_data head", encrypted_data[:50]))
 
         if not self.is_kem:
             raise ValueError("This method is only supported for KEM algorithms")
@@ -936,7 +1081,7 @@ class PQCipher:
                     logger.debug(f"DECRYPT:PQC_KEM encrypted_data length: {len(encrypted_data)}")
                     logger.debug(f"DECRYPT:PQC_KEM kem_ciphertext_size: {kem_ciphertext_size}")
                     logger.debug(
-                        f"DECRYPT:PQC_KEM encrypted_data starts with: {encrypted_data[:50]}"
+                        debug_secret("DECRYPT:PQC_KEM encrypted_data head", encrypted_data[:50])
                     )
 
                 # SECURITY (CRIT-1 / issue #54): the legacy TESTDATA and
@@ -980,7 +1125,7 @@ class PQCipher:
 
                 if self.debug:
                     logger.debug(
-                        f"DECRYPT:PQC_KEM Encapsulated key starts with: {encapsulated_key[:20]}"
+                        debug_secret("DECRYPT:PQC_KEM encapsulated key head", encapsulated_key[:20])
                     )
 
                 # Legacy TESTDATA embedded in encapsulated_key slot (opt-in only)
@@ -1061,25 +1206,38 @@ class PQCipher:
                             hashlib.sha256(secure_input).digest()[:shared_secret_len]
                         )
                 else:
-                    # Standard KEM decapsulation (production path)
+                    # Standard KEM decapsulation (production path). The
+                    # binding's bytes result is an unavoidable residual
+                    # (gitlab#329); copy it into a SecureBytes at once and drop
+                    # the bytes reference so every later wipe is a real
+                    # in-place wipe (gitlab#379).
                     try:
-                        shared_secret = kem.decap_secret(encapsulated_key)
+                        raw_shared_secret = kem.decap_secret(encapsulated_key)
+                        shared_secret = SecureBytes(raw_shared_secret)
+                        del raw_shared_secret
                     except Exception as e1:
                         if self.debug:
                             logger.debug(f"decap_secret failed: {e1}")
 
                         # Try decaps_cb if available as alternative API
                         if hasattr(kem, "decaps_cb") and callable(kem.decaps_cb):
+                            shared_secret_buffer = bytearray(shared_secret_len)
                             try:
-                                shared_secret_buffer = bytearray(shared_secret_len)
                                 result = kem.decaps_cb(
                                     shared_secret_buffer, encapsulated_key, private_key
                                 )
                                 if result == 0:  # Success
-                                    shared_secret = bytes(shared_secret_buffer)
+                                    # Keep it wipeable: SecureBytes instead of
+                                    # the former immutable bytes() copy
+                                    # (gitlab#379).
+                                    shared_secret = SecureBytes(shared_secret_buffer)
                             except Exception as e2:
                                 if self.debug:
                                     logger.debug(f"decaps_cb failed: {e2}")
+                            finally:
+                                # the out-parameter may hold the secret even if the
+                                # callback raised (gitlab#379 review)
+                                secure_memzero(shared_secret_buffer)
 
                     # SECURITY (CRIT-3): Do NOT fall back to simulation mode
                     # when real decapsulation fails. Raise an error instead.
@@ -1091,20 +1249,22 @@ class PQCipher:
 
                 # No need to log shared secret details
 
-                # Convert to bytes if still bytearray
-                if isinstance(shared_secret, bytearray):
-                    shared_secret = bytes(shared_secret)
-
-                # Derive the symmetric key using secure memory operations
-                with SecureBytes(shared_secret) as secure_shared_secret:
+                # Derive the symmetric key using secure memory operations. The
+                # shared secret already lives in a SecureBytes (both the
+                # production and the legacy simulation branch above); the
+                # former "convert to bytes" step and the
+                # bytes(secure_shared_secret) copies handed to SHA-256 / HKDF
+                # each left an unwiped copy of the shared secret in the heap
+                # (gitlab#379). Both KDFs take the bytearray-backed container
+                # directly; the `with` wipes it as soon as the key is derived,
+                # and the `finally` below is then an idempotent second wipe.
+                with shared_secret as secure_shared_secret:
                     if legacy_kem_kdf:
-                        symmetric_key = SecureBytes(
-                            hashlib.sha256(bytes(secure_shared_secret)).digest()
-                        )
+                        symmetric_key = SecureBytes(hashlib.sha256(secure_shared_secret).digest())
                     else:
                         symmetric_key = SecureBytes(
                             self._derive_symmetric_key(
-                                bytes(secure_shared_secret),
+                                secure_shared_secret,
                                 kem_ciphertext=encapsulated_key,
                             )
                         )
@@ -1136,7 +1296,9 @@ class PQCipher:
                                         metadata_encryption_data = metadata["encryption_data"]
                             except Exception as e:
                                 if not self.quiet:
-                                    eprint(f"Error extracting encryption_data from metadata: {e}")
+                                    eprint(
+                                        f"Error extracting encryption_data from metadata: {sanitize_for_display(str(e)):.200}"
+                                    )
                     except Exception as e:
                         # Ignore extraction errors
                         pass
@@ -1145,10 +1307,14 @@ class PQCipher:
                 if metadata_encryption_data and self.encryption_data != metadata_encryption_data:
                     if not self.quiet:
                         eprint(
-                            f"Error: Encryption data mismatch - provided '{self.encryption_data}' but metadata has '{metadata_encryption_data}'"
+                            "Error: Encryption data mismatch - provided "
+                            f"'{sanitize_for_display(str(self.encryption_data)):.40}' but metadata "
+                            f"has '{sanitize_for_display(str(metadata_encryption_data)):.40}'"
                         )
                     raise ValueError(
-                        f"Encryption data algorithm mismatch: provided '{self.encryption_data}' but metadata has '{metadata_encryption_data}'"
+                        "Encryption data algorithm mismatch: provided "
+                        f"'{sanitize_for_display(str(self.encryption_data)):.40}' but metadata has "
+                        f"'{sanitize_for_display(str(metadata_encryption_data)):.40}'"
                     )
 
                 # Select the appropriate cipher based on encryption_data
@@ -1181,12 +1347,8 @@ class PQCipher:
                 elif self.encryption_data == "aes-ocb3":
                     cipher = self.AESOCB3(symmetric_key)
                 else:
-                    # Default to AES-GCM for unknown algorithms
-                    if not self.quiet:
-                        eprint(
-                            f"Unknown encryption algorithm {self.encryption_data}, falling back to aes-gcm"
-                        )
-                    cipher = self.AESGCM(symmetric_key)
+                    # gitlab#363: fail closed (see encrypt)
+                    cipher = self._aes_gcm_for_w24_alias_or_refuse(symmetric_key, "decryption")
                 # SECURITY (CRIT-1): Empty ciphertext recovery and negative
                 # test pattern detection have been removed from production code.
                 if len(ciphertext) == 0:
@@ -1233,7 +1395,7 @@ class PQCipher:
                     raise PQCAuthenticationError("Decryption failed: authentication error") from e
         except Exception as e:
             if not self.quiet:
-                eprint(f"Error in post-quantum decryption: {e}")
+                eprint(f"Error in post-quantum decryption: {sanitize_for_display(str(e)):.200}")
             if "kem" in locals():
                 if not self.quiet:
                     eprint(f"Available methods on KEM object: {dir(kem)}")

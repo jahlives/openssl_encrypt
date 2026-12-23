@@ -136,6 +136,35 @@ class PQCSigner:
         if not quiet:
             logger.debug(f"Initialized PQCSigner with {self.algorithm}")
 
+    # per algorithm, read once per process (a probe object, no key involved)
+    _KEY_LENGTHS: dict = {}
+
+    def key_lengths(self) -> Tuple[int, int, int]:
+        """Lengths the native signature scheme reads and writes (gitlab#427).
+
+        Returns:
+            Tuple[int, int, int]: Public key, private key and (maximum)
+            signature length in bytes, as the loaded liboqs build reports them.
+        """
+        if self.liboqs_name not in PQCSigner._KEY_LENGTHS:
+            probe = oqs.Signature(self.liboqs_name, secret_key=None)
+            try:
+                details = probe.details
+            finally:
+                probe.free()
+            PQCSigner._KEY_LENGTHS[self.liboqs_name] = (
+                int(details["length_public_key"]),
+                int(details["length_secret_key"]),
+                int(details["length_signature"]),
+            )
+        return PQCSigner._KEY_LENGTHS[self.liboqs_name]
+
+    def public_key_fits(self, public_key) -> bool:
+        """Whether ``public_key`` has this algorithm's public-key length (gitlab#427)."""
+        return isinstance(public_key, (bytes, bytearray)) and len(public_key) == (
+            self.key_lengths()[0]
+        )
+
     def generate_keypair(self) -> Tuple[bytes, bytes]:
         """
         Generate a new signature keypair.
@@ -148,11 +177,14 @@ class PQCSigner:
             for secure memory handling.
         """
         try:
+            # gitlab#369: the binding keeps the raw secret key in its own
+            # buffer until free() -- it has no __del__, so free explicitly
             signer = oqs.Signature(self.liboqs_name)
-
-            # Generate keypair
-            public_key = signer.generate_keypair()
-            private_key = signer.export_secret_key()
+            try:
+                public_key = signer.generate_keypair()
+                private_key = signer.export_secret_key()
+            finally:
+                signer.free()
 
             if not self.quiet:
                 logger.debug(
@@ -189,10 +221,20 @@ class PQCSigner:
             raise TypeError("Message must be bytes")
         if not isinstance(private_key, bytes):
             raise TypeError("Private key must be bytes")
+        # gitlab#427: the native call reads exactly this algorithm's key size
+        _expected = self.key_lengths()[1]
+        if len(private_key) != _expected:
+            raise SignatureError(
+                f"The signing key is not an {self.algorithm} one: {len(private_key)} bytes, "
+                f"{_expected} expected"
+            )
 
         try:
             signer = oqs.Signature(self.liboqs_name, private_key)
-            signature = signer.sign(message)
+            try:
+                signature = signer.sign(message)
+            finally:
+                signer.free()  # gitlab#365: cleanse the binding's copy of the key
 
             if not self.quiet:
                 logger.debug(f"Created signature: {len(signature)} bytes")
@@ -218,7 +260,8 @@ class PQCSigner:
         Security:
             - Uses constant-time comparison internally (via liboqs)
             - Fast operation (~1-5ms) suitable for DoS protection
-            - Does not raise exception on invalid signature
+            - Does not raise on an invalid signature (returns False); raises
+              SignatureVerificationError only when the backend itself fails
         """
         if not isinstance(message, bytes):
             raise TypeError("Message must be bytes")
@@ -227,9 +270,23 @@ class PQCSigner:
         if not isinstance(public_key, bytes):
             raise TypeError("Public key must be bytes")
 
+        # gitlab#427: a key or signature of another algorithm never reaches the
+        # native call (it zero-padded a shorter public key and read on)
+        _public, _private, _signature = self.key_lengths()
+        if len(public_key) != _public or len(signature) > _signature:
+            return False
+
         try:
             verifier = oqs.Signature(self.liboqs_name, secret_key=None)
-            is_valid = verifier.verify(message, signature, public_key)
+            try:
+                # liboqs zero-pads a short key but the binding raises on a longer
+                # one: an over-long public key is a bad key, not a backend error
+                expected = verifier.details.get("length_public_key")
+                if expected is not None and len(public_key) > expected:
+                    return False
+                is_valid = verifier.verify(message, signature, public_key)
+            finally:
+                verifier.free()
 
             if not self.quiet:
                 logger.debug(f"Signature verification: {'VALID' if is_valid else 'INVALID'}")
@@ -237,9 +294,17 @@ class PQCSigner:
             return is_valid
 
         except Exception as e:
-            # Verification failures are not exceptional - return False
-            logger.debug(f"Verification failed: {e}")
-            return False
+            # gitlab#365: liboqs reports a bad, truncated or malformed signature
+            # or key as False. An exception here is a backend or mechanism
+            # error and must not be mistaken for 'invalid signature' -- a
+            # misconfiguration would otherwise fail every verification silently.
+            logger.warning(
+                f"Signature verification could not run ({type(e).__name__}); "
+                "treating as a verification error"
+            )
+            raise SignatureVerificationError(
+                f"Signature verification could not run: {type(e).__name__}"
+            ) from e
 
     def get_signature_size(self) -> int:
         """
@@ -250,7 +315,10 @@ class PQCSigner:
         """
         try:
             signer = oqs.Signature(self.liboqs_name)
-            return signer.details["length_signature"]
+            try:
+                return signer.details["length_signature"]
+            finally:
+                signer.free()
         except Exception:
             # Approximate sizes if details not available
             sizes = {
@@ -269,7 +337,10 @@ class PQCSigner:
         """
         try:
             signer = oqs.Signature(self.liboqs_name)
-            return signer.details["length_public_key"]
+            try:
+                return signer.details["length_public_key"]
+            finally:
+                signer.free()
         except Exception:
             # Approximate sizes if details not available
             sizes = {
@@ -288,7 +359,10 @@ class PQCSigner:
         """
         try:
             signer = oqs.Signature(self.liboqs_name)
-            return signer.details["length_secret_key"]
+            try:
+                return signer.details["length_secret_key"]
+            finally:
+                signer.free()
         except Exception:
             # Approximate sizes if details not available
             sizes = {

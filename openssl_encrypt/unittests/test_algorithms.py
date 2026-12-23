@@ -470,13 +470,13 @@ class TestAlgorithmWarnings(unittest.TestCase):
             password = b"test_password_123"
             hash_config = {
                 "sha512": 0,
-                "sha256": 0,
+                "sha256": 1000,
                 "sha3_256": 0,
                 "sha3_512": 0,
                 "blake2b": 0,
                 "shake256": 0,
                 "whirlpool": 0,
-                "pbkdf2_iterations": 100000,
+                "pbkdf2_iterations": 0,  # gitlab#416: not applied on the default derivation
                 "scrypt": {"enabled": False, "n": 0, "r": 0, "p": 0, "rounds": 0},
                 "argon2": {
                     "enabled": False,
@@ -505,6 +505,7 @@ class TestAlgorithmWarnings(unittest.TestCase):
                 algorithm=EncryptionAlgorithm.ML_KEM_512_HYBRID,  # Current algorithm
                 hash_config=hash_config,
                 quiet=True,
+                pqc_store_private_key=True,  # gitlab#410: no key pair is passed
             )
 
             # Extract metadata

@@ -36,8 +36,14 @@ When you encrypt with `--hsm <plugin>`, the tool:
 
 1. Uses the file's salt as the **challenge** to the hardware token
 2. Asks the token to compute `HMAC-SHA1(loaded_secret, challenge)`
-3. Uses the 20-byte response as a **pepper** mixed into the KDF cascade
-   (Argon2id, Balloon, scrypt, RandomX, …)
+3. Normalises the 20-byte response with HKDF-SHA256 (salted with the
+   challenge, domain-separated) into a 32-byte **pepper** mixed into the KDF
+   cascade (Argon2id, Balloon, scrypt, RandomX, …). Files written before
+   1.5.0 / 1.4.10 used the raw response; the file records which, and both
+   keep decrypting
+4. Records the YubiKey serial so decryption challenges the same device; with
+   several devices connected and none matching it refuses rather than guessing
+   (OnlyKey exposes no serial over this protocol, so connect exactly one)
 
 The pepper is never stored anywhere. Decryption requires the same secret on
 the same (or an equivalent) hardware token. An attacker who steals the

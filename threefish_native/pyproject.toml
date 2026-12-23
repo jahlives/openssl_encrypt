@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.4,<2.0"]
+requires = ["maturin>=1.16,<2.0"]  # gitlab#388: `locked = true` below verified with 1.16
 build-backend = "maturin"
 
 [project]
@@ -28,6 +28,9 @@ Homepage = "https://github.com/tobiasfaust/openssl_encrypt"
 Repository = "https://github.com/tobiasfaust/openssl_encrypt"
 
 [tool.maturin]
+# gitlab#388: every maturin build of this crate (maturin build / develop, pip install .)
+# refuses a missing Cargo.lock or one that no longer matches Cargo.toml.
+locked = true
 features = ["pyo3/extension-module"]
 module-name = "threefish_native"
 strip = true

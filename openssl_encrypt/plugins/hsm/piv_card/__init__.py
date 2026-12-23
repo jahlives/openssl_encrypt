@@ -35,6 +35,7 @@ import getpass
 import logging
 from typing import Any, Callable, Dict, Optional, Set
 
+from ....modules.crypt_utils import prompt_password
 from ....modules.piv_backend import PIVBackend, PIVError
 from ....modules.plugin_system.plugin_base import (
     HSMPlugin,
@@ -52,7 +53,7 @@ def _default_pin_provider() -> bytearray:
     Returns a bytearray so the caller can zero it. An empty entry signals the
     biometric / no-PIN flow.
     """
-    pin_str = getpass.getpass("Enter PIV PIN (leave empty for biometric/touch): ")
+    pin_str = prompt_password("Enter PIV PIN (leave empty for biometric/touch): ")
     return bytearray(pin_str.encode("utf-8"))
 
 

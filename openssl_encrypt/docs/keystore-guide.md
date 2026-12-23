@@ -19,7 +19,7 @@ The Post-Quantum Cryptography (PQC) keystore functionality provides a secure, ce
 
 ### Features
 - **Centralized Key Management**: Store multiple post-quantum key pairs in a single encrypted container
-- **Key Identification**: Reference keys by human-readable IDs instead of managing files
+- **Key Identification**: Reference keys by the ID the keystore assigns (shown by `list-keys`) instead of managing files
 - **Automated Key Generation**: Automatically create appropriate keys for different algorithms
 - **Enhanced Security**: Dual encryption using both passwords and keystore keys
 - **Key Sharing**: Share encrypted files without exposing private keys
@@ -29,8 +29,7 @@ The Post-Quantum Cryptography (PQC) keystore functionality provides a secure, ce
   - ML-KEM-512 (Security Level 1)
   - ML-KEM-768 (Security Level 3)
   - ML-KEM-1024 (Security Level 5)
-- **HQC (Hamming Quasi-Cyclic)**: Code-based post-quantum algorithms
-  - HQC-128, HQC-192, HQC-256
+- **HQC (Hamming Quasi-Cyclic)**: read-only. Existing HQC files still decrypt; encrypting with HQC is refused, use ML-KEM for new files
 - **Legacy Kyber**: Original CRYSTALS-Kyber implementation (deprecated naming)
 
 ## Getting Started
@@ -45,7 +44,7 @@ The Post-Quantum Cryptography (PQC) keystore functionality provides a secure, ce
 #### Method 1: Standalone Keystore Creation
 ```bash
 # Create a keystore with standard security settings
-python -m openssl_encrypt.keystore_cli_main create --keystore-path my_keystore.pqc
+python -m openssl_encrypt.modules.keystore_cli --keystore my_keystore.pqc create
 # You'll be prompted for a keystore password
 ```
 
@@ -55,47 +54,53 @@ python -m openssl_encrypt.keystore_cli_main create --keystore-path my_keystore.p
 python -m openssl_encrypt.crypt encrypt -i file.txt \
     --algorithm ml-kem-768-hybrid \
     --keystore my_keystore.pqc \
-    --use-keystore-key \
-    --create-keystore
+    --auto-create-keystore \
+    --auto-generate-key
 ```
 
 ### Basic Workflow Example
 
 1. **Create a keystore**:
 ```bash
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path secure.pqc \
-    --security-level high
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore secure.pqc \
+    create --keystore-high-security
 ```
 
-2. **Generate a key**:
-```bash
-python -m openssl_encrypt.keystore_cli_main generate-key \
-    --keystore-path secure.pqc \
-    --algorithm ml-kem-768 \
-    --key-id "project-alpha"
-```
-
-3. **Encrypt a file**:
+2. **Encrypt a file** (the first encryption with an algorithm creates that
+   algorithm's key in the keystore; `add-key` adds further keys):
 ```bash
 python -m openssl_encrypt.crypt encrypt -i document.pdf \
     --keystore secure.pqc \
-    --key-id "project-alpha" \
     --algorithm ml-kem-768-hybrid
+```
+
+3. **Look up the key ID** (optional; the file records which key it needs):
+```bash
+python -m openssl_encrypt.modules.keystore_cli --keystore secure.pqc list-keys
 ```
 
 4. **Decrypt the file**:
 ```bash
 python -m openssl_encrypt.crypt decrypt -i document.pdf.enc \
-    --keystore secure.pqc \
-    --key-id "project-alpha"
+    --keystore secure.pqc
 ```
+
+In the examples below `<KEY-ID>` stands for an ID printed by `list-keys`
+(a UUID such as `c6c21da9-0e65-402c-bd82-a93bbc8713ba`); quote it or put it
+in a shell variable.
 
 ## Keystore CLI Reference
 
 ### Command Structure
+
+The keystore tool is a Python module of its own. `--keystore`,
+`--keystore-password`, `--keystore-password-file`, `--force-password` and
+`--quiet` are global options and go **before** the command. Without
+`--keystore` the file `keystore.pqc` in the current directory is used.
+
 ```bash
-python -m openssl_encrypt.keystore_cli_main COMMAND [OPTIONS]
+python -m openssl_encrypt.modules.keystore_cli [--keystore PATH] [--keystore-password-file FILE] COMMAND [OPTIONS]
 ```
 
 ### Available Commands
@@ -105,30 +110,32 @@ Create a new keystore with specified security settings.
 
 **Syntax:**
 ```bash
-python -m openssl_encrypt.keystore_cli_main create [OPTIONS]
+python -m openssl_encrypt.modules.keystore_cli --keystore PATH create [OPTIONS]
 ```
 
 **Options:**
-- `--keystore-path PATH`: Path for the new keystore file (required)
-- `--keystore-password PASSWORD`: Keystore password (will prompt if not provided)
-- `--security-level LEVEL`: Security level (standard, high, paranoid)
+- `--keystore PATH` (before the command): Path for the new keystore file
+- `--keystore-password PASSWORD` (before the command): Keystore password (will prompt if not provided)
+- `--keystore-standard` / `--keystore-high-security` / `--keystore-paranoid`: Security level (default: standard)
+- `--force`: Overwrite an existing keystore
 
 **Examples:**
 ```bash
 # Standard security keystore
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path company.pqc
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore company.pqc \
+    create
 
 # High security keystore with explicit password
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path secure.pqc \
-    --security-level high \
-    --keystore-password "my-secure-password"
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore secure.pqc \
+    --keystore-password "my-secure-password" \
+    create --keystore-high-security
 
 # Maximum security keystore
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path paranoid.pqc \
-    --security-level paranoid
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore paranoid.pqc \
+    create --keystore-paranoid
 ```
 
 #### list-keys
@@ -136,73 +143,101 @@ Display all keys stored in the keystore.
 
 **Syntax:**
 ```bash
-python -m openssl_encrypt.keystore_cli_main list-keys [OPTIONS]
+python -m openssl_encrypt.modules.keystore_cli --keystore PATH list-keys
 ```
 
 **Options:**
-- `--keystore-path PATH`: Path to the keystore file (required)
-- `--keystore-password PASSWORD`: Keystore password (will prompt if not provided)
+- `--keystore PATH` (before the command): Path to the keystore file
+- `--keystore-password PASSWORD` (before the command): Keystore password (will prompt if not provided)
+- `--json` (after the command): Print the list as a JSON document on stdout
+  (IDs, algorithm, creation time, description, tags, `use_master_password`,
+  `dual_encryption`; no key material)
 
 **Examples:**
 ```bash
 # List all keys with password prompt
-python -m openssl_encrypt.keystore_cli_main list-keys \
-    --keystore-path my_keystore.pqc
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore my_keystore.pqc \
+    list-keys
 
 # List keys with explicit password
-python -m openssl_encrypt.keystore_cli_main list-keys \
-    --keystore-path my_keystore.pqc \
-    --keystore-password "password"
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore my_keystore.pqc \
+    --keystore-password "password" \
+    list-keys
 ```
 
-#### generate-key
-Generate a new key pair in the keystore.
+#### add-key
+Generate a new key pair and store it in an existing keystore, protected by
+the keystore password. The key ID is printed on stdout (it is generated, not
+chosen); everything else goes to stderr. The private key is never shown.
 
 **Syntax:**
 ```bash
-python -m openssl_encrypt.keystore_cli_main generate-key [OPTIONS]
+python -m openssl_encrypt.modules.keystore_cli --keystore PATH add-key ALGORITHM [OPTIONS]
 ```
 
+`ALGORITHM` is `ml-kem-512`, `ml-kem-768` or `ml-kem-1024` (a `-hybrid`
+suffix is accepted and ignored).
+
 **Options:**
-- `--keystore-path PATH`: Path to the keystore file (required)
-- `--keystore-password PASSWORD`: Keystore password (will prompt if not provided)
-- `--algorithm ALGORITHM`: PQ algorithm (ml-kem-512, ml-kem-768, ml-kem-1024, hqc-128, hqc-192, hqc-256)
-- `--key-id ID`: Human-readable identifier for the key
+- `--key-description TEXT`: Description shown by `list-keys`
+- `--key-tags TAGS`: Comma-separated tags
 
 **Examples:**
 ```bash
-# Generate ML-KEM-768 key
-python -m openssl_encrypt.keystore_cli_main generate-key \
-    --keystore-path secure.pqc \
-    --algorithm ml-kem-768 \
-    --key-id "project-beta"
+# Add a second ML-KEM-768 key, e.g. to rotate keys
+python -m openssl_encrypt.modules.keystore_cli --keystore secure.pqc \
+    add-key ml-kem-768 --key-description "rotation 2027"
 
-# Generate maximum security key
-python -m openssl_encrypt.keystore_cli_main generate-key \
-    --keystore-path secure.pqc \
-    --algorithm ml-kem-1024 \
-    --key-id "top-secret"
+# Encrypt to one specific key (the ID printed by add-key or list-keys)
+python -m openssl_encrypt.crypt encrypt -i file.txt \
+    --algorithm ml-kem-768-hybrid \
+    --keystore secure.pqc --key-id KEY_ID
 ```
 
-#### delete-key
-Remove a key from the keystore.
+Without `--key-id`, an encryption uses the newest key of the algorithm that
+the keystore password opens, so a key added with `add-key` is used from then
+on. Older keys stay in the keystore and keep decrypting their files.
+
+#### Keys created by encrypting
+A key is also created by the main CLI the first time a file is encrypted
+with an algorithm for which the keystore holds no key; later encryptions with
+that algorithm reuse it.
+
+**Examples:**
+```bash
+# First ML-KEM-768 encryption: creates the ML-KEM-768 key
+python -m openssl_encrypt.crypt encrypt -i file.txt \
+    --algorithm ml-kem-768-hybrid \
+    --keystore secure.pqc
+
+# First ML-KEM-1024 encryption: creates the ML-KEM-1024 key
+python -m openssl_encrypt.crypt encrypt -i file.txt \
+    --algorithm ml-kem-1024-hybrid \
+    --keystore secure.pqc
+```
+
+#### remove-key
+Remove a key from the keystore. Files encrypted to that key can no longer be
+decrypted with this keystore.
 
 **Syntax:**
 ```bash
-python -m openssl_encrypt.keystore_cli_main delete-key [OPTIONS]
+python -m openssl_encrypt.modules.keystore_cli --keystore PATH remove-key KEY_ID
 ```
 
 **Options:**
-- `--keystore-path PATH`: Path to the keystore file (required)
-- `--keystore-password PASSWORD`: Keystore password (will prompt if not provided)
-- `--key-id ID`: Identifier of the key to delete
+- `--keystore PATH` (before the command): Path to the keystore file
+- `--keystore-password PASSWORD` (before the command): Keystore password (will prompt if not provided)
+- `KEY_ID` (positional): ID of the key to remove, as printed by `list-keys`
 
 **Examples:**
 ```bash
 # Delete a specific key
-python -m openssl_encrypt.keystore_cli_main delete-key \
-    --keystore-path secure.pqc \
-    --key-id "old-project"
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore secure.pqc \
+    remove-key <KEY-ID>
 ```
 
 #### info
@@ -210,18 +245,19 @@ Display detailed information about the keystore.
 
 **Syntax:**
 ```bash
-python -m openssl_encrypt.keystore_cli_main info [OPTIONS]
+python -m openssl_encrypt.modules.keystore_cli --keystore PATH info
 ```
 
 **Options:**
-- `--keystore-path PATH`: Path to the keystore file (required)
-- `--keystore-password PASSWORD`: Keystore password (will prompt if not provided)
+- `--keystore PATH` (before the command): Path to the keystore file
+- `--keystore-password PASSWORD` (before the command): Keystore password (will prompt if not provided)
 
 **Examples:**
 ```bash
 # Show keystore information
-python -m openssl_encrypt.keystore_cli_main info \
-    --keystore-path secure.pqc
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore secure.pqc \
+    info
 ```
 
 ## Integration with Main CLI
@@ -232,13 +268,13 @@ The keystore integrates seamlessly with the main encryption/decryption CLI throu
 
 | Argument | Description |
 |----------|-------------|
-| `--keystore PATH` | Path to the PQC keystore file |
+| `--keystore PATH` (also `--keystore-path`) | Path to the PQC keystore file |
 | `--keystore-password PASSWORD` | Password for the keystore |
 | `--keystore-password-file FILE` | File containing the keystore password |
-| `--key-id ID` | Specific key ID to use from the keystore |
-| `--use-keystore-key` | Use a key from the keystore for encryption/decryption |
-| `--create-keystore` | Create keystore if it doesn't exist |
-| `--keystore-security LEVEL` | Security level for new keystores |
+| `--key-id ID` | Specific key ID to use from the keystore (optional on decrypt: the file records its key) |
+| `--dual-encrypt-key` | Seal the keystore key with the file password as well (see Dual Encryption) |
+| `--auto-create-keystore` | Create the keystore if it doesn't exist (`encrypt` only) |
+| `--auto-generate-key` | Explicitly request key generation (`encrypt` only; it happens automatically for ML-KEM algorithms) |
 
 ### Integration Examples
 
@@ -249,8 +285,7 @@ The keystore integrates seamlessly with the main encryption/decryption CLI throu
 python -m openssl_encrypt.crypt encrypt -i document.txt \
     --algorithm ml-kem-768-hybrid \
     --keystore secure.pqc \
-    --key-id "project-alpha" \
-    --use-keystore-key
+    --key-id <KEY-ID>
 ```
 
 **Auto-generating key:**
@@ -258,8 +293,8 @@ python -m openssl_encrypt.crypt encrypt -i document.txt \
 python -m openssl_encrypt.crypt encrypt -i secret.txt \
     --algorithm ml-kem-1024-hybrid \
     --keystore secure.pqc \
-    --use-keystore-key \
-    --create-keystore
+    --auto-create-keystore \
+    --auto-generate-key
 # This will create the keystore and generate an appropriate key
 ```
 
@@ -268,7 +303,7 @@ python -m openssl_encrypt.crypt encrypt -i secret.txt \
 ```bash
 python -m openssl_encrypt.crypt decrypt -i document.txt.enc \
     --keystore secure.pqc \
-    --key-id "project-alpha"
+    --key-id <KEY-ID>
 ```
 
 #### Password File Usage
@@ -282,7 +317,7 @@ chmod 600 keystore.pass
 python -m openssl_encrypt.crypt encrypt -i file.txt \
     --keystore secure.pqc \
     --keystore-password-file keystore.pass \
-    --use-keystore-key
+    --algorithm ml-kem-768-hybrid
 ```
 
 ## Security Levels
@@ -299,9 +334,9 @@ The keystore supports three security levels with different performance and secur
   - PBKDF2: 100,000 iterations
 
 ```bash
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path standard.pqc \
-    --security-level standard
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore standard.pqc \
+    create --keystore-standard
 ```
 
 ### High Security Level
@@ -315,9 +350,9 @@ python -m openssl_encrypt.keystore_cli_main create \
   - Additional entropy gathering
 
 ```bash
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path high.pqc \
-    --security-level high
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore high.pqc \
+    create --keystore-high-security
 ```
 
 ### Paranoid Security Level
@@ -332,9 +367,9 @@ python -m openssl_encrypt.keystore_cli_main create \
   - Extended secure memory usage
 
 ```bash
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path paranoid.pqc \
-    --security-level paranoid
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore paranoid.pqc \
+    create --keystore-paranoid
 ```
 
 ## Key Management
@@ -342,63 +377,44 @@ python -m openssl_encrypt.keystore_cli_main create \
 ### Key Lifecycle
 
 #### 1. Key Generation
-Generate keys with appropriate algorithms for your security needs:
+A keystore holds one key per algorithm. The key is created by the first
+encryption with that algorithm:
 
 ```bash
 # For general use (balanced security/performance)
-python -m openssl_encrypt.keystore_cli_main generate-key \
-    --keystore-path keys.pqc \
-    --algorithm ml-kem-768 \
-    --key-id "general-use"
+python -m openssl_encrypt.crypt encrypt -i file.txt \
+    --algorithm ml-kem-768-hybrid \
+    --keystore keys.pqc
 
 # For maximum security
-python -m openssl_encrypt.keystore_cli_main generate-key \
-    --keystore-path keys.pqc \
-    --algorithm ml-kem-1024 \
-    --key-id "top-secret"
-
-# For code-based diversity
-python -m openssl_encrypt.keystore_cli_main generate-key \
-    --keystore-path keys.pqc \
-    --algorithm hqc-256 \
-    --key-id "code-based"
+python -m openssl_encrypt.crypt encrypt -i file.txt \
+    --algorithm ml-kem-1024-hybrid \
+    --keystore keys.pqc
 ```
 
 #### 2. Key Organization
-Use descriptive key IDs to organize your keys:
-
-```bash
-# Project-based organization
-generate-key --key-id "project-alpha-2024"
-generate-key --key-id "project-beta-backup"
-generate-key --key-id "personal-documents"
-
-# Security-based organization
-generate-key --key-id "confidential-ml1024"
-generate-key --key-id "internal-ml768"
-generate-key --key-id "public-ml512"
-```
+Key IDs are assigned by the keystore (UUIDs) and cannot be chosen. To keep
+keys for different purposes apart, use one keystore per purpose (see
+"Multiple Keystores") and look IDs up with `list-keys`.
 
 #### 3. Key Rotation
-Regularly rotate keys for enhanced security:
+To replace the key of an algorithm, decrypt the files that use it, remove
+the key, and encrypt again; the next encryption creates a new key:
 
 ```bash
-# Generate new key version
-python -m openssl_encrypt.keystore_cli_main generate-key \
-    --keystore-path keys.pqc \
-    --algorithm ml-kem-768 \
-    --key-id "project-alpha-2025"
+# Decrypt a file that uses the old key
+python -m openssl_encrypt.crypt decrypt -i file.txt.enc -o file.txt \
+    --keystore keys.pqc
 
-# Re-encrypt files with new key
+# Remove the old key (files still encrypted to it become undecryptable)
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore keys.pqc \
+    remove-key <KEY-ID>
+
+# Encrypt again: a new key is created
 python -m openssl_encrypt.crypt encrypt -i file.txt \
     --keystore keys.pqc \
-    --key-id "project-alpha-2025" \
     --algorithm ml-kem-768-hybrid
-
-# Delete old key after migration
-python -m openssl_encrypt.keystore_cli_main delete-key \
-    --keystore-path keys.pqc \
-    --key-id "project-alpha-2024"
 ```
 
 ### Key Inspection
@@ -407,12 +423,14 @@ View detailed key information:
 
 ```bash
 # List all keys with details
-python -m openssl_encrypt.keystore_cli_main list-keys \
-    --keystore-path keys.pqc
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore keys.pqc \
+    list-keys
 
 # Show keystore metadata
-python -m openssl_encrypt.keystore_cli_main info \
-    --keystore-path keys.pqc
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore keys.pqc \
+    info
 ```
 
 ## Dual Encryption
@@ -426,16 +444,16 @@ Combine password-based encryption with keystore keys for maximum security:
 python -m openssl_encrypt.crypt encrypt -i critical.txt \
     --algorithm ml-kem-1024-hybrid \
     --keystore secure.pqc \
-    --key-id "critical-data" \
-    --use-keystore-key \
-    --password "additional-password"
+    --dual-encrypt-key
 
-# Decrypt requires both the keystore and password
+# Decrypt requires both the keystore and the file password
 python -m openssl_encrypt.crypt decrypt -i critical.txt.enc \
-    --keystore secure.pqc \
-    --key-id "critical-data" \
-    --password "additional-password"
+    --keystore secure.pqc
 ```
+
+Both commands prompt for the file password and the keystore password. Prefer
+the prompts or `--keystore-password-file` over passwords on the command line,
+which are visible in the process list.
 
 ### Security Benefits
 
@@ -451,51 +469,45 @@ python -m openssl_encrypt.crypt decrypt -i critical.txt.enc \
 #### Script-Based Key Management
 ```bash
 #!/bin/bash
-# Key rotation script
+# Key rotation script: decrypt everything, remove the old key, encrypt again.
+# The file password is asked for by each command (or supply it the way your
+# setup does); the keystore password comes from keystore.pass.
 
 KEYSTORE="production.pqc"
-OLD_KEY="prod-2024"
-NEW_KEY="prod-2025"
+OLD_KEY="<KEY-ID>"   # from: keystore_cli --keystore production.pqc list-keys
 
-# Generate new key
-python -m openssl_encrypt.keystore_cli_main generate-key \
-    --keystore-path "$KEYSTORE" \
-    --algorithm ml-kem-768 \
-    --key-id "$NEW_KEY" \
-    --keystore-password-file keystore.pass
-
-# Re-encrypt files
+# Decrypt with the old key; the encrypted copy is removed once its
+# plaintext exists
 for file in *.enc; do
-    # Decrypt with old key
     python -m openssl_encrypt.crypt decrypt -i "$file" \
         --keystore "$KEYSTORE" \
-        --key-id "$OLD_KEY" \
         --keystore-password-file keystore.pass \
-        -o "${file%.enc}"
-
-    # Re-encrypt with new key
-    python -m openssl_encrypt.crypt encrypt -i "${file%.enc}" \
-        --keystore "$KEYSTORE" \
-        --key-id "$NEW_KEY" \
-        --algorithm ml-kem-768-hybrid \
-        --keystore-password-file keystore.pass
-
-    # Clean up temporary file
-    rm "${file%.enc}"
+        -o "${file%.enc}" && rm "$file"
 done
 
-# Delete old key
-python -m openssl_encrypt.keystore_cli_main delete-key \
-    --keystore-path "$KEYSTORE" \
-    --key-id "$OLD_KEY" \
-    --keystore-password-file keystore.pass
+# Remove the old key
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore "$KEYSTORE" \
+    --keystore-password-file keystore.pass \
+    remove-key "$OLD_KEY"
+
+# Encrypt again (the first run creates the new key)
+for plain in *; do
+    case "$plain" in "$KEYSTORE"|"$KEYSTORE.lock"|keystore.pass|*.sh) continue ;; esac
+    python -m openssl_encrypt.crypt encrypt -i "$plain" -o "$plain.enc" \
+        --keystore "$KEYSTORE" \
+        --algorithm ml-kem-768-hybrid \
+        --keystore-password-file keystore.pass && rm "$plain"
+done
 ```
 
 #### Backup and Recovery
 ```bash
 # Create encrypted backup of keystore
+# (--pqc-store-key keeps the backup's private key in the backup file,
+# encrypted with the password; without it the command is refused)
 python -m openssl_encrypt.crypt encrypt -i production.pqc \
-    --algorithm ml-kem-1024-hybrid \
+    --algorithm ml-kem-1024-hybrid --pqc-store-key \
     --paranoid \
     -o production-backup.pqc.enc
 
@@ -505,8 +517,9 @@ python -m openssl_encrypt.crypt decrypt -i production-backup.pqc.enc \
     -o production-restored.pqc
 
 # Verify keystore contents
-python -m openssl_encrypt.keystore_cli_main list-keys \
-    --keystore-path production-restored.pqc
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore production-restored.pqc \
+    list-keys
 ```
 
 ### Multiple Keystores
@@ -515,29 +528,32 @@ Organize keys across multiple keystores for different purposes:
 
 ```bash
 # Personal keystore
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path personal.pqc \
-    --security-level standard
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore personal.pqc \
+    create --keystore-standard
 
 # Work keystore
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path work.pqc \
-    --security-level high
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore work.pqc \
+    create --keystore-high-security
 
 # High-security keystore
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path classified.pqc \
-    --security-level paranoid
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore classified.pqc \
+    create --keystore-paranoid
 
 # Use appropriate keystore for each file type
 python -m openssl_encrypt.crypt encrypt -i family_photos.zip \
-    --keystore personal.pqc --use-keystore-key
+    --keystore personal.pqc \
+    --algorithm ml-kem-768-hybrid
 
 python -m openssl_encrypt.crypt encrypt -i project_plan.pdf \
-    --keystore work.pqc --use-keystore-key
+    --keystore work.pqc \
+    --algorithm ml-kem-768-hybrid
 
 python -m openssl_encrypt.crypt encrypt -i confidential.doc \
-    --keystore classified.pqc --use-keystore-key
+    --keystore classified.pqc \
+    --algorithm ml-kem-768-hybrid
 ```
 
 ## Best Practices
@@ -550,7 +566,7 @@ python -m openssl_encrypt.crypt encrypt -i confidential.doc \
    - Store passwords securely in a password manager
 
 2. **Key Management**:
-   - Use descriptive key IDs for easy identification
+   - Keep one keystore per purpose; key IDs are assigned by the keystore
    - Implement regular key rotation schedules
    - Document key purposes and lifecycles
    - Delete unused keys promptly
@@ -600,17 +616,18 @@ mkdir -p /path/to/keystore/directory
 chmod 755 /path/to/keystore/directory
 
 # Use absolute paths
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path /absolute/path/to/keystore.pqc
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore /absolute/path/to/keystore.pqc \
+    create
 ```
 
 **Problem**: "Insufficient memory" during keystore creation
 **Solution**:
 ```bash
 # Use standard security level instead of high/paranoid
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path keystore.pqc \
-    --security-level standard
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore keystore.pqc \
+    create --keystore-standard
 
 # Or increase system memory/swap space
 ```
@@ -620,14 +637,16 @@ python -m openssl_encrypt.keystore_cli_main create \
 **Problem**: "Key not found" when encrypting/decrypting
 **Solution**:
 ```bash
-# List available keys to verify key ID
-python -m openssl_encrypt.keystore_cli_main list-keys \
-    --keystore-path keystore.pqc
+# List available keys to verify the key ID
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore keystore.pqc \
+    list-keys
 
-# Check exact key ID spelling (case-sensitive)
+# Use the exact ID from that list
 python -m openssl_encrypt.crypt encrypt -i file.txt \
     --keystore keystore.pqc \
-    --key-id "exact-key-name"
+    --key-id <KEY-ID> \
+    --algorithm ml-kem-768-hybrid
 ```
 
 **Problem**: "Invalid keystore password"
@@ -646,15 +665,14 @@ python -m openssl_encrypt.crypt encrypt -i file.txt \
 **Problem**: "Algorithm not supported"
 **Solution**:
 ```bash
-# Check available algorithms
-python -c "from openssl_encrypt.modules.pqc import get_supported_algorithms; print(get_supported_algorithms())"
+# Check post-quantum support and the available algorithms
+python -m openssl_encrypt.crypt check-pqc
 
 # Install liboqs-python for extended algorithm support
 pip install liboqs-python
 
-# Use supported algorithm names:
-# ml-kem-512, ml-kem-768, ml-kem-1024
-# hqc-128, hqc-192, hqc-256
+# Use supported algorithm names for new files:
+# ml-kem-512-hybrid, ml-kem-768-hybrid, ml-kem-1024-hybrid
 ```
 
 #### Performance Issues
@@ -663,9 +681,9 @@ pip install liboqs-python
 **Solution**:
 ```bash
 # Use lower security level
-python -m openssl_encrypt.keystore_cli_main create \
-    --keystore-path fast.pqc \
-    --security-level standard
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore fast.pqc \
+    create --keystore-standard
 
 # Increase system RAM
 # Close other memory-intensive applications
@@ -693,21 +711,18 @@ fsck /dev/your-device  # (unmounted filesystem only)
 
 ```bash
 # Check keystore integrity
-python -m openssl_encrypt.keystore_cli_main info \
-    --keystore-path keystore.pqc
+python -m openssl_encrypt.modules.keystore_cli \
+    --keystore keystore.pqc \
+    info
 
-# Test key generation
-python -m openssl_encrypt.keystore_cli_main generate-key \
-    --keystore-path test.pqc \
-    --algorithm ml-kem-512 \
-    --key-id "test-key"
-
-# Test encryption/decryption roundtrip
+# Test encryption/decryption roundtrip (creates test.pqc and its key)
 echo "test data" > test.txt
-python -m openssl_encrypt.crypt encrypt -i test.txt \
-    --keystore test.pqc --key-id "test-key"
-python -m openssl_encrypt.crypt decrypt -i test.txt.enc \
-    --keystore test.pqc --key-id "test-key"
+python -m openssl_encrypt.crypt encrypt -i test.txt -o test.txt.enc \
+    --keystore test.pqc \
+    --auto-create-keystore \
+    --algorithm ml-kem-768-hybrid
+python -m openssl_encrypt.crypt decrypt -i test.txt.enc -o test.out \
+    --keystore test.pqc
 ```
 
 ### Getting Help
@@ -723,4 +738,4 @@ python -m openssl_encrypt.crypt decrypt -i test.txt.enc \
 
 This keystore guide provides comprehensive information for managing post-quantum cryptographic keys effectively and securely. For general usage information, refer to the [User Guide](user-guide.md).
 
-**Last updated**: June 16, 2025
+**Last updated**: December 21, 2026

@@ -7,7 +7,8 @@ Tests:
 2. fetch_key() — uses /{fingerprint} endpoint for fingerprint identifiers,
    uses /search for name/email identifiers
 
-Fingerprint pattern: ^[0-9a-f]{2}(:[0-9a-f]{2})+$ (lowercase hex pairs joined by colons)
+Fingerprint identifiers: a FULL fingerprint, 16-64 hex pairs joined by colons, any case
+(gitlab#323: a prefix is not an identifier)
 """
 
 import re
@@ -16,8 +17,11 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import requests
 
+from openssl_encrypt.plugins.keyserver.keyserver_plugin import (
+    KeyserverPlugin,
+    NetworkError,
+)
 from openssl_encrypt.plugins.keyserver.config import KeyserverConfig
-from openssl_encrypt.plugins.keyserver.keyserver_plugin import KeyserverPlugin, NetworkError
 
 # ---------------------------------------------------------------------------
 # Shared fixtures and helpers
@@ -351,22 +355,22 @@ class TestSearchKeysMethod:
 class TestFetchKeyUsesFingerprint:
     """fetch_key() uses /{fingerprint} endpoint when query matches fingerprint pattern."""
 
-    # Fingerprint pattern: lowercase hex pairs separated by colons, at least two pairs.
-    # e.g. "3a:4b" matches, "3a:4b:5c:6d:7e:8f" matches
-    # "alice@example.com" does NOT match, "Alice" does NOT match
+    # gitlab#323: only a FULL fingerprint (16-64 hex pairs with colons) is a
+    # fingerprint identifier; shorter forms are treated as names and can never
+    # match a bundle, so a prefix cannot be used to pull "some" key.
 
     VALID_FINGERPRINTS = [
-        "aa:bb",
-        "3a:4b:5c",
-        "3a:4b:5c:6d:7e:8f:90:ab",
-        "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff",
+        "3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d",
+        "00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11",
+        "00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11:00:11",
     ]
 
     NON_FINGERPRINT_IDENTIFIERS = [
         "alice@example.com",
         "Alice",
         "Bob Smith",
-        "AA:BB:CC",  # uppercase — not fingerprint pattern
+        "aa:bb",  # too short -- a prefix is not an identifier
+        "3a:4b:5c:6d:7e:8f:90:ab",
         "aabb",  # no colons
         "aa:bb:cc:",  # trailing colon
         ":aa:bb",  # leading colon
@@ -375,7 +379,7 @@ class TestFetchKeyUsesFingerprint:
 
     def test_fetch_key_uses_fingerprint_endpoint_for_fingerprint_query(self, plugin):
         """fetch_key() calls GET /api/v1/keys/{fingerprint} for fingerprint identifiers."""
-        fp = "3a:4b:5c:6d"
+        fp = "3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d:3a:4b:5c:6d"  # full fingerprint (a prefix is not an identifier, gitlab#323)
         bundle_dict = _make_bundle_dict(fingerprint=fp)
         plugin.session.get.return_value = _make_response(200, {"key": bundle_dict})
 
@@ -393,7 +397,7 @@ class TestFetchKeyUsesFingerprint:
 
     def test_fetch_key_does_not_use_search_for_fingerprint(self, plugin):
         """fetch_key() does NOT call /search when the identifier is a fingerprint."""
-        fp = "aa:bb:cc:dd"
+        fp = "aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd"
         bundle_dict = _make_bundle_dict(fingerprint=fp)
         plugin.session.get.return_value = _make_response(200, {"key": bundle_dict})
 
@@ -437,22 +441,20 @@ class TestFetchKeyUsesFingerprint:
         assert "/search" in call_url
 
     @pytest.mark.parametrize("fp", VALID_FINGERPRINTS)
-    def test_fingerprint_pattern_matches_valid_fingerprints(self, fp):
-        """The fingerprint regex matches all valid fingerprint strings."""
-        pattern = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2})+$")
-        assert pattern.match(fp), f"Expected '{fp}' to match fingerprint pattern"
+    def test_identifier_kind_recognises_full_fingerprints(self, fp):
+        from openssl_encrypt.modules.key_bundle import identifier_kind
+
+        assert identifier_kind(fp) == "fingerprint"
 
     @pytest.mark.parametrize("identifier", NON_FINGERPRINT_IDENTIFIERS)
-    def test_fingerprint_pattern_does_not_match_non_fingerprints(self, identifier):
-        """The fingerprint regex does NOT match non-fingerprint identifiers."""
-        pattern = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2})+$")
-        assert not pattern.match(
-            identifier
-        ), f"Expected '{identifier}' to NOT match fingerprint pattern"
+    def test_identifier_kind_does_not_treat_other_strings_as_fingerprints(self, identifier):
+        from openssl_encrypt.modules.key_bundle import identifier_kind
+
+        assert identifier_kind(identifier) != "fingerprint"
 
     def test_fetch_key_returns_bundle_for_fingerprint(self, plugin):
         """fetch_key() returns a PublicKeyBundle when fingerprint lookup succeeds."""
-        fp = "aa:bb:cc:dd"
+        fp = "aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd"
         bundle_dict = _make_bundle_dict(fingerprint=fp)
         plugin.session.get.return_value = _make_response(200, {"key": bundle_dict})
 
@@ -466,7 +468,7 @@ class TestFetchKeyUsesFingerprint:
 
     def test_fetch_key_returns_none_on_fingerprint_404(self, plugin):
         """fetch_key() returns None when fingerprint endpoint returns 404."""
-        fp = "aa:bb:cc:dd"
+        fp = "aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd"
         plugin.session.get.return_value = _make_response(404, {"detail": "Key not found"})
 
         result = plugin.fetch_key(fp)
@@ -475,7 +477,7 @@ class TestFetchKeyUsesFingerprint:
 
     def test_fetch_key_caches_result_from_fingerprint_endpoint(self, plugin):
         """fetch_key() still caches the result when using the fingerprint endpoint."""
-        fp = "aa:bb:cc:dd"
+        fp = "aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd"
         bundle_dict = _make_bundle_dict(fingerprint=fp)
         plugin.session.get.return_value = _make_response(200, {"key": bundle_dict})
 
@@ -490,7 +492,7 @@ class TestFetchKeyUsesFingerprint:
 
     def test_fetch_key_checks_cache_before_fingerprint_endpoint(self, plugin):
         """fetch_key() checks the cache first, even for fingerprint identifiers."""
-        fp = "aa:bb:cc:dd"
+        fp = "aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd:aa:bb:cc:dd"
         cached_bundle = _make_verified_bundle(fingerprint=fp)
 
         with patch.object(plugin.cache, "get", return_value=cached_bundle):
@@ -501,8 +503,9 @@ class TestFetchKeyUsesFingerprint:
         assert result is cached_bundle
 
     def test_fetch_key_uses_search_for_uppercase_fingerprint_like_string(self, plugin):
-        """fetch_key() uses /search (not /{fingerprint}) for uppercase hex pairs."""
-        # "AA:BB:CC" is not a valid fingerprint pattern (requires lowercase)
+        """fetch_key() uses /search (not /{fingerprint}) for a short hex-pair string."""
+        # "AA:BB:CC" is three pairs: a prefix, not a fingerprint identifier
+        # (gitlab#323). Case is irrelevant to the classification.
         bundle_dict = _make_bundle_dict()
         plugin.session.get.return_value = _make_response(200, {"key": bundle_dict})
 

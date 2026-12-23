@@ -22,6 +22,13 @@ Usage:
     openssl_encrypt decrypt --hsm fido2 secret.txt.enc
 """
 
+# gitlab#342: the fido2 names below are imported inside a try/except so the
+# plugin can report "FIDO2 library not available"; without this future import
+# the method annotations that mention them (CtapHidDevice) are evaluated at
+# class definition and the whole module failed with NameError when fido2 was
+# missing -- hiding the clean message.
+from __future__ import annotations
+
 import getpass
 import json
 import logging
@@ -31,6 +38,8 @@ from base64 import b64decode, b64encode
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from ....modules.crypt_utils import prompt_password
 
 try:
     from fido2.client import DefaultClientDataCollector, Fido2Client, UserInteraction
@@ -59,7 +68,7 @@ try:
         def request_pin(self, permissions, rd_id):
             """Request PIN from user."""
             eprint("🔑 Your security key requires a PIN.")
-            return getpass.getpass("Enter PIN: ")
+            return prompt_password("Enter PIN: ")
 
         def request_uv(self, permissions, rd_id):
             """Request user verification."""
@@ -197,7 +206,7 @@ class FIDO2HSMPlugin(HSMPlugin):
         # Check FIDO2 library availability
         if not FIDO2_AVAILABLE:
             return PluginResult.error_result(
-                "FIDO2 library not available. Install with: pip install fido2>=1.1.0"
+                "FIDO2 library not available. Install with: pip install 'fido2>=2.0.0,<3.0.0'"
             )
 
         # Apply custom configuration if provided
@@ -458,11 +467,17 @@ class FIDO2HSMPlugin(HSMPlugin):
                 else:
                     extension_results = {}
 
-            # Warn if using encrypted data
+            # gitlab#419: the raw authenticator output is encrypted under a
+            # per-call shared secret, so it is different on every call. It was
+            # used as the pepper with only a warning: an encryption then wrote
+            # a file whose pepper can never be derived again.
             if using_raw:
-                logger.warning("Using encrypted hmac-secret data - decryption will fail!")
-                logger.warning(
-                    "This indicates the HmacSecretExtension is not processing results correctly"
+                return PluginResult.error_result(
+                    "The authenticator returned only the raw (encrypted) hmac-secret "
+                    "output, which is not reproducible and cannot serve as a pepper: "
+                    "the client library did not process the prf/hmac-secret extension "
+                    "result. Nothing was derived. Check the installed fido2 library "
+                    "version and try again."
                 )
 
             prf_data = None

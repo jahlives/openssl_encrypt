@@ -17,11 +17,13 @@ Resolution order:
 2. Keyserver (if enabled + user confirms trust)
 """
 
+import io
 import logging
 import os
+import sys
 from typing import TYPE_CHECKING, Callable, Optional
 
-from .crypt_utils import eprint, prompt_and_read, sanitize_for_display
+from .crypt_utils import eprint, sanitize_for_display
 from .identity import Identity, IdentityNamespaceCollisionError, IdentityStore
 from .key_bundle import InvalidFingerprintError, InvalidSignatureError
 
@@ -63,7 +65,7 @@ class KeyResolver:
         # Create resolver
         store = IdentityStore()
         keyserver = KeyserverPlugin()
-        resolver = KeyResolver(store, keyserver, trust_callback=prompt_user_trust)
+        resolver = KeyResolver(store, keyserver)  # asks at the terminal
 
         # Resolve identity
         try:
@@ -126,9 +128,33 @@ class KeyResolver:
 
         # Priority 1: Local identities (fast)
         logger.debug("Checking local identity store...")
-        local_identity = self.identity_store.get_by_name(
-            identifier, passphrase=None, load_private_keys=load_private_keys
-        )
+        # gitlab#419: only a NAME is looked up by name. The name rule refuses
+        # "@" and ":", so an e-mail address or a fingerprint used to end the
+        # resolution with "Invalid identity name" before the keyserver was
+        # asked. A full fingerprint is matched against the local store by
+        # value; an address has no local index and goes to the keyserver,
+        # whose binding, signature and confirmation checks below are unchanged.
+        from .key_bundle import identifier_kind
+
+        kind = identifier_kind(identifier)
+        if kind == "name":
+            local_identity = self.identity_store.get_by_name(
+                identifier, passphrase=None, load_private_keys=load_private_keys
+            )
+        elif kind == "fingerprint":
+            local_identity = self.identity_store.get_by_fingerprint(
+                identifier.lower(), passphrase=None, load_private_keys=False
+            )
+            if local_identity is not None and load_private_keys:
+                local_identity = self.identity_store.get_by_name(
+                    local_identity.name, passphrase=None, load_private_keys=True
+                )
+                # the name was only the way back to the files: what is
+                # returned has to be the identity with the fingerprint asked for
+                if local_identity is None or local_identity.fingerprint != identifier.lower():
+                    raise KeyNotFoundError(f"Key not found for identifier: '{identifier}'")
+        else:
+            local_identity = None
 
         if local_identity:
             logger.info(f"Found '{identifier}' in local store")
@@ -140,6 +166,15 @@ class KeyResolver:
 
             try:
                 bundle = self.keyserver_plugin.fetch_key(identifier)
+
+                if bundle and not bundle.matches_identifier(identifier):
+                    # gitlab#323: never prompt the user to trust a bundle that
+                    # names a different identity than the one they asked for.
+                    logger.error(
+                        f"Keyserver returned a bundle for '{sanitize_for_display(bundle.name)}' "
+                        f"when '{sanitize_for_display(identifier)}' was requested; refused"
+                    )
+                    raise KeyNotFoundError(f"Key not found for identifier: '{identifier}'")
 
                 if bundle:
                     logger.info(f"Found '{identifier}' on keyserver: '{bundle.name}'")
@@ -170,6 +205,7 @@ class KeyResolver:
                     return identity
 
             except (
+                KeyNotFoundError,
                 TrustDeclinedError,
                 InvalidSignatureError,
                 InvalidFingerprintError,
@@ -189,14 +225,127 @@ class KeyResolver:
         raise KeyNotFoundError(f"Key not found for identifier: '{identifier}'")
 
 
-def default_trust_callback(bundle: "PublicKeyBundle") -> bool:
+def _ask_on_the_terminal(prompt: str, shown_first: str = "") -> Optional[str]:
+    """Put a question on the controlling terminal and read the answer there.
+
+    The trust decision for a key from a keyserver is made by a person who has
+    just been shown the fingerprint. Standard input is not that person: with
+    ``yes | ...`` or a redirected file it answers without anyone reading
+    anything (gitlab#403), so it is never consulted here. What the person has
+    to read goes to the same terminal as the question, so redirecting stderr
+    cannot separate the two.
+
+    The terminal is opened the way ``getpass`` opens it: a terminal is not
+    seekable, so the buffered read/write object that ``open(..., "r+")``
+    builds cannot be created on one.
+
+    Args:
+        prompt: The question, including any trailing space.
+        shown_first: Text written to the terminal before the question
+            (already sanitised by the caller).
+
+    Returns:
+        The line typed at the terminal (without the newline, "" at end of
+        input), or ``None`` when the process has no terminal to ask on.
+    """
+    if sys.platform == "win32":
+        try:
+            import msvcrt
+
+            if not sys.stdin.isatty():
+                return None
+            for character in shown_first.replace("\n", "\r\n") + prompt:
+                msvcrt.putwch(character)
+            try:
+                # Keys typed before the question was shown are not an answer
+                # to it (same rule as the tcflush below).
+                for _ in range(65536):
+                    if not msvcrt.kbhit():
+                        break
+                    msvcrt.getwch()
+            except Exception:  # nosec B110 - no console input to drop
+                pass
+            # Read from the console itself, key by key: a redirected or
+            # replaced standard input is never the answer.
+            typed: list = []
+            for _ in range(4096):
+                key = msvcrt.getwch()
+                if key == "\uffff":
+                    # no console to read from (returned at once, every time)
+                    return None
+                if key in ("\r", "\n"):
+                    msvcrt.putwch("\r")
+                    msvcrt.putwch("\n")
+                    break
+                if key == "\x03":
+                    raise KeyboardInterrupt()
+                if key == "\x1a" and not typed:
+                    break  # end of input
+                if key in ("\x00", "\xe0"):
+                    msvcrt.getwch()  # second half of a function or arrow key
+                    continue
+                if key in ("\b", "\x7f"):
+                    if typed:
+                        typed.pop()
+                        for character in "\b \b":
+                            msvcrt.putwch(character)
+                    continue
+                if key.isprintable() and len(typed) < 1024:
+                    typed.append(key)
+                    msvcrt.putwch(key)
+            else:
+                return None  # that many keys without Enter are not an answer
+            return "".join(typed)
+        except Exception:
+            return None
+    try:
+        descriptor = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return None
+    try:
+        raw = io.FileIO(descriptor, "r+")
+    except (OSError, ValueError):
+        os.close(descriptor)
+        return None
+    try:
+        # Imported before the question is written: the time an import takes
+        # must not lie between showing the question and dropping type-ahead,
+        # or a quick answer would be dropped with it.
+        import termios
+    except Exception:  # no termios on this platform
+        termios = None  # type: ignore[assignment]
+    try:
+        with io.TextIOWrapper(raw, encoding="utf-8", errors="replace") as terminal:
+            terminal.write(shown_first + prompt)
+            terminal.flush()
+            try:
+                # Keys typed before the question was shown (type-ahead, or a
+                # paste meant for another prompt) are not an answer to it.
+                if termios is not None:
+                    termios.tcflush(descriptor, termios.TCIFLUSH)
+            except Exception:  # nosec B110 - not a terminal
+                pass
+            return terminal.readline().rstrip("\r\n")
+    except (OSError, ValueError):
+        return None
+
+
+def default_trust_callback(
+    bundle: "PublicKeyBundle",
+    ask: Optional[Callable[[str], Optional[str]]] = None,
+) -> bool:
     """
     Default trust callback that prompts user interactively.
 
     This displays the bundle information and asks the user to confirm trust.
+    The answer is read from the controlling terminal, never from standard
+    input; without a terminal the key is not trusted.
 
     Args:
         bundle: PublicKeyBundle to verify
+        ask: Replaces the terminal question (takes the prompt, returns the
+            answer or ``None`` for "nobody to ask"). For callers with their
+            own way of reaching the user, and for tests.
 
     Returns:
         True if user trusts the key, False otherwise
@@ -218,56 +367,49 @@ def default_trust_callback(bundle: "PublicKeyBundle") -> bool:
     # validation, and this prompt is the TOFU decision point — the one
     # display where a smuggled escape sequence could repaint the fingerprint
     # the user is being told to verify out of band.
-    eprint("\n" + "=" * 60)
-    eprint("KEYSERVER KEY VERIFICATION")
-    eprint("=" * 60)
-    eprint(f"Identity:    {sanitize_for_display(bundle.name)}")
-    eprint(f"Email:       {sanitize_for_display(bundle.email) if bundle.email else 'N/A'}")
-    eprint(f"Fingerprint: {sanitize_for_display(bundle.fingerprint)}")
-    eprint(
-        f"Algorithms:  {sanitize_for_display(bundle.encryption_algorithm)} / "
-        f"{sanitize_for_display(bundle.signing_algorithm)}"
-    )
-    eprint(f"Created:     {sanitize_for_display(bundle.created_at)}")
-    eprint("=" * 60)
-    eprint()
-    eprint("IMPORTANT: Verify the fingerprint through a trusted channel")
-    eprint("(e.g., in-person, phone call, secure messaging)")
-    eprint()
+    lines = [
+        "",
+        "=" * 60,
+        "KEYSERVER KEY VERIFICATION",
+        "=" * 60,
+        f"Identity:    {sanitize_for_display(bundle.name)}",
+        f"Email:       {sanitize_for_display(bundle.email) if bundle.email else 'N/A'}",
+        f"Fingerprint: {sanitize_for_display(bundle.fingerprint)}",
+        (
+            f"Algorithms:  {sanitize_for_display(bundle.encryption_algorithm)} / "
+            f"{sanitize_for_display(bundle.signing_algorithm)}"
+        ),
+        f"Created:     {sanitize_for_display(bundle.created_at)}",
+        "=" * 60,
+        "",
+        "IMPORTANT: Verify the fingerprint through a trusted channel",
+        "(e.g., in-person, phone call, secure messaging)",
+        "",
+    ]
+    question = "Trust and import this key? [y/N]: "
 
     try:
-        response = prompt_and_read("Trust and import this key? [y/N]: ").strip().lower()
-        return response in ("y", "yes")
+        if ask is not None:
+            # the caller reaches the user its own way; it reads our stderr
+            for line in lines:
+                eprint(line)
+            response = ask(question)
+        else:
+            # The details go to the terminal the answer comes from: with
+            # stderr redirected the person would otherwise confirm a
+            # fingerprint that was never shown.
+            response = _ask_on_the_terminal(question, "\n".join(lines) + "\n")
+            if response is None:
+                for line in lines:
+                    eprint(line)
     except (KeyboardInterrupt, EOFError):
         eprint("\nAborted")
         return False
-
-
-def silent_trust_callback(bundle: "PublicKeyBundle") -> bool:
-    """
-    Silent trust callback that automatically trusts all keys.
-
-    WARNING: This should ONLY be used for testing. In production,
-    always use interactive trust confirmation.
-
-    Args:
-        bundle: PublicKeyBundle
-
-    Returns:
-        Always True
-
-    Raises:
-        RuntimeError: If called outside of a test environment
-    """
-    if not os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("OPENSSL_ENCRYPT_TESTING"):
-        raise RuntimeError(
-            "silent_trust_callback is only allowed in test environments. "
-            "Set OPENSSL_ENCRYPT_TESTING=1 to override."
+    if response is None:
+        eprint(
+            "Not trusted: a key from a keyserver is only accepted after the fingerprint "
+            "above was confirmed at a terminal, and this run has none. Run the command "
+            "in a terminal; standard input is not asked."
         )
-    logger.warning("Using silent trust callback - automatically trusting all keys (TESTING ONLY)")
-    return True
-
-
-if __name__ == "__main__":
-    # Simple test
-    eprint("KeyResolver module loaded successfully")
+        return False
+    return response.strip().lower() in ("y", "yes")

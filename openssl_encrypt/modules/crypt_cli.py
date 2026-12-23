@@ -9,13 +9,18 @@ functionality from the core and utils modules.
 import argparse
 import atexit
 import base64
+import errno
 import getpass
 import hashlib
+import hmac
 import json
 import logging
 import os
+import re
 import secrets
+import shlex
 import signal
+import stat
 import sys
 import time
 import uuid
@@ -46,17 +51,30 @@ from .crypt_core import (
     extract_file_metadata,
     get_file_permissions,
 )
-from .crypt_errors import set_debug_mode
+from .crypt_errors import KeystoreError, set_debug_mode
 from .crypt_utils import (
+    OUTPUT_FILE,
+    OUTPUT_RESERVED,
+    ExplicitAlgorithmAction,
+    ExplicitValueAction,
+    PasswordNotTextError,
     display_password_with_timeout,
     eprint,
     expand_glob_patterns,
+    forget_all_output_claims,
+    forget_reserved_output,
     generate_strong_password,
+    output_claim,
+    password_to_bytes,
     prompt_and_read,
-    request_confirmation,
+    prompt_password,
+    remember_output_claim,
+    remember_reserved_output,
+    remember_unreserved_output,
     sanitize_for_display,
     secure_shred_file,
     show_security_recommendations,
+    shred_target,
     tty_clear_line,
 )
 from .debug_redaction import debug_secret, set_show_secrets, show_secrets_enabled
@@ -81,11 +99,27 @@ from .config_analyzer import ConfigurationAnalyzer
 from .config_wizard import generate_cli_arguments, run_configuration_wizard
 from .credential_env import CredentialError, consume_env, resolve_credential
 from .credential_env import validated as credential_validated
-from .keystore_utils import auto_generate_pqc_key
+from .keystore_utils import (
+    MISSING_KEYFILE_KDF_MESSAGE,
+    KeystoreRefusal,
+    auto_generate_pqc_key,
+    check_keystore_encrypt_options,
+    load_keystore_keypair_for_encryption,
+)
 
 # Import keystore-related modules
 from .keystore_wrapper import decrypt_file_with_keystore, encrypt_file_with_keystore
 from .password_policy import PasswordPolicy, get_password_strength
+from .pqc_keyfile import (
+    PQC_KEYFILE_ARGON2_MAX_MEMORY,
+    PQC_KEYFILE_ARGON2_MAX_PARALLELISM,
+    PQC_KEYFILE_ARGON2_MAX_TIME,
+    PQC_KEYFILE_ARGON2_MEMORY_KIB,
+    PQC_KEYFILE_ARGON2_PARALLELISM,
+    PQC_KEYFILE_ARGON2_TIME_COST,
+    derive_pqc_keyfile_key,
+    new_pqc_keyfile_kdf,
+)
 from .security_logger import register_consumed_secret
 from .security_scorer import SecurityScorer
 
@@ -105,91 +139,20 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # .pqc keyfile private-key wrapping KDF (gitlab#131 / F16)
 #
-# A --pqc-keyfile stores a long-lived PQC private key wrapped under a
-# password-derived AES-256-GCM key. New keyfiles derive that key with Argon2id
-# and record a self-describing "key_kdf" descriptor. Keyfiles written before
-# this fix carry no "key_kdf" and used PBKDF2-HMAC-SHA256 100k (below the OWASP
-# floor) plus a redundant trailing SHA-256; they still decrypt via the legacy
-# branch below, so the change is backward compatible.
+# gitlab#363: the implementation lives in pqc_keyfile.py so that the
+# keystore_utils unwrapper uses the same derivation; the names below are kept
+# for the call sites in this module and for existing importers. They are
+# read-only copies: the derivation reads pqc_keyfile's own constants, so
+# rebinding a name here changes nothing.
 # ---------------------------------------------------------------------------
-_PQC_KEYFILE_ARGON2_TIME_COST = 3
-_PQC_KEYFILE_ARGON2_MEMORY_KIB = 65536  # 64 MiB
-_PQC_KEYFILE_ARGON2_PARALLELISM = 4
-# Upper bounds for Argon2 cost read from an (untrusted) keyfile: a tampered
-# keyfile could otherwise declare a huge memory_cost and OOM the host on decrypt
-# before the AES-GCM tag authenticates (same class as gitlab#128/#129). Mirrors
-# identity_protection._validate_identity_argon2_params.
-_PQC_KEYFILE_ARGON2_MAX_TIME = 64
-_PQC_KEYFILE_ARGON2_MAX_MEMORY = 2 * 1024 * 1024  # KiB (2 GiB)
-_PQC_KEYFILE_ARGON2_MAX_PARALLELISM = 16
-
-
-def _new_pqc_keyfile_kdf() -> Dict[str, Any]:
-    """Return the KDF descriptor stored in a freshly written .pqc keyfile."""
-    return {
-        "type": "argon2id",
-        "time_cost": _PQC_KEYFILE_ARGON2_TIME_COST,
-        "memory_cost": _PQC_KEYFILE_ARGON2_MEMORY_KIB,
-        "parallelism": _PQC_KEYFILE_ARGON2_PARALLELISM,
-    }
-
-
-def _derive_pqc_keyfile_key(
-    keyfile_password: bytes, key_salt: bytes, kdf: Optional[Dict[str, Any]]
-) -> bytes:
-    """Derive the 32-byte AES-256-GCM key that wraps a .pqc keyfile private key.
-
-    Args:
-        keyfile_password: The keyfile password.
-        key_salt: The per-keyfile random salt.
-        kdf: The keyfile's ``key_kdf`` descriptor, or ``None`` for a legacy
-            keyfile written before gitlab#131 (PBKDF2-SHA256 100k + a redundant
-            trailing SHA-256).
-
-    Returns:
-        A 32-byte wrapping key.
-
-    Raises:
-        ValueError: On an unsupported or out-of-range KDF descriptor.
-    """
-    if kdf is None:
-        # Legacy keyfiles (pre-gitlab#131 F16): PBKDF2-SHA256 100k, then a
-        # redundant SHA-256 kept only so existing keyfiles still decrypt.
-        return hashlib.sha256(
-            hashlib.pbkdf2_hmac("sha256", keyfile_password, key_salt, 100000)
-        ).digest()
-
-    ktype = kdf.get("type") if isinstance(kdf, dict) else None
-    if ktype != "argon2id":
-        raise ValueError(f"Unsupported .pqc keyfile KDF type: {ktype!r}")
-
-    time_cost = kdf.get("time_cost")
-    memory_cost = kdf.get("memory_cost")
-    parallelism = kdf.get("parallelism")
-    for name, value, lo, hi in (
-        ("time_cost", time_cost, 1, _PQC_KEYFILE_ARGON2_MAX_TIME),
-        ("memory_cost", memory_cost, 8, _PQC_KEYFILE_ARGON2_MAX_MEMORY),
-        ("parallelism", parallelism, 1, _PQC_KEYFILE_ARGON2_MAX_PARALLELISM),
-    ):
-        # bool is an int subclass; reject it and any non-int explicitly.
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"Invalid .pqc keyfile Argon2 {name}: {value!r}")
-        if not (lo <= value <= hi):
-            raise ValueError(
-                f".pqc keyfile Argon2 {name} out of allowed range [{lo}, {hi}]: {value}"
-            )
-
-    from argon2.low_level import Type, hash_secret_raw
-
-    return hash_secret_raw(
-        secret=keyfile_password,
-        salt=key_salt,
-        time_cost=time_cost,
-        memory_cost=memory_cost,
-        parallelism=parallelism,
-        hash_len=32,
-        type=Type.ID,
-    )
+_PQC_KEYFILE_ARGON2_TIME_COST = PQC_KEYFILE_ARGON2_TIME_COST
+_PQC_KEYFILE_ARGON2_MEMORY_KIB = PQC_KEYFILE_ARGON2_MEMORY_KIB
+_PQC_KEYFILE_ARGON2_PARALLELISM = PQC_KEYFILE_ARGON2_PARALLELISM
+_PQC_KEYFILE_ARGON2_MAX_TIME = PQC_KEYFILE_ARGON2_MAX_TIME
+_PQC_KEYFILE_ARGON2_MAX_MEMORY = PQC_KEYFILE_ARGON2_MAX_MEMORY
+_PQC_KEYFILE_ARGON2_MAX_PARALLELISM = PQC_KEYFILE_ARGON2_MAX_PARALLELISM
+_new_pqc_keyfile_kdf = new_pqc_keyfile_kdf
+_derive_pqc_keyfile_key = derive_pqc_keyfile_key
 
 
 def resolve_identity_store_path(args):
@@ -223,6 +186,126 @@ def resolve_identity_store_path(args):
 _MAX_RECIPIENTS_SHOWN = 64
 
 
+# gitlab#339: auto-detection only needs the header, which sits in front of the
+# payload. Reading the whole file here loaded a multi-gigabyte input into
+# memory once per detection pass. The prefix is far larger than any header the
+# bounded parser below accepts (1 MiB of JSON).
+_DETECT_PREFIX_CAP = 4 * 1024 * 1024
+
+
+def _read_detection_prefix(input_file: str) -> bytes:
+    """Read the leading bytes of a file that format auto-detection may use.
+
+    Args:
+        input_file: Path to the (possibly encrypted) input file.
+
+    Returns:
+        At most ``_DETECT_PREFIX_CAP`` bytes from the start of the file.
+    """
+    with open(input_file, "rb") as f:
+        return f.read(_DETECT_PREFIX_CAP)
+
+
+def _peel_is_a_header(metadata_b64) -> bool:
+    """Whether a peeled hidden header is what a header looks like (gitlab#427).
+
+    Args:
+        metadata_b64: The base64 text a peel returned.
+
+    Returns:
+        bool: True for base64 of a JSON object that carries a format version.
+    """
+    try:
+        metadata = json.loads(base64.b64decode(bytes(metadata_b64), validate=True))
+    except (ValueError, TypeError, RecursionError):
+        return False
+    return isinstance(metadata, dict) and "format_version" in metadata
+
+
+def _peeled_detection_prefix(input_file: str, content, second_password, hidden=None):
+    """Give format detection the plain header of a hidden-format file (gitlab#427).
+
+    Args:
+        input_file: Path of the file ``content`` was read from.
+        content: What the detection read from the start of the file.
+        second_password: The second password of the run, or None.
+        hidden: What the command line says about the format: False for
+            ``--legacy-format`` (never peeled), True for ``--hidden-header``,
+            None to find out. When finding out, a peel is used only if its
+            result is a header: a plain container whose header is longer
+            than the classification reads looks like a hidden one, and a
+            keyless peel of it can "succeed" on what is no header at all -
+            the file then took the password route instead of its own.
+
+    Returns:
+        ``content`` unchanged for a plain container, or for a hidden one whose
+        header cannot be peeled (keyed without the right second password,
+        damaged); otherwise ``base64(header) + b":"``, which the detection
+        parses like the start of a plain container. Only the header of the
+        file is read, never the payload.
+    """
+    from .hidden_header import is_hidden_format
+
+    if hidden is False:
+        return content
+    if (
+        input_file == "/dev/stdin"
+        or input_file.startswith("/proc/")
+        or input_file.startswith("/dev/")
+    ):
+        return content
+    try:
+        with open(input_file, "rb") as handle:
+            prefix = handle.read(65536)
+    except OSError:
+        return content
+    if hidden is None and not is_hidden_format(prefix):
+        return content
+    from .crypt_core import _maybe_peel_hidden
+
+    try:
+        peeled = _maybe_peel_hidden(input_file, False, second_password, hidden)
+    except Exception:
+        return content
+    if peeled is None:
+        return content
+    if hidden is None and not _peel_is_a_header(peeled[0]):
+        return content
+    return peeled[0] + b":"
+
+
+def _read_header_for_asymmetric_probe(handle) -> bytearray:
+    """Read a file's header (through its first colon) for the asymmetric probe.
+
+    The 1.4 line never capped the size of an asymmetric header: releases up
+    to 1.4.9 read the whole file here, and a file encrypted to a very large
+    recipient list has a header of several MiB that ``--with-key`` decrypts.
+    So the header is read at whatever size it has, in pieces, and only the
+    payload is left unread (gitlab#339 follow-up).
+
+    Args:
+        handle: The input file, opened for binary reading at offset 0.
+
+    Returns:
+        The bytes up to and including the first ``:``; when the file has no
+        ``:`` at all, everything that was read (the old ``---ENCRYPTED_DATA---``
+        layout and anything unrecognised, as before).
+    """
+    # One growing buffer, returned as it is: joining a list of pieces would
+    # hold the header twice at the end, where 1.4.9 held it once.
+    header = bytearray()
+    while True:
+        chunk = handle.read(_DETECT_PREFIX_CAP // 4)
+        if not chunk:
+            break
+        position = chunk.find(b":")
+        if position >= 0:
+            header += memoryview(chunk)[: position + 1]
+            break
+        header += chunk
+    return header
+
+
 def _detect_metadata_loads(metadata_json):
     """Bounded parse of an untrusted header for decrypt auto-detection
     (gitlab#237, scan F3). Runs the JSON security scan (1 MiB size cap, nesting
@@ -245,12 +328,17 @@ def _detect_metadata_loads(metadata_json):
     return json.loads(metadata_json)
 
 
-def detect_encryption_type(input_file: str) -> dict:
+def detect_encryption_type(input_file: str, hidden=None, second_password=None) -> dict:
     """
     Read file and detect encryption type from metadata.
 
     Args:
         input_file: Path to encrypted file
+        hidden: False for ``--legacy-format``, True for ``--hidden-header``,
+            None to find out (see ``_peeled_detection_prefix``)
+        second_password: The second password of the run; with it the header
+            of a KEYED hidden file is peeled too, so that the identity it is
+            encrypted to is found (gitlab#427)
 
     Returns:
         Dictionary with:
@@ -265,8 +353,11 @@ def detect_encryption_type(input_file: str) -> dict:
     import json
 
     try:
-        with open(input_file, "rb") as f:
-            content = f.read()
+        content = _read_detection_prefix(input_file)
+        # gitlab#427: a keyless hidden-header file is peeled so that the
+        # detection below works unchanged (a keyed one stays undetected here
+        # and is settled by the decrypt step, which has the second password)
+        content = _peeled_detection_prefix(input_file, content, second_password, hidden)
 
         metadata = None
 
@@ -641,6 +732,89 @@ def show_version_info():
     return "\n".join(version_info)
 
 
+_MAX_TEMPLATE_BYTES = 1024 * 1024  # same ceiling as the JSON validator (gitlab#372)
+
+
+def _template_dir() -> str:
+    """The shipped template directory (``<package>/templates``); a seam for tests."""
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "templates")
+
+
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """SafeLoader that refuses anchors/aliases (gitlab#372 review).
+
+    ``safe_load`` resolves aliases by reference, so a small document can be a
+    DAG that the structure validator would expand into an astronomically
+    large tree (an alias bomb). Templates have no use for aliases.
+    """
+
+    def compose_node(self, parent, index):  # type: ignore[override]
+        if self.check_event(yaml.events.AliasEvent):
+            raise yaml.YAMLError("YAML anchors/aliases are not allowed in templates")
+        return super().compose_node(parent, index)
+
+
+# hash_config keys that configure a key-derivation stage; a template that
+# enables none of them derives the key from a single unstretched hash
+# (crypt_core warns but proceeds) -- refused at the template boundary. The
+# hash list comes from the core so it cannot drift from what is applied.
+try:
+    from .crypt_core import APPLIED_HASH_STAGES as _TEMPLATE_HASH_ROUND_KEYS
+except ImportError:  # pragma: no cover - older core without the registry
+    _TEMPLATE_HASH_ROUND_KEYS = (
+        "sha512",
+        "sha384",
+        "sha256",
+        "sha224",
+        "sha3_512",
+        "sha3_384",
+        "sha3_256",
+        "sha3_224",
+        "blake2b",
+        "blake3",
+        "shake256",
+        "shake128",
+        "whirlpool",
+    )
+_TEMPLATE_KDF_KEYS = ("argon2", "scrypt", "balloon", "hkdf", "randomx")
+# keys the core reads from hash_config that must never come from a template:
+# they override or bypass everything the gate and the weak-KDF warning inspect
+# (gitlab#372 review: derivation_config takes precedence over the top-level
+# stages; _is_from_decryption_metadata switches the core into trust-the-header
+# mode; the nested pbkdf dict is an unapplied legacy form)
+_TEMPLATE_FORBIDDEN_KEYS = ("derivation_config", "pbkdf2", "kdf_config")
+
+
+def _template_forbidden_keys(hash_config) -> list:
+    """Return the hash_config keys a template may not carry (see _TEMPLATE_FORBIDDEN_KEYS)."""
+    if not isinstance(hash_config, dict):
+        return []
+    return sorted(
+        key
+        for key in hash_config
+        if isinstance(key, str) and (key.startswith("_") or key in _TEMPLATE_FORBIDDEN_KEYS)
+    )
+
+
+def _template_configures_a_kdf_stage(hash_config) -> bool:
+    """Whether a template's hash_config enables at least one derivation stage (gitlab#372)."""
+    if not isinstance(hash_config, dict):
+        return False
+
+    def _num(value):
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    if _num(hash_config.get("pbkdf2_iterations")) > 0:
+        return True
+    if any(_num(hash_config.get(key)) > 0 for key in _TEMPLATE_HASH_ROUND_KEYS):
+        return True
+    for key in _TEMPLATE_KDF_KEYS:
+        entry = hash_config.get(key)
+        if isinstance(entry, dict) and entry.get("enabled") is True:
+            return True
+    return False
+
+
 def load_template_file(template_name: str) -> Optional[Dict[str, Any]]:
     """
     Load a template file from the ./template directory.
@@ -677,13 +851,7 @@ def load_template_file(template_name: str) -> Optional[Dict[str, Any]]:
         eprint("Error: Empty template name after security validation")
         sys.exit(1)
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-
-    # Move up one level from the modules directory to the project root
-    project_root = os.path.dirname(script_dir)
-
-    # Templates are in project root
-    template_dir = os.path.join(project_root, "templates")
+    template_dir = _template_dir()
 
     # SECURITY: this is the path `encrypt --template` uses, and it never
     # constructs a TemplateManager -- so harden the template directory HERE too,
@@ -721,7 +889,12 @@ def load_template_file(template_name: str) -> Optional[Dict[str, Any]]:
                 with open(template_path, "r") as f:
                     if ext == ".json":
                         # MED-8 Security fix: Use secure JSON validation for template loading
-                        json_content = f.read()
+                        json_content = f.read(_MAX_TEMPLATE_BYTES + 1)
+                        if len(json_content) > _MAX_TEMPLATE_BYTES:
+                            eprint(
+                                f"Error: template {template_path} exceeds {_MAX_TEMPLATE_BYTES} bytes"
+                            )
+                            sys.exit(1)
                         try:
                             from .json_validator import (
                                 JSONSecurityError,
@@ -731,22 +904,60 @@ def load_template_file(template_name: str) -> Optional[Dict[str, Any]]:
 
                             return secure_template_loads(json_content)
                         except (JSONSecurityError, JSONValidationError) as e:
-                            eprint(f"Error: Invalid template JSON in {template_path}: {e}")
+                            eprint(
+                                f"Error: Invalid template JSON in {sanitize_for_display(str(template_path))}: {sanitize_for_display(str(e))}"
+                            )
                             sys.exit(1)
                         except ImportError:
                             # Fallback to basic JSON loading if validator not available
                             try:
                                 return json.loads(json_content)
                             except json.JSONDecodeError as e:
-                                eprint(f"Error: Invalid JSON in template {template_path}: {e}")
+                                eprint(
+                                    f"Error: Invalid JSON in template {sanitize_for_display(str(template_path))}: {sanitize_for_display(str(e))}"
+                                )
                                 sys.exit(1)
                     else:
-                        return yaml.safe_load(f)
+                        # gitlab#372: YAML used to be a bare safe_load with no
+                        # schema and no size/structure limits, while the .json
+                        # branch validated. One rule for both formats.
+                        yaml_content = f.read(_MAX_TEMPLATE_BYTES + 1)
+                        if len(yaml_content) > _MAX_TEMPLATE_BYTES:
+                            eprint(
+                                f"Error: template {template_path} exceeds {_MAX_TEMPLATE_BYTES} bytes"
+                            )
+                            sys.exit(1)
+                        try:
+                            from .json_validator import (
+                                JSONSecurityError,
+                                JSONValidationError,
+                                secure_template_validate,
+                            )
+
+                            return secure_template_validate(
+                                yaml.load(yaml_content, Loader=_NoAliasSafeLoader)
+                            )
+                        except (JSONSecurityError, JSONValidationError) as e:
+                            eprint(
+                                f"Error: Invalid template YAML in {sanitize_for_display(str(template_path))}: {sanitize_for_display(str(e))}"
+                            )
+                            sys.exit(1)
+                        except yaml.YAMLError as e:
+                            eprint(
+                                f"Error: Invalid YAML in template {sanitize_for_display(str(template_path))}: {sanitize_for_display(str(e))}"
+                            )
+                            sys.exit(1)
+            except SystemExit:
+                raise
             except Exception as e:
-                eprint(f"Error loading template {template_path}: {e}")
+                eprint(
+                    f"Error loading template {sanitize_for_display(str(template_path))}: {sanitize_for_display(str(e))}"
+                )
                 sys.exit(1)
 
-    eprint(f"Template {safe_template_name} not found in {template_dir}")
+    eprint(
+        f"Template {sanitize_for_display(str(safe_template_name))} not found in {sanitize_for_display(str(template_dir))}"
+    )
     sys.exit(1)
 
 
@@ -815,16 +1026,20 @@ def get_template_config(template: str or SecurityTemplate) -> Dict[str, Any]:
                 "shake256": 0,
                 "whirlpool": 0,
                 "scrypt": {"enabled": False, "n": 128, "r": 8, "p": 1, "rounds": 1000},
+                # gitlab#271: quick is memory-hard too — Argon2id "low"
+                # preset (~sub-second), replacing the deprecated
+                # PBKDF2+hash-rounds stack that contradicted the "good
+                # security" claim.
                 "argon2": {
-                    "enabled": False,
+                    "enabled": True,
                     "time_cost": 2,
-                    "memory_cost": 65536,  # 64MB
-                    "parallelism": 4,
+                    "memory_cost": 32768,  # 32MB ("low" preset)
+                    "parallelism": 2,
                     "hash_len": 32,
                     "type": 2,
-                    "rounds": 10,
+                    "rounds": 1,
                 },
-                "pbkdf2_iterations": 10000,
+                "pbkdf2_iterations": 0,
                 "type": "id",
                 "algorithm": "fernet",
             }
@@ -909,6 +1124,23 @@ def get_template_config(template: str or SecurityTemplate) -> Dict[str, Any]:
                     # A template file is untrusted (any local process could drop
                     # one in); surface a KDF downgrade instead of applying it
                     # silently (gitlab#169).
+                    forbidden = _template_forbidden_keys(custom_template["hash_config"])
+                    if forbidden:
+                        eprint(
+                            f"Error: template '{sanitize_for_display(template)}' carries hash_config "
+                            f"keys a template may not set: {', '.join(forbidden)}"
+                        )
+                        sys.exit(1)
+                    if not _template_configures_a_kdf_stage(custom_template["hash_config"]):
+                        # gitlab#372: no stage at all is not "weak", it is no
+                        # key stretching; the schema cannot express "at least
+                        # one of", so the rule lives here.
+                        eprint(
+                            f"Error: template '{sanitize_for_display(template)}' enables no key "
+                            "derivation stage (no hash rounds, no KDF, no pbkdf2_iterations); "
+                            "refusing to encrypt with an unstretched key."
+                        )
+                        sys.exit(1)
                     _warn_if_weak_template_kdf(custom_template["hash_config"], template)
                     return custom_template
                 else:
@@ -949,11 +1181,14 @@ SECRET_VALUE_CLI_OPTIONS = frozenset(
         # Steganographic security password (gitlab#215 item 5): a real
         # secret, distinct from the encryption password.
         "--stego-password",
+        # gitlab#355: not a secret, but a device identifier this project
+        # keeps out of logs.
+        "--hsm-serial",
     }
 )
 
 
-def _write_generated_password_file(path, password):
+def _write_generated_password_file(path, password, created=None):
     """Write a `--random` generated password to a file only its owner can read.
 
     The generated password is the only thing standing between an attacker and
@@ -966,6 +1201,10 @@ def _write_generated_password_file(path, password):
     Args:
         path: Destination, created 0600 and refused if it already exists.
         password: The generated password.
+        created: Called (without arguments) as soon as the exclusive create
+            succeeded - from then on the file is this run's, whatever happens
+            to the write and the syncs that follow (a signal in between must
+            still find it announced). Never called for a path that existed.
 
     Raises:
         ValueError: If the destination already exists.
@@ -981,6 +1220,8 @@ def _write_generated_password_file(path, password):
     # would otherwise subtract from).
     fd = create_secure_file(path, PermissionLevel.OWNER_ONLY, exclusive=True)
     try:
+        if created is not None:
+            created()
         os.write(fd, (password + "\n").encode("utf-8"))
         os.fsync(fd)
     finally:
@@ -1039,6 +1280,13 @@ def _warn_orphan_random_password(args, ciphertext_maybe_written=True):
             can simply be removed, and claiming otherwise would tell the user to
             test a file that cannot exist.
     """
+    # gitlab#411 review: only for a file THIS run wrote (or began to write).
+    # Every caller - the dispatch finally, the signal handler, the refusals -
+    # can run before the password file is written; a file that is already at
+    # that path then belongs to an earlier encryption, and "you can remove it"
+    # would be dangerously wrong (gitlab#223 review f3).
+    if not getattr(args, "_random_password_file_written", False):
+        return
     orphan = getattr(args, "random_password_out", None)
     if not (orphan and os.path.exists(orphan)):
         return
@@ -1330,6 +1578,7 @@ KNOWN_COMMANDS = (
     "check-password",
     "version",
     "show-version-file",
+    "capabilities",
     # Handled by the monolithic parser, which accepts global flags anywhere,
     # so its absence here was latent rather than user-visible -- but the list
     # means "every command name", and a subparser for it would break the day
@@ -2014,9 +2263,18 @@ def show_algorithm_registry(args):
 
     Args:
         args: Parsed command line arguments with category and format options
+
+    Returns:
+        bool: True if any supported algorithm in the listed categories is
+        unavailable in this environment (gitlab#341; drives ``--check``).
     """
     try:
         from .registry import format_algorithm_help
+        from .registry.dependencies import (
+            format_dependency_sections,
+            format_summary,
+            supported_algorithm_summary,
+        )
 
         category = getattr(args, "category", "all")
         output_format = getattr(args, "format", "detailed")
@@ -2067,6 +2325,17 @@ def show_algorithm_registry(args):
                     for algo in algorithms:
                         eprint(f"  {algo}")
 
+        # gitlab#341: which optional libraries / HSM backends this environment
+        # has (all-categories view only), then an honest summary. Nothing here
+        # reads a file -- it is the check to run on a fresh installation.
+        if category == "all":
+            eprint()
+            eprint(format_dependency_sections())
+        eprint()
+        eprint(format_summary(categories))
+        _available, _total, _missing = supported_algorithm_summary(categories)
+        return bool(_missing)
+
     except ImportError:
         eprint("Error: Registry system not available.")
         eprint("The algorithm registry module could not be imported.")
@@ -2086,8 +2355,6 @@ def output_available_algorithms_json(args):
     Args:
         args: Parsed command line arguments
     """
-    import subprocess
-
     try:
         from .registry import (
             CipherRegistry,
@@ -2109,114 +2376,22 @@ def output_available_algorithms_json(args):
         "libraries": {},
     }
 
-    # Library availability checks
-    libraries = {
-        "threefish_native": {
-            "available": False,
-            "version": None,
-            "required_for": ["threefish-512", "threefish-1024"],
-        },
-        "blake3": {"available": False, "version": None, "required_for": ["blake3"]},
-        "argon2-cffi": {
-            "available": False,
-            "version": None,
-            "required_for": ["argon2id", "argon2i", "argon2d"],
-        },
-        "randomx": {"available": False, "version": None, "required_for": ["randomx"]},
-        "liboqs": {
-            "available": False,
-            "version": None,
-            "required_for": [
-                "ml-kem-*",
-                "kyber*",
-                "hqc-*",
-                "mayo-*",
-                "cross-*",
-                "ml-dsa-*",
-                "slh-dsa-*",
-                "fn-dsa-*",
-            ],
-        },
-    }
+    # Library availability checks -- one shared table (gitlab#341): the same
+    # probes and install hints that ``list-algorithms`` prints. Keys and the
+    # available/version/required_for fields are unchanged for the GUI; the
+    # package and install fields are additive.
+    from .registry.dependencies import dependency_for_algorithm, dependency_report
 
-    # Check threefish_native
-    try:
-        import threefish_native
-
-        libraries["threefish_native"]["available"] = True
-        libraries["threefish_native"]["version"] = getattr(
-            threefish_native, "__version__", "installed"
-        )
-    except ImportError:
-        pass
-
-    # Check blake3
-    try:
-        import blake3
-
-        libraries["blake3"]["available"] = True
-        libraries["blake3"]["version"] = getattr(blake3, "__version__", "installed")
-    except ImportError:
-        pass
-
-    # Check argon2-cffi
-    try:
-        import argon2
-
-        libraries["argon2-cffi"]["available"] = True
-        libraries["argon2-cffi"]["version"] = getattr(argon2, "__version__", "installed")
-    except ImportError:
-        pass
-
-    # Check randomx (using subprocess for safety - may cause SIGILL on unsupported CPUs)
-    try:
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import randomx; print(getattr(randomx, '__version__', 'installed'))",
-            ],
-            capture_output=True,
-            timeout=2,
-            check=False,
-        )
-        if proc.returncode == 0:
-            libraries["randomx"]["available"] = True
-            libraries["randomx"]["version"] = proc.stdout.decode().strip()
-    except (subprocess.TimeoutExpired, OSError):
-        pass
-
-    # Check liboqs
-    try:
-        import oqs
-
-        libraries["liboqs"]["available"] = True
-        libraries["liboqs"]["version"] = (
-            oqs.get_version()
-            if hasattr(oqs, "get_version")
-            else getattr(oqs, "__version__", "installed")
-        )
-    except ImportError:
-        pass
+    libraries = dependency_report()["libraries"]
 
     result["libraries"] = libraries
 
-    # Helper function to determine required library for an algorithm
+    # gitlab#341: the per-algorithm required_library is resolved from the
+    # same table as the libraries block above, so every non-null value is a
+    # key of that block (the former hand-written mapping missed whirlpool).
     def get_required_library(name: str, category: str) -> Optional[str]:
-        if category == "cipher":
-            if name.startswith("threefish"):
-                return "threefish_native"
-        elif category == "hash":
-            if name == "blake3":
-                return "blake3"
-        elif category == "kdf":
-            if name.startswith("argon2"):
-                return "argon2-cffi"
-            elif name == "randomx":
-                return "randomx"
-        elif category in ("kem", "signature"):
-            return "liboqs"
-        return None
+        dep = dependency_for_algorithm(name, category)
+        return dep.key if dep is not None else None
 
     # Get algorithm info from registries
     try:
@@ -2739,6 +2914,9 @@ def run_config_analyzer(args):
         quiet = getattr(args, "quiet", False)
         use_case = getattr(args, "use_case", None)
         output_format = getattr(args, "output_format", "text")
+        if getattr(args, "json", False):
+            # total-json alias (gitlab#268) for --output-format json.
+            output_format = "json"
         compliance_frameworks = getattr(args, "compliance_frameworks", None)
 
         if not quiet and output_format == "text":
@@ -3503,7 +3681,8 @@ def _handle_template_list(template_mgr: TemplateManager, args):
     if use_case:
         templates = [t for t in templates if use_case in (t.metadata.use_cases or [])]
 
-    if getattr(args, "format", "table") == "json":
+    # --json is the total-json alias for --format json (gitlab#268).
+    if getattr(args, "format", "table") == "json" or getattr(args, "json", False):
         # --format was declared on this parser and never read, so a caller could
         # ask for JSON, get exit 0, and receive nothing (gitlab#167). stdout
         # carries the document; the human report stays on stderr.
@@ -3611,7 +3790,7 @@ def _handle_template_analyze(template_mgr: TemplateManager, args):
 
     template = template_mgr.get_template_by_name(template_name)
     if not template:
-        eprint(f"❌ Template '{template_name}' not found.")
+        eprint(f"❌ Template '{sanitize_for_display(str(template_name))}' not found.")
         sys.exit(1)
 
     report = template_mgr.generate_template_report(template)
@@ -3676,10 +3855,10 @@ def _handle_template_compare(template_mgr: TemplateManager, args):
     template2 = template_mgr.get_template_by_name(template2_name)
 
     if not template1:
-        eprint(f"❌ Template '{template1_name}' not found.")
+        eprint(f"❌ Template '{sanitize_for_display(str(template1_name))}' not found.")
         sys.exit(1)
     if not template2:
-        eprint(f"❌ Template '{template2_name}' not found.")
+        eprint(f"❌ Template '{sanitize_for_display(str(template2_name))}' not found.")
         sys.exit(1)
 
     comparison = template_mgr.compare_templates(template1, template2)
@@ -3764,7 +3943,7 @@ def _handle_template_delete(template_mgr: TemplateManager, args):
 
     template = template_mgr.get_template_by_name(template_name)
     if not template:
-        eprint(f"❌ Template '{template_name}' not found.")
+        eprint(f"❌ Template '{sanitize_for_display(str(template_name))}' not found.")
         sys.exit(1)
 
     if template.is_built_in:
@@ -3824,14 +4003,31 @@ def handle_hsm_command(args):
     if action.startswith("fido2-"):
         try:
             from ..plugins.hsm.fido2_pepper import FIDO2_AVAILABLE, FIDO2HSMPlugin
-        except ImportError:
+        except (ImportError, NameError):
+            # NameError: the plugin module's class body references fido2
+            # types in annotations, so a missing fido2 stack can surface as
+            # NameError at import rather than ImportError (gitlab#270 F4).
+            if getattr(args, "json", False):
+                from .json_output import emit_json_error
+
+                # gitlab#378: install hint matches requirements-hsm.txt
+                emit_json_error("FIDO2 library not available (pip install 'fido2>=2.0.0,<3.0.0')")
+                sys.exit(1)
             eprint("❌ Error: FIDO2 library not available")
-            eprint("Install with: pip install fido2>=1.1.0")
+            # gitlab#378: install hint matches requirements-hsm.txt
+            eprint("Install with: pip install 'fido2>=2.0.0,<3.0.0'")
             sys.exit(1)
 
         if not FIDO2_AVAILABLE:
+            if getattr(args, "json", False):
+                from .json_output import emit_json_error
+
+                # gitlab#378: install hint matches requirements-hsm.txt
+                emit_json_error("FIDO2 library not available (pip install 'fido2>=2.0.0,<3.0.0')")
+                sys.exit(1)
             eprint("❌ Error: FIDO2 library not available")
-            eprint("Install with: pip install fido2>=1.1.0")
+            # gitlab#378: install hint matches requirements-hsm.txt
+            eprint("Install with: pip install 'fido2>=2.0.0,<3.0.0'")
             sys.exit(1)
 
         # Get optional rp_id
@@ -3882,6 +4078,29 @@ def handle_hsm_command(args):
 
     elif action == "fido2-status":
         # Show FIDO2 registration status
+        if getattr(args, "json", False):
+            from .json_output import emit_json
+
+            _creds = plugin._load_credentials() if plugin.is_registered() else []
+            # Public metadata only: credential ids/descriptions, never key
+            # material (the credential file itself holds no secrets either).
+            emit_json(
+                {
+                    "registered": bool(_creds),
+                    "count": len(_creds),
+                    "rp_id": plugin.rp_id,
+                    "credentials": [
+                        {
+                            "id": c["id"],
+                            "description": c.get("description"),
+                            "created_at": c.get("created_at"),
+                            "is_backup": bool(c.get("is_backup", False)),
+                        }
+                        for c in _creds
+                    ],
+                }
+            )
+            sys.exit(0)
         eprint("\n🔐 FIDO2 Registration Status")
         eprint("=" * 50)
 
@@ -4098,6 +4317,12 @@ def handle_hsm_command(args):
         )
         if slot_override:
             context.config["slot"] = slot_override
+        # gitlab#324: the self-test uses the legacy raw derivation on purpose
+        # (file encryption requests the HKDF-normalised pepper). Only the
+        # response LENGTH is ever printed.
+        from .hsm_cr_pepper import CR_PEPPER_DERIVATION_RAW
+
+        context.config["pepper_derivation"] = CR_PEPPER_DERIVATION_RAW
 
         result = ok_plugin.get_hsm_pepper(test_salt, context)
 
@@ -4120,6 +4345,37 @@ def handle_hsm_command(args):
         sys.exit(1)
 
 
+def _keyserver_login_password(args) -> Optional[str]:
+    """The account password for ``keyserver login`` from ``--password-file`` (gitlab#374).
+
+    Returns None when no file was given: the plugin then tries the stored
+    refresh token, the stored password, and the caller may prompt.
+    """
+    path = getattr(args, "keyserver_password_file", None)
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            eprint("✗ --password-file must be a regular file")
+            sys.exit(1)
+        if hasattr(os, "getuid") and (st.st_mode & 0o077):
+            eprint(
+                "Warning: the keyserver --password-file is readable by other users; "
+                "restrict it to 0600"
+            )
+        with open(path, "r", encoding="utf-8") as f:
+            value = f.readline(4096).rstrip("\r\n")
+    except OSError as e:
+        eprint(f"✗ Cannot read --password-file: {sanitize_for_display(str(e))}")
+        sys.exit(1)
+    if not value:
+        eprint("✗ --password-file is empty")
+        sys.exit(1)
+    register_consumed_secret("keyserver_account_password", value)
+    return value
+
+
 def handle_keyserver_command(args):
     """
     Handle keyserver management commands.
@@ -4129,23 +4385,102 @@ def handle_keyserver_command(args):
     """
     import json
 
-    # Import keyserver components
+    # gitlab#377: the action and --json mode are needed before the imports --
+    # an unavailable plugin stack is an error (exit 1, JSON envelope in --json
+    # mode), never a silent success, and `logout` needs only the configuration
+    # module (the package exposes the network plugin lazily).
+    action = args.keyserver_action
+    want_json = bool(getattr(args, "json", False))
+
+    def _unavailable(message):
+        if want_json:
+            from .json_output import emit_json_error
+
+            emit_json_error(message)
+        eprint(f"Error: {message}")
+        sys.exit(1)
+
     try:
-        from ..plugins.keyserver import KeyserverConfig, KeyserverPlugin
+        from ..plugins.keyserver.config import ConfigError as _KsConfigError
+        from ..plugins.keyserver.config import KeyserverConfig
+    except ImportError as e:
+        _unavailable(f"Keyserver plugin not available: {sanitize_for_display(str(e))}")
+
+    # gitlab#377: the network plugin (needs `requests`) is imported separately
+    try:
+        from ..plugins.keyserver import KeyserverPlugin
+        from ..plugins.keyserver.cache import CacheError as _KsCacheError
+
+        def _plugin_or_exit(cfg):
+            """Construct the plugin; a configuration refusal (gitlab#323: pinning
+            enabled without pins, unsupported urllib3) is an error line, not a
+            traceback."""
+            try:
+                return KeyserverPlugin(cfg)
+            except _KsConfigError as exc:
+                eprint(f"✗ Keyserver configuration error: {sanitize_for_display(str(exc))}")
+                sys.exit(1)
+            except _KsCacheError as exc:  # gitlab#354: unsecurable cache location
+                eprint(f"✗ Keyserver cache error: {sanitize_for_display(str(exc))}")
+                sys.exit(1)
+
         from .identity import IdentityStore
     except ImportError as e:
-        eprint(f"Error: Keyserver plugin not available: {e}")
-        return
+        # gitlab#377: logout never touches the network stack, so a missing
+        # dependency must not keep stored credentials on disk
+        if action != "logout":
+            _unavailable(f"Keyserver plugin not available: {sanitize_for_display(str(e))}")
 
     # Get configuration
+    # gitlab#377: filled by the logout fallback below -- credential files the
+    # refused configuration names that logout will NOT remove
+    _logout_leftovers = []
+    _logout_config_unreadable = False
     try:
         config = KeyserverConfig.from_file()
     except Exception as e:
-        eprint(f"Error: Failed to load keyserver configuration: {e}")
-        return
+        if action == "logout":
+            # gitlab#377: an unloadable config.json must not keep credentials
+            # on disk -- fall back to the default paths in the data directory
+            eprint(
+                "Note: keyserver configuration could not be loaded "
+                f"({sanitize_for_display(str(e))}); removing credentials at the default locations"
+            )
+            try:
+                config = KeyserverConfig()
+            except Exception as e2:
+                _unavailable(
+                    f"Keyserver data directory unavailable: {sanitize_for_display(str(e2))}"
+                )
+            # A refused configuration may point at credential files elsewhere
+            # (e.g. custom paths written by an older build). They are never
+            # touched; logout must not report success while they exist.
+            from ..plugins.keyserver.config import configured_credential_paths
+
+            _configured = configured_credential_paths()
+            if _configured is None:
+                _logout_config_unreadable = True
+            else:
+                for _attr, _label in (
+                    ("api_token_file", "Access token"),
+                    ("refresh_token_file", "Refresh token"),
+                    ("password_file", "Password"),
+                ):
+                    _path = _configured.get(_attr)
+                    if _path is None:
+                        continue
+                    _default = os.path.expanduser(str(getattr(config, _attr)))
+                    if os.path.abspath(_path) != os.path.abspath(_default) and os.path.lexists(
+                        _path
+                    ):
+                        _logout_leftovers.append((_label, str(_path)))
+        else:
+            # gitlab#323: a refused configuration (pinning enabled without pins,
+            # relative credential paths) is an error, not a silent success.
+            eprint(f"Error: Failed to load keyserver configuration: {sanitize_for_display(str(e))}")
+            sys.exit(1)
 
     # Handle subcommands
-    action = args.keyserver_action
 
     if action == "enable":
         # Enable keyserver
@@ -4169,8 +4504,26 @@ def handle_keyserver_command(args):
 
     elif action == "status":
         # Show keyserver status
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         cache_stats = plugin.get_cache_stats()
+
+        if getattr(args, "json", False):
+            from .json_output import emit_json
+
+            # Status fields only: has_api_token is a boolean, never the token
+            # (same rule as telemetry status --json, gitlab#162).
+            emit_json(
+                {
+                    "enabled": config.enabled,
+                    "servers": list(config.servers),
+                    "cache_ttl_seconds": config.cache_ttl_seconds,
+                    "cache_max_entries": config.cache_max_entries,
+                    "upload_enabled": config.upload_enabled,
+                    "has_api_token": bool(config.load_api_token()),
+                    "cache": cache_stats,
+                }
+            )
+            return
 
         eprint("\nKEYSERVER STATUS")
         eprint("=" * 60)
@@ -4201,7 +4554,7 @@ def handle_keyserver_command(args):
             eprint("✗ Keyserver plugin is disabled. Enable with: openssl-encrypt keyserver enable")
             return
 
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
 
         # Use custom server if specified
         server_url = args.server if hasattr(args, "server") and args.server else None
@@ -4219,7 +4572,14 @@ def handle_keyserver_command(args):
 
                 eprint("\n✓ Email confirmed! Registration complete.")
                 eprint("=" * 60)
-                eprint(f"Client ID:   {sanitize_for_display(result['client_id'])}")
+                # gitlab#381: the client id alone yields tokens, and this flow
+                # delivers it in the welcome email -- so the terminal shows it
+                # through the redaction chokepoint, as `keyserver login` does
+                eprint(
+                    "Client ID:   "
+                    + sanitize_for_display(debug_secret("", str(result.get("client_id", ""))))
+                )
+                eprint("             (sent to you in the welcome email; keep it secret)")
                 eprint(f"Token Type:  {sanitize_for_display(result.get('token_type', 'Bearer'))}")
                 eprint(f"Token File:  {config.api_token_file}")
                 eprint("=" * 60)
@@ -4230,7 +4590,39 @@ def handle_keyserver_command(args):
 
                 eprint("\n✓ Successfully registered with keyserver")
                 eprint("=" * 60)
-                eprint(f"Client ID:   {sanitize_for_display(result['client_id'])}")
+                # An anonymous registration has no welcome email: this is the
+                # only time the client id reaches the user, and it is needed
+                # for `keyserver login` once the tokens have expired. It is
+                # enough to log in, so it goes to a private file; the terminal
+                # shows it only when a person is looking at it, never when
+                # stderr is a pipe or a log (gitlab#381 review).
+                client_id = str(result["client_id"])
+                try:
+                    client_id_file = config.save_client_id(client_id)
+                except Exception as save_error:
+                    client_id_file = None
+                    eprint(
+                        "WARNING: the client ID could not be saved to a file: "
+                        f"{sanitize_for_display(save_error)}"
+                    )
+                if sys.stderr.isatty():
+                    eprint(f"Client ID:   {sanitize_for_display(client_id)}")
+                elif client_id_file is not None:
+                    eprint("Client ID:   [written to the file below, not shown here]")
+                elif _show_on_terminal_only(f"Client ID:   {sanitize_for_display(client_id)}\n"):
+                    eprint("Client ID:   [shown on the terminal only]")
+                else:
+                    # Neither a file nor a terminal: it is not put into output
+                    # that may be captured. The server keeps only a keyed hash
+                    # of the ID and cannot show it again.
+                    eprint(
+                        "Client ID:   [NOT SHOWN: it could not be stored and there is no "
+                        "terminal. The server cannot show it again; the saved tokens work "
+                        "until they expire, then register again.]"
+                    )
+                if client_id_file is not None:
+                    eprint(f"ID File:     {sanitize_for_display(str(client_id_file))}")
+                eprint("             (keep it secret: it is enough to log in to this account)")
                 eprint(f"Expires:     {sanitize_for_display(result['expires_at'])}")
                 eprint(f"Token Type:  {sanitize_for_display(result['token_type'])}")
                 eprint(f"Token File:  {config.api_token_file}")
@@ -4251,6 +4643,7 @@ def handle_keyserver_command(args):
             eprint(
                 f"  - Server: {server_url or config.servers[0] if config.servers else 'Not configured'}"
             )
+            sys.exit(1)  # a failed registration must not report success (review)
 
     elif action == "login":
         # Login with client_id to obtain JWT tokens
@@ -4258,20 +4651,80 @@ def handle_keyserver_command(args):
             eprint("✗ Keyserver plugin is disabled. Enable with: openssl-encrypt keyserver enable")
             return
 
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         client_id = args.client_id
         server_url = args.server if hasattr(args, "server") and args.server else None
+        remember = bool(getattr(args, "remember_password", False))
 
         try:
+            from ..plugins.keyserver.keyserver_plugin import PasswordRequiredError
+
+            password = _keyserver_login_password(args)
             eprint("Logging in to keyserver...")
-            result = plugin.login(client_id, server_url=server_url)
+            try:
+                result = plugin.login(
+                    client_id, password=password, server_url=server_url, remember_password=remember
+                )
+            except PasswordRequiredError as e:
+                # gitlab#374: the server wants the account password; ask for it
+                # (never from argv) instead of reporting a generic failure.
+                if password is not None or not _can_prompt_on_tty():
+                    eprint(f"\n✗ Login failed: {sanitize_for_display(e)}")
+                    eprint("  The server requires the account password: pass --password-file")
+                    eprint("  or run interactively to be prompted.")
+                    sys.exit(1)
+                import getpass
+
+                password = _prompt_password("Keyserver account password: ")
+                if not password:
+                    eprint("\n✗ Login failed: no password entered")
+                    sys.exit(1)
+                register_consumed_secret("keyserver_account_password", password)
+                result = plugin.login(
+                    client_id, password=password, server_url=server_url, remember_password=remember
+                )
+
+            # gitlab#377: --remember-password is decided anew on every login.
+            # Without it a stored password -- including one left in cleartext
+            # by a pre-gitlab#374 build -- is removed, even when this login
+            # used it as its credential. A failure here must not turn a
+            # successful login into "Login failed" (outer except), so it is
+            # caught locally and reported as a warning.
+            # A login served from the stored refresh token verified no
+            # password, so it neither stores nor forgets one (gitlab#377 review).
+            refreshed = result.get("refreshed") is True
+            password_removed = False
+            if not remember and not refreshed:
+                try:
+                    password_removed = config.clear_password()
+                except Exception as exc:  # gitlab#377: never fail a successful login here
+                    eprint(
+                        "Warning: could not remove the stored account password: "
+                        f"{sanitize_for_display(str(exc))}"
+                    )
+            password_stored = os.path.exists(os.path.expanduser(str(config.password_file)))
 
             eprint("\n✓ Login successful")
             eprint("=" * 60)
-            eprint(f"Client ID:     {sanitize_for_display(result['client_id'])}")
+            # the client id alone yields tokens: it goes through the single
+            # redaction chokepoint (fingerprint unless --debug --unsafe-show-secrets)
+            eprint(
+                "Client ID:     "
+                + sanitize_for_display(debug_secret("", str(result.get("client_id", client_id))))
+            )
             eprint(f"Token Type:    {sanitize_for_display(result.get('token_type', 'Bearer'))}")
             eprint(f"Token File:    {config.api_token_file}")
             eprint(f"Refresh File:  {config.refresh_token_file}")
+            # gitlab#377: say what happened to the account password
+            if password_removed:
+                eprint("Password:      stored password removed (no --remember-password)")
+            elif password_stored:
+                # gitlab#377 review: display-sanitized like every other path
+                eprint(
+                    f"Password:      stored at {sanitize_for_display(str(config.password_file))}"
+                )
+            else:
+                eprint("Password:      not stored")
             eprint("=" * 60)
             eprint("\nAPI tokens have been securely saved.")
             eprint("You can now upload and revoke keys using:")
@@ -4286,6 +4739,7 @@ def handle_keyserver_command(args):
             eprint(
                 f"  - Server: {server_url or config.servers[0] if config.servers else 'Not configured'}"
             )
+            sys.exit(1)  # gitlab#374 review: a failed login must not report success
 
     elif action == "search":
         # Search for key on keyserver
@@ -4293,7 +4747,7 @@ def handle_keyserver_command(args):
             eprint("✗ Keyserver plugin is disabled. Enable with: openssl-encrypt keyserver enable")
             return
 
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         identifier = args.identifier
 
         eprint(f"Searching for '{identifier}' on keyserver...")
@@ -4328,19 +4782,14 @@ def handle_keyserver_command(args):
             eprint("✗ Keyserver plugin is disabled. Enable with: openssl-encrypt keyserver enable")
             return
 
-        from .key_resolver import (
-            KeyNotFoundError,
-            KeyResolver,
-            TrustDeclinedError,
-            silent_trust_callback,
-        )
+        from .key_resolver import KeyNotFoundError, KeyResolver, TrustDeclinedError
 
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         store = IdentityStore(resolve_identity_store_path(args))
 
-        # Use silent trust if --no-trust-prompt is set
-        trust_callback = silent_trust_callback if args.no_trust_prompt else None
-        resolver = KeyResolver(store, plugin, trust_callback)
+        # gitlab#403: a key fetched from a keyserver is always confirmed by the
+        # user; the command line offers no way to skip that confirmation.
+        resolver = KeyResolver(store, plugin, None)
 
         try:
             identity = resolver.resolve(args.identifier, load_private_keys=False)
@@ -4352,7 +4801,7 @@ def handle_keyserver_command(args):
         except KeyNotFoundError:
             eprint(f"✗ Key not found for '{args.identifier}'")
         except TrustDeclinedError:
-            eprint("✗ Import cancelled (user declined to trust key)")
+            eprint("✗ Import cancelled (the key was not confirmed at a terminal)")
         except Exception as e:
             eprint(f"✗ Failed to import key: {sanitize_for_display(e)}")
 
@@ -4364,7 +4813,7 @@ def handle_keyserver_command(args):
 
         from .key_bundle import PublicKeyBundle
 
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         store = IdentityStore(resolve_identity_store_path(args))
 
         # Load identity (with private keys for signing)
@@ -4373,7 +4822,7 @@ def handle_keyserver_command(args):
         # Prompt for passphrase
         import getpass
 
-        passphrase = getpass.getpass(f"Enter passphrase for '{identity_name}': ")
+        passphrase = _prompt_password(f"Enter passphrase for '{identity_name}': ")
 
         try:
             identity = store.get_by_name(
@@ -4441,19 +4890,100 @@ def handle_keyserver_command(args):
             eprint("  Use: openssl-encrypt keyserver set-token <token>")
 
     elif action == "clear-token":
-        # Delete API token
+        # Delete API token (access token only; gitlab#377: `logout` removes all)
         try:
             if config.clear_api_token():
                 eprint("✓ API token deleted")
             else:
                 eprint("No API token to delete")
+            # gitlab#377: clear-token keeps its narrow meaning; point at logout
+            eprint("  (the refresh token and any stored password remain; use 'logout')")
         except Exception as e:
-            eprint(f"✗ Failed to delete API token: {e}")
+            # gitlab#377 review: sanitized, and a real failure exit like logout
+            eprint(f"✗ Failed to delete API token: {sanitize_for_display(str(e))}")
+            sys.exit(1)
+
+    elif action == "logout":
+        # gitlab#377: remove every stored credential -- access token, refresh
+        # token and (unless --keep-password) the account password. Purely
+        # local: no plugin instance, no network, and it works with the plugin
+        # disabled, so a user can always get rid of stored secrets.
+        keep_password = bool(getattr(args, "keep_password", False))
+        steps = [
+            ("access_token", "Access token", config.clear_api_token),
+            ("refresh_token", "Refresh token", config.clear_refresh_token),
+        ]
+        if not keep_password:
+            steps.append(("password", "Password", config.clear_password))
+        outcome = {}
+        failures = []
+        for key, label, clear in steps:
+            try:
+                outcome[key] = "removed" if clear() else "absent"
+            except Exception as e:
+                # the exception text names the file, never its content
+                outcome[key] = "error"
+                failures.append((label, sanitize_for_display(str(e))))
+        if keep_password:
+            outcome["password"] = (
+                "kept"
+                if os.path.exists(os.path.expanduser(str(config.password_file)))
+                else "absent"
+            )
+        # gitlab#377: files a refused configuration points at were not removed
+        for label, leftover in _logout_leftovers:
+            if keep_password and label == "Password":
+                outcome["password"] = "kept"  # at the refused configuration's path
+                continue
+            failures.append(
+                (
+                    label,
+                    "the refused configuration names "
+                    f"{sanitize_for_display(leftover)}, which was NOT removed; delete it manually",
+                )
+            )
+        if _logout_config_unreadable:
+            outcome["warning"] = (
+                "config.json is unreadable: credential files at custom locations, "
+                "if any, were not removed"
+            )
+
+        if getattr(args, "json", False):
+            from .json_output import emit_json, emit_json_error
+
+            if failures:
+                emit_json_error(
+                    "logout incomplete: " + "; ".join(f"{lbl}: {msg}" for lbl, msg in failures)
+                )
+                sys.exit(1)
+            emit_json(outcome)
+            return
+
+        removed = [label for key, label, _ in steps if outcome.get(key) == "removed"]
+        if removed:
+            eprint("✓ Logged out of keyserver")
+            for label in removed:
+                eprint(f"  {label}: removed")
+        elif not failures:
+            eprint(
+                "Nothing to remove: no keyserver tokens"
+                + ("" if keep_password else " or password")
+                + " are stored"
+            )
+        if outcome.get("password") == "kept":
+            eprint("  Password: kept (--keep-password)")
+        if _logout_config_unreadable:
+            eprint(f"Warning: {outcome['warning']}")
+        for label, msg in failures:
+            eprint(f"✗ Failed to remove {label.lower()}: {msg}")
+        if failures:
+            sys.exit(1)
 
     elif action == "cache-clear":
         # Clear cache
-        plugin = KeyserverPlugin(config)
-        count = plugin.cache.get_pending_count()
+        plugin = _plugin_or_exit(config)
+        # gitlab#353: KeyserverCache has no get_pending_count(); use the stats.
+        count = int(plugin.get_cache_stats().get("total_entries", 0))
 
         if count == 0:
             eprint("Cache is already empty")
@@ -4470,8 +5000,14 @@ def handle_keyserver_command(args):
 
     elif action == "cache-stats":
         # Show cache statistics
-        plugin = KeyserverPlugin(config)
+        plugin = _plugin_or_exit(config)
         stats = plugin.get_cache_stats()
+
+        if getattr(args, "json", False):
+            from .json_output import emit_json
+
+            emit_json(stats)
+            return
 
         eprint("\nKEYSERVER CACHE STATISTICS")
         eprint("=" * 60)
@@ -4683,6 +5219,1740 @@ def handle_telemetry_command(args):
     return 0
 
 
+def _report_asymmetric_decrypt_success(args, output_file: str) -> None:
+    """Report a successful asymmetric decryption without echoing the plaintext.
+
+    gitlab#321: the asymmetric route always writes the plaintext to
+    ``output_file`` (``-o``, ``--overwrite`` or the name derived from the
+    input), so that file is its single destination. Earlier releases also
+    ``print()``ed the whole plaintext — with ``-o`` it landed in terminal
+    scrollback, transcripts and pipes as well, and under ``--json`` it
+    preceded the envelope. Plain mode gets a stderr line; ``--json`` gets
+    exactly one stdout document, the same shape as the symmetric path.
+
+    Args:
+        args: Parsed CLI arguments (``quiet``, ``json``, ``input``).
+        output_file: Path the plaintext was written to.
+    """
+    if not getattr(args, "quiet", False):
+        eprint("\nAsymmetric decryption successful! ✅")
+    if getattr(args, "json", False):
+        from .json_output import emit_json
+
+        emit_json(
+            {
+                "action": "decrypt",
+                "input": getattr(args, "_original_input", None) or args.input,
+                "output": output_file,
+            }
+        )
+
+
+def _shred_targets_the_result(input_path: str, output_path) -> bool:
+    """True when shredding ``input_path`` would destroy the file just produced.
+
+    gitlab#349: ``--overwrite`` and ``-i f -o f`` (a supported same-file
+    rewrite) both leave the RESULT at the input path; shredding "the input"
+    there wipes the only copy of what the run just wrote.
+    """
+    if not output_path:
+        return False
+    try:
+        return os.path.samefile(input_path, output_path)
+    except (OSError, TypeError, ValueError):
+        try:
+            return os.path.realpath(input_path) == os.path.realpath(output_path)
+        except (OSError, TypeError, ValueError):
+            return False
+
+
+def _shred_input_after_success(args, output_path) -> None:
+    """Honour ``--shred`` after a successful encrypt/decrypt (gitlab#349).
+
+    Skips — loudly, regardless of ``--quiet`` — when the input path now holds
+    the result (``--overwrite`` or ``-o`` naming the input): the previous
+    contents were replaced via a new inode and are NOT overwritten, so the
+    user must know that no wipe happened. Reports a failed shred regardless
+    of ``--quiet`` as well; a silent exit 0 with the original intact is the
+    one outcome a shredding flag must never produce.
+    """
+    if not getattr(args, "shred", False):
+        return
+    passes = getattr(args, "shred_passes", 3)
+    # gitlab#350: an ASCII-armored input was rebound to its de-armored temp
+    # copy; the file the user asked to shred is the one they named.
+    source_input = getattr(args, "_original_input", None) or args.input
+    if source_input != args.input and os.path.isfile(args.input):
+        # the temp copy holds the same ciphertext; a plain unlink at exit
+        # would leave it in the freed blocks (review)
+        if not secure_shred_file(args.input, passes, True):
+            eprint("WARNING: the de-armored temporary copy could not be shredded.")
+    try:
+        # os.stat follows symlinks for the type facts; secure_shred_file itself
+        # refuses a symlinked input and reports it (gitlab#358)
+        st = os.stat(source_input)
+    except (OSError, TypeError, ValueError):
+        st = None
+    if st is not None and not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+        # /dev/stdin, /dev/fd/N, /proc/self/fd/N, FIFOs, device nodes: a
+        # stream or node, nothing to overwrite (regular files under /dev/shm
+        # ARE shredded — the rule is the type, not the prefix).
+        eprint(
+            "Note: --shred skipped: the input is not a regular file, so there is nothing to overwrite."
+        )
+        return
+    if (
+        getattr(args, "action", None) == "encrypt"
+        and output_path
+        and not getattr(args, "output", None)
+        and not getattr(args, "overwrite", False)
+    ):
+        # gitlab#423: a derived output name. The input is the only copy
+        # unless the ciphertext landed in a regular file of that name.
+        try:
+            landed = stat.S_ISREG(os.lstat(output_path).st_mode)
+        except (OSError, TypeError, ValueError):
+            landed = False
+        if not landed:
+            eprint(
+                "WARNING: --shred skipped: the encrypted output is not a regular file at "
+                f"{sanitize_for_display(str(output_path))}, so the input may be the only copy."
+            )
+            return
+    if getattr(args, "overwrite", False) or _shred_targets_the_result(source_input, output_path):
+        eprint(
+            "WARNING: --shred skipped: the input path now holds the result, so there is no "
+            "separate original to shred. The previous contents were replaced, not wiped, "
+            "and may remain recoverable from the unlinked blocks."
+        )
+        return
+    if not getattr(args, "quiet", False):
+        eprint("Shredding the original file as requested...")
+    if not secure_shred_file(source_input, passes, getattr(args, "quiet", False), own_input=True):
+        eprint(
+            f"WARNING: shredding {sanitize_for_display(source_input)} did not complete; "
+            "see the messages above for what was left behind."
+        )
+
+
+def _reserve_output_path(path: str) -> Optional[str]:
+    """Atomically claim ``path`` for the plaintext (gitlab#349).
+
+    ``O_CREAT|O_EXCL|O_NOFOLLOW`` at 0600 either creates a fresh regular file
+    we own or fails: an existing file, a dangling symlink or a race-planted
+    entry all refuse. The later write then lands on a file we created.
+
+    Returns:
+        None on success, otherwise the OS error text (no path included).
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        return os.strerror(exc.errno) if exc.errno else exc.__class__.__name__
+    try:
+        # gitlab#423: the writer accepts an existing file at this path only
+        # if it is still THIS file, compared through its descriptor
+        remember_reserved_output(path, os.fstat(fd))
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return None
+
+
+def _check_reserved_output(path: str) -> Optional[str]:
+    """Re-check a reserved output right before the plaintext write (gitlab#350).
+
+    ``_reserve_output_path`` closes its descriptor and the core re-opens the
+    path with a plain ``open(path, "wb")``, which follows symlinks. In a
+    directory another user can write to, the empty reservation can be swapped
+    for a symlink between the two, redirecting the plaintext. The path is
+    opened again with ``O_NOFOLLOW`` and inspected through the descriptor: it
+    must still be an empty regular file owned by the current user.
+
+    This narrows the window to the write itself; closing it entirely needs
+    the descriptor passed through to the core writer.
+
+    Returns:
+        None when the reservation is intact, otherwise a short reason (no path).
+    """
+    # O_NONBLOCK: a FIFO planted in place of the reservation would otherwise
+    # block this open until a reader appears (review of gitlab#350)
+    flags = (
+        os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return os.strerror(exc.errno) if exc.errno else exc.__class__.__name__
+    try:
+        entry = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(entry.st_mode):
+        return "not a regular file"
+    if hasattr(os, "getuid") and entry.st_uid != os.getuid():
+        return "not owned by the current user"
+    if entry.st_size != 0:
+        return "no longer empty"
+    return None
+
+
+def _claimed_reservation_for(args, path) -> Optional[str]:
+    """The reservation ``_claim_explicit_output`` made for ``-o path``, if any.
+
+    gitlab#350 review: the explicit output is reserved exactly like the
+    derived one (O_EXCL|O_NOFOLLOW) and re-opened by path for the write, so
+    it needs the same swap re-check. The claim is recorded on ``args`` for
+    the helpers; compare by absolute path.
+    """
+    if not path:
+        return None
+    try:
+        target = os.path.abspath(path)
+        for claimed in getattr(args, "_reserved_outputs", None) or []:
+            if os.path.abspath(claimed) == target:
+                return claimed
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _refuse_swapped_reserved_output(args, output_file: str, reason: str) -> None:
+    """Report a reservation that changed between reserve and write (gitlab#350).
+
+    Nothing was decrypted: the check runs before the plaintext write.
+    """
+    eprint(
+        f"ERROR: output file {sanitize_for_display(output_file)} was swapped between "
+        f"reservation and write ({sanitize_for_display(reason)}); refusing to write the "
+        "plaintext"
+    )
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            emit_json_error("output file was replaced before the write (see stderr for details)")
+
+
+# Actions whose explicit -o/--output is a NEW file the user names: recover /
+# add-recovery / remove-recovery write plaintext or envelope copies to a
+# required -o through the same plain open(path, "wb") (review round 2, F4).
+_OUTPUT_GATE_ACTIONS = ("encrypt", "decrypt", "rekey", "recover", "add-recovery", "remove-recovery")
+_PASSTHROUGH_OUTPUTS = ("-", "/dev/stdout", "/dev/stderr", "/dev/null")
+_PASSTHROUGH_OUTPUT_PREFIXES = ("/dev/fd/", "/proc/self/fd/")
+
+
+def _output_entry_is_a_stream(path: str) -> bool:
+    """Whether an existing entry at ``path`` is a sink to write into (gitlab#359).
+
+    The rule is the TYPE, not the name. Character and block devices are
+    always sinks (only root can create them). A FIFO or socket is a sink
+    only when the current user owns it: in a shared directory another user
+    could plant a pipe at the victim's intended output and receive the
+    plaintext through the exemption (review round 2, F3). A symlink is
+    judged by its target; one that points at a regular file or directory
+    is not a stream (the target would be replaced through it).
+    """
+    try:
+        st = os.stat(path)  # follows a symlink: the TARGET decides
+    except OSError:
+        return False
+    if stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode):
+        return True
+    if stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+        return not hasattr(os, "getuid") or st.st_uid == os.getuid()
+    return False
+
+
+def _decrypt_input_is_directory_archive(path, second_password=None) -> Optional[bool]:
+    """Whether a decrypt input holds a directory archive (gitlab#359, 1.5.x archives).
+
+    A directory archive is EXTRACTED INTO ``--output`` (a new or existing
+    directory, gitlab#320), so the single-file reservation does not apply.
+
+    Returns:
+        True / False when the header could be read, None when the payload
+        cannot be classified here: a non-regular input (stdin, a pipe --
+        reading its header would drain it before the real read, review round
+        2 F1), an armored file (de-armored only later in the run), or a keyed
+        hidden header whose second password is not available yet. A line
+        without archive support answers False.
+    """
+    try:
+        from .crypt_core import _archive_is_tar
+    except ImportError:
+        return False
+    path_s = str(path)
+    if path_s in ("-", "/dev/stdin") or path_s.startswith(("/dev/", "/proc/")):
+        return None
+    try:
+        if not stat.S_ISREG(os.stat(path_s).st_mode):
+            return None
+    except OSError:
+        return None
+    try:
+        header = extract_file_metadata(path_s, second_password=second_password)
+    except Exception:
+        return None
+    if not isinstance(header, dict):
+        return None
+    return bool(_archive_is_tar(header.get("metadata")))
+
+
+def _claim_explicit_output(args, second_password=None) -> Optional[str]:
+    """Refuse an existing explicit ``-o/--output`` and reserve a new one (gitlab#359).
+
+    Runs before the primary password is consumed or any work is done (the
+    hidden-header second password is resolved earlier, because the archive
+    probe below may need it). An existing entry at the path -- file, directory,
+    dangling or live symlink -- is refused: the core would otherwise open it
+    with a plain ``open(path, "wb")`` and replace it silently. When the payload
+    can be classified, a new path is created atomically
+    (O_CREAT|O_EXCL|O_NOFOLLOW, 0600) so a race-planted entry refuses too and
+    the caller releases the empty reservation if the run fails; for an
+    unclassifiable decrypt payload (stdin, armored, keyed hidden header) only
+    the existence check applies and the core creates the file or directory.
+    ``--overwrite`` (in-place over the input), an output that IS the input,
+    device/stream outputs and actions without an output file are left alone.
+
+    Args:
+        args: The parsed CLI arguments.
+        second_password: The resolved hidden-header second password, needed to
+            read a keyed hidden header when classifying a decrypt payload.
+
+    Returns:
+        The reserved path, or None when nothing was reserved.
+    """
+    if getattr(args, "action", None) not in _OUTPUT_GATE_ACTIONS:
+        return None
+    out = getattr(args, "output", None)
+    if not out or getattr(args, "overwrite", False):
+        return None
+    out_s = str(out)
+    if out_s in _PASSTHROUGH_OUTPUTS or out_s.startswith(_PASSTHROUGH_OUTPUT_PREFIXES):
+        return None
+    inp = getattr(args, "input", None)
+    archive = None
+    if args.action == "decrypt" and inp:
+        archive = _decrypt_input_is_directory_archive(inp, second_password)
+        if archive is True:
+            return None  # extracted into a directory: the core applies the directory rule
+    else:
+        archive = False
+    if inp and os.path.exists(out_s) and os.path.exists(str(inp)):
+        try:
+            if os.path.samefile(str(inp), out_s):
+                # in-place without --overwrite: the core rewrites the file
+                # through _write_replacement_bytes (and never streams onto
+                # its own input, see encrypt_file's streaming decision)
+                return None
+        except OSError:
+            pass
+    if _output_entry_is_a_stream(out_s):
+        # gitlab#423: noted as the stream it is, so the writer refuses
+        # anything else it finds there at the write
+        remember_unreserved_output(out_s)
+        return None
+    shown = sanitize_for_display(out_s)
+    if os.path.lexists(out_s):
+        if archive is None and os.path.isdir(out_s) and not os.path.islink(out_s):
+            # an unclassifiable payload may be an archive headed for this
+            # directory: the core applies the directory rule (a symlink to a
+            # directory is refused here and by the core alike; a classified
+            # archive skipped this check earlier -- same outcome, fail closed)
+            return None
+        if args.action == "decrypt" and _replaceable_decrypt_output(out_s):
+            # 1.4 line only: release 1.4.9 replaced an existing output file on
+            # decrypt, and a command line that worked there keeps working
+            # (the gitlab#359 refusal stays for encrypt and for everything
+            # that is not the user's own single-named regular file). The
+            # writer confirms the same facts on the descriptor.
+            remember_output_claim(out_s, OUTPUT_FILE)
+            if not getattr(args, "quiet", False):
+                eprint(f"Note: replacing existing output file {shown}")
+            return None
+        message = (
+            f"output file already exists: {shown} -- refusing to replace it; "
+            "remove it first or choose another name (--overwrite encrypts the "
+            "input in place)"
+        )
+        if os.path.islink(out_s):
+            # a link - also one that leads nowhere - is never written through
+            message = (
+                f"output file already exists: {shown} is a symbolic link -- it is not "
+                "written through, even if it leads nowhere; remove it first or choose "
+                "another name"
+            )
+        if getattr(args, "json", False):
+            from .json_output import emit_json_error
+
+            emit_json_error(message)
+        else:
+            eprint(f"Error: {message}")
+        sys.exit(1)
+    if archive is None:
+        # unclassifiable payload (stdin, armored, keyed hidden header): an
+        # existing file was refused above; the core creates the file or
+        # directory itself -- no reservation that could stand in its way
+        # gitlab#423: not reserved, so noted as absent - a FIFO put there
+        # before the write does not get the plaintext
+        remember_unreserved_output(out_s)
+        return None
+    error = _reserve_output_path(out_s)
+    if error:
+        message = f"cannot create output file {shown}: {error}"
+        if getattr(args, "json", False):
+            from .json_output import emit_json_error
+
+            emit_json_error(message)
+        else:
+            eprint(f"Error: {message}")
+        sys.exit(1)
+    return out_s
+
+
+def _refuse_linked_derived_encrypt_output(args) -> None:
+    """Claim the DERIVED output name of an encrypt run (gitlab#423).
+
+    Without ``-o`` the ciphertext goes to ``<input>.encrypted`` (``<input>.enc``
+    with ``--for``). That name was never looked at: a link planted there, in a
+    directory another user can write to, sent the ciphertext over the file the
+    link pointed to and changed that file's mode; a FIFO there received the
+    ciphertext while ``--shred`` removed the input. Only a regular file is
+    written at a derived name: anything else found there is refused here,
+    before a credential is used, and by the writer at the write. An existing
+    regular file is replaced as before (if it is the user's own, single-named).
+
+    Args:
+        args: The parsed command line.
+    """
+    if getattr(args, "action", None) != "encrypt":
+        return
+    if getattr(args, "output", None) or getattr(args, "overwrite", False):
+        return
+    source = getattr(args, "input", None)
+    if not isinstance(source, str) or not source or source == "/dev/stdin":
+        return
+    derived = source + (".enc" if getattr(args, "for_identity", None) else ".encrypted")
+    try:
+        entry = os.lstat(derived)
+    except FileNotFoundError:
+        entry = None
+    except (OSError, ValueError):
+        return
+    remember_output_claim(derived, OUTPUT_FILE)
+    if entry is None or stat.S_ISREG(entry.st_mode):
+        return
+    what = "a symbolic link" if stat.S_ISLNK(entry.st_mode) else "not a regular file"
+    _refuse_request(
+        args,
+        f"the output name {sanitize_for_display(derived)} is {what}; nothing is written "
+        "to it. Remove it or give the output with --output.",
+    )
+
+
+def _claim_replaceable_derived_output(args, path: str) -> bool:
+    """Claim an existing file at a DERIVED decrypt output name (1.4 line, gitlab#423).
+
+    ``decrypt -i msg.txt.enc`` in recipient mode derives ``msg.txt``. Release
+    1.4.9 wrote over a file of that name; a command line that worked there
+    keeps working for the user's own single-named regular file, with the note
+    of the explicit ``-o`` case. A link, a hard-linked file or a file of
+    another user is not claimed and the caller refuses it as before.
+
+    Args:
+        args: The parsed command line.
+        path: The derived output path.
+
+    Returns:
+        bool: True when the existing file is claimed for replacement (nothing
+        is reserved, and nothing must be removed if the run fails).
+    """
+    if not _replaceable_decrypt_output(path):
+        return False
+    remember_output_claim(path, OUTPUT_FILE)
+    if not getattr(args, "quiet", False):
+        eprint(f"Note: replacing existing output file {sanitize_for_display(str(path))}")
+    return True
+
+
+def _replaceable_decrypt_output(path: str) -> bool:
+    """Whether ``decrypt -o path`` may replace what is at ``path`` (1.4 line).
+
+    Only a regular file of the effective user with a single name, looked at
+    without following a link.
+
+    Args:
+        path: The explicit output of a decrypt run.
+
+    Returns:
+        bool: True when the entry is replaced as release 1.4.9 did.
+    """
+    try:
+        entry = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        return False
+    return not hasattr(os, "geteuid") or entry.st_uid == os.geteuid()
+
+
+def _keystore_password_from_file(path: str, args=None, decrypting: bool = False) -> Optional[str]:
+    """Read the keystore password from ``--keystore-password-file``.
+
+    This line keeps what 1.4.9 did when the file cannot be read, because a
+    run that worked there must keep working:
+
+    * without ``--quiet``: a warning and the interactive prompt;
+    * under ``--quiet`` while decrypting: 1.4.9 went on without a keystore
+      password, and the decryption could still succeed (a file that needs no
+      keystore key, or the keystore helper asking for the password later).
+      That is kept; only a warning is added, which names the path and the
+      operating system's reason;
+    * under ``--quiet`` while encrypting: nothing can be written sensibly
+      without the keystore password, so the run stops with the reason
+      (gitlab#339) where 1.4.9 failed later without a word.
+
+    The messages never hold bytes of the file.
+
+    Args:
+        path: The value of ``--keystore-password-file``.
+        args: The parsed command line (for ``quiet``).
+        decrypting: The caller is a decrypt path.
+
+    Returns:
+        The password, or ``None`` when a quiet decryption goes on without one.
+    """
+    from .crypt_utils import PasswordFileUnreadable, keystore_password_file_text
+
+    try:
+        return keystore_password_file_text(path)
+    except PasswordFileUnreadable as error:
+        if getattr(args, "quiet", False):
+            if decrypting:
+                eprint(f"Warning: {error}")
+                return None
+            eprint(f"Error: {error}")
+            sys.exit(1)
+        eprint(f"Warning: {error}")
+        return _prompt_password("Enter keystore password: ")
+
+
+def _abort_keystore_encrypt(error: Exception) -> None:
+    """Abort an ``encrypt --keystore`` run that cannot use its keystore key.
+
+    Prints the reason regardless of ``--quiet`` (a bare exit status would not
+    say why nothing was written) and exits 1. ``sys.exit`` rather than a
+    ``return`` from the handler: a bare return reads as success to the
+    dispatch tail (exit status 0, reserved output kept). Only the static
+    ``reason`` of a ``KeystoreRefusal`` is shown; any other error, whatever
+    its ``details`` or ``str()`` hold, gets a generic message (gitlab#325,
+    gitlab#382).
+
+    Args:
+        error: The ``KeystoreError`` raised by the keystore helpers.
+    """
+    reason = "the keystore key is not available"
+    if isinstance(error, KeystoreRefusal) and isinstance(error.reason, str):
+        reason = error.reason
+    eprint(f"Encryption aborted: {reason}")
+    sys.exit(1)
+
+
+def _remember_keystore_password(args, keystore_password) -> None:
+    """Keep a keystore password the user just typed for the rest of the run.
+
+    The encrypt handler collects the keystore password and the keystore
+    helpers then look for it on ``args`` again; without this an interactive
+    run was asked for the same password twice (gitlab#382). A password given
+    by option is already found there and is left alone; one typed or read
+    from ``--keystore-password-file`` is stored here. It stays on ``args``
+    (an immutable ``str``) until the process ends, like ``--keystore-password``.
+
+    Args:
+        args: Parsed command-line arguments.
+        keystore_password: The password resolved by the handler, or ``None``.
+    """
+    if keystore_password and not getattr(args, "keystore_password", None):
+        args.keystore_password = keystore_password
+
+
+def _keyfile_unwrap_failure_text(error: Exception) -> str:
+    """Message for a PQC keyfile whose private key could not be unwrapped.
+
+    Args:
+        error: The exception raised while deriving the key or decrypting.
+
+    Returns:
+        Text that names a missing KDF package as such instead of blaming the
+        password (gitlab#385); exception text is escaped for the terminal.
+    """
+    if isinstance(error, ImportError):
+        return MISSING_KEYFILE_KDF_MESSAGE
+    return f"Error decrypting private key: {sanitize_for_display(str(error))}. Wrong password?"
+
+
+#: gitlab#419: only the private key of a .pqc key file is inside its AES-GCM
+#: wrap; the public key beside it is plain JSON. When the private key cannot
+#: be unlocked (the key file was made under another password) the public key
+#: cannot be checked against it. The 1.5 line then refuses to encrypt; the 1.4
+#: line goes on as release 1.4.9 did and says so also under --quiet.
+PQC_KEYFILE_UNCHECKED_PUBLIC_KEY_REFUSED = False
+
+
+def _pqc_keyfile_keys_belong_together(algorithm, public_key, private_key) -> Optional[bool]:
+    """Whether a key file's public key is the one of its private key (gitlab#419).
+
+    A secret is encapsulated to the public key and decapsulated with the
+    private key; the two results are equal exactly when the keys are a pair.
+
+    Args:
+        algorithm: The algorithm of the run (for example ``ml-kem-768-hybrid``).
+        public_key: The public key read from the key file.
+        private_key: The unlocked private key of the key file.
+
+    Returns:
+        Optional[bool]: True / False, or None when it cannot be checked here
+        (no KEM for the algorithm, or the KEM library is not available).
+    """
+    try:
+        from .crypt_core import _kem_for_generation
+        from .pqc import PQCipher
+
+        kem = _kem_for_generation(getattr(algorithm, "value", algorithm))
+        if kem is None:
+            return None
+        cipher = PQCipher(kem, quiet=True)
+    except Exception:
+        return None
+    sent = received = None
+    try:
+        sent, encapsulated = cipher.encapsulate_only(bytes(public_key))
+        received = cipher.decapsulate_only(encapsulated, bytes(private_key))
+        import hmac
+
+        return bool(sent) and hmac.compare_digest(bytes(sent), bytes(received))
+    except Exception:
+        # a key of the wrong size or shape is no pair either
+        return False
+    finally:
+        for secret in (sent, received):
+            if isinstance(secret, bytearray):
+                try:
+                    from .secure_memory import secure_memzero
+
+                    secure_memzero(secret)
+                except Exception:  # nosec B110 - best-effort wipe
+                    pass
+
+
+#: gitlab#419: a key file of the earliest kind holds its private key without
+#: any wrap ("key_encrypted" absent or false). Nothing in it is protected, so
+#: somebody who can write it can replace the WHOLE pair by their own, and the
+#: pair check cannot notice. The 1.5 line refuses to encrypt with such a key
+#: file; the 1.4 line goes on as release 1.4.9 did and says so also under
+#: --quiet. Decrypting with such a key file is not affected.
+UNWRAPPED_PQC_KEYFILE_REFUSED_ON_ENCRYPT = False
+
+
+def _unwrapped_pqc_keyfile_on_encrypt(args) -> None:
+    """Handle an encryption with a key file whose private key is not wrapped (gitlab#419).
+
+    Args:
+        args: The parsed command line.
+
+    Raises:
+        SystemExit: On the line that refuses.
+    """
+    name = sanitize_for_display(str(getattr(args, "pqc_keyfile", "")))[:200]
+    message = (
+        f"the key file {name} holds its private key without a password wrap (a key "
+        "file of an early release). Nothing in it is protected: anyone who can read it "
+        "has the private key, and anyone who can write it can replace the key pair, so "
+        "that new files are encrypted to them."
+    )
+    if UNWRAPPED_PQC_KEYFILE_REFUSED_ON_ENCRYPT:
+        _refuse_request(
+            args,
+            message + " Create a new key file with --pqc-gen-key and encrypt to that one; "
+            "existing files still decrypt with the old key file.",
+        )
+    eprint(f"WARNING: {message} Create a new key file with --pqc-gen-key.")
+    try:
+        from .json_output import add_warning
+
+        add_warning(message)
+    except Exception:  # nosec B110 - the stderr line above was printed
+        pass
+
+
+def _kem_family(algorithm) -> Optional[str]:
+    """The KEM parameter set an algorithm name stands for (``"768"`` ...), or None."""
+    text = str(getattr(algorithm, "value", algorithm)).lower()
+    for size in ("512", "768", "1024", "128", "192", "256"):
+        if size in text:
+            return ("hqc-" if "hqc" in text else "kem-") + size
+    return None
+
+
+def _check_pqc_keyfile_pair(args, public_key, private_key, stored_algorithm=None) -> None:
+    """Refuse to encrypt to a key file whose public key is not its own (gitlab#419).
+
+    Args:
+        args: The parsed command line.
+        public_key: The public key read from the key file.
+        private_key: The unlocked private key, or None when it could not be
+            unlocked.
+        stored_algorithm: The algorithm the key file names (unauthenticated;
+            only used to say why a pair does not fit this run).
+
+    Raises:
+        SystemExit: When the keys are no pair, or (1.5 line) when the public
+            key cannot be checked.
+    """
+    name = sanitize_for_display(str(getattr(args, "pqc_keyfile", "")))[:200]
+    if private_key is None:
+        message = (
+            f"the public key in the key file {name} could not be checked against its "
+            "private key, because the private key could not be unlocked with this "
+            "password. Somebody who can write the key file could have put another "
+            "public key there; a file encrypted to it could also not be decrypted with "
+            "this key file and this password."
+        )
+        if PQC_KEYFILE_UNCHECKED_PUBLIC_KEY_REFUSED:
+            _refuse_request(args, message + " Use the password the key file was created with.")
+        eprint(f"WARNING: {message}")
+        try:
+            from .json_output import add_warning
+
+            add_warning(message)
+        except Exception:  # nosec B110 - the stderr line above was printed
+            pass
+        return
+    if _pqc_keyfile_keys_belong_together(args.algorithm, public_key, private_key) is False:
+        requested = sanitize_for_display(str(getattr(args.algorithm, "value", args.algorithm)))
+        if isinstance(stored_algorithm, str) and _kem_family(stored_algorithm) not in (
+            None,
+            _kem_family(requested),
+        ):
+            made_for = sanitize_for_display(stored_algorithm)[:60]
+            _refuse_request(
+                args,
+                f"the key file {name} says it was made for {made_for}, and its keys are "
+                f"no key pair of {requested}, the algorithm of this run. Nothing was "
+                "encrypted. Use the algorithm the key file was made for, or create a key "
+                "file for this one with --pqc-gen-key.",
+            )
+        _refuse_request(
+            args,
+            f"the public key in the key file {name} does not belong to its private key. "
+            "The key file was changed or is damaged; nothing was encrypted. Restore the "
+            "key file from a copy you trust, or create a new one with --pqc-gen-key.",
+        )
+
+
+def _keystore_keypair_for_encrypt(args, hash_config, password, pqc_keypair):
+    """Pick the key pair an ``encrypt --keystore`` run must encrypt to.
+
+    gitlab#325: the file records a keystore key id, so it has to be encrypted
+    to that entry's key. Both the explicit ``--key-id`` and the auto-generated
+    case used to leave the throw-away pair in place, producing a file nothing
+    could decrypt.
+
+    Args:
+        args: Parsed command-line arguments.
+        hash_config: Hash configuration; receives the key id when a key is
+            auto-generated.
+        password: The file password (needed for dual encryption).
+        pqc_keypair: The pair selected so far (kept when the keystore does
+            not apply to this algorithm).
+
+    Returns:
+        tuple: ``(pqc_keypair, key_id)``.
+    """
+    key_id = getattr(args, "key_id", None)
+    # 1.4.x: both the ML-KEM spelling and the legacy kyber one name these key types
+    is_ml_kem = str(args.algorithm).startswith(("ml-kem", "kyber"))
+    from_keystore = False
+    try:
+        if key_id is not None and is_ml_kem:
+            pqc_keypair = load_keystore_keypair_for_encryption(args, key_id, file_password=password)
+            from_keystore = True
+        elif (key_id is None and is_ml_kem) or getattr(args, "auto_generate_key", False):
+            # Always auto-generate a key if we're using a keystore with a PQC
+            # algorithm and no key_id is provided, or explicitly requested
+            # with --auto-generate-key
+            if not getattr(args, "auto_generate_key", False):
+                if not args.quiet:
+                    eprint("Auto-generating key for keystore")
+                setattr(args, "auto_generate_key", True)
+            # Updates hash_config with the key id and returns the keystore pair
+            keystore_keypair, _ = auto_generate_pqc_key(args, hash_config, file_password=password)
+            if keystore_keypair is not None:
+                pqc_keypair = keystore_keypair
+                key_id = hash_config.get("pqc_keystore_key_id")
+                from_keystore = True
+    except KeystoreError as e:
+        _abort_keystore_encrypt(e)
+    if from_keystore:
+        if not args.quiet:
+            eprint("Encrypting to the keystore key pair")
+        if not getattr(args, "dual_encrypt_key", False):
+            # Not gated on --quiet: this is what the file's protection rests on.
+            eprint(
+                "Note: this file is protected by the keystore key. Without "
+                "--dual-encrypt-key the file password is not needed to decrypt it; "
+                "whoever holds the keystore and its password can."
+            )
+    return pqc_keypair, key_id
+
+
+def _discard_reserved_outputs(paths) -> None:
+    """Release every still-uncommitted output reservation (gitlab#359).
+
+    Called from the dispatch ``finally`` on failure, from ``atexit`` and from
+    the signal handler, so an exit anywhere between the claim and the end of
+    the run (usage error, policy refusal, foreign-decrypt failure, Ctrl-C
+    during the KDF) never leaves the empty 0600 file that would refuse the
+    retry with "exists". A committed result is removed from ``paths`` by the
+    success site, so this never touches it; a non-empty file is kept anyway.
+    """
+    for path in list(paths):
+        _discard_reserved_output(path)
+    try:
+        paths.clear()
+    except Exception:
+        pass
+
+
+def _is_the_unused_reservation(path: str) -> bool:
+    """Whether the entry at ``path`` is the still-empty reservation (gitlab#423).
+
+    The name is removed only while it leads to the file that was reserved:
+    an empty regular file with the recorded identity. Where no identity is
+    recorded, or the file system gave the file another number meanwhile, the
+    user's own single-named empty file is taken for it (the gitlab#350 rule);
+    a link, a file of another user or anything with content is left alone.
+
+    Args:
+        path: The reserved output path.
+
+    Returns:
+        bool: True when the entry may be unlinked.
+    """
+    entry = os.lstat(path)
+    if not stat.S_ISREG(entry.st_mode) or entry.st_size != 0:
+        return False
+    claim = output_claim(path)
+    if claim and claim[0] == OUTPUT_RESERVED and claim[1] == (entry.st_dev, entry.st_ino):
+        return True
+    own = not hasattr(os, "geteuid") or entry.st_uid == os.geteuid()
+    return own and entry.st_nlink == 1
+
+
+def _discard_reserved_output(path) -> None:
+    """Remove a reserved-but-unused output file after a failed decryption."""
+    if not path or not isinstance(path, str):
+        return
+    try:
+        if _is_the_unused_reservation(path):
+            os.unlink(path)
+    except OSError:
+        pass
+    finally:
+        forget_reserved_output(path)  # gitlab#423: no longer a reservation
+
+
+def _report_asymmetric_output_error(args, output_file: str, reason: str) -> None:
+    """Refuse a run whose default output path cannot be created (gitlab#349).
+
+    Distinct from a decryption failure: nothing was decrypted. Under ``--json``
+    the one error document is emitted here.
+    """
+    eprint(
+        f"ERROR: cannot create output file {sanitize_for_display(output_file)}: "
+        f"{sanitize_for_display(reason)} (pass --output or --overwrite)"
+    )
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            emit_json_error("cannot create the output file (see stderr for details)")
+
+
+def _asymmetric_derived_output(input_path: str) -> str:
+    """Default output path for an asymmetric decrypt without ``--output``.
+
+    gitlab#349: the former ``input.rsplit(".", 1)[0]`` split the WHOLE path,
+    so ``/home/u/my.dir/file`` became ``/home/u/my``. Only the basename is
+    considered: a trailing ``.enc`` is stripped, anything else gets ``.dec``.
+
+    Args:
+        input_path: The ciphertext path given with ``-i``.
+
+    Returns:
+        The derived plaintext path, in the input's directory.
+    """
+    directory, base = os.path.split(input_path)
+    derived = base[: -len(".enc")] if base.endswith(".enc") else ""
+    if derived in ("", ".", ".."):
+        derived = base + ".dec"
+    return os.path.join(directory, derived) if directory else derived
+
+
+def _report_asymmetric_decrypt_failure(args, exc: BaseException) -> None:
+    """Report a failed asymmetric decryption on stderr and, under ``--json``,
+    as the one stdout error document (gitlab#321).
+
+    The asymmetric branches ``sys.exit(1)`` directly, bypassing the final
+    one-document gate, so the envelope has to be emitted here. The exception
+    text can carry header-supplied strings (algorithm names, identity names),
+    hence ``sanitize_for_display``.
+    """
+    detail = str(exc) or type(exc).__name__  # e.g. InvalidTag carries no message
+    eprint(f"ERROR: Asymmetric decryption failed: {sanitize_for_display(detail)}")
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            emit_json_error("asymmetric decryption failed (see stderr for details)")
+
+
+def _refuse_discarded_kem_private_key(args) -> None:
+    """Stop an encryption whose generated private key would be thrown away (gitlab#410).
+
+    ``encrypt --algorithm ml-kem-...`` without a key file, a keystore or
+    ``--pqc-store-key`` generated a key pair, encrypted to it and kept the
+    private key nowhere: exit status 0 for a file nobody could decrypt, with
+    a warning that ``--quiet`` suppressed.
+
+    Args:
+        args: The parsed command line of an encrypt run.
+    """
+    if getattr(args, "pqc_store_key", False):
+        return
+    # a keystore supplies (and keeps) the pair for the ml-kem algorithms only
+    if getattr(args, "keystore", None) and str(getattr(args, "algorithm", "")).startswith(
+        "ml-kem-"
+    ):
+        return
+    message = (
+        f"{getattr(args, 'algorithm', 'this algorithm')} needs a place for the private "
+        "key: without --pqc-store-key (keep it in the file, encrypted with the "
+        "password), --pqc-keyfile FILE with --pqc-gen-key (save a new key pair to a "
+        "key file) or --keystore (use a keystore) the private key of the generated "
+        "pair would be thrown away and nobody could decrypt the file"
+    )
+    eprint(f"Error: {message}.")
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            emit_json_error(message)
+    _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
+    sys.exit(1)
+
+
+def _explicit_single_algorithm(args) -> Optional[str]:
+    """The algorithm the user asked for, when a profile's cascade must not replace it.
+
+    gitlab#411. ``encrypt --algorithm aes-gcm`` without a key-derivation
+    option (and ``--standard --algorithm aes-gcm``, and ``rekey --algorithm
+    aes-gcm``) wrote the profile's cascade instead: the profile applied its
+    cascade whenever ``--cascade`` was absent and never looked at the
+    algorithm. A post-quantum hybrid that was asked for became a symmetric
+    cascade the same way.
+
+    "Given" comes from the parser (:class:`ExplicitAlgorithmAction`). A
+    namespace built by a caller has no such record; there every value other
+    than the parser default counts as given.
+
+    ``fernet``, the default of ``encrypt``, is still replaced by the profile
+    even when it was typed: honouring it would write Fernet where the cascade
+    is written today (:func:`_profile_cascade_applies` says so).
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The algorithm name, or None when the profile's cascade applies.
+    """
+    # settled at the start of main_with_args, before a profile wrote its own
+    # algorithm into the namespace; without that record nothing was asked for
+    if getattr(args, "action", None) not in ("encrypt", "rekey"):
+        return None  # reading a file never depends on this (decrypt, info, ...)
+    if not getattr(args, "algorithm_explicit", False):
+        return None
+    algorithm = getattr(args, "algorithm_requested", None)
+    if not isinstance(algorithm, str) or not algorithm:
+        return None
+    if "," in algorithm:
+        return None  # a cipher chain for --cascade, not a single algorithm
+    if algorithm == EncryptionAlgorithm.FERNET.value:
+        # replaced by the profile as before gitlab#411 - on rekey as on encrypt
+        # (release 1.4.9 wrote the cascade for `rekey --algorithm fernet`)
+        return None
+    return algorithm
+
+
+# gitlab#411: `encrypt --for` takes its data cipher from --encryption-data and
+# never looked at --algorithm. The 1.5 line refuses an --algorithm that would
+# not be the cipher that is written; the 1.4 line keeps writing what release
+# 1.4.9 wrote and says so (also under --quiet and in the --json document).
+EXPLICIT_ALGORITHM_WITH_FOR_REFUSED = False
+
+
+def _refuse_request(args, message: str) -> None:
+    """End a run whose options cannot be honoured, before anything is used or written.
+
+    Args:
+        args: The parsed command line (for ``--json`` and reserved outputs).
+        message: The reason, without the ``Error:`` prefix.
+    """
+    eprint(f"Error: {message}")
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            emit_json_error(message)
+    _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
+    try:
+        # says something only when THIS run wrote the --random-password-out file
+        _warn_orphan_random_password(args, ciphertext_maybe_written=False)
+    except Exception:  # nosec B110 - advisory; the refusal above stands
+        pass
+    raise SystemExit(1)
+
+
+def _source_algorithm_of(path) -> Optional[str]:
+    """The algorithm a file's public header names, or None when it cannot be read."""
+    try:
+        if not isinstance(path, str) or not os.path.isfile(path):
+            return None
+        from .crypt_core import extract_file_metadata
+
+        metadata = extract_file_metadata(path).get("metadata")
+        encryption = metadata.get("encryption") if isinstance(metadata, dict) else None
+        name = encryption.get("algorithm") if isinstance(encryption, dict) else None
+        if not isinstance(name, str) and isinstance(metadata, dict):
+            name = metadata.get("algorithm")
+        return name if isinstance(name, str) else None
+    except Exception:  # a hidden or damaged header: the operation itself reports it
+        return None
+
+
+def _liboqs_usable() -> bool:
+    """Whether post-quantum encryption can run here (fails closed on any error)."""
+    try:
+        from . import pqc
+
+        if not getattr(pqc, "LIBOQS_AVAILABLE", False):
+            return False
+        import oqs  # noqa: F401
+    except Exception:  # an import that fails in any way is "not usable"
+        return False
+    return True
+
+
+def _alias_flags_given(args) -> str:
+    """The alias options of a run, as typed, for a message."""
+    found = []
+    for flag in ("fast", "secure", "max_security"):
+        if getattr(args, flag, False) is True:
+            found.append("--" + flag.replace("_", "-"))
+    for flag in ("personal", "business", "archival", "compliance"):
+        if getattr(args, f"for_{flag}", False) is True:
+            found.append(f"--for-{flag}")
+    for attr, flag in (("crypto_family", "--crypto-family"), ("quantum_safe", "--quantum-safe")):
+        value = getattr(args, attr, None)
+        if isinstance(value, str) and value:
+            found.append(f"{flag} {sanitize_for_display(value)[:40]}")
+    return ", ".join(found)
+
+
+def _note_alias_rekey_outcome(args) -> None:
+    """Say what a Fernet alias ended in on a rekey, once the configuration is built.
+
+    The other aliases are announced by the settlement; a Fernet alias can
+    still be refused by the configuration step, so its note waits for it.
+
+    Args:
+        args: The parsed command line, after the configuration step.
+    """
+    if not (
+        getattr(args, "action", None) == "rekey"
+        and getattr(args, "algorithm_from_alias", False)
+        and getattr(args, "algorithm_requested", None) == EncryptionAlgorithm.FERNET.value
+        and getattr(args, "algorithm", None) == EncryptionAlgorithm.FERNET.value
+    ):
+        return
+    text = f"rekey writes fernet (selected by {_alias_flags_given(args) or 'an alias'})."
+    if not getattr(args, "quiet", False):
+        eprint(f"Note: {text}")
+    from .json_output import add_warning
+
+    add_warning(text)
+
+
+def _settle_requested_algorithm(args) -> None:
+    """Settle what the algorithm options of a run ask for - or refuse the run (gitlab#411).
+
+    Called once, before a template or the default profile writes its own
+    algorithm into the namespace and before any credential, second password,
+    key file, keystore or hardware token is touched. The rule behind every
+    refusal: the user asked for X and something else would be written with
+    exit status 0.
+
+    Only ``encrypt`` and ``rekey`` are looked at. For every other action
+    (decrypt, info, verify, list, ...) nothing is checked and nothing is
+    refused, whatever the options say: reading a file never depends on this
+    step.
+
+    * Whether ``--algorithm`` was given is recorded (``algorithm_explicit``,
+      from the parser; a namespace built by a caller has no record, and there
+      every value other than the parser default counts as given) together
+      with the value (``algorithm_requested``).
+    * ``--cascade`` without a preset needs a cipher chain in ``--algorithm``
+      (``rekey``: without a chain it means the standard preset, as before).
+    * ``--cascade PRESET`` contradicts an ``--algorithm`` of its own.
+    * A cipher chain in ``--algorithm`` needs ``--cascade``.
+    * A post-quantum hybrid without liboqs is not replaced by aes-gcm.
+    * ``rekey`` cannot write a post-quantum hybrid, and does not silently
+      turn a post-quantum source into something else.
+    * ``encrypt --for`` with an ``--algorithm`` that is not the cipher written.
+
+    Args:
+        args: The parsed command line.
+    """
+    # Whatever a caller's namespace carries here is not a template this run
+    # loaded (and validated): the configuration step would use it unchecked.
+    args._loaded_template_config = None
+    # ... and no password file of an EARLIER run in this process is this run's
+    args._random_password_file_written = False
+    action = getattr(args, "action", None)
+    if action in ("encrypt", "rekey") and isinstance(getattr(args, "template", None), str):
+        # A named template is loaded here, once, for the whole run: a template
+        # that is missing or refused ends the run now - before a password is
+        # generated and delivered, a credential is read or an output is
+        # claimed - and not in the configuration step, which reuses this load.
+        # Only where the configuration step will use it: --quick / --standard /
+        # --paranoid win over --template there, and a template the run never
+        # uses must neither end it nor be warned about.
+        if args.template and not (
+            getattr(args, "paranoid", False)
+            or getattr(args, "quick", False)
+            or getattr(args, "standard", False)
+        ):
+            args._loaded_template_config = (args.template, get_template_config(args.template))
+    if action not in ("encrypt", "rekey"):
+        # recorded as "nothing asked for": no later step reads more into it
+        args.algorithm_explicit = bool(getattr(args, "algorithm_explicit", False))
+        args.algorithm_requested = None
+        return
+    if getattr(args, "algorithm_explicit", None) is None:
+        now = getattr(args, "algorithm", None)
+        args.algorithm_explicit = bool(now) and (
+            action == "rekey" or now != EncryptionAlgorithm.FERNET.value
+        )
+    args.algorithm_requested = getattr(args, "algorithm", None) if args.algorithm_explicit else None
+    from .crypt_core import is_post_quantum_hybrid
+
+    if (
+        action == "encrypt"
+        and getattr(args, "require_keystore", False)
+        and not getattr(args, "keystore", None)
+    ):
+        # set by the --for-compliance alias and read by nothing before
+        _refuse_request(
+            args,
+            "--for-compliance requires a keystore for the keys: give --keystore (and "
+            "--keystore-password).",
+        )
+    if action == "rekey" and getattr(args, "require_keystore", False):
+        _refuse_request(
+            args,
+            "--for-compliance requires a keystore for the keys, which rekey does not use. "
+            "Give --algorithm / --cascade and a template option (--paranoid) instead.",
+        )
+    requested = args.algorithm_requested if isinstance(args.algorithm_requested, str) else None
+    shown = sanitize_for_display(requested)[:120] if requested else ""
+    is_chain = bool(requested) and "," in requested
+    cascade = getattr(args, "cascade", None)
+    if cascade is False or cascade == "":
+        cascade = None  # not given (a namespace built by a caller)
+    _cascade_over_alias = None
+    if cascade is not None and getattr(args, "algorithm_from_alias", False):
+        # The alias only stands for a default; --cascade was typed. The
+        # alias's template stays, its algorithm goes.
+        _cascade_over_alias = requested
+        if is_post_quantum_hybrid(requested):
+            _refuse_request(
+                args,
+                f"--cascade and {_alias_flags_given(args) or 'the alias'} contradict each "
+                f"other: the alias asks for a post-quantum hybrid ({shown}), a cascade is "
+                "a symmetric cipher chain. Give one of them.",
+            )
+        requested, shown, is_chain = None, "", False
+        args.algorithm_requested = None
+        args.algorithm_explicit = False
+        args.algorithm_from_alias = False
+        args.algorithm = None if action == "rekey" else EncryptionAlgorithm.FERNET.value
+
+    if cascade is not None:
+        from .crypt_cli_subparser import CASCADE_PRESETS
+
+        chain_form = "--cascade --algorithm aes-256-gcm,chacha20-poly1305"
+        if cascade is True:
+            names = [name.strip() for name in requested.split(",")] if is_chain else []
+            if len([name for name in names if name]) < 2:
+                if action == "rekey" and not requested:
+                    # rekey: --cascade alone has always meant the standard preset
+                    args.cascade = cascade = "standard"
+                else:
+                    _refuse_request(
+                        args,
+                        "--cascade requires comma-separated algorithms (e.g., "
+                        f"{chain_form}) or a preset (e.g., --cascade=standard)",
+                    )
+        elif not isinstance(cascade, str) or cascade not in CASCADE_PRESETS:
+            _refuse_request(
+                args,
+                f"Unknown cascade preset '{sanitize_for_display(str(cascade))[:60]}'. "
+                f"Available presets: {', '.join(CASCADE_PRESETS.keys())}",
+            )
+        elif requested:
+            # also an explicit "fernet": the preset would be written without a word
+            _refuse_request(
+                args,
+                f"--cascade {cascade} and --algorithm {shown} contradict each other: the "
+                "preset selects its own cipher chain. Give one of them - or, for a chain "
+                f"of your own, {chain_form} (no preset name).",
+            )
+        if _cascade_over_alias:
+            text = (
+                f"{action} writes the cascade of --cascade "
+                f"{'standard' if args.cascade == 'standard' else args.cascade}; "
+                f"{sanitize_for_display(str(_cascade_over_alias))[:60]} "
+                f"(selected by {_alias_flags_given(args) or 'an alias'}) is not used."
+            )
+            if not getattr(args, "quiet", False):
+                eprint(f"Note: {text}")
+            from .json_output import add_warning
+
+            add_warning(text)
+    elif is_chain:
+        _refuse_request(
+            args,
+            f"--algorithm {shown} is a cipher chain: that needs --cascade without a "
+            f"preset name (--cascade --algorithm {shown}). Without it the chain would "
+            "not be what is written.",
+        )
+
+    # A Fernet that an alias chose and a template option: what the template
+    # writes is known here exactly (the template branches of the
+    # configuration step look at nothing else), so this is refused now -
+    # before the second password and every credential. Without a template
+    # option the decision depends on options that are only turned into their
+    # stages later (--argon2-rounds, --use-argon2, --argon2-preset ...): that
+    # case is decided by the branch that would replace Fernet, see
+    # _fernet_replaced_by, and not predicted here.
+    if (
+        requested == EncryptionAlgorithm.FERNET.value
+        and getattr(args, "algorithm_from_alias", False)
+        and cascade is None
+        and not (action == "encrypt" and getattr(args, "for_identity", None))
+    ):
+        replaces = None
+        if getattr(args, "paranoid", False):
+            replaces = "the template's cipher (xchacha20-poly1305)"
+        elif getattr(args, "quick", False):
+            replaces = "the template's cipher (aes-gcm-siv)"
+        elif getattr(args, "standard", False):
+            replaces = "the profile's cascade (aes-256-gcm, then chacha20-poly1305)"
+        elif getattr(args, "template", None):
+            _kept = args._loaded_template_config
+            try:
+                named = _kept[1]["hash_config"].get("algorithm") if _kept else None
+            except Exception:  # an odd template: the configuration step reports it
+                named = None
+            if named and named != EncryptionAlgorithm.FERNET.value:
+                replaces = f"the template's cipher ({sanitize_for_display(str(named))[:60]})"
+        if replaces:
+            _refuse_request(
+                args,
+                f"--crypto-family fernet cannot be combined with this configuration: "
+                f"{replaces} would be written instead of Fernet. Give the key derivation "
+                "explicitly (for example --enable-argon2, without a template) to write a "
+                "Fernet file, or choose another family.",
+            )
+
+    is_hybrid = bool(requested) and is_post_quantum_hybrid(requested)
+    if is_hybrid and action == "rekey":
+        _refuse_request(
+            args,
+            f"rekey cannot write a post-quantum hybrid ({shown}): it re-encrypts with a "
+            "password-derived key and has no way to take or store a key pair. Decrypt "
+            "the file and encrypt it again with --algorithm and a place for the private "
+            "key (--pqc-store-key, --pqc-keyfile or --keystore); rekey itself accepts "
+            "the symmetric algorithms and --cascade.",
+        )
+    if is_hybrid and action == "encrypt" and not _liboqs_usable():
+        _refuse_request(
+            args,
+            f"{shown} needs liboqs-python, which is not installed or not usable here "
+            "(pip install liboqs-python). Nothing is written: the file would not be the "
+            "post-quantum hybrid that was asked for.",
+        )
+    _by_alias = bool(getattr(args, "algorithm_from_alias", False))
+    if action == "rekey" and cascade is None and (not requested or _by_alias):
+        # (an algorithm that an alias chose is not "I accept that the result
+        # is no post-quantum hybrid": only one that was typed is)
+        source = _source_algorithm_of(getattr(args, "input", None))
+        if is_post_quantum_hybrid(source):
+            _refuse_request(
+                args,
+                f"this file is a post-quantum hybrid ({sanitize_for_display(source)[:60]}) "
+                "and rekey cannot write one: the result would not be a post-quantum "
+                "hybrid any more. Give --algorithm (or --cascade) explicitly if that is "
+                "what you want (an alias does not count), or decrypt the file and encrypt "
+                "it again as a hybrid.",
+            )
+    # ---- N2: what an alias selected for a rekey is said (it differs from what
+    # earlier releases wrote for the same command line)
+    if (
+        action == "rekey"
+        and _by_alias
+        and requested
+        # a Fernet alias is only settled by the configuration step (it may be
+        # refused there): said there, see _note_alias_rekey_outcome
+        and requested != EncryptionAlgorithm.FERNET.value
+    ):
+        _alias = _alias_flags_given(args)
+        text = f"rekey writes {shown} (selected by {_alias or 'an alias'})."
+        if not getattr(args, "quiet", False):
+            eprint(f"Note: {text}")
+        from .json_output import add_warning
+
+        add_warning(text)
+    if action == "encrypt" and getattr(args, "for_identity", None):
+        # gitlab#425: recipient mode has ONE data cipher. --algorithm and
+        # --encryption-data only ever became a label in the header there; a
+        # request for another cipher cannot be honoured (a typed "fernet" as
+        # well). The sub-command has no default for --encryption-data, and the
+        # legacy parser's default is the cipher that is used anyway.
+        asked = []
+        from_alias = bool(getattr(args, "algorithm_from_alias", False))
+        family = getattr(args, "crypto_family", None)
+        quantum = getattr(args, "quantum_safe", None)
+        if requested and requested != "aes-gcm":
+            if not from_alias:
+                asked.append(f"--algorithm {shown}")
+            elif isinstance(family, str) and family:
+                # an alias that names a cipher and nothing else: a request
+                asked.append(f"--crypto-family {sanitize_for_display(family)[:40]}")
+            elif isinstance(quantum, str) and quantum:
+                asked.append(f"--quantum-safe {sanitize_for_display(quantum)[:40]}")
+            else:
+                # A security level or use case (--max-security, --for-business
+                # ...) stands for a template AND a default cipher. Its template
+                # applies here; its cipher is no request for another one - the
+                # user typed no cipher option.
+                _alias = _alias_flags_given(args) or "the alias"
+                text = (
+                    f"{_alias}: its key-derivation settings apply; the content is "
+                    "encrypted with AES-256-GCM, as always for a recipient "
+                    "(--for-identity)."
+                )
+                if not getattr(args, "quiet", False):
+                    eprint(f"Note: {text}")
+                from .json_output import add_warning
+
+                add_warning(text)
+        data = getattr(args, "encryption_data", None)
+        data_typed = getattr(args, "encryption_data_explicit", None)
+        if (
+            data is not None
+            and data != "aes-gcm"
+            # typed, or a caller's namespace without the parser's record; a
+            # data cipher an alias filled in is no request either
+            and (data_typed is True or (data_typed is None and not from_alias))
+        ):
+            asked.append(f"--encryption-data {sanitize_for_display(str(data))[:60]}")
+        if asked:
+            text = (
+                f"{' and '.join(asked)} cannot be honoured: encryption to a recipient "
+                "(--for-identity) always encrypts the content with AES-256-GCM."
+            )
+            if EXPLICIT_ALGORITHM_WITH_FOR_REFUSED:
+                _refuse_request(args, text + " Remove the option.")
+            # not gated on --quiet: the file is not what the command line reads
+            eprint(
+                f"Note: {text} AES-256-GCM is used and recorded in the file. "
+                "(Release 1.5.0 refuses this command line.)"
+            )
+            from .json_output import add_warning
+
+            add_warning(text)
+            # the writer is not asked again (it would say the same)
+            args.encryption_data = None
+
+
+# gitlab#411: options the default profile does not look at. It is chosen when
+# no hash rounds and no --enable-* flag are given, and then replaces the whole
+# key-derivation configuration: a cost option of a stage that is not enabled
+# changes nothing. (attribute, flag, parser default)
+_PROFILE_IGNORED_OPTIONS = (
+    ("scrypt_n", "--scrypt-n", 0),
+    ("scrypt_r", "--scrypt-r", 8),
+    ("scrypt_p", "--scrypt-p", 1),
+    ("argon2_time", "--argon2-time", 3),
+    ("argon2_memory", "--argon2-memory", 65536),
+    ("argon2_parallelism", "--argon2-parallelism", 4),
+    ("argon2_hash_len", "--argon2-hash-len", 32),
+    ("argon2_type", "--argon2-type", "id"),
+    ("balloon_time_cost", "--balloon-time-cost", 3),
+    ("balloon_space_cost", "--balloon-space-cost", 65536),
+    ("balloon_parallelism", "--balloon-parallelism", 4),
+    ("hkdf_rounds", "--hkdf-rounds", 1),
+    ("hkdf_algorithm", "--hkdf-algorithm", "sha256"),
+    ("hkdf_info", "--hkdf-info", "openssl_encrypt_hkdf"),
+    ("kdf_rounds", "--kdf-rounds", 0),
+)
+
+
+def _options_the_default_profile_ignores(args) -> list:
+    """Key-derivation options of an encrypt run that the default profile drops.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        list: The flags whose value differs from the parser default.
+    """
+    if getattr(args, "argon2_preset", None):
+        skip = (
+            "argon2_time",
+            "argon2_memory",
+            "argon2_parallelism",
+            "argon2_hash_len",
+            "argon2_type",
+        )
+    else:
+        skip = ()
+    found = []
+    for attr, flag, default in _PROFILE_IGNORED_OPTIONS:
+        if attr in skip:
+            continue
+        value = getattr(args, attr, default)
+        if value is None or value == default or (not default and not value):
+            continue
+        found.append(flag)
+    return found
+
+
+def _fernet_replaced_by(args, what: str, replacement: Optional[str] = None) -> None:
+    """Say - or refuse - that a Fernet which was asked for is about to be replaced.
+
+    Called by the branches of the configuration step that replace the parser
+    default ``fernet``: the default profile and ``--standard`` (their
+    cascade), ``--quick`` / ``--paranoid`` / ``--template`` (the template's
+    cipher). Being called from those branches, it cannot disagree with them
+    about when that happens.
+
+    * Chosen by an alias (``--crypto-family fernet``): refused - no alias may
+      end in a cipher other than the one its help names.
+    * Typed (``--algorithm fernet``): replaced as before, and said unless
+      ``--quiet``.
+
+    Nothing is said or refused when the replacement IS Fernet (a template
+    whose own cipher is Fernet, e.g. ``--template quick`` / ``--fast``), and
+    nothing on ``encrypt --for`` runs, which do not use the profile's cipher
+    (what they write is settled in :func:`_settle_requested_algorithm`).
+
+    Args:
+        args: The parsed command line.
+        what: What is written instead, for the message.
+        replacement: The algorithm that takes Fernet's place, when it is a
+            single one (None for the cascade).
+    """
+    if replacement == EncryptionAlgorithm.FERNET.value:
+        return
+    action = getattr(args, "action", None)
+    if not (
+        getattr(args, "algorithm_explicit", False)
+        and action in ("encrypt", "rekey")
+        and getattr(args, "algorithm_requested", None) == EncryptionAlgorithm.FERNET.value
+    ):
+        return
+    if action == "encrypt" and getattr(args, "for_identity", None):
+        return
+    if getattr(args, "algorithm_from_alias", False):
+        _refuse_request(
+            args,
+            f"--crypto-family fernet cannot be combined with this configuration: {what} "
+            "would be written instead of Fernet. Give the key derivation explicitly "
+            "(for example --enable-argon2, without a template) to write a Fernet file, "
+            "or choose another family.",
+        )
+    if not getattr(args, "quiet", False):
+        eprint(
+            f"Note: --algorithm fernet is replaced by {what}"
+            + (" (fernet is the built-in default of encrypt)" if action == "encrypt" else "")
+            + ". To write a Fernet file, give the key derivation explicitly (for example "
+            "--enable-argon2, without a template)."
+        )
+
+
+def _profile_cascade_applies(args, hash_config) -> bool:
+    """Whether a profile's cascade is taken for this run (gitlab#411).
+
+    Args:
+        args: The parsed command line.
+        hash_config: The profile (template) configuration.
+
+    Returns:
+        bool: True when the profile carries a cascade, ``--cascade`` was not
+        given and no single algorithm was asked for.
+    """
+    if "cascade" not in hash_config or getattr(args, "cascade", None):
+        return False
+    if _explicit_single_algorithm(args) is not None:
+        return False
+    _fernet_replaced_by(args, "the profile's cascade (aes-256-gcm, then chacha20-poly1305)")
+    return True
+
+
+def _streaming_size_option(args, attr: str, flag: str) -> Optional[int]:
+    """Read ``--chunk-size`` / ``--streaming-threshold`` of an encrypt run (gitlab#404).
+
+    ``0`` means "the default", as it did in the releases whose single parser
+    defined these options. Exits with status 1 (one error document under
+    ``--json``) on a value that is no size; the range a chunk size must lie
+    in is checked by ``encrypt_file``.
+
+    Args:
+        args: The parsed command line.
+        attr: Attribute name of the option.
+        flag: Its spelling, for the message.
+
+    Returns:
+        The size in bytes, or None when the option was not given or is 0.
+    """
+    text = getattr(args, attr, None)
+    if text is None or text == "":
+        return None
+    from .streaming import parse_size_string
+
+    try:
+        size = parse_size_string(text) if isinstance(text, str) else None
+    except (ValueError, IndexError):
+        size = None
+    if size is None or size < 0:
+        message = (
+            f"Invalid {flag}: expected a size such as 512K, 1M or 4M (a number of "
+            "bytes, or a number followed by K, M or G; 0 for the default)"
+        )
+        eprint(f"ERROR: {message}")
+        if getattr(args, "json", False):
+            from .json_output import document_emitted, emit_json_error
+
+            if not document_emitted():
+                emit_json_error(message)
+        _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
+        sys.exit(1)
+    return size or None
+
+
+def _streaming_options_without_effect(args) -> Optional[str]:
+    """Say when the streaming options of an encrypt run change nothing (gitlab#404).
+
+    Args:
+        args: The parsed command line of an encrypt run.
+
+    Returns:
+        The note, or None when the options apply (or none was given).
+    """
+    given = [
+        flag
+        for attr, flag in (
+            ("chunk_size", "--chunk-size"),
+            ("streaming_threshold", "--streaming-threshold"),
+            ("no_streaming", "--no-streaming"),
+        )
+        if getattr(args, attr, None)
+    ]
+    if not given:
+        return None
+    if getattr(args, "for_identity", None):
+        why = "encryption to a recipient (--for-identity) never uses chunked streaming"
+    else:
+        source = getattr(args, "input", None)
+        if not isinstance(source, str) or os.path.isfile(source):
+            return None
+        why = "the input is no regular file (standard input, a pipe), which is never streamed"
+    return f"{' / '.join(given)} has no effect here: {why}."
+
+
+def _password_policy_from_args(args) -> PasswordPolicy:
+    """Build the PasswordPolicy selected by the policy option group.
+
+    One builder for every gate (gitlab#405): the main encrypt gates used to
+    assemble the same parameters inline, three times.
+    """
+    from .password_policy import policy_from_args
+
+    return policy_from_args(args)
+
+
+_POLICY_REFUSED_TEXT = "password does not meet the password policy"
+_POLICY_UNUSABLE_TEXT = (
+    "the selected password policy cannot be applied (see the error output for the reason)"
+)
+
+
+def _main_password_policy_problem(args, password: str) -> Optional[str]:
+    """Check the NEW main password of an encrypt run against the selected policy.
+
+    Prints the policy's reasons (canned text only, never the password or its
+    strength figure). The caller adds the ``--force-password`` hint and
+    decides whether to stop or to ask again.
+
+    Args:
+        args: The parsed command line.
+        password: The candidate.
+
+    Returns:
+        None when the password is accepted, otherwise the one-line reason for
+        the ``--json`` error document: the password was refused, or
+        (gitlab#405) the policy itself cannot be applied, e.g. an unusable
+        custom common-password list.
+    """
+    try:
+        policy = _password_policy_from_args(args)
+    except crypt_errors.ValidationError:
+        # the reason was printed where it was found
+        eprint("Password cannot be checked: the selected password policy cannot be applied")
+        args._policy_refusal_text = _POLICY_UNUSABLE_TEXT
+        return _POLICY_UNUSABLE_TEXT
+    try:
+        _raise_policy_refusal(policy, password)
+    except crypt_errors.ValidationError:
+        return _POLICY_REFUSED_TEXT
+    return None
+
+
+def _raise_policy_refusal(policy: PasswordPolicy, password: str) -> None:
+    """Validate ``password`` against ``policy``; on refusal print the policy
+    reasons and raise ``ValidationError`` (gitlab#322).
+
+    Replaces ``validate_password_or_raise(quiet=...)`` on the encrypt gates:
+    that call printed the strength/entropy figure of the refused credential
+    (it inverts to the candidate's character classes), and its exception text
+    is replaced by the generic security message outside ``--debug``, which
+    hid the actual reason. Reasons are canned policy strings only.
+    """
+    valid, messages = policy.validate_password(password, quiet=True)
+    if valid:
+        return
+    informational = ("Password strength:", "Password weakness:")
+    for msg in messages or []:
+        if not msg.startswith(informational):
+            eprint(f"Password validation failed: {msg}")
+    raise crypt_errors.ValidationError("password does not meet the password policy")
+
+
+def _exit_policy_refusal(args) -> None:
+    """Exit 1 after a password-policy refusal; one error document under --json.
+
+    gitlab#322: the encrypt gates ``sys.exit(1)`` directly, bypassing the
+    final one-document gate, so a ``--json`` caller got no envelope at all.
+    """
+    if getattr(args, "json", False):
+        from .json_output import document_emitted, emit_json_error
+
+        if not document_emitted():
+            # gitlab#405: a policy that cannot be applied is not a weak password
+            emit_json_error(getattr(args, "_policy_refusal_text", None) or _POLICY_REFUSED_TEXT)
+    # gitlab#359: the explicit -o reservation is released here as well as at
+    # process exit, so an in-process caller sees the retry unblocked too.
+    _discard_reserved_outputs(getattr(args, "_reserved_outputs", []))
+    sys.exit(1)
+
+
+def _check_new_password_policy(args, password: str, what: str) -> bool:
+    """Report whether ``password`` meets the selected policy (gitlab#322).
+
+    Used for the rekey NEW password. ``--force-password`` accepts anything.
+    Prints the verdict (reason + override hint regardless of ``--quiet``;
+    no strength or entropy figure). Only policy text reaches stderr;
+    the password never does. Callers wipe their buffers, then call
+    :func:`_exit_policy_refusal`.
+    """
+    if getattr(args, "force_password", False):
+        return True
+    try:
+        policy = _password_policy_from_args(args)
+    except crypt_errors.ValidationError:
+        # e.g. a custom common-password list that cannot be used; the reason
+        # was printed where it was found
+        eprint(f"{what} cannot be checked: the selected password policy cannot be applied")
+        eprint("Use --force-password to bypass validation (not recommended)")
+        args._policy_refusal_text = _POLICY_UNUSABLE_TEXT
+        return False
+    valid, messages = policy.validate_password(password, quiet=True)
+    if valid:
+        return True
+    # No entropy figure for the refused credential: like the recovery
+    # passphrase check, the number inverts to the candidate's character
+    # classes and distinct-character count, and users retry near variants.
+    informational = ("Password strength:", "Password weakness:")
+    for msg in messages or []:
+        if not msg.startswith(informational):
+            eprint(f"{what} validation failed: {msg}")
+    eprint("Use --force-password to bypass validation (not recommended)")
+    return False
+
+
+def _gate_additional_new_password(args, password, what: str) -> None:
+    """Apply the password policy to a new second / keystore password (gitlab#351).
+
+    Exits through :func:`_exit_policy_refusal` on the line that refuses; on the
+    line that only warns it returns after the warning.
+
+    Args:
+        args: The parsed command line (policy options, ``--force-password``).
+        password: The new password (``str`` or ``bytes``).
+        what: Name used in messages.
+    """
+    from .password_policy import check_additional_new_password
+
+    force = getattr(args, "force_password", False)
+    policy = None
+    if not force:
+        try:
+            policy = _password_policy_from_args(args)
+        except crypt_errors.ValidationError:
+            # the selected policy cannot be built (its reason is already printed)
+            eprint(f"{what} validation failed: the password policy cannot be applied")
+            eprint("Use --force-password to bypass validation (not recommended)")
+            args._policy_refusal_text = _POLICY_UNUSABLE_TEXT
+            _exit_policy_refusal(args)
+    if not check_additional_new_password(
+        password,
+        what,
+        force=force,
+        policy=policy,  # built above; args is not looked at again
+        args=args,
+        quiet=getattr(args, "quiet", False),
+    ):
+        _exit_policy_refusal(args)
+
+
 def main():
     """
     Main function that handles the command-line interface.
@@ -4714,11 +6984,13 @@ def main():
         not_found = getattr(getattr(_keyring, "errors", None), "PasswordDeleteError", ())
         try:
             _keyring.delete_password("openssl_encrypt", label)
-            eprint(f"Password removed from keyring: '{label}'")
+            eprint(f"Password removed from keyring: '{sanitize_for_display(str(label))}'")
         except not_found:
-            eprint(f"No password found in keyring for label '{label}'")
+            eprint(f"No password found in keyring for label '{sanitize_for_display(str(label))}'")
         except Exception as error:
-            eprint(f"Error: could not remove '{label}' from the keyring: {error}")
+            eprint(
+                f"Error: could not remove '{sanitize_for_display(str(label))}' from the keyring ({type(error).__name__})"
+            )
             eprint("  The password may still be stored.")
             sys.exit(1)
         sys.exit(0)
@@ -4931,6 +7203,94 @@ def _consume_encrypt_signer_passphrase(args):
     return None
 
 
+def _hsm_serial_arg(text):
+    """argparse type for the legacy parser's --hsm-serial (same rule as the sub-commands)."""
+    from .crypt_cli_subparser import _hsm_serial_arg as parse_serial_argument
+
+    return parse_serial_argument(text)
+
+
+def _normalise_dual_encrypt_key(args) -> None:
+    """Say so when ``--dual-encrypt-key`` was given a value (gitlab#382).
+
+    The option is a switch. Releases up to 1.4.9 described its value as a key
+    identifier and then only tested it for truth; the value is still accepted
+    and still means "on", and the key is named with ``--key-id``.
+
+    Args:
+        args: The parsed command line.
+    """
+    value = getattr(args, "dual_encrypt_key", None)
+    if isinstance(value, str):
+        eprint(
+            "Note: --dual-encrypt-key takes no value; the value given is ignored. "
+            "Use --key-id to name a keystore key."
+        )
+        args.dual_encrypt_key = True
+
+
+def _show_on_terminal_only(text: str) -> bool:
+    """Write ``text`` to the controlling terminal, never to a redirected stream.
+
+    Args:
+        text: What to show (already sanitised for display).
+
+    Returns:
+        True when it was written to a terminal, False when there is none.
+    """
+    try:
+        fd = os.open("/dev/tty", os.O_WRONLY | getattr(os, "O_NOCTTY", 0))
+    except (OSError, AttributeError):
+        return False
+    try:
+        os.write(fd, text.encode("utf-8", "replace"))
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _apply_hsm_device_choice(args) -> None:
+    """Hand ``--hsm-serial`` to the challenge-response plugins (gitlab#355).
+
+    Args:
+        args: The parsed command line; commands without the option are a no-op.
+    """
+    from .hsm_cr_pepper import set_explicit_device_serial
+
+    serial = getattr(args, "hsm_serial", None)
+    if serial is not None and getattr(args, "hsm", None) not in ("yubikey", "onlykey"):
+        # an option that would be ignored is refused (same rule as gitlab#276)
+        eprint("Error: --hsm-serial needs --hsm yubikey or --hsm onlykey")
+        sys.exit(2)
+    # Always set, also to None: a second run in the same process must not
+    # inherit the device named for the first one.
+    set_explicit_device_serial(serial)
+
+
+def _second_password_bytes(text: str) -> bytes:
+    """Encode a second password given as text (option, environment, prompt).
+
+    The same encoding as the main password (``password_to_bytes``): valid
+    text gives the bytes a strict UTF-8 encode gives, and a byte the terminal
+    or environment could not decode stays that byte. Text that cannot be
+    encoded at all ends the run with a fixed message; a strict ``encode``
+    raised an error that quotes the character (gitlab#351).
+
+    Args:
+        text: The second password as entered.
+
+    Returns:
+        The password bytes.
+    """
+    try:
+        return password_to_bytes(text)
+    except ValueError:
+        eprint("ERROR: the second password contains a character that cannot be encoded")
+        raise SystemExit(2) from None
+
+
 def _resolve_second_password(args):
     """Resolve the optional second password (keyed hidden mode) to bytes or None.
 
@@ -5002,7 +7362,7 @@ def _resolve_second_password(args):
         # decryptable. Only the new environment channel enforces it.
         if encrypting:
             credential_validated(val, "--second-password", reject_newline=False)
-        return val.encode("utf-8")
+        return _second_password_bytes(val)
 
     requested = bool(
         getattr(args, "hidden_header", False) or getattr(args, "second_password_prompt", False)
@@ -5025,13 +7385,15 @@ def _resolve_second_password(args):
         # new-channel strictness stays -- a GUI's trailing newline would derive an
         # unreproducible key. (A blank value is still refused on every path, since
         # a blank env variable is almost always an unset one.)
-        return credential_validated(
-            env_value, f"${SECOND_PASSWORD_ENV}", reject_newline=encrypting
-        ).encode("utf-8")
+        return _second_password_bytes(
+            credential_validated(env_value, f"${SECOND_PASSWORD_ENV}", reject_newline=encrypting)
+        )
     if getattr(args, "second_password_prompt", False):
         import getpass
 
-        return getpass.getpass("Enter second password (hidden keyed mode): ").encode("utf-8")
+        return _second_password_bytes(
+            _prompt_password("Enter second password (hidden keyed mode): ")
+        )
     return None
 
 
@@ -5149,15 +7511,1635 @@ def _resolve_second_password_with_fallback(args, explicit_second_password):
     except OSError:
         return None
 
-    entered = getpass.getpass("Enter second password (blank to abort): ")
-    return entered.encode("utf-8") if entered else None
+    entered = _prompt_password("Enter second password (blank to abort): ")
+    return _second_password_bytes(entered) if entered else None
+
+
+# gitlab#395: what the Argon2 stage of ``derive-password`` really runs with.
+# The action hands ``generate_key`` the members "time" / "memory", which it
+# never reads (it reads ``time_cost`` / ``memory_cost``), takes the output
+# length from ``--output-length`` and maps any ``type`` that is not an integer
+# to Argon2id - so these flags have never changed a derived value (measured
+# on v1.4.9: the same value with and without them). Honouring them now would
+# change what existing command lines derive; a value other than the one that
+# runs is refused instead, and removing the flag keeps the derived value.
+_DERIVE_PASSWORD_FIXED_ARGON2 = (
+    ("argon2_time", "--argon2-time", 3),
+    ("argon2_memory", "--argon2-memory", 65536),
+    ("argon2_hash_len", "--argon2-hash-len", 32),
+    ("argon2_type", "--argon2-type", "id"),
+    ("argon2_preset", "--argon2-preset", None),
+)
+# gitlab#395 (the gitlab#394 class): the action builds its configuration
+# before the implicit rounds fill of the encrypt path, so ``--enable-argon2``
+# (or scrypt / balloon / randomx) without ``--*-rounds`` records rounds 0 and
+# the stage runs zero times. On the 1.4 releases (measured on v1.4.9) the
+# chain then notices that a KDF was asked for and none ran, and silently
+# stretches with its PBKDF2 fallback instead (100000 chained single-iteration
+# calls) - a value no other command line produces. A zero-round RandomX stage
+# is worse: it marks the key as stretched, so not even that fallback runs.
+# This release line WARNS and keeps deriving the value of the earlier 1.4
+# releases (user decision, gitlab#395): a derived value is a credential
+# somewhere else, and nothing else on this line reproduces it. Release 1.5.0
+# refuses the same command line (it has no PBKDF2 chain to reproduce it with).
+# hkdf has a default of one round; only an explicit ``--hkdf-rounds`` below 1
+# makes it a stage that does not run.
+_DERIVE_PASSWORD_ROUND_STAGES = ("argon2", "scrypt", "balloon", "randomx", "hkdf")
+# Options of a stage, with the parser default: given WITHOUT the stage's
+# ``--enable-*`` they do nothing at all in this action (the implicit enables
+# of the encrypt path come after it), so the derived value is the one without
+# them. ``--kdf-rounds`` fills nothing here, and ``--pbkdf2-iterations`` (1.4
+# line) is handed to an argument of ``generate_key`` that only validates it.
+_DERIVE_PASSWORD_STAGE_OPTIONS = {
+    "argon2": (
+        ("argon2_rounds", "--argon2-rounds", 0),
+        ("argon2_time", "--argon2-time", 3),
+        ("argon2_memory", "--argon2-memory", 65536),
+        ("argon2_parallelism", "--argon2-parallelism", 4),
+        ("argon2_hash_len", "--argon2-hash-len", 32),
+        ("argon2_type", "--argon2-type", "id"),
+        ("argon2_preset", "--argon2-preset", None),
+    ),
+    "scrypt": (
+        ("scrypt_rounds", "--scrypt-rounds", 0),
+        ("scrypt_n", "--scrypt-n", 0),
+        ("scrypt_r", "--scrypt-r", 8),
+        ("scrypt_p", "--scrypt-p", 1),
+    ),
+    "balloon": (
+        ("balloon_rounds", "--balloon-rounds", 0),
+        ("balloon_time_cost", "--balloon-time-cost", 3),
+        ("balloon_space_cost", "--balloon-space-cost", 65536),
+        ("balloon_parallelism", "--balloon-parallelism", 4),
+        ("balloon_hash_len", "--balloon-hash-len", 32),
+        # The hidden legacy spelling: only --enable-balloon is read here (and
+        # sets this attribute itself, hence a stage option and not below).
+        # Mapping it now would change derived values.
+        ("use_balloon", "--use-balloon", False),
+    ),
+    "randomx": (
+        ("randomx_rounds", "--randomx-rounds", 0),
+        ("randomx_mode", "--randomx-mode", "light"),
+        ("randomx_height", "--randomx-height", 1),
+        ("randomx_hash_len", "--randomx-hash-len", 32),
+    ),
+    "hkdf": (
+        ("hkdf_rounds", "--hkdf-rounds", 1),
+        ("hkdf_algorithm", "--hkdf-algorithm", "sha256"),
+        ("hkdf_info", "--hkdf-info", "openssl_encrypt_hkdf"),
+    ),
+}
+# ... and what this action does not apply whatever else is given.
+_DERIVE_PASSWORD_NEVER_APPLIED = (
+    ("kdf_rounds", "--kdf-rounds"),
+    ("pbkdf2_iterations", "--pbkdf2-iterations"),
+    ("quick", "--quick"),
+    ("standard", "--standard"),
+    ("paranoid", "--paranoid"),
+    ("template", "--template"),
+)
+# The Balloon stage takes its output length from ``--output-length`` as well.
+_DERIVE_PASSWORD_FIXED_BALLOON = (("balloon_hash_len", "--balloon-hash-len", 32),)
+
+
+def _derive_password_unapplied_options(args) -> list:
+    """Options a ``derive-password`` run carries that change nothing in it.
+
+    Args:
+        args: The parsed command-line namespace of a ``derive-password`` run.
+
+    Returns:
+        list: ``(flag, missing_enable_flag_or_None)`` pairs, in a fixed order.
+    """
+    found = []
+    for stage, options in _DERIVE_PASSWORD_STAGE_OPTIONS.items():
+        if getattr(args, f"enable_{stage}", False):
+            continue
+        for attr, flag, default in options:
+            value = getattr(args, attr, default)
+            # None / 0 / the default all mean "not given" (the two parsers
+            # differ in which of them they use for an absent option)
+            if value is None or value == default or (not default and not value):
+                continue
+            found.append((flag, f"--enable-{stage}"))
+    for attr, flag in _DERIVE_PASSWORD_NEVER_APPLIED:
+        if getattr(args, attr, 0):
+            found.append((flag, None))
+    return found
+
+
+DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES = False
+
+
+def _derive_password_zero_round_stages(args) -> list:
+    """The KDF stages a ``derive-password`` run enables without making them run.
+
+    Args:
+        args: The parsed command-line namespace of a ``derive-password`` run.
+
+    Returns:
+        list: Stage names whose ``--enable-*`` flag is set while the matching
+        ``--*-rounds`` is not an integer of at least 1.
+    """
+    stages = []
+    for stage in _DERIVE_PASSWORD_ROUND_STAGES:
+        if not getattr(args, f"enable_{stage}", False):
+            continue
+        rounds = getattr(args, f"{stage}_rounds", 0)
+        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 1:
+            continue
+        stages.append(stage)
+    return stages
+
+
+# gitlab#397: the stages that stretch a password. HKDF and hash rounds do not.
+_DERIVE_PASSWORD_STRETCHING_STAGES = ("argon2", "scrypt", "balloon", "randomx")
+
+
+def _derive_password_fallback_runs(stages: list, args) -> bool:
+    """Whether the PBKDF2 fallback of the 1.4 line takes the place of ``stages``.
+
+    Measured on v1.4.9 (gitlab#398): the fallback runs when an Argon2, scrypt
+    or Balloon stage was asked for and none of the stretching stages ran. A
+    RandomX stage that is enabled stops it even when it runs zero times (it
+    marks the key as stretched). HKDF plays no part: the 1.4 line never
+    applies that stage in this action, with or without rounds.
+
+    Args:
+        stages: Result of :func:`_derive_password_zero_round_stages`.
+        args: The namespace of the run (None: unknown, so no claim is made).
+
+    Returns:
+        bool: True when the value is stretched by that fallback.
+    """
+    if args is None or not any(stage in stages for stage in ("argon2", "scrypt", "balloon")):
+        return False
+    if getattr(args, "enable_randomx", False):
+        return False
+    return not any(
+        getattr(args, f"enable_{stage}", False)
+        for stage in _DERIVE_PASSWORD_STRETCHING_STAGES
+        if stage not in stages
+    )
+
+
+# gitlab#398: the least work a stretching stage of ``derive-password`` must do.
+# Argon2 always runs with time cost 3 and 65536 KiB here, so only scrypt,
+# Balloon and (through its output length) RandomX can be turned down.
+# scrypt: 128 * N * r bytes of memory, at least 16 MiB (N 16384 with r 8),
+# and N at least 1024 whatever r is (N is the work factor, r only the block).
+_DERIVE_PASSWORD_MIN_SCRYPT_N = 1024
+_DERIVE_PASSWORD_MIN_SCRYPT_N_TIMES_R = 16384 * 8
+# Balloon: one instance holds space_cost blocks of 32 bytes and makes
+# time_cost passes over them; --balloon-parallelism runs that many instances
+# and combines them, which multiplies the time but not the memory an attacker
+# needs at once. The floor is the tool's own memory-hard default for one
+# instance - 65536 blocks (2 MiB) and 3 passes - whatever the parallelism.
+# (A floor of 16 MiB per instance, like scrypt's, would refuse that default
+# and take several seconds per derivation in this implementation.)
+_DERIVE_PASSWORD_BALLOON_BLOCK_BYTES = 32
+_DERIVE_PASSWORD_MIN_BALLOON_STATE_BYTES = 65536 * 32
+_DERIVE_PASSWORD_MIN_BALLOON_TIME = 3
+# RandomX: --randomx-hash-len cuts the stage's output (and with it the value,
+# RandomX being the last stage): below 32 bytes it is no stage with real work.
+_DERIVE_PASSWORD_MIN_RANDOMX_HASH_LEN = 32
+
+
+def _derive_password_int(args, name: str, default: int) -> int:
+    """An integer option of a derive-password run; ``default`` when it is none."""
+    value = getattr(args, name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def _derive_password_randomx_truncated(args) -> bool:
+    """Whether an enabled RandomX stage has its output cut below 32 bytes."""
+    if not getattr(args, "enable_randomx", False):
+        return False
+    return (
+        _derive_password_int(args, "randomx_hash_len", 32) < _DERIVE_PASSWORD_MIN_RANDOMX_HASH_LEN
+    )
+
+
+def _derive_password_stages_under_floor(args) -> list:
+    """Stretching stages of a ``derive-password`` run whose cost is too low (gitlab#398).
+
+    Args:
+        args: The parsed command-line namespace of the run.
+
+    Returns:
+        list: ``(stage, description)`` pairs for stages that really run but
+        below the minimum work; empty when there are none.
+    """
+    unrun = _derive_password_zero_round_stages(args)
+    weak = []
+    if getattr(args, "enable_scrypt", False) and "scrypt" not in unrun:
+        n = _derive_password_int(args, "scrypt_n", 0)
+        r = _derive_password_int(args, "scrypt_r", 8)
+        if n > 0 and (
+            n < _DERIVE_PASSWORD_MIN_SCRYPT_N
+            or n * max(r, 0) < _DERIVE_PASSWORD_MIN_SCRYPT_N_TIMES_R
+        ):
+            weak.append(
+                (
+                    "scrypt",
+                    f"scrypt with --scrypt-n {n} and --scrypt-r {r} (the minimum is "
+                    "--scrypt-n 16384 with --scrypt-r 8, about 16 MiB of memory, and "
+                    "never an N below 1024)",
+                )
+            )
+    if getattr(args, "enable_balloon", False) and "balloon" not in unrun:
+        space = _derive_password_int(args, "balloon_space_cost", 65536)
+        time_cost = _derive_password_int(args, "balloon_time_cost", 3)
+        parallelism = _derive_password_int(args, "balloon_parallelism", 4)
+        state = max(space, 0) * _DERIVE_PASSWORD_BALLOON_BLOCK_BYTES
+        if (
+            state < _DERIVE_PASSWORD_MIN_BALLOON_STATE_BYTES
+            or time_cost < _DERIVE_PASSWORD_MIN_BALLOON_TIME
+            or parallelism < 1
+        ):
+            weak.append(
+                (
+                    "balloon",
+                    f"Balloon with --balloon-space-cost {space} ({state} bytes of state "
+                    f"per instance), --balloon-time-cost {time_cost} and "
+                    f"--balloon-parallelism {parallelism} (the minimum is "
+                    "--balloon-space-cost 65536, 2 MiB of state per instance, with "
+                    "--balloon-time-cost 3; the parallelism does not add to the memory "
+                    "an attacker needs)",
+                )
+            )
+    if (
+        getattr(args, "enable_randomx", False)
+        and "randomx" not in unrun
+        and _derive_password_randomx_truncated(args)
+    ):
+        weak.append(
+            (
+                "randomx",
+                f"RandomX with --randomx-hash-len "
+                f"{_derive_password_int(args, 'randomx_hash_len', 32)} (its output is cut "
+                "below 32 bytes)",
+            )
+        )
+    return weak
+
+
+def _derive_password_floor_message(args) -> Optional[str]:
+    """What to say when nothing in a ``derive-password`` run stretches enough (gitlab#398).
+
+    A stage below the minimum is no finding next to one that does real work
+    (Argon2 with rounds, RandomX with rounds and its full output, or scrypt /
+    Balloon at or above the minimum): the value is then as hard to guess as
+    that stage makes it.
+
+    Args:
+        args: The parsed command-line namespace of the run.
+
+    Returns:
+        The text without the ``Error:`` / ``WARNING:`` prefix, or None.
+    """
+    weak = _derive_password_stages_under_floor(args)
+    if not weak:
+        return None
+    unrun = _derive_password_zero_round_stages(args)
+    weak_names = [stage for stage, _text in weak]
+    if any(
+        getattr(args, f"enable_{stage}", False) and stage not in unrun and stage not in weak_names
+        for stage in _DERIVE_PASSWORD_STRETCHING_STAGES
+    ):
+        return None
+    found = "; ".join(text for _stage, text in weak)
+    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+        return (
+            f"the password-stretching of this run is below the minimum work: {found}. "
+            "Such a value does not slow down guessing the password. Raise the cost, or "
+            "add --enable-argon2 --argon2-rounds 1. The 1.4 releases derive a value "
+            "for this command line; use 1.4.x to move away from such a value."
+        )
+    return (
+        f"the password-stretching of this run is below the minimum work: {found}. "
+        "Such a value does not slow down guessing the password. Release 1.5.0 refuses "
+        "this command line: move what the value protects to one derived with a higher "
+        "cost, or with --enable-argon2 --argon2-rounds 1."
+    )
+
+
+def _derived_value_shows_password(derived, password, salt=None, pepper=None) -> bool:
+    """Whether a derived value starts with the password itself (gitlab#407).
+
+    Measured on v1.4.9: a RandomX stage that is enabled without rounds, in a
+    run without hash rounds, leaves the key material as it came in - the
+    "derived" value is the password followed by the salt and, with a
+    hardware token, by bytes of the token's response, cut to the output
+    length (``generate_key`` builds that seed as password, salt, pepper).
+    Checked on the result, so it holds whatever the cause.
+
+    At least four bytes must agree: fewer can be chance (one in 256 per
+    byte). A password shorter than that counts only together with the bytes
+    that follow it in that layout.
+
+    Args:
+        derived: The value about to be printed.
+        password: The password of the run (``str`` or bytes-like).
+        salt: The salt of the run, to recognise a password of fewer than four
+            bytes; without it such a password is never reported.
+        pepper: The hardware token's response of the run, if any (it follows
+            the salt in the layout).
+
+    Returns:
+        bool: True when the value starts with the password (the whole value,
+        or the whole password - then followed by salt and pepper as far as
+        needed to make four bytes).
+    """
+    import hmac
+
+    if isinstance(password, str):
+        password = password.encode("utf-8", "surrogateescape")
+    try:
+        # views, not copies: nothing of either secret is left behind here
+        shown, secret = memoryview(derived), memoryview(password)
+    except TypeError:
+        return False
+    length = min(len(shown), len(secret))
+    if length < 1 or not hmac.compare_digest(shown[:length], secret[:length]):
+        return False
+    if length >= 4:
+        return True
+    if salt is None or len(secret) != length:
+        return False
+    position, matched = length, length
+    for part in (salt, pepper):
+        if part is None:
+            continue
+        try:
+            view = memoryview(part)
+        except TypeError:
+            return False
+        take = min(len(shown) - position, len(view))
+        if take < 0 or not hmac.compare_digest(shown[position : position + take], view[:take]):
+            return False
+        position += take
+        matched += take
+        if take < len(view):
+            break  # the value ends inside this part
+    return matched >= 4
+
+
+_DERIVED_VALUE_IS_INPUT_TEXT = (
+    "the value this command line derives is NOT derived at all: it is the password "
+    "itself (followed by the salt and, with --hsm, by bytes of the hardware token's "
+    "response), unhashed. A stage that is enabled without its rounds option does "
+    "this when no hash rounds are given. Whoever holds this value holds the "
+    "password: change the password and what the value protected."
+)
+
+
+def _derive_password_stretches(args) -> bool:
+    """Whether anything stretches the password in a ``derive-password`` run (gitlab#397).
+
+    Args:
+        args: The parsed command-line namespace of the run.
+
+    Returns:
+        bool: True when a stretching stage is enabled with real rounds, or
+        (1.4 line) the PBKDF2 fallback takes the place of stages that do not run.
+    """
+    unrun = _derive_password_zero_round_stages(args)
+    if any(
+        getattr(args, f"enable_{stage}", False) and stage not in unrun
+        for stage in _DERIVE_PASSWORD_STRETCHING_STAGES
+    ):
+        return True
+    return _derive_password_fallback_runs(unrun, args)
+
+
+def _derive_password_zero_round_message(stages: list, args=None) -> str:
+    """What to tell the user about stages that are enabled but would not run.
+
+    Args:
+        stages: Result of :func:`_derive_password_zero_round_stages` (not empty).
+        args: The namespace of the run; decides whether the text may say that
+            the PBKDF2 fallback of the 1.4 line takes the stage's place.
+
+    Returns:
+        The text, without the ``Error:`` / ``WARNING:`` prefix.
+    """
+    flags = ", ".join(f"--enable-{stage}" for stage in stages)
+    fixes = " / ".join(f"`--{stage}-rounds 1`" for stage in stages)
+    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+        return (
+            f"{flags} without the matching rounds option: the stage would run zero "
+            f"times in derive-password, so the derived value would not be hardened by "
+            f"it. Add {fixes} (or more) for a real pass, or remove the flag. Either "
+            f"way the value is a new one: what the 1.4 releases derived for this "
+            f"command line (for argon2 / scrypt / balloon through a PBKDF2 fallback "
+            f"this release does not have) is not available here - use 1.4.x to move "
+            f"away from such a value."
+        )
+    if not _derive_password_fallback_runs(stages, args):
+        instead = "The value is weaker than with the KDF you asked for"
+    else:
+        instead = (
+            "As in earlier releases the value is stretched by the PBKDF2 fallback "
+            "instead (100000 chained iterations) - weaker than the KDF you asked for"
+        )
+    return (
+        f"{flags} without the matching rounds option: the stage does NOT run in "
+        f"derive-password. {instead}. Release 1.5.0 refuses this command line "
+        f"and cannot reproduce this value: move what it protects to a value derived "
+        f"with {fixes} (or more), which really runs the stage and derives a "
+        f"different value."
+    )
+
+
+def _derive_password_lacks_stretching(args) -> bool:
+    """Whether a ``derive-password`` run enables no password-stretching stage.
+
+    Args:
+        args: The parsed command-line namespace of a ``derive-password`` run.
+
+    Returns:
+        bool: True when none of ``--enable-argon2`` / ``--enable-scrypt`` /
+        ``--enable-balloon`` / ``--enable-randomx`` is given. (A stage that
+        is enabled without rounds is the business of
+        :func:`_derive_password_zero_round_stages`.)
+    """
+    return not any(
+        getattr(args, f"enable_{stage}", False) for stage in _DERIVE_PASSWORD_STRETCHING_STAGES
+    )
+
+
+def _derive_password_no_stretching_message() -> str:
+    """What to tell the user about a derivation without a stretching stage.
+
+    Returns:
+        The text, without the ``Error:`` / ``WARNING:`` prefix.
+    """
+    stages = " / ".join(f"--enable-{stage}" for stage in _DERIVE_PASSWORD_STRETCHING_STAGES)
+    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+        return (
+            "derive-password needs a password-stretching stage: without one the value "
+            "is only hashed, which does not slow down guessing the password (hash "
+            f"rounds and HKDF are no substitute). Enable one of {stages} together "
+            "with its rounds option. The 1.4 releases derive a value for this command "
+            "line; use 1.4.x to move away from such a value."
+        )
+    return (
+        "no password-stretching stage is enabled: the derived value is only hashed, "
+        "which does not slow down guessing the password (hash rounds and HKDF are no "
+        f"substitute). Release 1.5.0 refuses this command line: move what the value "
+        f"protects to one derived with one of {stages} and its rounds option."
+    )
+
+
+def _derive_password_option_problems(args) -> list:
+    """Options of a ``derive-password`` run that do not do what they say.
+
+    Args:
+        args: The parsed command-line namespace of a ``derive-password`` run.
+
+    Returns:
+        list: ``(kind, text)`` pairs, in a fixed order. ``kind`` is
+        ``"scrypt-without-n"``, ``"randomx-truncated"``, ``"unapplied"``,
+        ``"fixed-argon2"`` or ``"fixed-balloon"``.
+    """
+    problems = []
+    # gitlab#397: an enabled scrypt stage has no cost factor here unless
+    # --scrypt-n is given. Releases up to 1.4.9 then skipped the stage without
+    # a word (measured on the tag: the value of the PBKDF2 fallback); since
+    # the stages fail closed (gitlab#288) the run ended in an internal error.
+    # A default would silently derive a third value.
+    if getattr(args, "enable_scrypt", False) and not getattr(args, "scrypt_n", None):
+        rounds = getattr(args, "scrypt_rounds", 0)
+        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 1:
+            problems.append(
+                (
+                    "scrypt-without-n",
+                    "--enable-scrypt needs --scrypt-n (the cost factor, a power of two "
+                    "such as 16384) in derive-password: without it the scrypt stage "
+                    "cannot run. Releases up to 1.4.9 skipped the stage silently in that "
+                    "case; "
+                    + (
+                        "the value they derived can only be reproduced with 1.4.x."
+                        if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES
+                        else "it is skipped here as well, so the value is the one they " "derived."
+                    ),
+                )
+            )
+    if _derive_password_randomx_truncated(args):
+        problems.append(
+            (
+                "randomx-truncated",
+                f"--randomx-hash-len {_derive_password_int(args, 'randomx_hash_len', 32)} "
+                "cuts the output of the RandomX stage - the last stage of derive-password "
+                "- and with it the derived value, to fewer than 32 bytes, whatever the "
+                "other stages did. Use --output-length for a shorter value and leave "
+                "--randomx-hash-len at 32.",
+            )
+        )
+    unapplied = _derive_password_unapplied_options(args)
+    if unapplied:
+        parts = [f"{flag} (no {enable})" if enable else flag for flag, enable in unapplied]
+        problems.append(
+            (
+                "unapplied",
+                f"derive-password does not apply {', '.join(parts)}: a stage option "
+                "without the stage's --enable flag, --kdf-rounds, --pbkdf2-iterations and "
+                "the templates change nothing in this action. Remove the option - the "
+                "derived value stays the one earlier releases gave.",
+            )
+        )
+    if getattr(args, "enable_argon2", False):
+        ignored = [
+            flag
+            for attr, flag, applied in _DERIVE_PASSWORD_FIXED_ARGON2
+            if getattr(args, attr, applied) != applied
+        ]
+        if ignored:
+            problems.append(
+                (
+                    "fixed-argon2",
+                    f"derive-password does not apply {', '.join(ignored)}: its Argon2 "
+                    "stage always runs as Argon2id with time cost 3 and 65536 KiB of "
+                    "memory, and takes its length from --output-length (use "
+                    "--argon2-rounds and --argon2-parallelism to change the work). Remove "
+                    "the flag - the derived value stays the one earlier releases gave.",
+                )
+            )
+    if getattr(args, "enable_balloon", False):
+        ignored = [
+            flag
+            for attr, flag, applied in _DERIVE_PASSWORD_FIXED_BALLOON
+            if getattr(args, attr, applied) != applied
+        ]
+        if ignored:
+            problems.append(
+                (
+                    "fixed-balloon",
+                    f"derive-password does not apply {', '.join(ignored)}: its Balloon "
+                    "stage takes its length from --output-length. Remove the flag - the "
+                    "derived value stays the one earlier releases gave.",
+                )
+            )
+    return problems
+
+
+def _derive_password_kdf_refusal(args) -> Optional[str]:
+    """Why ``derive-password`` must not run this KDF selection, if it must not.
+
+    A derived value is a credential somewhere else, so nothing is changed
+    silently: a command line whose flags do not do what they say is refused
+    and the message names the way out. This is what the 1.5 line enforces;
+    the 1.4 line prints the same findings as warnings and derives the value
+    earlier 1.4 releases derived (nothing that worked on 1.4.9 stops working
+    on that line).
+
+    Args:
+        args: The parsed command-line namespace of a ``derive-password`` run.
+
+    Returns:
+        The error text, or None when the run may go ahead.
+    """
+    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+        stages = _derive_password_zero_round_stages(args)
+        if stages:
+            return _derive_password_zero_round_message(stages, args)
+        if _derive_password_lacks_stretching(args):
+            return _derive_password_no_stretching_message()
+    problems = _derive_password_option_problems(args)
+    if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES and not problems:
+        under_floor = _derive_password_floor_message(args)
+        if under_floor:
+            return under_floor
+    return problems[0][1] if problems else None
+
+
+def _rekey_recovery_slot_refusal(input_file) -> Optional[str]:
+    """Why a ``rekey`` run must not start, as far as recovery slots go (gitlab#398).
+
+    The ``rekey`` command always re-encrypts the file in full (it passes an
+    algorithm and a key-derivation configuration of its own), so the result
+    never carries the source's recovery slots. ``rekey_file`` refuses that
+    without ``allow_drop_recovery`` (gitlab#397) - after both passwords were
+    asked for. This is the same decision on the header alone, taken first.
+
+    Args:
+        input_file: The file to rekey.
+
+    Returns:
+        The error text, or None when the file has no recovery slots (or its
+        header cannot be read here: ``rekey_file`` then reports what is wrong).
+    """
+    from .crypt_core import _rekey_source_recovery_slots, extract_file_metadata
+
+    try:
+        if not isinstance(input_file, str) or not os.path.isfile(input_file):
+            return None
+        if not _rekey_source_recovery_slots(extract_file_metadata(input_file)):
+            return None
+    except Exception:
+        return None
+    return (
+        "this file has recovery slots (recovery codes, passphrases or shares). rekey "
+        "re-encrypts the file in full and the result does not carry them - they would "
+        "stop working. Confirm with --allow-drop-recovery and add new slots afterwards "
+        "with add-recovery."
+    )
+
+
+def _same_existing_file(first, second) -> bool:
+    """Whether two paths name one existing file (links followed).
+
+    Args:
+        first: A path.
+        second: Another path.
+
+    Returns:
+        True when both exist and are the same file.
+    """
+    try:
+        return os.path.samefile(first, second)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _file_sha256(path) -> Optional[bytes]:
+    """SHA-256 of a file's bytes, or None when it cannot be read.
+
+    Args:
+        path: The file.
+
+    Returns:
+        The digest, or None.
+    """
+    import hashlib
+
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+        return digest.digest()
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _install_rearmored_rekey(args) -> Optional[str]:
+    """Put the rekeyed, re-armored file where the armored input was (gitlab#415).
+
+    An ASCII-armored input is de-armored into a temporary copy, and that copy
+    is what ``rekey_file`` rewrites. Without this step the temporary copy was
+    rekeyed and removed, the user's file kept the old password, and the run
+    reported success. The rekeyed bytes are armored again and written over
+    the file the user named through the writer every same-file rewrite uses
+    (atomic replacement; written through a link with a backup that is
+    restored on failure), so the original is the old file or the new one.
+
+    Args:
+        args: The parsed command line; ``args.input`` is the rekeyed
+            de-armored copy, ``args._original_input`` the user's file.
+
+    Returns:
+        None when the user's file now holds the rekeyed data, otherwise the
+        reason it was left as it is.
+    """
+    import hmac
+
+    from .armor import armor
+    from .crypt_core import ReplacementWrittenError, _write_replacement_bytes
+
+    original = args._original_input
+    shown = sanitize_for_display(str(original))[:200]
+    # The digest of the bytes that were de-armored (taken from that one read).
+    # Without it nothing says that the file is still the one that was rekeyed,
+    # so nothing is installed.
+    expected = getattr(args, "_armored_input_sha256", None)
+    current = _file_sha256(original) if isinstance(expected, bytes) else None
+    if current is None or not hmac.compare_digest(current, expected):
+        return (
+            f"{shown} changed while it was being rekeyed (or could not be read again); "
+            "it was left as it is and still opens with the old password. Run the rekey "
+            "again."
+        )
+    armored = None
+    try:
+        with open(args.input, "rb") as handle:
+            armored = armor(handle.read())
+        _write_replacement_bytes(armored, original, None)
+    except Exception as error:
+        # gitlab#414: "the new bytes are in the user's file" is the commit
+        # point. A failure after it (the mode change of a written-through
+        # file) is a warning on a rekey that happened - the file opens with
+        # the NEW password, and whatever the rekey created for it stays.
+        # Asked of the file itself too, not only of the error type.
+        if isinstance(error, ReplacementWrittenError) or (
+            armored is not None
+            and _file_sha256(original) == __import__("hashlib").sha256(armored).digest()
+        ):
+            from .json_output import add_warning
+
+            cause = error.__cause__ if error.__cause__ is not None else error
+            warning = (
+                f"{shown} was rekeyed and now opens with the new password, but a step "
+                f"after the write failed ({type(cause).__name__}): check the mode of "
+                "the file."
+            )
+            add_warning(warning)
+            eprint(f"WARNING: {warning}")
+            return None
+        if "could not be restored" in str(getattr(error, "details", "") or error):
+            # the writer said where (CRITICAL lines above): written through a
+            # link, the write failed and so did putting the original back
+            return (
+                f"the rekeyed data could not be written back to {shown}, and its previous "
+                "content could not be put back either: the only complete copy is the "
+                "backup file named in the CRITICAL message above (beside the file, name "
+                "starting with .slotbak_). Move it back into place; it opens with the "
+                "old password."
+            )
+        return (
+            f"the rekeyed data could not be written back to {shown} "
+            f"({type(error).__name__}); the file was left as it is and still opens "
+            "with the old password."
+        )
+    return None
+
+
+def _rekey_source_header(input_file):
+    """The header of a rekey source, also when the file is ASCII-armored.
+
+    The pre-flight checks of ``rekey`` run before the armored input is
+    de-armored for the operation itself. An armored source is de-armored in
+    memory here and its header parsed from those bytes (no temporary file).
+    A hidden header inside the armor cannot be read this way; ``rekey_file``
+    takes the same decision once the input has been de-armored.
+
+    Args:
+        input_file: The file named with ``-i``.
+
+    Returns:
+        A dict with the header under ``"metadata"`` (what
+        ``extract_file_metadata`` returns for a plain file), or None when
+        there is no readable header (``rekey_file`` then reports what is
+        wrong).
+    """
+    import base64
+
+    from .armor import dearmor_file, is_armored_file
+    from .crypt_core import extract_file_metadata
+
+    try:
+        if not isinstance(input_file, str) or not os.path.isfile(input_file):
+            return None
+        if not is_armored_file(input_file):
+            return extract_file_metadata(input_file)
+        header_b64, separator, _ = dearmor_file(input_file).partition(b":")
+        if not separator:
+            return None
+        text = base64.b64decode(header_b64, validate=True).decode("utf-8")
+        try:
+            from .json_validator import secure_metadata_loads
+
+            metadata = secure_metadata_loads(text)
+        except ImportError:
+            import json
+
+            metadata = json.loads(text)
+        return {"metadata": metadata} if isinstance(metadata, dict) else None
+    except Exception:
+        return None
+
+
+#: ``--hsm`` values and the plugin each stands for (the id a header records).
+_HSM_OPTION_PLUGIN_IDS = {
+    "yubikey": "yubikey_hsm",
+    "onlykey": "onlykey_hsm",
+    "fido2": "fido2_hsm",
+    "piv": "piv_hsm",
+}
+
+
+def _rekey_second_factor_refusal(args) -> Optional[str]:
+    """Why a ``rekey`` run must not start, as far as a second factor goes (gitlab#414).
+
+    The same decision ``rekey_file`` takes, on the header alone and before
+    the output is reserved or a password is asked for.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The error text, or None when the rekey keeps the file's hardware
+        token / remote pepper, the file has none, or the loss was confirmed.
+    """
+    from .crypt_core import rekey_second_factor_refusal
+
+    header = _rekey_source_header(getattr(args, "input", None))
+    if header is None:
+        return None
+    token = getattr(args, "hsm", None)
+    refusal = rekey_second_factor_refusal(
+        header,
+        hardware_token=bool(token),
+        pepper=bool(getattr(args, "pepper", False) or getattr(args, "pepper_name", None)),
+        allow_drop=bool(getattr(args, "allow_drop_second_factor", False)),
+        # the kind of token, before it is initialised or asked
+        token_plugin_id=_HSM_OPTION_PLUGIN_IDS.get(str(token).lower()) if token else None,
+    )
+    if refusal and not hasattr(args, "allow_drop_second_factor"):
+        # The command line was read by the parser of the option-first form,
+        # which has --hsm but neither the pepper options nor the confirmation.
+        refusal += (
+            " The pepper options and --allow-drop-second-factor belong to the command "
+            "form: put the command first (rekey -i FILE ...)."
+        )
+    return refusal
+
+
+def _template_unused_by_for_note(args) -> Optional[str]:
+    """What to say when ``encrypt --for`` is combined with a template (gitlab#396).
+
+    The asymmetric path builds its key-derivation configuration from the
+    ``--enable-*`` / ``--*-rounds`` options alone; the configuration of
+    ``--quick`` / ``--standard`` / ``--paranoid`` / ``--template`` is not
+    used there, which nothing said.
+
+    Args:
+        args: The parsed command-line namespace of an ``encrypt --for`` run.
+
+    Returns:
+        The note, or None when no template was asked for.
+    """
+    given = [
+        flag
+        for attr, flag in (
+            ("quick", "--quick"),
+            ("standard", "--standard"),
+            ("paranoid", "--paranoid"),
+            ("template", "--template"),
+        )
+        if getattr(args, attr, None)
+    ]
+    if not given:
+        return None
+    return (
+        f"{' / '.join(given)}: with --for the template's key-derivation settings are not "
+        "used; the --enable-* and --*-rounds options decide the key derivation."
+    )
+
+
+def _rekey_target_single_pass(args) -> bool:
+    """gitlab#337 / gitlab#387: whether a ``rekey`` run writes the independent-XOR derivation.
+
+    Mirrors what the rekey branch asks ``rekey_file`` for, through the same
+    resolution ``rekey_file`` uses (``crypt_core._rekey_target``):
+    ``--independent-xor`` (also set by the built-in templates) selects the
+    latest format; ``--use-xor-composition`` selects format 13 on the
+    SEQUENTIAL chain; otherwise the target inherits the source file's version
+    (8 / 10 become 9, anything below 7 becomes the latest) and, for format 13,
+    its topology. The header read here only prepares the KDF configuration:
+    the rekey branch hands the decision to ``rekey_file`` as
+    ``expect_independent``, which refuses to write the other topology.
+
+    Args:
+        args: The parsed command-line namespace of a ``rekey`` run.
+
+    Returns:
+        bool: True when the rekeyed file derives on the independent path
+        (also when the source header cannot be read).
+    """
+    if getattr(args, "independent_xor", False):
+        return True
+    if getattr(args, "use_xor_composition", False):
+        return False
+    cached = getattr(args, "_rekey_single_pass", None)
+    if cached is not None:
+        return cached
+    from .crypt_core import _rekey_target, _routes_independent_xor, extract_file_metadata
+
+    result = True
+    try:
+        source = getattr(args, "input", None)
+        # a FIFO or device would block the header read; rekey_file refuses
+        # anything but a regular file on its own, so stay strict here
+        if not isinstance(source, str) or not os.path.isfile(source):
+            raise ValueError("rekey source is not a regular file")
+        info = extract_file_metadata(source)
+        if isinstance(info, dict):
+            # exactly what rekey_file reads: the TOP-LEVEL members, which
+            # extract_file_metadata fills (version 1 for a header without one)
+            version = info.get("format_version", 9)
+            if isinstance(version, int) and not isinstance(version, bool):
+                result = _routes_independent_xor(*_rekey_target(version, info.get("xor_mode")))
+    except Exception:  # unreadable source: rekey fails on its own; stay strict
+        result = True
+    try:
+        setattr(args, "_rekey_single_pass", result)
+    except Exception:  # nosec B110 - cache only
+        pass
+    return result
+
+
+def _cli_single_pass_kdf_rounds(args) -> bool:
+    """gitlab#337: whether this run records one pass for scrypt / balloon / hkdf.
+
+    The CLI writes the independent-XOR derivation — which runs these three
+    stages exactly once and refuses ``rounds`` above 1 — unless
+    ``--use-xor-composition`` selects the sequential chain. ``encrypt --for``
+    is excluded too: the asymmetric path derives on the sequential v7 chain,
+    where the value is a real loop. ``rekey`` follows the topology of the file
+    it will write (``_rekey_target_single_pass``).
+
+    Args:
+        args: The parsed command-line namespace.
+
+    Returns:
+        bool: True when rounds of the three single-pass stages must be 1.
+    """
+    action = getattr(args, "action", None)
+    if action == "rekey":
+        return _rekey_target_single_pass(args)
+    # Same order as the encrypt dispatch: `--for` is handled first (sequential
+    # v7 chain), then `--keystore`, which never passes a topology to
+    # encrypt_file and so always writes the latest (independent) format,
+    # whatever --use-xor-composition says.
+    if action == "encrypt" and getattr(args, "for_identity", None):
+        return False
+    if action == "encrypt" and getattr(args, "keystore", None):
+        return True
+    if getattr(args, "use_xor_composition", False):
+        return False
+    return True
+
+
+def _record_single_pass_template_rounds(hash_config, args) -> None:
+    """gitlab#337 / gitlab#387: template KDF parameters the independent path does not apply.
+
+    Templates carry rounds that are a real loop on the sequential chain
+    (``--use-xor-composition``) and stay untouched there. On the independent
+    path one pass is what runs, so an integer above 1 is recorded as 1 — the
+    template is not an explicit request the way ``--scrypt-rounds N`` is, which
+    is refused instead. Anything that is not an integer is left for the core
+    refusal. Likewise an enabled hkdf entry naming a hash other than sha256 is
+    recorded as sha256, the only hash that path uses (gitlab#387).
+
+    Args:
+        hash_config: The template's inner ``hash_config`` dict (modified in place).
+        args: The parsed command-line namespace.
+    """
+    if not isinstance(hash_config, dict) or not _cli_single_pass_kdf_rounds(args):
+        return
+    for name in ("scrypt", "balloon", "hkdf"):
+        cfg = hash_config.get(name)
+        # a disabled entry is no claim (the core gate skips it too)
+        if not isinstance(cfg, dict) or not cfg.get("enabled", False):
+            continue
+        rounds = cfg.get("rounds")
+        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 1:
+            cfg["rounds"] = 1
+            if not getattr(args, "quiet", False):
+                eprint(
+                    f"Note: template {name} rounds {rounds} recorded as 1 - the independent-XOR "
+                    f"derivation runs {name} once (use --use-xor-composition on encrypt for "
+                    f"the sequential chain)"
+                )
+        # gitlab#387: the independent path's hkdf stage is always HKDF-SHA256
+        algorithm = cfg.get("algorithm")
+        if name == "hkdf" and isinstance(algorithm, str) and algorithm != "sha256":
+            cfg["algorithm"] = "sha256"
+            if not getattr(args, "quiet", False):
+                eprint(
+                    f"Note: template hkdf algorithm {sanitize_for_display(algorithm)} recorded "
+                    f"as sha256 - the independent-XOR derivation always uses HKDF-SHA256 (use "
+                    f"--use-xor-composition for the sequential chain, which honours it)"
+                )
+
+
+def _is_link_to_a_directory(path) -> bool:
+    """Whether a ``shred`` argument is a symbolic link to a directory (gitlab#421).
+
+    The name is judged without its trailing separators: ``os.path.islink``
+    answers for ``link/`` what it answers for the directory behind it.
+
+    Args:
+        path: The argument (or pattern match) of the shred action.
+
+    Returns:
+        bool: True when the tree behind it is not the user's named target.
+    """
+    # "link/", "link/.", "link/./" and "link/sub/.." all name the link: the
+    # name is normalised without resolving links before it is judged
+    try:
+        _normalised, refusal = shred_target(path)
+        return refusal is not None and os.path.isdir(os.fspath(path))
+    except (OSError, ValueError):
+        return False
+
+
+def _remove_empty_directory_only(path, quiet: bool) -> bool:
+    """``shred`` of a directory without ``--recursive`` (gitlab#421).
+
+    Only an empty directory is removed. A directory with content is refused
+    and nothing below it is read, overwritten or unlinked; a link to a
+    directory is refused as well (its target is not what was named).
+
+    Args:
+        path: The directory named on the command line (or matched by a pattern).
+        quiet: True under ``--quiet``; the refusal is printed all the same.
+
+    Returns:
+        bool: True when the directory was empty and is removed.
+    """
+    shown = sanitize_for_display(str(path))
+    if os.path.islink(path):
+        eprint(f"Error: {shown} is a link to a directory; it is not followed. Nothing was removed.")
+        return False
+    try:
+        os.rmdir(path)
+    except OSError as error:
+        if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            eprint(
+                f"Error: {shown} is a directory that is not empty. Nothing below it was "
+                "touched; use --recursive to shred a directory with its content."
+            )
+        else:
+            eprint(
+                f"Error: {shown} could not be removed: {sanitize_for_display(error.strerror or '')}"
+            )
+        return False
+    if not quiet:
+        eprint(f"Removed empty directory: {shown}")
+    return True
+
+
+def _store_password_in_keyring(args, secret) -> bool:
+    """Write the password of a completed run to the OS keyring (gitlab#422).
+
+    Called once the operation has succeeded. Nothing derived from the
+    password is printed: neither a decoding error (it names a byte and its
+    position, gitlab#424) nor the text of a backend error.
+
+    Args:
+        args: The parsed command line (``keyring_store`` is the label).
+        secret: The password as bytes - for ``rekey`` the new one.
+
+    Returns:
+        bool: True when the entry is written.
+    """
+    label = getattr(args, "keyring_store", None)
+    if not label or not secret:
+        return False
+    try:
+        import keyring as _keyring
+    except ImportError:
+        return False  # reported where the option is read
+    try:
+        text = bytes(secret).decode("utf-8")
+    except UnicodeError:
+        eprint(
+            "Error: the password is not valid UTF-8 text and cannot be stored in the "
+            "keyring. Do not discard your only copy of it."
+        )
+        return False
+    try:
+        _keyring.set_password("openssl_encrypt", label, text)
+    except Exception as error:
+        eprint(
+            "Error: could not store the password in the keyring "
+            f"({type(error).__name__}). Do not discard your only copy of it."
+        )
+        return False
+    finally:
+        del text
+    if not getattr(args, "quiet", False):
+        eprint(f"Password stored in keyring as '{sanitize_for_display(str(label))[:120]}'")
+    return True
+
+
+#: gitlab#424: said instead of a decoding / encoding error, whose text names a
+#: byte or character of the password and where it stands.
+_PASSWORD_NOT_TEXT = (
+    "Error: the password could not be read as text in the encoding of this "
+    "environment. Give it in a file or descriptor, or fix the locale."
+)
+
+
+def _explicit_password_source(args) -> Optional[str]:
+    """The option that names the password on the command line, if any (gitlab#419).
+
+    A password that came from ``OPENSSL_ENCRYPT_PASSWORD`` is no explicit
+    source. The order is the one the sources are read in: ``-p`` before
+    ``--password-file`` before ``--password-fd`` before ``--keyring-load``.
+
+    Args:
+        args: The parsed command line, after the sources were read.
+
+    Returns:
+        Optional[str]: The option's name, or None when the password does not
+        come from the command line.
+    """
+    if not getattr(args, "password", None) or getattr(args, "_password_from_env", False):
+        return None
+    if getattr(args, "_password_option_given", False):
+        return "--password"
+    if getattr(args, "password_file", None):
+        return "--password-file"
+    if getattr(args, "password_fd", None) is not None:
+        return "--password-fd"
+    if getattr(args, "keyring_load", None):
+        return "--keyring-load"
+    return "--password"
+
+
+def _prompt_password(prompt: str) -> str:
+    """Ask for the password without echo (gitlab#424).
+
+    ``getpass`` reads through a strict text wrapper - the terminal, or stdin
+    when there is none. A byte that is no text in the encoding of the
+    environment raised a ``UnicodeDecodeError`` whose text names the byte and
+    its position in the password. Which passwords are accepted is unchanged;
+    only that error is replaced by a fixed message.
+
+    Args:
+        prompt: The prompt text.
+
+    Returns:
+        str: What was entered.
+    """
+    try:
+        return prompt_password(prompt)
+    except PasswordNotTextError:
+        eprint(_PASSWORD_NOT_TEXT)
+        sys.exit(1)
+
+
+def _report_output_after_failed_hide(output_file, ciphertext) -> None:
+    """Say what is at the output when ``--stego-hide`` failed (gitlab#420).
+
+    Without ``--overwrite`` the ciphertext is written to the output first and
+    the image is meant to replace it. A failed hide ends with status 1, but
+    the output is not empty - the user must know whether it is a usable
+    ciphertext.
+
+    Args:
+        output_file: The output path of the run.
+        ciphertext: The ciphertext that was read back before hiding, or None.
+    """
+    shown = sanitize_for_display(str(output_file))
+    try:
+        with open(output_file, "rb") as handle:
+            intact = ciphertext is None or handle.read() == ciphertext
+    except OSError:
+        intact = False
+    if intact:
+        eprint(f"Nothing was hidden. A complete ciphertext (not hidden in an image) is at {shown}.")
+    else:
+        eprint(
+            f"Nothing usable was hidden, and the output at {shown} is not the ciphertext "
+            "any more: do not rely on it."
+        )
+
+
+#: What the creation of a sibling answers when the directory cannot take one.
+_DIRECTORY_NOT_WRITABLE = frozenset(
+    os.strerror(code) for code in (errno.EACCES, errno.EPERM, errno.EROFS)
+)
+
+
+def _stage_in_place_plaintext(target: str) -> Optional[str]:
+    """Create the file an in-place decryption is written to first (gitlab#415).
+
+    A sibling of ``target`` with a random name, created exclusively, without
+    following a link and owner-only, so the rename that installs it stays on
+    one file system.
+
+    Args:
+        target: The file the user named, which the plaintext will replace.
+
+    Returns:
+        Optional[str]: The path of the empty staging file; None when the
+        directory takes no new file and the target is written through.
+    """
+    directory = os.path.dirname(os.path.abspath(target))
+    stage = os.path.join(directory, f".{os.path.basename(target)}.{uuid.uuid4().hex[:12]}.tmp")
+    error = _reserve_output_path(stage)
+    if error:
+        if error in _DIRECTORY_NOT_WRITABLE:
+            # 1.4 line: release 1.4.9 did not stage, so the command line ran in
+            # a directory the user cannot create files in (a file of the user
+            # in a root-owned directory). It runs again - written through, as
+            # there - but says what that means. 1.5 refuses.
+            eprint(
+                f"Warning: {sanitize_for_display(str(target))} is rewritten in place because "
+                f"its directory is not writable ({error}); a failure during the write "
+                "can leave neither the ciphertext nor the complete plaintext."
+            )
+            return None
+        eprint(
+            "Error: the temporary file for --overwrite could not be created beside "
+            f"the input: {error}"
+        )
+        sys.exit(1)
+    return stage
+
+
+def _replacement_was_written(error: BaseException) -> bool:
+    """Whether a failed write left the COMPLETE new content in place (gitlab#415).
+
+    True when the error, or one it was raised from, is the replacement
+    writer's "written, but the mode could not be set".
+
+    Args:
+        error: What ended the write.
+    """
+    from .crypt_core import ReplacementWrittenError
+
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, ReplacementWrittenError):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def _still_the_armored_file(args, target) -> bool:
+    """Whether ``target`` still holds the armored bytes the run read (gitlab#415)."""
+    expected = getattr(args, "_armored_input_sha256", None)
+    if not expected:
+        return False
+    try:
+        digest = hashlib.sha256()
+        with open(target, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+    except OSError:
+        return False
+    return hmac.compare_digest(digest.digest(), expected)
+
+
+class _FallbackWrite:
+    """The write-through of an armored file that has no sibling (gitlab#415).
+
+    Attributes:
+        target: The file the user named, which is rewritten in place.
+        copy: The de-armored copy - the only complete ciphertext while the
+            write lasts.
+        completed: True once the complete plaintext is in ``target`` and has
+            been synced. Set before the copy is removed.
+        settled: True once the fate of the copy is decided and said; nothing
+            is decided or printed twice (the signal handler and the main
+            path can both get there).
+    """
+
+    def __init__(self, target, copy) -> None:
+        self.target = target
+        self.copy = copy
+        self.completed = False
+        self.settled = False
+
+
+def _fallback_note(args, text: str, error: bool) -> None:
+    """Print a note about a write-through and put it into the JSON document.
+
+    Args:
+        args: The parsed command line.
+        text: The note; its first line stands for it in the document.
+        error: True for an ``ERROR:`` line, False for a ``Warning:`` one.
+    """
+    if getattr(args, "json", False):
+        try:
+            from .json_output import add_warning
+
+            add_warning(" ".join(text.split()))
+        except Exception:
+            pass
+    eprint(("ERROR: " if error else "Warning: ") + text)
+
+
+def _kept_copy_text(copy) -> str:
+    """Where the kept ciphertext copy is and what to do with it (gitlab#415).
+
+    The copy sits in the temporary area, which a reboot or a cleanup job
+    empties: the user is told to move it now. The command line that opens it
+    is given shell-quoted; a path with characters that are shown escaped gets
+    no command line that could not be pasted.
+
+    Args:
+        copy: The path of the kept copy.
+    """
+    shown = sanitize_for_display(str(copy))
+    lines = [
+        "A complete copy of the ciphertext (binary, not armored) was kept at:",
+        f"  {shown}",
+        "It is in the temporary area, which a reboot or a cleanup job empties: move it "
+        "somewhere permanent NOW.",
+    ]
+    if shown == str(copy):
+        lines.append(
+            f"It opens with: openssl-encrypt decrypt -i {shlex.quote(str(copy))} "
+            "--with-key NAME -o NEWFILE"
+        )
+    else:
+        lines.append(
+            "(Its path contains unusual characters and is shown escaped above.) It opens "
+            "with: openssl-encrypt decrypt -i THAT-FILE --with-key NAME -o NEWFILE"
+        )
+    return "\n".join(lines)
+
+
+def _keep_copy_owner_only(copy) -> bool:
+    """Make sure the copy is still there, a regular file and owner-only.
+
+    Args:
+        copy: The path of the de-armored copy.
+
+    Returns:
+        bool: True when the copy is kept.
+    """
+    try:
+        fd = os.open(copy, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _make_in_place_plaintext_durable(target) -> bool:
+    """Sync a file that was rewritten in place, and its directory if possible.
+
+    The write-through does not sync; the copy of the ciphertext must not be
+    removed while the plaintext may still be in memory only.
+
+    Args:
+        target: The rewritten file.
+
+    Returns:
+        bool: True when the file's data is on the device.
+    """
+    try:
+        fd = os.open(
+            target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        )
+    except OSError:
+        return False
+    try:
+        os.fsync(fd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    try:
+        dir_fd = os.open(os.path.dirname(os.path.abspath(target)), os.O_RDONLY)
+    except OSError:
+        return True  # the directory entry did not change: the file is what counts
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+    return True
+
+
+def _complete_fallback_write(args, state) -> None:
+    """The write-through returned: the target holds the complete plaintext (gitlab#415).
+
+    The plaintext is synced first. Only then is the write marked complete -
+    which the signal handler reads - and the ciphertext copy removed. If the
+    sync fails the copy is kept and a warning says so; the run still
+    succeeded, the content is complete.
+
+    Args:
+        args: The parsed command line.
+        state: The :class:`_FallbackWrite` of the run, or None.
+    """
+    if state is None or state.settled:
+        return
+    if not _make_in_place_plaintext_durable(state.target):
+        state.settled = True
+        kept = _keep_copy_owner_only(state.copy)
+        shown = sanitize_for_display(str(state.target))
+        _fallback_note(
+            args,
+            f"{shown} holds the complete plaintext, but it could not be made durable "
+            "(the sync failed)."
+            + ("\n" + _kept_copy_text(state.copy) if kept else " The ciphertext copy is gone."),
+            error=False,
+        )
+        return
+    state.completed = True
+    state.settled = True
+    try:
+        os.remove(state.copy)
+    except OSError:
+        pass
+
+
+def _settle_fallback_ciphertext_copy(args, state, interrupted: bool = False) -> None:
+    """Decide about the de-armored copy when a write-through did NOT return (gitlab#415).
+
+    Where no sibling can be created the armored file is written through
+    (1.4 line). From the first byte of that write until it is synced the
+    de-armored copy in the temporary area is the only complete ciphertext.
+    It is removed when the write completed or the user's file was never
+    touched (still the armored bytes the run read). Otherwise it is KEPT,
+    owner-only, and its path is named - once.
+
+    What the target then holds cannot be verified here: a write that failed
+    in the middle left a part of the plaintext, a signal just before the
+    write returned may have left all of it. The message says so and never
+    tells the user to overwrite a file that may be complete.
+
+    Args:
+        args: The parsed command line.
+        state: The :class:`_FallbackWrite` of the run, or None.
+        interrupted: True when a signal ended the run.
+    """
+    if state is None or state.settled:
+        return
+    state.settled = True
+    if state.completed or _still_the_armored_file(args, state.target):
+        try:
+            os.remove(state.copy)
+        except OSError:
+            pass
+        return
+    shown = sanitize_for_display(str(state.target))
+    if interrupted:
+        what = (
+            f"the rewrite of {shown} in place was interrupted. The file may be INCOMPLETE "
+            "(a part of the plaintext) or, if the interrupt came at the very end, complete: "
+            "check it before you rely on it."
+        )
+    else:
+        what = (
+            f"the rewrite of {shown} in place failed. The file is most likely INCOMPLETE - "
+            "neither the ciphertext nor the complete plaintext: check it before you rely "
+            "on it."
+        )
+    if _keep_copy_owner_only(state.copy):
+        _fallback_note(args, what + "\n" + _kept_copy_text(state.copy), error=True)
+    else:
+        _fallback_note(
+            args,
+            what + " The temporary copy of the ciphertext could not be kept (it is gone); "
+            "if the file is not the complete plaintext, decrypt another copy of the "
+            "ciphertext.",
+            error=True,
+        )
+
+
+def _discard_in_place_stage(stage, pending: list) -> None:
+    """Remove the staging file of a failed in-place decryption (gitlab#415).
+
+    It can hold a part of the plaintext, so it is overwritten before it is
+    unlinked; whatever fails here is left to the cleanup at exit.
+
+    Args:
+        stage: The staging file, or None when the run did not stage.
+        pending: The list of files the run removes at exit.
+    """
+    if not stage:
+        return
+    try:
+        if os.path.isfile(stage) and not os.path.islink(stage):
+            if os.path.getsize(stage) == 0 or not secure_shred_file(stage, 1, True):
+                os.unlink(stage)
+        forget_reserved_output(stage)
+        if not os.path.lexists(stage) and stage in pending:
+            pending.remove(stage)
+    except OSError:
+        pass
+
+
+def _install_in_place_plaintext(stage: str, target: str) -> None:
+    """Put a completely written staging file in the place of ``target`` (gitlab#415).
+
+    The data is synced before the rename and the directory after it, so the
+    name leads either to the old file or to the complete new one.
+
+    Args:
+        stage: The staging file from :func:`_stage_in_place_plaintext`.
+        target: The file to replace.
+    """
+    fd = os.open(stage, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(stage, target)
+    forget_reserved_output(stage)
+    try:
+        dir_fd = os.open(os.path.dirname(os.path.abspath(target)), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+#: Everything a run notes for itself on the parsed namespace. An in-process
+#: caller may hand the same namespace to ``main_with_args`` again; a note of
+#: the earlier run must not steer the later one (gitlab#415). A new
+#: underscore attribute set on ``args`` belongs in this list - a test compares
+#: it with the source.
+_PER_RUN_ATTRIBUTES = (
+    "_armored_input_sha256",
+    "_keyring_store_pending",
+    "_loaded_template_config",
+    "_original_input",
+    "_password_from_env",
+    "_password_option_given",
+    "_policy_refusal_text",
+    "_random_password_file_written",
+    "_rekey_committed",
+    "_rekey_single_pass",
+    "_reserved_outputs",
+)
+
+
+def _reset_per_run_state(args) -> None:
+    """Remove the notes of an earlier run from a namespace (gitlab#415).
+
+    Args:
+        args: The namespace handed to ``main_with_args``, or None when the
+            command line is still to be parsed.
+    """
+    if args is None:
+        return
+    for name in _PER_RUN_ATTRIBUTES:
+        try:
+            if hasattr(args, name):
+                delattr(args, name)
+        except AttributeError:
+            pass
+
+
+#: A recipient-mode file reached its decryption without an identity: none was
+#: named, and none was found for it automatically (gitlab#427).
+_NO_IDENTITY_FOR_RECIPIENT_FILE = (
+    "ERROR: this file is encrypted to an identity, but none was named and none could be "
+    "found for it automatically. Name the identity to decrypt with: --with-key NAME "
+    "(for a hidden header with a second password, give that password as well)."
+)
+
+
+class _DispatchFailed(BaseException):
+    """A dispatch branch failed after it reported why (gitlab#420).
+
+    Not an ``Exception``: the branches raise it from inside ``except Exception``
+    regions of their own, which must not swallow it.
+    """
 
 
 def main_with_args(args=None):
     """Main logic with pre-parsed arguments (or None to parse from command line)"""
+    from .json_output import reset_emitted
+
+    reset_emitted()
+    # gitlab#423: no output claim of an earlier run in this process applies
+    forget_all_output_claims()
+    # gitlab#427: the header of the input is peeled once per run
+    from .crypt_core import clear_hidden_peel_cache, start_hidden_peel_cache
+
+    start_hidden_peel_cache()
+    # gitlab#415: nor what that run noted for itself on a namespace that is
+    # handed in again (the armored input it was rebound from, a pending
+    # keyring store, the commit flag of a rekey, ...)
+    _reset_per_run_state(args)
+    # gitlab#419: nor its cleartext debug mode, whatever exit the last run took
+    set_show_secrets(False)
+    if args is not None:
+        # A reused namespace of an earlier run in this process: its password
+        # file is not this run's (the signal handler below reads the flag).
+        try:
+            args._random_password_file_written = False
+        except AttributeError:
+            pass
     # Original main function continues below...
     # Global variable to track temporary files that need cleanup
     temp_files_to_cleanup = []
+    # gitlab#415: (target, de-armored copy) while an armored file is rewritten
+    # in place without a sibling - the copy is then the only complete
+    # ciphertext until the write is done (see _settle_fallback_ciphertext_copy)
+    _in_place_fallback = [None]
+    # gitlab#359: explicit -o/--output reservations not yet committed by a
+    # success site; released on every exit (finally, atexit, signal).
+    _reserved_outputs = []
 
     def cleanup_temp_files():
         """Clean up any temporary files that were created but not deleted"""
@@ -5173,6 +9155,7 @@ def main_with_args(args=None):
     def cleanup_all():
         """Clean up temporary files and environment variables"""
         cleanup_temp_files()
+        _discard_reserved_outputs(_reserved_outputs)
         clear_password_environment()
 
     # Register cleanup function to run on normal exit
@@ -5190,7 +9173,17 @@ def main_with_args(args=None):
 
     # Register signal handlers for common termination signals
     def signal_handler(signum, frame):
+        try:
+            _settle_fallback_ciphertext_copy(args, _in_place_fallback[0], interrupted=True)
+        except Exception:
+            pass
         cleanup_temp_files()
+        # gitlab#359: Ctrl-C during the KDF must not leave the empty output
+        # reservation behind (the SIG_DFL re-kill below skips atexit).
+        try:
+            _discard_reserved_outputs(_reserved_outputs)
+        except Exception:
+            pass
         # gitlab#223 review f5: a signal death runs neither the dispatch
         # finally nor atexit (SIG_DFL re-kill below), and Ctrl-C during a
         # memory-hard KDF is the most likely incomplete encrypt exit. The
@@ -5312,7 +9305,9 @@ def main_with_args(args=None):
     keyring_group.add_argument(
         "--keyring-store",
         metavar="LABEL",
-        help="Store the password in the OS keyring under LABEL after successful operation",
+        help="Store the password in the OS keyring under LABEL once the operation has "
+        "succeeded: a run that is refused or fails stores nothing, a decryption stores "
+        "only a password that opened the file, and rekey stores the new password.",
     )
     keyring_group.add_argument(
         "--keyring-load",
@@ -5358,6 +9353,7 @@ def main_with_args(args=None):
             "check-password",
             "version",
             "show-version-file",
+            "capabilities",
             "create-usb",
             "verify-usb",
             "list-plugins",
@@ -5421,6 +9417,7 @@ def main_with_args(args=None):
     parser.add_argument(
         "--algorithm",
         type=str,
+        action=ExplicitAlgorithmAction,  # gitlab#411: "given" is recorded by the parser
         choices=all_algorithms,
         default=EncryptionAlgorithm.FERNET.value,
         help=algorithm_help_text,
@@ -5431,16 +9428,13 @@ def main_with_args(args=None):
 
     # Data encryption algorithm to use with Kyber/ML-KEM
     # Build help text with deprecated warnings
-    data_algorithms = [
-        "aes-gcm",
-        "aes-gcm-siv",
-        "aes-ocb3",
-        "aes-siv",
-        "chacha20-poly1305",
-        "xchacha20-poly1305",
-    ]
+    # gitlab#363: the choices derive from the single definition in pqc.py
+    from .pqc import PQC_CLI_DATA_CIPHERS
+
+    data_algorithms = list(PQC_CLI_DATA_CIPHERS)
     data_algo_help = (
-        "Symmetric encryption algorithm to use for data encryption when using Kyber/ML-KEM:\n"
+        "Symmetric encryption algorithm to use for data encryption when using Kyber/ML-KEM "
+        "(encryption to a recipient, --for-identity, always uses AES-256-GCM):\n"
     )
 
     for algo in data_algorithms:
@@ -5464,6 +9458,7 @@ def main_with_args(args=None):
     parser.add_argument(
         "--encryption-data",
         type=str,
+        action=ExplicitValueAction,  # gitlab#411: "given" is recorded
         choices=data_algorithms,
         default="aes-gcm",
         help=data_algo_help,
@@ -5545,9 +9540,13 @@ def main_with_args(args=None):
         action="store_true",
         help="Securely delete the original file after encryption/decryption",
     )
+    # gitlab#350: fewer than one pass is refused at parse time (see the
+    # subparser's _shred_passes_type; same type for both parsers).
+    from .crypt_cli_subparser import _shred_passes_type
+
     parser.add_argument(
         "--shred-passes",
-        type=int,
+        type=_shred_passes_type,
         default=3,
         help="Number of passes for secure deletion (default: 3)",
     )
@@ -5580,7 +9579,11 @@ def main_with_args(args=None):
         "--kdf-rounds",
         type=int,
         default=0,
-        help="Default number of rounds for all KDFs when enabled without specific rounds (overrides the default of 10)",
+        help=(
+            "Default number of rounds for all KDFs when enabled without specific rounds (overrides the default of 10). Scrypt and Balloon "
+            "take it only on the sequential chain: the default independent-XOR derivation runs "
+            "them once (gitlab#337)"
+        ),
     )
 
     # SHA family arguments - updated to match the template naming
@@ -5692,7 +9695,9 @@ def main_with_args(args=None):
         "--pbkdf2-iterations",
         type=int,
         default=0,
-        help="Number of PBKDF2 iterations (default: 100000)",
+        help="PBKDF2 iterations of the sequential chain. Deprecated: 'encrypt' refuses the "
+        "option; 'rekey --use-xor-composition' still applies it. The default key "
+        "derivation never runs PBKDF2, and 'rekey' refuses the option there.",
     )
 
     # Scrypt parameters group - updated to match the template naming
@@ -5709,7 +9714,11 @@ def main_with_args(args=None):
         "--scrypt-rounds",
         type=int,
         default=0,  # Changed from 1 to 0 to make the implicit setting work
-        help="Use scrypt rounds for iterating (default when enabled: 10)",
+        help=(
+            "Scrypt rounds. The independent-XOR derivation (the default) runs scrypt once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--scrypt-n instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     scrypt_group.add_argument(
         "--scrypt-n",
@@ -5752,13 +9761,20 @@ def main_with_args(args=None):
         "--hkdf-rounds",
         type=int,
         default=1,
-        help="Number of HKDF chained rounds (default: 1)",
+        help=(
+            "HKDF rounds (default: 1). The independent-XOR derivation (the default) runs HKDF "
+            "once and refuses a value above 1 (gitlab#337); only the sequential chain iterates it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-algorithm",
         choices=["sha224", "sha256", "sha384", "sha512"],
         default="sha256",
-        help="Hash algorithm for HKDF (default: sha256)",
+        help=(
+            "Hash algorithm for HKDF (default: sha256). The independent-XOR derivation (the "
+            "default) always uses HKDF-SHA256 and refuses another value (gitlab#387); only the "
+            "sequential chain honours it"
+        ),
     )
     hkdf_group.add_argument(
         "--hkdf-info",
@@ -5823,7 +9839,9 @@ def main_with_args(args=None):
     keystore_group.add_argument(
         "--dual-encrypt-key",
         action="store_true",
-        help="Use dual encryption for the key (requires both keystore and file passwords)",
+        help="Use dual encryption for the key (requires both keystore and file passwords). "
+        "At most 8 existing dual-encrypted keys are tried with the file password; when "
+        "none opens, a new key is added on every run unless --key-id names one.",
     )
     keystore_group.add_argument(
         "--auto-generate-key",
@@ -5937,7 +9955,11 @@ def main_with_args(args=None):
         "--balloon-rounds",
         type=int,
         default=0,  # Changed from 2 to 0 to make the implicit setting work
-        help="Number of rounds for Balloon hashing (default when enabled: 10). More rounds increase security but also processing time.",
+        help=(
+            "Balloon rounds. The independent-XOR derivation (the default) runs Balloon once: the "
+            "value defaults to 1 there and a value above 1 is refused (gitlab#337) - raise "
+            "--balloon-time-cost instead. Only the sequential chain iterates it (default there: 10)"
+        ),
     )
     balloon_group.add_argument(
         "--balloon-hash-len",
@@ -6052,20 +10074,30 @@ def main_with_args(args=None):
     policy_group = parser.add_argument_group(
         "Password Policy Options", "Configure password strength validation"
     )
+    # gitlab#322: the same non-echoing types as the subparser group -- an
+    # invalid token may be a mis-ordered password and must not be printed
+    # back by argparse. "none" stays accepted here (check-password reports
+    # strength only); for encrypt it is refused after parsing.
+    from .crypt_cli_subparser import _non_echoing_float, _non_echoing_int, _policy_level_or_none
+
     policy_group.add_argument(
         "--password-policy",
-        choices=["minimal", "basic", "standard", "paranoid", "none"],
+        type=_policy_level_or_none,
+        metavar="LEVEL",
         default="standard",
-        help="Password policy level to enforce (default: standard)",
+        help="Password policy level to enforce: minimal, basic, standard, paranoid, none "
+        "(default: standard)",
     )
     policy_group.add_argument(
         "--min-password-length",
-        type=int,
+        type=_non_echoing_int,
+        metavar="N",
         help="Minimum password length (overrides policy level)",
     )
     policy_group.add_argument(
         "--min-password-entropy",
-        type=float,
+        type=_non_echoing_float,
+        metavar="BITS",
         help="Minimum password entropy in bits (overrides policy level)",
     )
     policy_group.add_argument(
@@ -6099,8 +10131,11 @@ def main_with_args(args=None):
     usb_group.add_argument(
         "--security-profile",
         choices=["standard", "high-security", "paranoid"],
-        default="standard",
-        help="Security profile for USB drive (default: standard)",
+        default=None,
+        help=(
+            "Security profile: create-usb defaults to standard; verify-usb defaults to the "
+            "profile recorded on the drive (gitlab#362)"
+        ),
     )
     usb_group.add_argument(
         "--executable-path", help="Path to OpenSSL Encrypt executable to include on USB"
@@ -6153,6 +10188,13 @@ def main_with_args(args=None):
         "YubiKey 1..2, OnlyKey 1..12. "
         "If not specified, the plugin will auto-detect the configured slot.",
     )
+    plugin_group.add_argument(
+        "--hsm-serial",
+        type=_hsm_serial_arg,
+        metavar="SERIAL",
+        help="Use the challenge-response token with this serial number (only needed "
+        "when several tokens are connected; see OPENSSL_ENCRYPT_HSM_SERIAL).",
+    )
 
     # Streaming encryption options
     streaming_group = parser.add_argument_group(
@@ -6200,17 +10242,19 @@ def main_with_args(args=None):
         # Process CLI aliases and apply overrides
         args, alias_errors = process_cli_aliases(args, alias_processor)
         if alias_errors:
-            # No `sys.` here: the local `import sys` further down makes the
-            # name local to this whole function, so touching it above that
-            # line raises UnboundLocalError -- this path would have crashed
-            # with a traceback instead of reporting the alias errors.
+            # (no `sys.` here on the 1.4 line: the name is rebound further down)
             for error in alias_errors:
                 eprint(f"Error: {error}")
-            raise SystemExit(1)
+            if getattr(args, "json", False):
+                from .json_output import emit_json_error
 
+                emit_json_error("; ".join(str(error) for error in alias_errors))
+            raise SystemExit(1)
     # Add compatibility layer for subparser args - set missing attributes to defaults
     default_attrs = {
-        "password_policy": "none",
+        # gitlab#322: subcommands without the policy group get the documented
+        # default, not a silent bypass.
+        "password_policy": "standard",
         "argon2_preset": None,
         "sha512": None,
         "sha256": None,
@@ -6330,9 +10374,33 @@ def main_with_args(args=None):
         if not hasattr(args, attr):
             setattr(args, attr, default_val)
 
+    # gitlab#322: the legacy (monolithic) parser still offers --password-policy
+    # none; for encrypt that would silently disable every gate. The subparser
+    # does not offer it: --force-password is the single documented override.
+    if getattr(args, "action", None) == "encrypt" and (
+        getattr(args, "password_policy", None) == "none"
+    ):
+        eprint(
+            "ERROR: --password-policy none is not accepted for encrypt; "
+            "use --force-password to accept a password the policy refuses."
+        )
+        if getattr(args, "json", False):
+            from .json_output import document_emitted, emit_json_error
+
+            if not document_emitted():
+                emit_json_error("--password-policy none is not accepted for encrypt")
+        # `sys` is rebound by a later local import in this function.
+        raise SystemExit(2)
+
     # F21/F22 (gitlab#258): accept the steganography password via the
     # CRYPT_STEGO_PASSWORD environment variable (out of the world-readable argv).
     _resolve_stego_password_env(args)
+
+    _apply_hsm_device_choice(args)
+    _normalise_dual_encrypt_key(args)
+    # gitlab#411: before the second password, any credential, key file or
+    # output is touched (a refused run consumes nothing, gitlab#359)
+    _settle_requested_algorithm(args)
 
     # Resolve the optional second password (hidden keyed mode) exactly once, so
     # an interactive prompt is shown at most a single time per invocation.
@@ -6353,6 +10421,10 @@ def main_with_args(args=None):
         # stderr, and SystemExit is sys.exit's underlying mechanism.
         eprint(f"ERROR: {e}")
         raise SystemExit(2)
+    if _hidden_second_password is not None and getattr(args, "action", None) == "encrypt":
+        # gitlab#351: a NEW second password; decrypt's is never checked. This
+        # line warns only.
+        _gate_additional_new_password(args, _hidden_second_password, "Second password")
 
     # Consume $OPENSSL_ENCRYPT_SIGNER_PASSPHRASE here, right after argument
     # handling and alongside the second-password consume above -- BEFORE the
@@ -6381,13 +10453,14 @@ def main_with_args(args=None):
         sys.exit(2)
 
     # Configure logging level based on debug flag
+    # gitlab#419: set on every run. It was only set under --debug, so a later
+    # run in the same process inherited cleartext mode from an earlier one.
+    set_show_secrets(bool(args.debug and unsafe_show_secrets))
     if args.debug:
         import logging
 
         # Cleartext secrets in debug output are an explicit opt-in; the
         # default is redaction via the debug_secret() chokepoint.
-        set_show_secrets(unsafe_show_secrets)
-
         # Configure the root logger to DEBUG level
         root_logger = logging.getLogger()
         root_logger.setLevel(logging.DEBUG)
@@ -6484,11 +10557,196 @@ def main_with_args(args=None):
     if getattr(args, "enable_balloon", False):
         args.use_balloon = True
 
+    # JSON mode cannot share stdout with a payload stream: the payload is
+    # attacker-influenceable content that could forge an envelope line
+    # (security review 2026-08-13 F1). "-" and the stdout devices count.
+    _JSON_STREAM_OUTPUTS = {"-", "/dev/stdout", "/dev/fd/1"}
+
+    def _json_output_conflicts(a):
+        out = getattr(a, "output", None)
+        return (not out) or (out in _JSON_STREAM_OUTPUTS)
+
+    if getattr(args, "json", False) and args.action in ("encrypt", "decrypt", "armor", "dearmor"):
+        _out = getattr(args, "output", None)
+        _stdin_implicit_stdout = (
+            args.action == "encrypt"
+            and not _out
+            and (getattr(args, "input", None) in ("/dev/stdin", "-"))
+        )
+        # decrypt additionally REQUIRES an output path: without one the
+        # plaintext goes to stdout. Checked HERE, before the password
+        # resolution below, so a refused invocation does not consume the
+        # caller's CRYPT_PASSWORD/fd/keyring sources (gitlab#270 F2).
+        _decrypt_conflict = args.action == "decrypt" and _json_output_conflicts(args)
+        if (_out in _JSON_STREAM_OUTPUTS) or _stdin_implicit_stdout or _decrypt_conflict:
+            from .json_output import emit_json_error
+
+            emit_json_error(f"{args.action} --json requires a file output path (-o/--output)")
+            sys.exit(2)
+
+    # gitlab#398: before the output path is reserved and any password is asked for
+    if args.action == "rekey" and not getattr(args, "allow_drop_recovery", False):
+        _slot_refusal = _rekey_recovery_slot_refusal(getattr(args, "input", None))
+        if _slot_refusal:
+            if getattr(args, "json", False):
+                # rekey is a JSON endpoint: the refusal is its error document
+                from .json_output import emit_json_error
+
+                emit_json_error(_slot_refusal)
+            else:
+                eprint(f"Error: {_slot_refusal}")
+            sys.exit(1)
+
+    # gitlab#415 review: "decrypt --overwrite" of standard input has no file
+    # to overwrite - the plaintext was written to the temp directory, thrown
+    # away and the run reported success (v1.4.9 as well).
+    if (
+        args.action == "decrypt"
+        and getattr(args, "overwrite", False)
+        # only this spelling is standard input for decrypt; "-" names a file
+        and getattr(args, "input", None) == "/dev/stdin"
+    ):
+        _stdin_overwrite = (
+            "--overwrite replaces the input file with the plaintext, and standard input "
+            "is no file. Give an output file with -o."
+        )
+        if getattr(args, "json", False):
+            from .json_output import emit_json_error
+
+            emit_json_error(_stdin_overwrite)
+        else:
+            eprint(f"Error: {_stdin_overwrite}")
+        sys.exit(1)
+
+    # gitlab#414: likewise for a hardware token / remote pepper the file is
+    # bound to and this rekey would not carry over.
+    if args.action == "rekey":
+        _factor_refusal = _rekey_second_factor_refusal(args)
+        if _factor_refusal:
+            if getattr(args, "json", False):
+                from .json_output import emit_json_error
+
+                emit_json_error(_factor_refusal)
+            else:
+                eprint(f"Error: {_factor_refusal}")
+            sys.exit(1)
+
+    # gitlab#359: an existing explicit output is refused and a new one reserved
+    # BEFORE password resolution, so a refused run consumes no credential.
+    # gitlab#419: noted before any source is read into args.password
+    args._password_option_given = bool(getattr(args, "password", None))
+    _claimed_output = _claim_explicit_output(args, _hidden_second_password)
+    if _claimed_output:
+        _reserved_outputs.append(_claimed_output)
+        args._reserved_outputs = _reserved_outputs  # for helpers that exit before the dispatch
+    # gitlab#423: a derived output name (no -o) that is a link is refused here,
+    # before a credential is used; the writer refuses it again at the write.
+    _refuse_linked_derived_encrypt_output(args)
+    # gitlab#419: hiding that cannot happen is refused up front. Without the
+    # plugin, --stego-hide wrote the plain ciphertext (with --overwrite over
+    # the input) and the run ended with status 0.
+    if (
+        args.action == "encrypt"
+        and getattr(args, "stego_hide", None)
+        and _get_steganography_plugin(quiet=True) is None
+    ):
+        _refuse_request(
+            args,
+            "steganography was asked for (--stego-hide) but its plugin cannot be loaded "
+            "(it needs Pillow and numpy); nothing was written.",
+        )
+    if (
+        args.action == "decrypt"
+        and getattr(args, "stego_extract", None)
+        and _get_steganography_plugin(quiet=True) is None
+    ):
+        # Release 1.4.9 went on and decrypted the input as it is; a command
+        # line that worked there keeps working, but not silently.
+        _no_extract_note = (
+            "--stego-extract was asked for but the steganography plugin cannot be loaded "
+            "(it needs Pillow and numpy); the input is decrypted as it is"
+        )
+        eprint(f"Warning: {_no_extract_note}")  # not under --quiet either
+        if getattr(args, "json", False):
+            from .json_output import add_warning
+
+            add_warning(_no_extract_note)
+
+    # Fail-closed for the monolithic global --json (gitlab#268): an action the
+    # monolithic parser routes that has no JSON emitter must refuse the flag
+    # instead of silently ignoring it. Subparser-routed commands are exempt -
+    # they only ever see --json where their own parser declares it (and reject
+    # it everywhere else at parse time).
+    if getattr(args, "json", False):
+        # Keyed on the curated JSON-endpoint set, NOT on parser routing
+        # (gitlab#270 F3): `--json <command>` with the flag BEFORE the command
+        # makes the argv scan swallow the command token and fall through to
+        # the monolithic parser, whose global --json every action accepts -
+        # the old routing-based exemption let such invocations silently
+        # ignore the flag for subparser-registered-but-unconverted commands.
+        from .capabilities import _JSON_ENDPOINTS
+
+        if args.action not in _JSON_ENDPOINTS:
+            eprint(
+                f"Error: --json is not supported for '{args.action}' (yet); "
+                "refusing rather than silently ignoring it."
+            )
+            sys.exit(2)
+
     if args.action == "version":
+        if getattr(args, "json", False):
+            import platform
+
+            from .json_output import emit_json
+
+            try:
+                from openssl_encrypt.version import __git_commit__, __version__
+            except ImportError:
+                __version__ = "unknown"
+                __git_commit__ = "unknown"
+            emit_json(
+                {
+                    "version": __version__,
+                    "git_commit": __git_commit__,
+                    "python": sys.version.split()[0],
+                    "platform": f"{platform.system()} {platform.release()}",
+                }
+            )
+            return 0
         eprint(show_version_info())
         return 0
 
+    if args.action == "capabilities":
+        # Machine-readable manifest of what THIS CLI build supports, so a
+        # separately-released GUI can gate its UI on the CLI it is paired with
+        # (docs/gui-split-unified-plan.md, P1). commands come from KNOWN_COMMANDS
+        # (the authoritative set); flags are introspected from this parser. The
+        # manifest carries only public names and is printed to stdout as JSON.
+        from .capabilities import manifest_json
+
+        # Union the per-command subparser's flags too (command-specific flags
+        # like --stego-password live there, not on the monolithic parser).
+        try:
+            _sub = _shared_subparser()
+        except Exception:
+            _sub = None
+        _extra = [_sub] if _sub is not None else None
+        print(manifest_json(parser, commands=KNOWN_COMMANDS, extra_parsers=_extra))
+        return 0
+
     if args.action == "show-version-file":
+        if getattr(args, "json", False):
+            from .json_output import emit_json, emit_json_error
+
+            try:
+                from openssl_encrypt.version import get_version_info
+            except ImportError:
+                emit_json_error(
+                    "Version module not found. Run 'pip install -e .' to generate the version file."
+                )
+                return 1
+            emit_json(get_version_info())
+            return 0
         try:
             from openssl_encrypt.version import get_version_info, print_version_info
 
@@ -6521,7 +10779,21 @@ def main_with_args(args=None):
                 return 1
 
             if not args.password:
-                args.password = getpass.getpass("Enter master password for USB encryption: ")
+                args.password = _prompt_password("Enter master password for USB encryption: ")
+
+            # gitlab#351: a NEW master password is checked against the policy.
+            # On a drive whose keystore.encrypted is kept, the password is the
+            # one that opens it and is not checked.
+            from .portable_media.usb_creator import drive_keeps_a_keystore
+
+            if not drive_keeps_a_keystore(
+                args.usb_path, getattr(args, "keystore_to_include", None)
+            ):
+                _gate_additional_new_password(args, args.password, "USB master password")
+            if getattr(args, "manifest_password", None):
+                # the manifest is written anew on every creation, so this
+                # password is always a new one
+                _gate_additional_new_password(args, args.manifest_password, "USB manifest password")
 
             # Build hash config from current args (using correct key format for create)
             hash_config = {}
@@ -6552,6 +10824,13 @@ def main_with_args(args=None):
             if hasattr(args, "whirlpool_rounds") and args.whirlpool_rounds:
                 hash_config["whirlpool"] = args.whirlpool_rounds
 
+            # Fail closed on hash stages no derivation path executes
+            # (gitlab#294): the USB creator derives via multi_hash_password
+            # directly, so encrypt_file's backstop never sees this config.
+            from .crypt_core import _reject_unapplied_hash_rounds
+
+            _reject_unapplied_hash_rounds(hash_config)
+
             # --pbkdf2-iterations is refused rather than recorded (gitlab#205).
             # multi_hash_password never reads it -- 100k and 5M derive the
             # identical key -- but it WAS written into hash_config.json and
@@ -6573,10 +10852,14 @@ def main_with_args(args=None):
             # falling through to the PBKDF2-100k fallback (gitlab#205). It has
             # to be RECORDED, not just used, because verification re-derives
             # from whatever the drive stores.
+            _default_usb_hash_config = False
             if not hash_config:
                 from .portable_media.usb_creator import default_usb_hash_config
 
-                hash_config = default_usb_hash_config()
+                # gitlab#419: grows with --security-profile; an existing drive
+                # whose data does not open under it keeps its own derivation
+                hash_config = default_usb_hash_config(getattr(args, "security_profile", None))
+                _default_usb_hash_config = True
 
             # Build manifest hash config if manifest security profile specified
             manifest_hash_config = None
@@ -6614,7 +10897,7 @@ def main_with_args(args=None):
                     manifest_hash_config["pbkdf2_iterations"] = args.pbkdf2_iterations
 
             # Create USB
-            security_profile = getattr(args, "security_profile", "standard")
+            security_profile = getattr(args, "security_profile", None) or "standard"
             # The interactive gate lives here, not in the library: a
             # function that prompts is unusable from a script (gitlab#207).
             # _is_removable_drive only ever logged a warning, so a mistyped
@@ -6653,7 +10936,14 @@ def main_with_args(args=None):
                 manifest_password=getattr(args, "manifest_password", None),
                 manifest_security_profile=getattr(args, "manifest_security_profile", None),
                 manifest_hash_config=manifest_hash_config,
+                default_hash_config=_default_usb_hash_config,
             )
+
+            if getattr(args, "json", False):
+                from .json_output import emit_json
+
+                emit_json(result)
+                return 0 if result.get("success") else 1
 
             if result.get("success"):
                 eprint(f"✓ Successfully created portable USB at: {result['usb_path']}")
@@ -6673,16 +10963,35 @@ def main_with_args(args=None):
                         f"    Password: {manifest_info['password_type']}, Profile: {manifest_info.get('security_profile', 'default')}"
                     )
                     eprint("    Manual verification: VERIFY_INTEGRITY.md")
+                else:
+                    # gitlab#387: never silent - there is no weaker fallback manifest
+                    eprint(
+                        "  Hash Manifest: NOT created: "
+                        + sanitize_for_display(
+                            str(result.get("manifest", {}).get("error", "unknown error"))
+                        )
+                    )
                 return 0
             else:
                 eprint("✗ Failed to create portable USB")
                 return 1
 
         except ImportError:
+            if getattr(args, "json", False):
+                from .json_output import emit_json_error
+
+                emit_json_error("Portable media module not available")
+                return 1
             eprint("Error: Portable media module not available")
             return 1
         except Exception as e:
-            eprint(f"Error creating USB: {e}")
+            if getattr(args, "json", False):
+                from .json_output import emit_json_error
+
+                emit_json_error(f"Error creating USB: {sanitize_for_display(e)}")
+                return 1
+            # gitlab#389: the text can embed filesystem error text (drive paths)
+            eprint(f"Error creating USB: {sanitize_for_display(e)}")
             return 1
 
     elif args.action == "verify-usb":
@@ -6695,7 +11004,7 @@ def main_with_args(args=None):
                 return 1
 
             if not args.password:
-                args.password = getpass.getpass("Enter master password for USB verification: ")
+                args.password = _prompt_password("Enter master password for USB verification: ")
 
             # Build hash config from current args (using correct key format for verify)
             hash_config = {}
@@ -6732,14 +11041,40 @@ def main_with_args(args=None):
                 usb_path=args.usb_path,
                 password=args.password,
                 hash_config=hash_config if hash_config else None,
+                # gitlab#362: the drive's recorded profile is used unless overridden
+                security_profile=getattr(args, "security_profile", None),
             )
 
+            if getattr(args, "json", False):
+                from .json_output import emit_json
+
+                # Same envelope, same exit-code semantics as the human path.
+                emit_json(result)
+                return 0 if result.get("integrity_ok") else 1
+
             if result.get("integrity_ok"):
-                eprint("✓ USB integrity verification PASSED")
+                _partly = len(result.get("partially_covered_files") or [])
+                eprint(
+                    "✓ USB integrity verification PASSED"
+                    + (
+                        f" - but {_partly} file(s) are checked only in part, see below"
+                        if _partly
+                        else ""
+                    )
+                )
                 eprint(f"  Files verified: {result['verified_files']}")
                 eprint(
                     f"  Created at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(result['created_at']))}"
                 )
+                # gitlab#418: said after the verdict, never part of it
+                if result.get("partially_covered_files"):
+                    _names = ", ".join(
+                        sanitize_for_display(n) for n in result["partially_covered_files"]
+                    )
+                    eprint(
+                        "  Not fully covered (counted as verified, but only the first 1 GiB "
+                        f"of each is checked; content beyond it is NOT): {_names}"
+                    )
                 return 0
             else:
                 eprint("✗ USB integrity verification FAILED")
@@ -6768,6 +11103,13 @@ def main_with_args(args=None):
             eprint("Error: Portable media module not available")
             return 1
         except Exception as e:
+            if getattr(args, "json", False):
+                from .json_output import emit_json_error
+
+                # JSON mode: the caller parses stdout, so the error arrives
+                # there in the envelope (path/exception text, no secrets).
+                emit_json_error(f"Error verifying USB: {sanitize_for_display(e)}")
+                return 1
             # The exception message can embed the user-supplied --usb-path or
             # decrypted-manifest fragments; sanitize for consistency with the
             # other error sinks (gitlab#238 review).
@@ -6782,6 +11124,12 @@ def main_with_args(args=None):
 
     # Check for utility and information actions first
     if args.action == "security-info":
+        if getattr(args, "json", False):
+            from .crypt_utils import security_recommendations_text
+            from .json_output import emit_json
+
+            emit_json({"report": security_recommendations_text()})
+            sys.exit(0)
         show_security_recommendations()
         sys.exit(0)
 
@@ -6836,6 +11184,21 @@ def main_with_args(args=None):
     elif args.action in ("armor", "dearmor"):
         from .armor import run_armor_cli
 
+        if getattr(args, "json", False):
+            from .json_output import emit_json, emit_json_error
+
+            _rc = run_armor_cli(args)
+            if _rc == 0:
+                emit_json(
+                    {
+                        "action": args.action,
+                        "input": getattr(args, "input", None),
+                        "output": getattr(args, "output", None),
+                    }
+                )
+            else:
+                emit_json_error(f"{args.action} failed (exit {_rc})")
+            sys.exit(_rc)
         sys.exit(run_armor_cli(args))
 
     elif args.action == "verify-integrity":
@@ -6860,8 +11223,31 @@ def main_with_args(args=None):
             from .file_signature import sign_file_cli
 
             sign_file_cli(args)
+            if getattr(args, "json", False):
+                from .json_output import emit_json
+
+                emit_json(
+                    {
+                        "input": args.input,
+                        "signature": getattr(args, "output", None) or (args.input + ".sig"),
+                    }
+                )
             sys.exit(0)
+        except SystemExit as e:
+            # sign_file_cli exits directly on refusal (e.g. unknown signer);
+            # a JSON caller still gets its one document (gitlab#270 F4).
+            if getattr(args, "json", False) and e.code not in (0, None):
+                from .json_output import document_emitted, emit_json_error
+
+                if not document_emitted():
+                    emit_json_error("sign failed (see stderr for details)")
+            raise
         except Exception as e:
+            if getattr(args, "json", False):
+                from .json_output import emit_json_error
+
+                emit_json_error(f"Error: {sanitize_for_display(e)}")
+                sys.exit(1)
             print(f"Error: {sanitize_for_display(e)}", file=sys.stderr)
             sys.exit(1)
 
@@ -6891,18 +11277,74 @@ def main_with_args(args=None):
                 "add-recovery": add_recovery_cli,
                 "remove-recovery": remove_recovery_cli,
             }[args.action](args)
+            _reserved_outputs.clear()  # gitlab#359: the written -o is the result (this dispatch
+            # sits before the main try/finally on this line)
             sys.exit(0)
+        except SystemExit:
+            raise
         except Exception as e:
+            _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: failed run
             # Sanitized like its sibling handlers: these messages interpolate
             # untrusted header fields and filesystem paths, and one of them
             # now carries a data-recovery instruction -- exactly the line an
             # escape sequence would want to forge (gitlab#172 class).
+            if getattr(args, "json", False):
+                # A JSON caller gets its one document even on failure
+                # (gitlab#281; mirrors the 1.5.x gitlab#277 behavior) —
+                # previously a failed --json invocation produced empty
+                # stdout plus a bare exit code. Guarded so a failure after
+                # the success document cannot emit a second one.
+                from .json_output import document_emitted, emit_json_error
+
+                if not document_emitted():
+                    emit_json_error(f"Error: {sanitize_for_display(e)}")
+                sys.exit(1)
             print(f"Error: {sanitize_for_display(e)}", file=sys.stderr)
             sys.exit(1)
 
     elif args.action == "list-algorithms":
-        show_algorithm_registry(args)
-        sys.exit(0)
+        if getattr(args, "json", False):
+            from .json_output import emit_json, emit_json_error
+
+            try:
+                from .registry import (
+                    get_available_ciphers,
+                    get_available_hashes,
+                    get_available_kdfs,
+                    get_available_kems,
+                    get_available_signatures,
+                )
+                from .registry.dependencies import (
+                    algorithm_availability,
+                    dependency_report,
+                    supported_algorithm_summary,
+                )
+            except ImportError:
+                emit_json_error("Registry system not available")
+                sys.exit(1)
+            # gitlab#341: the five name lists stay exactly as before (GUI
+            # contract); availability, the missing package/install step, the
+            # library and HSM probes and a summary are ADDED next to them.
+            _avail, _total, _missing = supported_algorithm_summary()
+            _report = dependency_report()
+            emit_json(
+                {
+                    "ciphers": list(get_available_ciphers()),
+                    "hashes": list(get_available_hashes()),
+                    "kdfs": list(get_available_kdfs()),
+                    "kems": list(get_available_kems()),
+                    "signatures": list(get_available_signatures()),
+                    "algorithms": algorithm_availability(),
+                    "libraries": _report["libraries"],
+                    "hsm_backends": _report["hsm_backends"],
+                    "summary": {"available": _avail, "total": _total, "missing": _missing},
+                }
+            )
+            # --check: the document is still emitted; the exit status carries
+            # the verdict for scripts/CI.
+            sys.exit(1 if (getattr(args, "check", False) and _missing) else 0)
+        _missing_any = show_algorithm_registry(args)
+        sys.exit(1 if (getattr(args, "check", False) and _missing_any) else 0)
 
     elif args.action == "list-available-algorithms":
         output_available_algorithms_json(args)
@@ -6914,6 +11356,35 @@ def main_with_args(args=None):
 
     elif args.action == "check-argon2":
         argon2_available, version, supported_types = check_argon2_support()
+        if getattr(args, "json", False):
+            from .json_output import emit_json
+
+            functional = None
+            if argon2_available:
+                try:
+                    import argon2
+
+                    test_hash = argon2.low_level.hash_secret_raw(
+                        b"test_password",
+                        b"testsalt12345678",
+                        time_cost=1,
+                        memory_cost=8,
+                        parallelism=1,
+                        hash_len=16,
+                        type=argon2.low_level.Type.ID,
+                    )
+                    functional = len(test_hash) == 16
+                except Exception:
+                    functional = False
+            emit_json(
+                {
+                    "available": argon2_available,
+                    "version": version,
+                    "variants": ["Argon2" + t for t in supported_types],
+                    "functional": functional,
+                }
+            )
+            sys.exit(0)
         eprint("\nARGON2 SUPPORT CHECK")
         eprint("====================")
         if argon2_available:
@@ -6942,14 +11413,27 @@ def main_with_args(args=None):
                 eprint(f"✗ Argon2 functionality test: FAILED with error: {e}")
         else:
             eprint("✗ Argon2 is NOT AVAILABLE")
+            from .registry.dependencies import dependency_by_key
+
             eprint("\nTo enable Argon2 support, install the argon2-cffi package:")
-            eprint("    pip install argon2-cffi")
+            eprint(f"    {dependency_by_key('argon2-cffi').install}")
         sys.exit(0)
 
     elif args.action == "check-pqc":
         from .pqc import PQCAlgorithm, check_pqc_support
 
         pqc_available, version, supported_algorithms = check_pqc_support(quiet=args.quiet)
+        if getattr(args, "json", False):
+            from .json_output import emit_json
+
+            emit_json(
+                {
+                    "available": pqc_available,
+                    "liboqs_version": version,
+                    "algorithms": list(supported_algorithms),
+                }
+            )
+            sys.exit(0)
         if not args.quiet:
             eprint("\nPOST-QUANTUM CRYPTOGRAPHY SUPPORT CHECK")
             eprint("======================================")
@@ -6992,10 +11476,13 @@ def main_with_args(args=None):
                 eprint(f"\n✗ Post-quantum encryption functionality test: FAILED with error: {e}")
         else:
             eprint("✗ Post-quantum cryptography is NOT AVAILABLE")
-            eprint(
-                "\nTo enable post-quantum cryptography support, install the liboqs-python package:"
-            )
-            eprint("    pip install liboqs-python")
+            # gitlab#341: the install step comes from the dependency table --
+            # the same one list-algorithms and check-argon2 print.
+            from .registry.dependencies import dependency_by_key
+
+            _liboqs = dependency_by_key("liboqs")
+            eprint(f"\nTo enable post-quantum cryptography support, install {_liboqs.package}:")
+            eprint(f"    {_liboqs.install}")
 
         eprint("\nUsage examples:")
         eprint("  Encrypt with Kyber-768 (NIST Level 3):")
@@ -7035,6 +11522,11 @@ def main_with_args(args=None):
 
             # List loaded plugins
             plugins = plugin_manager.list_plugins()
+            if getattr(args, "json", False):
+                from .json_output import emit_json
+
+                emit_json({"plugins": plugins})
+                sys.exit(0)
             if not plugins:
                 eprint("No plugins loaded")
             else:
@@ -7081,8 +11573,21 @@ def main_with_args(args=None):
 
             plugin_info = plugin_manager.get_plugin_info(args.plugin_id)
             if not plugin_info:
+                if getattr(args, "json", False):
+                    from .json_output import emit_json_error
+
+                    # JSON mode: the caller parses stdout, so the error has to
+                    # arrive there in the same envelope as a success.
+                    emit_json_error(f"Plugin not found: {args.plugin_id}")
+                    sys.exit(1)
                 eprint(f"❌ Plugin not found: {args.plugin_id}")
                 sys.exit(1)
+
+            if getattr(args, "json", False):
+                from .json_output import emit_json
+
+                emit_json(plugin_info)
+                sys.exit(0)
 
             # Show detailed plugin information
             eprint(f"\nPlugin Information: {args.plugin_id}")
@@ -7246,7 +11751,7 @@ def main_with_args(args=None):
         elif not sys.stdin.isatty():
             _pw = sys.stdin.readline().rstrip("\n")
         else:
-            _pw = getpass.getpass("Password to check: ")
+            _pw = _prompt_password("Password to check: ")
 
         _report = build_strength_report(
             _pw,
@@ -7458,7 +11963,51 @@ def main_with_args(args=None):
             val = getattr(args, attr, None)
             if val is not None:
                 eprint(f"Error: {flag_name} is not allowed with derive-password")
+                if getattr(args, "json", False):
+                    from .json_output import emit_json_error
+
+                    emit_json_error(f"{flag_name} is not allowed with derive-password")
                 sys.exit(1)
+
+        # gitlab#395: Argon2 flags this action never applied - and, on the
+        # 1.5 line, an enabled stage that would run zero times - are refused
+        # before the password is asked for, any secret is derived or a
+        # hardware token is touched.
+        if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+            _kdf_refusal = _derive_password_kdf_refusal(args)
+            if _kdf_refusal:
+                eprint(f"Error: {_kdf_refusal}")
+                if getattr(args, "json", False):
+                    from .json_output import emit_json_error
+
+                    emit_json_error(_kdf_refusal)
+                sys.exit(1)
+        else:
+            # 1.4 line (maintainer rule 2026-12-20): a command line that
+            # derived a value on 1.4.9 keeps deriving that value. What the 1.5
+            # line refuses is said here as a warning that --quiet does not
+            # suppress.
+            for _kind, _text in _derive_password_option_problems(args):
+                eprint(f"WARNING: {_text} (Release 1.5.0 refuses this command line.)")
+                if _kind == "scrypt-without-n":
+                    # as on 1.4.9: the stage does not run (the warning for
+                    # stages that do not run follows below)
+                    args.scrypt_rounds = 0
+            _unrun_stages = _derive_password_zero_round_stages(args)
+            if _unrun_stages:
+                # Not gated on --quiet: this is about what the value is worth.
+                eprint(f"WARNING: {_derive_password_zero_round_message(_unrun_stages, args)}")
+            # in addition, not instead: a zero-round hkdf or randomx stage
+            # leaves the value just as unstretched
+            if not _derive_password_stretches(args):
+                eprint(f"WARNING: {_derive_password_no_stretching_message()}")
+            # gitlab#398: a stage that runs, but with next to no work
+            _under_floor = _derive_password_floor_message(args)
+            if _under_floor:
+                eprint(f"WARNING: {_under_floor}")
+                from .json_output import add_warning
+
+                add_warning(_under_floor)
 
         # Resolve password
         derive_password = None
@@ -7472,20 +12021,31 @@ def main_with_args(args=None):
                     if password_file == "-":
                         args.password = sys.stdin.readline().rstrip("\n")
                     else:
-                        with open(password_file, "r") as f:
+                        with open(password_file, "r", errors="surrogateescape") as f:
                             args.password = f.readline().rstrip("\n")
+                except UnicodeError:
+                    # gitlab#424: the error text names a byte of the password and its
+                    # position; a fixed message instead
+                    eprint(_PASSWORD_NOT_TEXT)
+                    sys.exit(1)
                 except OSError as e:
-                    eprint(f"Error reading password file: {e}")
+                    eprint(f"Error reading password file: {sanitize_for_display(str(e))}")
                     sys.exit(1)
             elif password_fd is not None:
                 try:
-                    with os.fdopen(password_fd, "r", closefd=False) as f:
+                    with os.fdopen(password_fd, "r", closefd=False, errors="surrogateescape") as f:
                         args.password = f.readline().rstrip("\n")
+                except UnicodeError:
+                    # gitlab#424: the error text names a byte of the password and its
+                    # position; a fixed message instead
+                    eprint(_PASSWORD_NOT_TEXT)
+                    sys.exit(1)
                 except OSError as e:
                     eprint(f"Error reading from fd {password_fd}: {e}")
                     sys.exit(1)
             elif env_pw:
                 args.password = env_pw
+                args._password_from_env = True  # gitlab#419: no explicit source
                 # Register before delete so redaction survives the variable's
                 # removal (gitlab#147).
                 register_consumed_secret("OPENSSL_ENCRYPT_PASSWORD", env_pw)
@@ -7503,7 +12063,9 @@ def main_with_args(args=None):
                 if stored_pw:
                     args.password = stored_pw
                 else:
-                    eprint(f"No password found in keyring for label '{args.keyring_load}'")
+                    eprint(
+                        f"No password found in keyring for label '{sanitize_for_display(str(args.keyring_load))}'"
+                    )
             except ImportError:
                 eprint("Error: keyring package not installed. Install with: pip install keyring")
                 sys.exit(1)
@@ -7512,9 +12074,9 @@ def main_with_args(args=None):
             # Prompt for password. With --confirm, prompt twice and reject
             # on mismatch — guards against typos that would silently produce
             # a different (wrong-but-valid-looking) derived value.
-            args.password = getpass.getpass("Password for key derivation: ")
+            args.password = _prompt_password("Password for key derivation: ")
             if getattr(args, "confirm", False):
-                confirm_pw = getpass.getpass("Confirm password: ")
+                confirm_pw = _prompt_password("Confirm password: ")
                 if confirm_pw != args.password:
                     eprint(
                         "Error: passwords do not match. Re-run without typos; "
@@ -7589,6 +12151,38 @@ def main_with_args(args=None):
             hash_config["shake256"] = args.shake256_rounds
         if hasattr(args, "shake128_rounds") and args.shake128_rounds:
             hash_config["shake128"] = args.shake128_rounds
+
+        # Fail closed on hash stages no derivation path executes
+        # (gitlab#294): derive-password feeds generate_key directly, so
+        # encrypt_file's backstop never sees this config.
+        from .crypt_core import UNAPPLIED_HASH_STAGES, _reject_unapplied_hash_rounds
+
+        # 1.4 line (gitlab#401): release 1.4.9 accepted the round options of
+        # the hashes no derivation runs and ignored them, so the value did
+        # not depend on them. It still does not; the options are named.
+        if (
+            getattr(args, "password_policy", "none") not in (None, "none")
+            or getattr(args, "min_password_length", None) is not None
+            or getattr(args, "min_password_entropy", None) is not None
+        ):
+            eprint(
+                "WARNING: derive-password: --password-policy, --min-password-length and "
+                "--min-password-entropy have no effect in this action (no release applied "
+                "a password policy here)."
+            )
+        _ignored_hashes = sorted(name for name in UNAPPLIED_HASH_STAGES if hash_config.get(name))
+        if _ignored_hashes:
+            eprint(
+                "WARNING: derive-password: the rounds given for "
+                + ", ".join(_ignored_hashes)
+                + " are NOT applied, as on release 1.4.9 and earlier - no key derivation "
+                "runs these hashes, and those releases ignored the options without a "
+                "word; the value they derived is kept. (Release 1.5.0 refuses this "
+                "command line.)"
+            )
+            for _name in _ignored_hashes:
+                hash_config.pop(_name, None)
+        _reject_unapplied_hash_rounds(hash_config)
 
         # Add KDF parameters to hash_config
         if getattr(args, "enable_argon2", False):
@@ -7680,6 +12274,12 @@ def main_with_args(args=None):
             )
             if getattr(args, "hsm_slot", None):
                 hsm_ctx.config["slot"] = args.hsm_slot
+            # gitlab#324: derived passwords must stay reproducible, so derive-key
+            # keeps the raw challenge-response (file encryption uses the
+            # HKDF-normalised pepper and records that in the file).
+            from .hsm_cr_pepper import CR_PEPPER_DERIVATION_RAW
+
+            hsm_ctx.config["pepper_derivation"] = CR_PEPPER_DERIVATION_RAW
             if hsm_value == "piv":
                 if getattr(args, "hsm_pkcs11_lib", None):
                     hsm_ctx.config["pkcs11_lib_path"] = args.hsm_pkcs11_lib
@@ -7719,24 +12319,46 @@ def main_with_args(args=None):
         pbkdf2_iters = getattr(args, "pbkdf2_iterations", 0) or 0
 
         derived: bytearray = None
+        # gitlab#424: encoded as everywhere else on the command line. A strict
+        # encode raised an error whose text shows the character and its
+        # position, and the handler below printed it.
+        try:
+            _derive_password_bytes = (
+                password_to_bytes(derive_password)
+                if isinstance(derive_password, str)
+                else derive_password
+            )
+        except ValueError as error:
+            eprint(f"Error: {error}")
+            sys.exit(1)
+        # gitlab#289: derive-password's output is externally consumed and must
+        # stay byte-stable. It historically derived with the quiet-variant
+        # stretch flag (quiet=True, pre-fix); pin that explicitly so the
+        # verbosity-independence change cannot alter its output.
+        if isinstance(hash_config, dict):
+            hash_config.setdefault("kdf_flag_variant", "quiet")
         try:
             try:
-                key, _, _ = generate_key(
-                    password=(
-                        derive_password.encode("utf-8")
-                        if isinstance(derive_password, str)
-                        else derive_password
-                    ),
-                    salt=salt,
-                    hash_config=hash_config,
-                    pbkdf2_iterations=pbkdf2_iters,
-                    quiet=True,
-                    algorithm=synth_algorithm,
-                    progress=getattr(args, "progress", False),
-                    debug=getattr(args, "debug", False),
-                    hsm_pepper=hsm_pepper,
-                    format_version=9,
-                )
+                from .crypt_core import derive_password_149_stage_drop
+
+                # 1.4 line: a stage release 1.4.9 dropped in this action is
+                # dropped again, with a warning (see the context manager)
+                with derive_password_149_stage_drop():
+                    key, _, _ = generate_key(
+                        password=_derive_password_bytes,
+                        salt=salt,
+                        hash_config=hash_config,
+                        pbkdf2_iterations=pbkdf2_iters,
+                        quiet=True,
+                        algorithm=synth_algorithm,
+                        progress=getattr(args, "progress", False),
+                        debug=getattr(args, "debug", False),
+                        hsm_pepper=hsm_pepper,
+                        format_version=9,
+                    )
+            except UnicodeError:
+                eprint(f"Error during key derivation: {_PASSWORD_NOT_TEXT}")
+                sys.exit(1)
             except Exception as e:
                 eprint(f"Error during key derivation: {e}")
                 sys.exit(1)
@@ -7745,9 +12367,72 @@ def main_with_args(args=None):
             # memoryview avoids an intermediate immutable slice copy.
             derived = bytearray(memoryview(key)[:output_length])
 
+            # gitlab#407: never hand out the password as its own "derived" value
+            # without a word (1.4 line: said - also in the --json document -
+            # and the value stays what 1.4.9 printed)
+            if _derived_value_shows_password(derived, derive_password, salt, hsm_pepper):
+                if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+                    eprint(f"Error: {_DERIVED_VALUE_IS_INPUT_TEXT}")
+                    if getattr(args, "json", False):
+                        from .json_output import emit_json_error
+
+                        emit_json_error("derive-password refused: the value is not derived")
+                    sys.exit(1)
+                eprint(
+                    f"WARNING: {_DERIVED_VALUE_IS_INPUT_TEXT} (Release 1.5.0 "
+                    "refuses this command line.)"
+                )
+                from .json_output import add_warning
+
+                add_warning(_DERIVED_VALUE_IS_INPUT_TEXT)
+
+            # gitlab#398: a value shorter than --output-length (a stage cut it)
+            if len(derived) < output_length:
+                if _derive_password_randomx_truncated(args):
+                    _short_why = "--randomx-hash-len cut the output of the last stage"
+                elif output_length > 128:
+                    _short_why = "derive-password yields at most 128 bytes"
+                else:
+                    _short_why = "the key derivation returned fewer bytes than asked for"
+                _short = (
+                    f"the derived value has {len(derived)} bytes, fewer than the "
+                    f"{output_length} of --output-length: {_short_why}."
+                )
+                if DERIVE_PASSWORD_REFUSES_ZERO_ROUND_STAGES:
+                    eprint(f"Error: {_short}")
+                    if getattr(args, "json", False):
+                        from .json_output import emit_json_error
+
+                        emit_json_error("derive-password refused: " + _short)
+                    sys.exit(1)
+                eprint(f"WARNING: {_short} (Release 1.5.0 refuses this command line.)")
+                from .json_output import add_warning
+
+                add_warning(_short)
+
             # Output the derived key
+            _json_rc = 0
             output_format = getattr(args, "output_format", "hex") or "hex"
-            if output_format == "hex":
+            if getattr(args, "json", False):
+                from .json_output import emit_json, emit_json_error
+
+                # The derived key IS the payload (stdout-only, like
+                # generate-password --json, gitlab#187). Raw bytes cannot be
+                # carried in JSON - refuse rather than mis-encode.
+                if output_format == "raw":
+                    emit_json_error("--output-format raw cannot be combined with --json")
+                    _json_rc = 1
+                else:
+                    if output_format == "base64":
+                        import base64 as _b64
+
+                        _derived_out = _b64.b64encode(derived).decode("ascii")
+                    else:
+                        output_format = "hex"
+                        _derived_out = derived.hex()
+                    emit_json({"derived": _derived_out, "format": output_format})
+                    _json_rc = 0
+            elif output_format == "hex":
                 print(derived.hex())
             elif output_format == "base64":
                 import base64 as _b64
@@ -7764,7 +12449,7 @@ def main_with_args(args=None):
             if derived is not None:
                 secure_memzero(derived)
 
-        sys.exit(0)
+        sys.exit(_json_rc)
 
     # For other actions, input file is required
     if getattr(args, "input", None) is None and args.action not in [
@@ -7782,6 +12467,7 @@ def main_with_args(args=None):
         "version",
         "show-version-file",
     ]:
+        _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
         parser.error("the following arguments are required: --input/-i")
 
     # Handle stdin input FIRST - convert to temp file to avoid multiple reads
@@ -7817,13 +12503,24 @@ def main_with_args(args=None):
     if args.action in ("decrypt", "info", "verify", "rekey") and getattr(args, "input", None):
         import tempfile
 
-        from .armor import ArmorError, dearmor_file, is_armored_file
+        from .armor import ArmorError, dearmor, is_armored_file
 
         if is_armored_file(args.input):
             try:
-                dearmored_bytes = dearmor_file(args.input)
+                # gitlab#415 review: ONE read. The bytes that are de-armored
+                # are the bytes whose digest an in-place rekey later compares
+                # the file with.
+                with open(args.input, "rb") as _armored_handle:
+                    _armored_raw = _armored_handle.read()
+                dearmored_bytes = dearmor(_armored_raw)
             except ArmorError as armor_err:
                 eprint(f"Error: input is ASCII-armored but malformed: {armor_err}")
+                sys.exit(1)
+            except OSError as armor_err:
+                eprint(
+                    "Error: the ASCII-armored input could not be read: "
+                    f"{os.strerror(armor_err.errno) if armor_err.errno else type(armor_err).__name__}"
+                )
                 sys.exit(1)
             else:
                 with tempfile.NamedTemporaryFile(
@@ -7833,6 +12530,15 @@ def main_with_args(args=None):
                     dearmored_path = dearmored_file.name
                 os.chmod(dearmored_path, 0o600)  # owner-only
                 temp_files_to_cleanup.append(dearmored_path)
+                # gitlab#350: the derived output name/directory and the
+                # --shred target must follow the file the user named, not
+                # the temp copy (which lives in $TMPDIR and is removed).
+                args._original_input = args.input
+                # gitlab#415: an in-place rekey writes back to this file; it
+                # must still be the one that was de-armored.
+                import hashlib
+
+                args._armored_input_sha256 = hashlib.sha256(_armored_raw).digest()
                 args.input = dearmored_path
                 if getattr(args, "debug", False):
                     eprint(f"DEBUG: De-armored input to temp file: {args.input}")
@@ -7857,7 +12563,14 @@ def main_with_args(args=None):
         and not getattr(args, "key_identity", None)
     ):
         try:
-            encryption_info = detect_encryption_type(args.input)
+            # gitlab#427: what the command line says about the format decides
+            # whether a header is peeled at all
+            # ... and with the second password the header of a KEYED hidden
+            # file is peeled too: its identity was never found here, and the
+            # run ended with a message that said this could not happen
+            encryption_info = detect_encryption_type(
+                args.input, _hidden_for_decrypt(args), _hidden_second_password
+            )
         except Exception as e:
             # If detection fails, assume symmetric and continue
             if args.debug:
@@ -7899,7 +12612,9 @@ def main_with_args(args=None):
                 # Use first matching identity
                 args.key_identity = matching[0].name
                 if not args.quiet:
-                    eprint(f"Using identity '{args.key_identity}' for decryption")
+                    eprint(
+                        f"Using identity '{sanitize_for_display(str(args.key_identity))}' for decryption"
+                    )
 
     # Get password (only for encrypt/decrypt actions)
     # Skip password prompt for asymmetric encryption/decryption (uses identity-based keys)
@@ -7970,20 +12685,36 @@ def main_with_args(args=None):
                         if password_file == "-":
                             args.password = sys.stdin.readline().rstrip("\n")
                         else:
-                            with open(password_file, "r") as f:
+                            with open(password_file, "r", errors="surrogateescape") as f:
                                 args.password = f.readline().rstrip("\n")
+                    except UnicodeError:
+                        # gitlab#424: the error text names a byte of the password and its
+                        # position; a fixed message instead
+                        eprint(_PASSWORD_NOT_TEXT)
+                        sys.exit(1)
                     except OSError as e:
-                        eprint(f"Error reading password file: {e}", file=sys.stderr)
+                        eprint(
+                            f"Error reading password file: {sanitize_for_display(str(e))}",
+                            file=sys.stderr,
+                        )
                         sys.exit(1)
                 elif password_fd is not None:
                     try:
-                        with os.fdopen(password_fd, "r", closefd=False) as f:
+                        with os.fdopen(
+                            password_fd, "r", closefd=False, errors="surrogateescape"
+                        ) as f:
                             args.password = f.readline().rstrip("\n")
+                    except UnicodeError:
+                        # gitlab#424: the error text names a byte of the password and its
+                        # position; a fixed message instead
+                        eprint(_PASSWORD_NOT_TEXT)
+                        sys.exit(1)
                     except OSError as e:
                         eprint(f"Error reading from fd {password_fd}: {e}", file=sys.stderr)
                         sys.exit(1)
                 elif env_pw:
                     args.password = env_pw
+                    args._password_from_env = True  # gitlab#419: no explicit source
                     # Register before delete so redaction survives the variable's
                     # removal (gitlab#147).
                     register_consumed_secret("OPENSSL_ENCRYPT_PASSWORD", env_pw)
@@ -8001,7 +12732,9 @@ def main_with_args(args=None):
                     if stored_pw:
                         args.password = stored_pw
                     else:
-                        eprint(f"No password found in keyring for label '{args.keyring_load}'")
+                        eprint(
+                            f"No password found in keyring for label '{sanitize_for_display(str(args.keyring_load))}'"
+                        )
                 except ImportError:
                     eprint(
                         "Error: keyring package not installed. Install with: pip install keyring"
@@ -8111,6 +12844,20 @@ def main_with_args(args=None):
                             for msg in msgs:
                                 if "Password strength:" in msg:
                                     eprint(f"\n{msg}")
+                        # gitlab#322: now that --min-password-entropy and friends
+                        # are effective, a generated password CAN fail the
+                        # caller's own requirement; never swallow that verdict.
+                        if not valid:
+                            eprint(
+                                "ERROR: the generated password does not meet the requested "
+                                "policy (raise --random, relax the override, or pass "
+                                "--force-password):"
+                            )
+                            for msg in msgs:
+                                if not msg.startswith(("Password strength:", "Password weakness:")):
+                                    eprint(f"  {msg}")
+                            if not args.force_password:
+                                _exit_policy_refusal(args)
 
                     password_secure.extend(generated_password.encode())
 
@@ -8183,7 +12930,14 @@ def main_with_args(args=None):
                     # before the envelope is modified.
                     if _random_out:
                         try:
-                            _write_generated_password_file(_random_out, generated_password)
+                            _write_generated_password_file(
+                                _random_out,
+                                generated_password,
+                                # gitlab#411: this run's file from the create on
+                                created=lambda: setattr(
+                                    args, "_random_password_file_written", True
+                                ),
+                            )
                         except Exception as _e:
                             # Never echo the password itself in the message.
                             if isinstance(_e, FileExistsError):
@@ -8221,8 +12975,23 @@ def main_with_args(args=None):
                     if not args.quiet:
                         eprint("\nGenerated a random password for encryption.")
 
-                # Check for password from environment variable first
+                # Check for password from environment variable first. On the 1.4
+                # line it wins over -p, --password-file, --password-fd and
+                # --keyring-load, as in release 1.4.9: a command line that opened
+                # a file there must use the same secret here. It is no longer
+                # silent about it (gitlab#419); 1.5 lets the option win.
                 elif os.environ.get("CRYPT_PASSWORD"):
+                    _shadowed_source = _explicit_password_source(args)
+                    if _shadowed_source:
+                        _shadowed_note = (
+                            "CRYPT_PASSWORD is set and is used instead of "
+                            f"{_shadowed_source}; this changes in 1.5"
+                        )
+                        eprint(f"Warning: {_shadowed_note}")  # not under --quiet either
+                        if getattr(args, "json", False):
+                            from .json_output import add_warning
+
+                            add_warning(_shadowed_note)
                     # Get password from environment variable
                     env_password = os.environ.get("CRYPT_PASSWORD")
 
@@ -8235,113 +13004,48 @@ def main_with_args(args=None):
                     except KeyError:
                         pass  # Already cleared
 
-                    # Skip validation in test mode
-                    in_test_mode = os.environ.get("PYTEST_CURRENT_TEST") is not None
-
                     # Validate password strength if policy is enabled, not in force mode, and not in test mode
                     if (
-                        args.password_policy != "none"
+                        args.action == "encrypt"  # gitlab#322: never gate an EXISTING credential
+                        and args.password_policy != "none"
                         and not args.force_password
-                        and not in_test_mode
                     ):
-                        try:
-                            # Create policy with user-specified parameters
-                            policy_params = {}
+                        # gitlab#322: the reason and the override are not silenced by
+                        # --quiet; a bare exit 1 is indistinguishable from a wrong password.
+                        _policy_problem = _main_password_policy_problem(args, env_password)
+                        if _policy_problem:
+                            eprint("Use --force-password to bypass validation (not recommended)")
+                            _exit_policy_refusal(args)
 
-                            # Override policy settings with custom parameters if provided
-                            if args.min_password_length is not None:
-                                policy_params["min_length"] = args.min_password_length
-
-                            if args.min_password_entropy is not None:
-                                policy_params["min_entropy"] = args.min_password_entropy
-                            policy_params["strict_strength"] = getattr(
-                                args, "strict_strength", False
-                            )
-
-                            if args.disable_common_password_check:
-                                policy_params["check_common_passwords"] = False
-
-                            if args.custom_password_list:
-                                policy_params["common_passwords_path"] = args.custom_password_list
-
-                            # Create policy
-                            policy = PasswordPolicy(
-                                policy_level=args.password_policy, **policy_params
-                            )
-
-                            # Validate the password (will raise ValidationError if invalid)
-                            policy.validate_password_or_raise(env_password, quiet=args.quiet)
-
-                        except crypt_errors.ValidationError as e:
-                            # Always display password strength information before validation failure
-                            if not args.quiet:
-                                # Calculate and display password strength
-                                entropy, strength = get_password_strength(env_password)
-                                eprint(
-                                    f"\nPassword strength: {strength} (entropy: {entropy:.1f} bits)"
-                                )
-                                eprint(f"Password validation failed: {str(e)}")
-                                eprint(
-                                    "Use --force-password to bypass validation (not recommended)"
-                                )
-                            sys.exit(1)
-
-                    password_secure.extend(env_password.encode())
+                    # gitlab#360: surrogateescape + fixed message, never a
+                    # UnicodeEncodeError that embeds a password byte
+                    try:
+                        password_secure.extend(password_to_bytes(env_password))
+                    except ValueError as e:
+                        eprint(f"ERROR: {e}")
+                        sys.exit(1)
 
                 # If password provided as argument
                 elif args.password:
-                    # Skip validation in test mode
-                    in_test_mode = os.environ.get("PYTEST_CURRENT_TEST") is not None
 
                     # Validate password strength if policy is enabled, not in force mode, and not in test mode
                     if (
-                        args.password_policy != "none"
+                        args.action == "encrypt"  # gitlab#322: never gate an EXISTING credential
+                        and args.password_policy != "none"
                         and not args.force_password
-                        and not in_test_mode
                     ):
-                        try:
-                            # Create policy with user-specified parameters
-                            policy_params = {}
+                        # gitlab#322: the reason and the override are not silenced by
+                        # --quiet; a bare exit 1 is indistinguishable from a wrong password.
+                        _policy_problem = _main_password_policy_problem(args, args.password)
+                        if _policy_problem:
+                            eprint("Use --force-password to bypass validation (not recommended)")
+                            _exit_policy_refusal(args)
 
-                            # Override policy settings with custom parameters if provided
-                            if args.min_password_length is not None:
-                                policy_params["min_length"] = args.min_password_length
-
-                            if args.min_password_entropy is not None:
-                                policy_params["min_entropy"] = args.min_password_entropy
-                            policy_params["strict_strength"] = getattr(
-                                args, "strict_strength", False
-                            )
-
-                            if args.disable_common_password_check:
-                                policy_params["check_common_passwords"] = False
-
-                            if args.custom_password_list:
-                                policy_params["common_passwords_path"] = args.custom_password_list
-
-                            # Create policy
-                            policy = PasswordPolicy(
-                                policy_level=args.password_policy, **policy_params
-                            )
-
-                            # Validate the password (will raise ValidationError if invalid)
-                            policy.validate_password_or_raise(args.password, quiet=args.quiet)
-
-                        except crypt_errors.ValidationError as e:
-                            # Always display password strength information before validation failure
-                            if not args.quiet:
-                                # Calculate and display password strength
-                                entropy, strength = get_password_strength(args.password)
-                                eprint(
-                                    f"\nPassword strength: {strength} (entropy: {entropy:.1f} bits)"
-                                )
-                                eprint(f"Password validation failed: {str(e)}")
-                                eprint(
-                                    "Use --force-password to bypass validation (not recommended)"
-                                )
-                            sys.exit(1)
-
-                    password_secure.extend(args.password.encode())
+                    try:
+                        password_secure.extend(password_to_bytes(args.password))
+                    except ValueError as e:
+                        eprint(f"ERROR: {e}")
+                        sys.exit(1)
 
                 # If no password provided yet, prompt the user
                 else:
@@ -8354,59 +13058,46 @@ def main_with_args(args=None):
                             # use. The transient str returned by getpass (and its
                             # encoding) is immutable and cannot be wiped — an
                             # inherent Python limitation (#81/#89).
-                            pwd1 = bytearray(getpass.getpass("Enter password: ").encode())
-                            pwd2 = bytearray(getpass.getpass("Confirm password: ").encode())
+                            # gitlab#360: never a strict encode that could echo a byte
+                            pwd1 = pwd2 = None
+                            try:
+                                pwd1 = bytearray(
+                                    password_to_bytes(_prompt_password("Enter password: "))
+                                )
+                                pwd2 = bytearray(
+                                    password_to_bytes(_prompt_password("Confirm password: "))
+                                )
+                            except ValueError as e:
+                                for _buf in (pwd1, pwd2):
+                                    if _buf is not None:
+                                        secure_memzero(_buf)
+                                eprint(f"ERROR: {e}")
+                                sys.exit(1)
 
                             if pwd1 == pwd2:
                                 # Validate password if policy is enabled, not forced, and not in test mode
                                 valid_password = True
-                                in_test_mode = os.environ.get("PYTEST_CURRENT_TEST") is not None
 
                                 if (
-                                    args.password_policy != "none"
+                                    args.action
+                                    == "encrypt"  # gitlab#322: never gate an EXISTING credential
+                                    and args.password_policy != "none"
                                     and not args.force_password
-                                    and not in_test_mode
                                 ):
-                                    try:
-                                        # Create policy with user-specified parameters
-                                        policy_params = {}
-
-                                        # Override policy settings with custom parameters if provided
-                                        if args.min_password_length is not None:
-                                            policy_params["min_length"] = args.min_password_length
-
-                                        if args.min_password_entropy is not None:
-                                            policy_params["min_entropy"] = args.min_password_entropy
-                                        policy_params["strict_strength"] = getattr(
-                                            args, "strict_strength", False
-                                        )
-
-                                        if args.disable_common_password_check:
-                                            policy_params["check_common_passwords"] = False
-
-                                        if args.custom_password_list:
-                                            policy_params["common_passwords_path"] = (
-                                                args.custom_password_list
-                                            )
-
-                                        # Create policy and validate password
-                                        policy = PasswordPolicy(
-                                            policy_level=args.password_policy,
-                                            **policy_params,
-                                        )
-                                        policy.validate_password_or_raise(
-                                            pwd1.decode("utf-8", errors="ignore")
-                                        )
-
-                                    except crypt_errors.ValidationError as e:
-                                        # Calculate and display password strength
-                                        entropy, strength = get_password_strength(
-                                            pwd1.decode("utf-8", errors="ignore")
-                                        )
-                                        eprint(
-                                            f"\nPassword strength: {strength} (entropy: {entropy:.1f} bits)"
-                                        )
-                                        eprint(f"Password validation failed: {str(e)}")
+                                    # gitlab#322: no strength/entropy figure for a refused
+                                    # credential (it inverts to the candidate's character
+                                    # classes; users retry variants).
+                                    _policy_problem = _main_password_policy_problem(
+                                        args, pwd1.decode("utf-8", "surrogateescape")
+                                    )
+                                    if _policy_problem == _POLICY_UNUSABLE_TEXT:
+                                        # A policy that cannot be built (an unusable custom
+                                        # list) is the same for every password: stop, do not
+                                        # ask again for ever.
+                                        secure_memzero(pwd1)
+                                        secure_memzero(pwd2)
+                                        _exit_policy_refusal(args)
+                                    if _policy_problem:
                                         eprint(
                                             "Use --force-password to bypass validation (not recommended)"
                                         )
@@ -8428,14 +13119,27 @@ def main_with_args(args=None):
                     else:
                         # Always prompt for a password, even in quiet mode
                         # We need to show the prompt but we can hide any extra text
-                        pwd = getpass.getpass("Enter password: ")
+                        pwd = _prompt_password("Enter password: ")
 
                         # In quiet or progress mode, move up one line and clear it after
                         # getting the password.
                         if args.quiet or getattr(args, "progress", False):
                             tty_clear_line()
 
-                        password_secure.extend(pwd.encode("utf-8"))
+                        # gitlab#322: --quiet encrypt prompts once but is a NEW
+                        # credential like the confirmed prompt above; same gate
+                        # (reason + override hint are not silenced by --quiet).
+                        if args.action == "encrypt" and not _check_new_password_policy(
+                            args, pwd, "Password"
+                        ):
+                            del pwd
+                            _exit_policy_refusal(args)
+
+                        try:
+                            password_secure.extend(password_to_bytes(pwd))
+                        except ValueError as e:
+                            eprint(f"ERROR: {e}")
+                            sys.exit(1)
                         # 'pwd' is an immutable str from getpass and cannot be
                         # overwritten in place (#81/#89); rebinding it to zeros
                         # would only pretend to wipe. Drop the reference instead.
@@ -8449,20 +13153,12 @@ def main_with_args(args=None):
                 # or prompt (gitlab#156). A user who believes the password is
                 # now recoverable from the keyring may discard their only
                 # copy of it, so this must never fail silently.
+                # gitlab#422: ... and only once the operation has succeeded (the
+                # dispatch finally): a refused or failed run has overwritten
+                # no entry, a decryption stores only a password that opened
+                # the file, and a rekey stores the NEW password.
                 if getattr(args, "keyring_store", None) and password:
-                    try:
-                        import keyring as _keyring
-
-                        _keyring.set_password(
-                            "openssl_encrypt", args.keyring_store, password.decode("utf-8")
-                        )
-                        if not args.quiet:
-                            eprint(f"Password stored in keyring as '{args.keyring_store}'")
-                    except ImportError:
-                        pass  # already reported above
-                    except Exception as error:
-                        eprint(f"Error: could not store the password in the keyring: {error}")
-                        eprint("  Do not discard your only copy of it.")
+                    args._keyring_store_pending = True
 
             # Handle rekey password (new password for re-encryption)
             if args.action == "rekey":
@@ -8480,18 +13176,30 @@ def main_with_args(args=None):
                             if rekey_pw_file == "-":
                                 rekey_pw_arg = sys.stdin.readline().rstrip("\n")
                             else:
-                                with open(rekey_pw_file, "r") as f:
+                                with open(rekey_pw_file, "r", errors="surrogateescape") as f:
                                     rekey_pw_arg = f.readline().rstrip("\n")
+                        except UnicodeError:
+                            # gitlab#424: the error text names a byte of the password and its
+                            # position; a fixed message instead
+                            eprint(_PASSWORD_NOT_TEXT)
+                            sys.exit(1)
                         except OSError as e:
                             eprint(
-                                f"Error reading rekey password file: {e}",
+                                f"Error reading rekey password file: {sanitize_for_display(str(e))}",
                                 file=sys.stderr,
                             )
                             sys.exit(1)
                     elif rekey_pw_fd is not None:
                         try:
-                            with os.fdopen(rekey_pw_fd, "r", closefd=False) as f:
+                            with os.fdopen(
+                                rekey_pw_fd, "r", closefd=False, errors="surrogateescape"
+                            ) as f:
                                 rekey_pw_arg = f.readline().rstrip("\n")
+                        except UnicodeError:
+                            # gitlab#424: the error text names a byte of the password and its
+                            # position; a fixed message instead
+                            eprint(_PASSWORD_NOT_TEXT)
+                            sys.exit(1)
                         except OSError as e:
                             eprint(
                                 f"Error reading from rekey fd {rekey_pw_fd}: {e}",
@@ -8533,16 +13241,42 @@ def main_with_args(args=None):
                             "(contains an unpaired surrogate)"
                         )
                         sys.exit(1)
+                    # gitlab#322: --password-policy was accepted and ignored here.
+                    if not _check_new_password_policy(args, rekey_pw_arg, "New password"):
+                        _exit_policy_refusal(args)
                 else:
                     # Interactive double-prompt for new password
                     match = False
                     while not match:
                         # Mutable buffers so they can be wiped in place (#89);
                         # the transient getpass str itself cannot be (#81).
-                        pwd1 = bytearray(getpass.getpass("Enter new password: ").encode())
-                        pwd2 = bytearray(getpass.getpass("Confirm new password: ").encode())
+                        pwd1 = pwd2 = None
+                        try:
+                            pwd1 = bytearray(
+                                password_to_bytes(_prompt_password("Enter new password: "))
+                            )
+                            pwd2 = bytearray(
+                                password_to_bytes(_prompt_password("Confirm new password: "))
+                            )
+                        except ValueError as e:
+                            for _buf in (pwd1, pwd2):
+                                if _buf is not None:
+                                    secure_memzero(_buf)
+                            eprint(f"ERROR: {e}")
+                            sys.exit(1)
 
                         if pwd1 == pwd2:
+                            # gitlab#322: validate the NEW password before it
+                            # is accepted (the prompt str is transient; the
+                            # decoded copy below is only used for the check).
+                            # On refusal the prompt buffers are wiped BEFORE
+                            # exiting (#81/#89 invariant).
+                            if not _check_new_password_policy(
+                                args, pwd1.decode("utf-8", "surrogateescape"), "New password"
+                            ):
+                                secure_memzero(pwd1)
+                                secure_memzero(pwd2)
+                                _exit_policy_refusal(args)
                             # Copy before wiping — rekey_password must outlive
                             # the wiped prompt buffers
                             rekey_password = bytes(pwd1)
@@ -8567,6 +13301,16 @@ def main_with_args(args=None):
 
     # Check for Argon2 availability if needed
     if (args.enable_argon2 or args.argon2_preset) and not ARGON2_AVAILABLE:
+        if getattr(args, "action", None) in ("encrypt", "rekey", "derive-password"):
+            # gitlab#419: fail closed like the other stages (gitlab#288). The
+            # stage was switched off with a warning that --quiet hides, and the
+            # file was written without the key stretching that was asked for.
+            _refuse_request(
+                args,
+                "Argon2 was asked for (--enable-argon2 / --argon2-preset) but the "
+                "argon2-cffi module is not installed; nothing was written. Install it "
+                "(pip install argon2-cffi) or choose another key derivation.",
+            )
         if not args.quiet:
             eprint("Warning: argon2-cffi module not found. Argon2 will be disabled.")
             eprint("Install with: pip install argon2-cffi")
@@ -8583,20 +13327,25 @@ def main_with_args(args=None):
         except ImportError:
             pqc_available = False
 
-        if not pqc_available:
-            if not args.quiet:
-                eprint(
-                    "Warning: liboqs-python module not found. Post-quantum cryptography will not be available."
-                )
-                eprint("Install with: pip install liboqs-python")
-                eprint("Falling back to aes-gcm algorithm.")
-            args.algorithm = "aes-gcm"
+        if not pqc_available and args.action == "encrypt":
+            # gitlab#411: this used to turn the request into aes-gcm, with a
+            # warning that --quiet suppressed and exit status 0. Refused - for
+            # an encryption only: every other action (a decryption with a
+            # stray --algorithm value, as release 1.4.9 accepted it) goes on.
+            _refuse_request(
+                args,
+                f"{sanitize_for_display(str(args.algorithm))[:60]} needs liboqs-python, "
+                "which is not installed here (pip install liboqs-python). Nothing is "
+                "written.",
+            )
 
     # Validate random password parameter
     if args.random is not None:
         if args.action != "encrypt":
+            _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
             parser.error("--random can only be used with the encrypt action")
         if args.password:
+            _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
             parser.error("--password and --random cannot be used together")
         if args.random < 12:
             if not args.quiet:
@@ -8671,6 +13420,14 @@ def main_with_args(args=None):
 
     # Determine default rounds value to use - either from --kdf-rounds or default of 10
     default_rounds = args.kdf_rounds if args.kdf_rounds > 0 else 10
+    # gitlab#337: without --use-xor-composition the CLI writes the independent-
+    # XOR topology, where scrypt and balloon run exactly once and never read
+    # `rounds` (encrypt_file refuses rounds > 1 there). The IMPLICIT fill
+    # therefore records 1 — what the key actually receives — instead of the
+    # argon2/randomx default; an EXPLICIT --scrypt-rounds/--balloon-rounds N > 1
+    # is passed through untouched so the core refusal can name it.
+    _single_pass_default = 1 if _cli_single_pass_kdf_rounds(args) else default_rounds
+    _single_pass_src = "independent-XOR path runs the stage once, gitlab#337"
 
     # Implicitly set --enable-XXX if --XXX-rounds is provided
     # Scrypt
@@ -8685,10 +13442,12 @@ def main_with_args(args=None):
             rounds_src = (
                 f"--kdf-rounds={default_rounds}" if args.kdf_rounds > 0 else "default of 10"
             )
+            if _single_pass_default != default_rounds:  # gitlab#337
+                rounds_src = _single_pass_src
             logger.debug(
-                f"Setting --scrypt-rounds={default_rounds} ({rounds_src}) since --enable-scrypt was provided without rounds"
+                f"Setting --scrypt-rounds={_single_pass_default} ({rounds_src}) since --enable-scrypt was provided without rounds"
             )
-        args.scrypt_rounds = default_rounds
+        args.scrypt_rounds = _single_pass_default  # gitlab#337
 
     # Argon2
     if args.argon2_rounds > 0 and not args.enable_argon2:
@@ -8719,10 +13478,12 @@ def main_with_args(args=None):
             rounds_src = (
                 f"--kdf-rounds={default_rounds}" if args.kdf_rounds > 0 else "default of 10"
             )
+            if _single_pass_default != default_rounds:  # gitlab#337
+                rounds_src = _single_pass_src
             logger.debug(
-                f"Setting --balloon-rounds={default_rounds} ({rounds_src}) since --enable-balloon was provided without rounds"
+                f"Setting --balloon-rounds={_single_pass_default} ({rounds_src}) since --enable-balloon was provided without rounds"
             )
-        args.balloon_rounds = default_rounds
+        args.balloon_rounds = _single_pass_default  # gitlab#337
 
     # RandomX implicit enable from parameters
     if (
@@ -8734,7 +13495,9 @@ def main_with_args(args=None):
         if not args.quiet:
             logger.debug("Setting --enable-randomx since RandomX parameters were provided")
         args.enable_randomx = True
-    elif getattr(args, "enable_randomx", False) and getattr(args, "randomx_rounds", 0) <= 0:
+    # `if`, not `elif` (gitlab#394): a stage enabled just above by one of its
+    # parameters needs the rounds fill as well, or it is recorded with 0.
+    if getattr(args, "enable_randomx", False) and getattr(args, "randomx_rounds", 0) <= 0:
         if not args.quiet:
             rounds_src = (
                 f"--kdf-rounds={default_rounds}" if args.kdf_rounds > 0 else "default of 10"
@@ -8755,6 +13518,11 @@ def main_with_args(args=None):
     # Handle Argon2 presets if specified
     if args.argon2_preset and ARGON2_AVAILABLE:
         args.enable_argon2 = True
+        # gitlab#394: the implicit rounds fill above ran before this block
+        # enabled the stage, so a preset on its own recorded Argon2 as enabled
+        # with rounds 0 - and the sequential chain then never ran it.
+        if args.argon2_rounds <= 0:
+            args.argon2_rounds = default_rounds
 
         # Define the presets with increasingly stronger parameters
         argon2_presets = {
@@ -8796,7 +13564,24 @@ def main_with_args(args=None):
         args.argon2_hash_len = preset["hash_len"]
         args.argon2_type = preset["type"]
 
-        if not args.quiet:
+        # gitlab#395: a built-in template brings its own Argon2 parameters and
+        # replaces the whole configuration below - announcing the preset as
+        # "used" would describe a file that is not written.
+        # `encrypt --for` is the exception: it builds its configuration from
+        # the options and does not use the template.
+        _template_replaces_preset = bool(
+            getattr(args, "quick", False)
+            or getattr(args, "standard", False)
+            or getattr(args, "paranoid", False)
+            or getattr(args, "template", None)
+        ) and not (args.action == "encrypt" and getattr(args, "for_identity", None))
+        if _template_replaces_preset:
+            if not args.quiet:
+                eprint(
+                    "Note: --argon2-preset is ignored: the template (--quick / --standard / "
+                    "--paranoid / --template) sets the Argon2 parameters."
+                )
+        elif not args.quiet:
             eprint(f"Using Argon2 preset '{args.argon2_preset}' with parameters:")
             eprint(f"  - Time cost: {args.argon2_time}")
             eprint(f"  - Memory: {args.argon2_memory} KB")
@@ -8811,31 +13596,54 @@ def main_with_args(args=None):
             hash_config["hash_config"]["algorithm"] = "xchacha20-poly1305"
         elif args.quick:
             hash_config = get_template_config(SecurityTemplate.QUICK)
-            hash_config["hash_config"]["algorithm"] = "aes-ocb3"
+            # gitlab#271: modern AEAD instead of the deprecated aes-ocb3
+            # (matches the 1.5.x line and --standard's cipher family).
+            hash_config["hash_config"]["algorithm"] = "aes-gcm-siv"
         elif args.standard:
             hash_config = get_template_config(SecurityTemplate.STANDARD)
             hash_config["hash_config"]["algorithm"] = "aes-gcm-siv"
         # Only apply template's algorithm if user didn't explicitly provide one
         if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
+            if not args.standard:
+                # gitlab#411 (--standard: said where its cascade is applied)
+                _fernet_replaced_by(
+                    args,
+                    f"the template's cipher ({hash_config['hash_config']['algorithm']})",
+                    hash_config["hash_config"]["algorithm"],
+                )
             setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
         # Apply cascade mode from template if present
-        if "cascade" in hash_config and not getattr(args, "cascade", None):
+        if _profile_cascade_applies(args, hash_config):
             setattr(args, "cascade", hash_config["cascade"])
         hash_config = hash_config["hash_config"]
         # Enable independent XOR (v11) for standard and paranoid templates
         # unless user explicitly chose --use-xor-composition
         if (args.standard or args.paranoid) and not getattr(args, "use_xor_composition", False):
             setattr(args, "independent_xor", True)
+        # gitlab#337: after the topology flag above (rekey reads it)
+        _record_single_pass_template_rounds(hash_config, args)
     elif args.template:
-        hash_config = get_template_config(args.template)
+        # (already loaded once when the settlement had to look at it)
+        _kept = getattr(args, "_loaded_template_config", None)
+        if isinstance(_kept, tuple) and len(_kept) == 2 and _kept[0] == args.template:
+            hash_config = _kept[1]
+        else:
+            hash_config = get_template_config(args.template)
+        args._loaded_template_config = None
         # Only apply template's algorithm if user didn't explicitly provide one
         if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
             if hash_config["hash_config"]["algorithm"]:
+                _fernet_replaced_by(  # gitlab#411
+                    args,
+                    f"the template's cipher ({hash_config['hash_config']['algorithm']})",
+                    hash_config["hash_config"]["algorithm"],
+                )
                 setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
             else:
                 hash_config["hash_config"]["algorithm"] = "fernet"
                 setattr(args, "algorithm", "fernet")
         hash_config = hash_config["hash_config"]
+        _record_single_pass_template_rounds(hash_config, args)  # gitlab#337
     else:
         # Check if all values are at their defaults (no arguments provided)
         all_hash_rounds_zero = (
@@ -8864,18 +13672,36 @@ def main_with_args(args=None):
 
         # If no arguments are provided, use the standard template as default
         if all_hash_rounds_zero and all_kdfs_disabled:
+            # gitlab#411: said, not changed - a cost option of a stage that is
+            # not enabled does not turn the default profile off. Not gated on
+            # --quiet: the file is not derived the way the command line reads.
+            # (`encrypt --for` builds its configuration from the options
+            # themselves and does not use the profile.)
+            if args.action in ("encrypt", "rekey") and not (
+                args.action == "encrypt" and getattr(args, "for_identity", None)
+            ):
+                _ignored = _options_the_default_profile_ignores(args)
+                if _ignored:
+                    eprint(
+                        f"Note: {', '.join(_ignored)} is not applied: no hash rounds and no "
+                        "--enable-* option are given, so the default profile sets the key "
+                        "derivation. Enable the stage (e.g. --enable-scrypt, "
+                        "--enable-argon2) for the option to take effect."
+                    )
             hash_config = get_template_config(SecurityTemplate.STANDARD)
             hash_config["hash_config"]["algorithm"] = "aes-gcm-siv"
             # Only apply template's algorithm if user didn't explicitly provide one
             if args.algorithm == "fernet":  # Default value, user didn't provide --algorithm
                 setattr(args, "algorithm", hash_config["hash_config"]["algorithm"])
             # Apply cascade mode from template if present
-            if "cascade" in hash_config and not getattr(args, "cascade", None):
+            if _profile_cascade_applies(args, hash_config):
                 setattr(args, "cascade", hash_config["cascade"])
             hash_config = hash_config["hash_config"]
             # Enable independent XOR (v11) by default with standard template
             if not getattr(args, "use_xor_composition", False):
                 setattr(args, "independent_xor", True)
+            # gitlab#337: after the topology flag above (rekey reads it)
+            _record_single_pass_template_rounds(hash_config, args)
         else:
             # User provided specific arguments, build custom configuration
             hash_config = {
@@ -8934,11 +13760,81 @@ def main_with_args(args=None):
                 "pbkdf2_iterations": getattr(args, "pbkdf2_iterations", 0),
             }
 
+    # gitlab#422: --keyring-store is honoured in the dispatch finally below,
+    # once the operation has succeeded (it was done here, before it ran).
+
+    # gitlab#337: surface the independent-path KDF-rounds refusal WITH its
+    # reason. encrypt_file raises the same refusal (its pre-artifact gate), but
+    # the secure error wrapper reduces a ValueError to "Security validation
+    # check failed" outside --debug — a configuration error carrying no secret
+    # deserves the flag name and the fix. Same topology rule as encrypt_file:
+    # the CLI writes the independent path unless --use-xor-composition, and
+    # `encrypt --for` derives on the sequential v7 chain (not gated). `rekey`
+    # is gated by the topology of the file it will write, so the refusal comes
+    # before the decrypt (and any hardware-token touch) instead of after it.
+    if (
+        args.action in ("encrypt", "rekey")
+        and isinstance(hash_config, dict)
+        and _cli_single_pass_kdf_rounds(args)
+    ):
+        from .crypt_core import (
+            LATEST_STABLE_FORMAT_VERSION,
+            _reject_unapplied_kdf_parameters,
+            _reject_unapplied_pbkdf2,
+        )
+
+        try:
+            # gitlab#416: a template is the one way a PBKDF2 count reaches
+            # this derivation, which never runs PBKDF2. Refused like
+            # --pbkdf2-iterations, whatever else the template enables.
+            _reject_unapplied_pbkdf2(hash_config, LATEST_STABLE_FORMAT_VERSION, None, strict=True)
+            # gitlab#337 rounds, gitlab#387 hkdf hash name
+            _reject_unapplied_kdf_parameters(
+                hash_config,
+                LATEST_STABLE_FORMAT_VERSION,
+                None,
+            )
+        except ValueError as exc:
+            eprint(f"Error: {exc}")
+            if getattr(args, "json", False):
+                from .json_output import document_emitted, emit_json_error
+
+                if not document_emitted():
+                    emit_json_error(str(exc))
+            _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
+            # a generated password may already have been delivered (gitlab#223)
+            _warn_orphan_random_password(args, ciphertext_maybe_written=False)
+            sys.exit(1)
+    elif args.action in ("encrypt", "rekey") and isinstance(hash_config, dict):
+        # gitlab#391: the sequential chain (--use-xor-composition, `--for`, a
+        # rekey that keeps a sequential source) runs `rounds` as a real loop;
+        # an enabled stage with no round to run is refused here, with its
+        # reason, before any decrypt or hardware-token touch.
+        from .crypt_core import _reject_zero_pass_kdf_rounds
+
+        try:
+            _reject_zero_pass_kdf_rounds(hash_config)
+        except ValueError as exc:
+            eprint(f"Error: {exc}")
+            if getattr(args, "json", False):
+                from .json_output import document_emitted, emit_json_error
+
+                if not document_emitted():
+                    emit_json_error(str(exc))
+            _discard_reserved_outputs(_reserved_outputs)  # gitlab#359: usage error after the claim
+            # a generated password may already have been delivered (gitlab#223)
+            _warn_orphan_random_password(args, ciphertext_maybe_written=False)
+            sys.exit(1)
+
+    # gitlab#411: the configuration is settled and passed its gates here
+    _note_alias_rekey_outcome(args)
+
     # Debug the hash configuration if debug mode is enabled
     if args.debug:
         debug_hash_config(args, hash_config, "Hash configuration after setup")
 
     exit_code = 0
+    _dispatch_failed = False
     try:
         # Initialize plugin system if not disabled
         plugin_manager = None
@@ -9084,7 +13980,10 @@ def main_with_args(args=None):
                         "Make sure yubikey-manager is installed: pip install -r requirements-hsm.txt"
                     )
                 elif args.hsm.lower() == "fido2":
-                    eprint("Make sure fido2 library is installed: pip install fido2>=1.1.0")
+                    # gitlab#378: install hint matches requirements-hsm.txt
+                    eprint(
+                        "Make sure fido2 library is installed: pip install 'fido2>=2.0.0,<3.0.0'"
+                    )
                 elif args.hsm.lower() == "piv":
                     eprint(
                         "Make sure python-pkcs11 is installed: pip install -r requirements-hsm.txt"
@@ -9150,24 +14049,13 @@ def main_with_args(args=None):
 
         if args.action == "encrypt":
             # Parse streaming size arguments
-            _streaming_chunk_size = None
-            _streaming_threshold = None
-            if getattr(args, "chunk_size", None):
-                from .streaming import parse_size_string
-
-                try:
-                    _streaming_chunk_size = parse_size_string(args.chunk_size)
-                except ValueError as e:
-                    eprint(f"ERROR: Invalid --chunk-size: {e}", file=sys.stderr)
-                    sys.exit(1)
-            if getattr(args, "streaming_threshold", None):
-                from .streaming import parse_size_string
-
-                try:
-                    _streaming_threshold = parse_size_string(args.streaming_threshold)
-                except ValueError as e:
-                    eprint(f"ERROR: Invalid --streaming-threshold: {e}", file=sys.stderr)
-                    sys.exit(1)
+            _streaming_chunk_size = _streaming_size_option(args, "chunk_size", "--chunk-size")
+            _streaming_threshold = _streaming_size_option(
+                args, "streaming_threshold", "--streaming-threshold"
+            )
+            _streaming_note = _streaming_options_without_effect(args)
+            if _streaming_note:
+                eprint(f"Warning: {_streaming_note}")
 
             # Check if asymmetric mode (--for flag present)
             if hasattr(args, "for_identity") and args.for_identity:
@@ -9228,7 +14116,7 @@ def main_with_args(args=None):
 
                     except KeyNotFoundError:
                         eprint(
-                            f"ERROR: Recipient identity '{recipient_name}' not found ❌",
+                            f"ERROR: Recipient identity '{sanitize_for_display(str(recipient_name))}' not found ❌",
                             file=sys.stderr,
                         )
                         sys.exit(1)
@@ -9242,9 +14130,9 @@ def main_with_args(args=None):
                         eprint(f"ERROR: {e} ❌", file=sys.stderr)
                         sys.exit(1)
                     except Exception as e:
-                        error_msg = f"ERROR: Failed to load identity '{recipient_name}'"
+                        error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(recipient_name))}'"
                         if str(e):
-                            error_msg += f": {e}"
+                            error_msg += f": {sanitize_for_display(str(e))}"
                         error_msg += " ❌"
                         eprint(error_msg, file=sys.stderr)
                         sys.exit(1)
@@ -9261,7 +14149,7 @@ def main_with_args(args=None):
                 sender_metadata = store.get_by_name(args.sign_with, load_private_keys=False)
                 if sender_metadata is None:
                     eprint(
-                        f"ERROR: Sender identity '{args.sign_with}' not found ❌",
+                        f"ERROR: Sender identity '{sanitize_for_display(str(args.sign_with))}' not found ❌",
                         file=sys.stderr,
                     )
                     sys.exit(1)
@@ -9318,14 +14206,14 @@ def main_with_args(args=None):
                     )
                     if sender is None:
                         eprint(
-                            f"ERROR: Sender identity '{args.sign_with}' not found ❌",
+                            f"ERROR: Sender identity '{sanitize_for_display(str(args.sign_with))}' not found ❌",
                             file=sys.stderr,
                         )
                         sys.exit(1)
                 except Exception as e:
-                    error_msg = f"ERROR: Failed to load identity '{args.sign_with}'"
+                    error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(args.sign_with))}'"
                     if str(e):
-                        error_msg += f": {e}"
+                        error_msg += f": {sanitize_for_display(str(e))}"
                     error_msg += " ❌"
                     eprint(error_msg, file=sys.stderr)
                     sys.exit(1)
@@ -9348,6 +14236,10 @@ def main_with_args(args=None):
                 )
                 if not args.quiet and len(recipients) > recipients_before:
                     eprint(f"Encrypt-to-self: added sender '{sender.name}' as a recipient")
+
+                _template_note = _template_unused_by_for_note(args)
+                if _template_note and not args.quiet:
+                    eprint(f"Note: {_template_note}")
 
                 # Build hash config from CLI arguments
                 # Use the same hash_config building logic as symmetric encryption (around line 4009)
@@ -9479,14 +14371,35 @@ def main_with_args(args=None):
                         recipients=recipients,
                         sender=sender,
                         hash_config=hash_config if hash_config else None,
-                        algorithm=getattr(args, "encryption_data", "aes-gcm"),
+                        # gitlab#425: no cipher label is passed on; the mode
+                        # has one cipher and the settlement answered any
+                        # request for another
                         quiet=args.quiet,
                         progress=args.progress,
                         verbose=args.verbose,
                         hidden_header=_hidden_for_encrypt(args, _hidden_second_password),
                         second_password=_hidden_second_password,
                     )
+                    # the ciphertext exists from here on, even if the move or
+                    # the armoring below fails (review of gitlab#350)
+                    _ciphertext_on_disk = True
+                except Exception as e:
+                    # gitlab#350: the message can carry header/identity-supplied
+                    # text, hence sanitize_for_display.
+                    eprint(
+                        "ERROR: Asymmetric encryption failed: "
+                        f"{sanitize_for_display(str(e) or type(e).__name__)}"
+                    )
+                    if args.debug:
+                        import traceback
 
+                        traceback.print_exc()
+                    sys.exit(1)
+
+                # gitlab#350 review: the move into place and the armoring run
+                # after a written ciphertext; their failure is reported as
+                # such, naming where the ciphertext is.
+                try:
                     # Handle temp file if overwrite mode
                     if args.overwrite and temp_output != output_file:
                         import shutil
@@ -9498,35 +14411,55 @@ def main_with_args(args=None):
                         from .armor import armor_file
 
                         armor_file(output_file)
+                except Exception as e:
+                    # under --overwrite the ciphertext is still the temp file and
+                    # output_file is the PLAINTEXT (the move failed) -- decide from
+                    # the operation, not from isfile (review)
+                    if (
+                        args.overwrite
+                        and temp_output != output_file
+                        and os.path.isfile(temp_output)
+                    ):
+                        where = temp_output
+                    else:
+                        where = output_file
+                    eprint(
+                        "WARNING: post-processing after a successful encryption failed: "
+                        f"{sanitize_for_display(str(e) or type(e).__name__)}; the ciphertext "
+                        f"was written to {sanitize_for_display(str(where))} and was kept."
+                    )
+                    sys.exit(1)
 
+                # gitlab#350: the ciphertext is on disk -- commit the result
+                # before post-processing, as the decrypt sites do (gitlab#349).
+                # Defense-in-depth (gitlab#223 review f4): the guard that
+                # refuses --random-password-out for asymmetric runs makes the
+                # orphan NOTE unreachable today, but a relaxed guard must not
+                # turn a post-processing failure after a written ciphertext
+                # into a false orphan NOTE.
+                _ciphertext_on_disk = True
+                _encrypt_completed = True
+                try:
                     if not args.quiet:
                         eprint("\nAsymmetric encryption successful! ✅")
                         eprint(
                             f"File size: {result['original_size']} bytes → {result['encrypted_size']} bytes (encrypted)"
                         )
-                        eprint(f"Encrypted file: {output_file}")
+                        eprint(f"Encrypted file: {sanitize_for_display(str(output_file))}")
 
                     # Shred original if requested
-                    if args.shred:
-                        from .crypt_utils import shred_file
-
-                        shred_file(args.input, passes=args.shred_passes)
-
-                    # Defense-in-depth (gitlab#223 review f4): the guard that
-                    # refuses --random-password-out for asymmetric runs makes
-                    # this unreachable with an orphan today, but a relaxed
-                    # guard must not turn every successful asymmetric encrypt
-                    # into a false orphan NOTE.
-                    _encrypt_completed = True
-                    sys.exit(0)
-
+                    # gitlab#349: never shred the path that now holds the
+                    # ciphertext (--overwrite or -o naming the input).
+                    _shred_input_after_success(args, output_file)
                 except Exception as e:
-                    eprint(f"ERROR: Asymmetric encryption failed: {e}", file=sys.stderr)
-                    if args.debug:
-                        import traceback
-
-                        traceback.print_exc()
+                    eprint(
+                        "WARNING: post-processing after a successful encryption "
+                        f"failed: {sanitize_for_display(str(e) or type(e).__name__)}; "
+                        f"the ciphertext was written to "
+                        f"{sanitize_for_display(output_file)} and was kept."
+                    )
                     sys.exit(1)
+                sys.exit(0)
 
             # DEPRECATED: Whirlpool is no longer supported for new encryptions
             if hasattr(args, "whirlpool_rounds") and getattr(args, "whirlpool_rounds", 0) > 0:
@@ -9555,26 +14488,20 @@ def main_with_args(args=None):
                 "ml-kem-1024-hybrid",
             ]
 
-            # Check if this algorithm was originally an ML-KEM name that got converted
-            original_ml_kem_algorithm = os.environ.get("OPENSSL_ENCRYPT_ORIGINAL_MLKEM_ALGORITHM")
-
             # Check the original user input, not the mapped algorithm
             user_provided_algorithm = original_algorithm or args.algorithm
             if args.debug:
                 eprint(f"DEBUG: args.algorithm = {args.algorithm}")
                 eprint(f"DEBUG: original_algorithm = {original_algorithm}")
-                eprint(f"DEBUG: original_ml_kem_algorithm = {original_ml_kem_algorithm}")
                 eprint(f"DEBUG: user_provided_algorithm = {user_provided_algorithm}")
                 eprint(
                     f"DEBUG: user_provided_algorithm in ml_kem_algorithms = {user_provided_algorithm in ml_kem_algorithms}"
                 )
 
-            # Don't warn if the user originally provided an ML-KEM name that got converted to kyber
             if (
                 hasattr(args, "algorithm")
                 and args.algorithm in kyber_algorithms
                 and user_provided_algorithm not in ml_kem_algorithms
-                and not original_ml_kem_algorithm
             ):
                 ml_kem_mapping = {
                     "kyber512-hybrid": "ml-kem-512-hybrid",
@@ -9588,10 +14515,9 @@ def main_with_args(args=None):
                 sys.exit(1)
 
             # Enforce deprecation policy: Block encryption with deprecated algorithms in version 1.2.0
-            # ml_kem_patch rewrites ML-KEM names in sys.argv to legacy kyber names before main()
-            # runs, so judge the name the user actually typed (preserved in the env var by the
-            # patch), not the synthetic converted one — otherwise ml-kem-*-hybrid is unusable.
-            blocked_check_name = original_ml_kem_algorithm or args.algorithm
+            # (gitlab#383: nothing rewrites the algorithm name any more, and no
+            # environment variable stands in for it)
+            blocked_check_name = args.algorithm
             if is_encryption_blocked_for_algorithm(blocked_check_name):
                 error_message = get_encryption_block_message(blocked_check_name)
                 eprint(f"ERROR: {error_message}")
@@ -9643,6 +14569,14 @@ def main_with_args(args=None):
             # reported after the input had already been replaced (gitlab#157).
             # Handle PQC key operations (for non-overwriting case)
             pqc_keypair = None
+            # gitlab#325: options that contradict encrypting to a keystore key
+            # are refused here, before a key file is generated, read or
+            # unwrapped and before the keystore is created, opened or changed.
+            if getattr(args, "keystore", None):
+                try:
+                    check_keystore_encrypt_options(args)
+                except KeystoreError as e:
+                    _abort_keystore_encrypt(e)
             if args.algorithm in [
                 "kyber512-hybrid",
                 "kyber768-hybrid",
@@ -9741,7 +14675,7 @@ def main_with_args(args=None):
                         keyfile_password = password
                     else:
                         # Get a separate password for the keyfile
-                        keyfile_password = getpass.getpass(
+                        keyfile_password = _prompt_password(
                             "Enter password to encrypt the private key in keyfile: "
                         ).encode()
 
@@ -9877,7 +14811,7 @@ def main_with_args(args=None):
                                 keyfile_password = password
                             else:
                                 # Ask for the keyfile password
-                                keyfile_password = getpass.getpass(
+                                keyfile_password = _prompt_password(
                                     "Enter password to decrypt the private key in keyfile: "
                                 ).encode()
 
@@ -9912,14 +14846,19 @@ def main_with_args(args=None):
                                 if not args.quiet:
                                     eprint("Successfully decrypted private key from keyfile")
                             except Exception as e:
-                                eprint(f"Error decrypting private key: {e}. Wrong password?")
+                                eprint(_keyfile_unwrap_failure_text(e))
                                 eprint("Will proceed with only the public key.")
                                 private_key = None
                         else:
                             # Legacy support for non-encrypted keys (created before our fix)
                             private_key = encrypted_private_key
-                            if not args.quiet:
-                                eprint("WARNING: Using legacy unencrypted private key from keyfile")
+                            _unwrapped_pqc_keyfile_on_encrypt(args)
+
+                        # gitlab#419: the public key is outside the key file's
+                        # AES-GCM wrap - it has to be the private key's own
+                        _check_pqc_keyfile_pair(
+                            args, public_key, private_key or None, key_data.get("algorithm")
+                        )
 
                         pqc_keypair = (
                             (public_key, private_key) if private_key else (public_key, None)
@@ -10031,6 +14970,7 @@ def main_with_args(args=None):
                         ),
                     }
 
+                    _refuse_discarded_kem_private_key(args)
                     # Generate a new ephemeral keypair
                     if not args.quiet:
                         eprint(f"Generating ephemeral post-quantum key pair for {args.algorithm}")
@@ -10170,6 +15110,7 @@ def main_with_args(args=None):
                             ),
                         }
 
+                        _refuse_discarded_kem_private_key(args)
                         if not args.quiet:
                             eprint(
                                 f"Generating ephemeral post-quantum key pair for {args.algorithm}"
@@ -10230,26 +15171,24 @@ def main_with_args(args=None):
                                     hasattr(args, "keystore_password_file")
                                     and args.keystore_password_file
                                 ):
-                                    try:
-                                        with open(args.keystore_password_file, "r") as f:
-                                            keystore_password = f.read().strip()
-                                    except Exception as e:
-                                        if not args.quiet:
-                                            eprint(
-                                                f"Warning: Failed to read keystore password from file: {e}"
-                                            )
-                                            keystore_password = getpass.getpass(
-                                                "Enter keystore password: "
-                                            )
+                                    # gitlab#339: an unreadable file is handled by the helper.
+                                    keystore_password = _keystore_password_from_file(
+                                        args.keystore_password_file, args
+                                    )
                                 else:
-                                    keystore_password = getpass.getpass(
+                                    keystore_password = _prompt_password(
                                         "Enter new keystore password: "
                                     )
-                                    confirm = getpass.getpass("Confirm new keystore password: ")
+                                    confirm = _prompt_password("Confirm new keystore password: ")
                                     if keystore_password != confirm:
                                         if not args.quiet:
                                             eprint("Passwords do not match")
                                         raise ValueError("Keystore passwords do not match")
+
+                                _remember_keystore_password(args, keystore_password)
+                                _gate_additional_new_password(
+                                    args, keystore_password, "Keystore password"
+                                )
 
                                 # Create the keystore
                                 keystore = PQCKeystore(args.keystore)
@@ -10259,12 +15198,14 @@ def main_with_args(args=None):
                                 if not args.quiet:
                                     eprint(f"Created new keystore at {args.keystore}")
                             else:
-                                # Abort
-                                if not args.quiet:
-                                    eprint(
-                                        f"Encryption aborted: Keystore not found at {args.keystore}"
+                                # Abort (gitlab#325: with exit status 1 -- the bare `return 1`
+                                # here was discarded and the run ended as a success)
+                                _abort_keystore_encrypt(
+                                    KeystoreRefusal(
+                                        "the keystore file does not exist (use "
+                                        "--auto-create-keystore to create it)"
                                     )
-                                return 1
+                                )
 
                         # Get keystore password if needed
                         keystore_password = None
@@ -10273,33 +15214,23 @@ def main_with_args(args=None):
                         elif (
                             hasattr(args, "keystore_password_file") and args.keystore_password_file
                         ):
-                            try:
-                                with open(args.keystore_password_file, "r") as f:
-                                    keystore_password = f.read().strip()
-                            except Exception as e:
-                                if not args.quiet:
-                                    eprint(
-                                        f"Warning: Failed to read keystore password from file: {e}"
-                                    )
-                                    keystore_password = getpass.getpass("Enter keystore password: ")
+                            # gitlab#339: an unreadable file is handled by the helper.
+                            keystore_password = _keystore_password_from_file(
+                                args.keystore_password_file, args
+                            )
                         else:
-                            keystore_password = getpass.getpass("Enter keystore password: ")
+                            keystore_password = _prompt_password("Enter keystore password: ")
 
-                        # Check if we should auto-generate a key
-                        key_id = getattr(args, "key_id", None)
-                        # Always auto-generate a key if we're using a keystore with PQC algorithm
-                        # and no key_id is provided, or explicitly requested with --auto-generate-key
-                        if (key_id is None and args.algorithm.startswith("kyber")) or getattr(
-                            args, "auto_generate_key", False
-                        ):
-                            # Set the auto_generate_key flag for the auto_generate_pqc_key function
-                            if not hasattr(args, "auto_generate_key") or not args.auto_generate_key:
-                                if not args.quiet:
-                                    eprint("Auto-generating key for keystore")
-                                setattr(args, "auto_generate_key", True)
-                            # Auto-generate key
-                            # This will update hash_config with key_id
-                            auto_generate_pqc_key(args, hash_config)
+                        _remember_keystore_password(args, keystore_password)
+
+                        # The key pair the file is encrypted to comes from the keystore
+                        # (gitlab#325); aborts with exit 1 when it is not available.
+                        pqc_keypair, key_id = _keystore_keypair_for_encrypt(
+                            args,
+                            hash_config,
+                            password,
+                            pqc_keypair if "pqc_keypair" in locals() else None,
+                        )
 
                         # Encrypt using keystore integration
                         success = encrypt_file_with_keystore(
@@ -10321,6 +15252,8 @@ def main_with_args(args=None):
                             pqc_dual_encryption=getattr(args, "pqc_dual_encrypt_key", False),
                             hidden_header=_hidden_for_encrypt(args, _hidden_second_password),
                             second_password=_hidden_second_password,
+                            force_password=bool(getattr(args, "force_password", False)),
+                            keystore_policy_args=args,
                         )
                     else:
                         # Handle cascade encryption parameters
@@ -10339,12 +15272,11 @@ def main_with_args(args=None):
 
                                 registry = CipherRegistry.default()
                             except ImportError:
-                                if not args.quiet:
-                                    eprint(
-                                        "Error: Cipher registry not available for cascade mode",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                eprint(
+                                    "Error: Cipher registry not available for cascade mode",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
 
                             # Determine cipher chain (preset or custom)
                             if args.cascade is True:
@@ -10352,14 +15284,13 @@ def main_with_args(args=None):
                                 if "," in args.algorithm:
                                     cipher_names = [c.strip() for c in args.algorithm.split(",")]
                                 else:
-                                    if not args.quiet:
-                                        eprint(
-                                            "Error: --cascade requires comma-separated algorithms "
-                                            "(e.g., --cascade --algorithm aes-256-gcm,chacha20-poly1305) "
-                                            "or a preset (e.g., --cascade=standard)",
-                                            file=sys.stderr,
-                                        )
-                                    return 1
+                                    eprint(
+                                        "Error: --cascade requires comma-separated algorithms "
+                                        "(e.g., --cascade --algorithm aes-256-gcm,chacha20-poly1305) "
+                                        "or a preset (e.g., --cascade=standard)",
+                                        file=sys.stderr,
+                                    )
+                                    raise _DispatchFailed()
                             elif args.cascade in CASCADE_PRESETS:
                                 # Preset mode
                                 cipher_names = CASCADE_PRESETS[args.cascade]
@@ -10368,44 +15299,40 @@ def main_with_args(args=None):
                                         f"Using cascade preset '{args.cascade}': {' → '.join(cipher_names)}"
                                     )
                             else:
-                                if not args.quiet:
-                                    available_presets = ", ".join(CASCADE_PRESETS.keys())
-                                    eprint(
-                                        f"Error: Unknown cascade preset '{args.cascade}'. "
-                                        f"Available: {available_presets}",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                available_presets = ", ".join(CASCADE_PRESETS.keys())
+                                eprint(
+                                    f"Error: Unknown cascade preset '{sanitize_for_display(str(args.cascade))[:80]}'. "
+                                    f"Available: {available_presets}",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
 
                             # Validate minimum 2 ciphers
                             if len(cipher_names) < 2:
-                                if not args.quiet:
-                                    eprint(
-                                        "Error: Cascade mode requires at least 2 ciphers",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                eprint(
+                                    "Error: Cascade mode requires at least 2 ciphers",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
 
                             # Validate that all ciphers exist and are available
                             for cipher_name in cipher_names:
                                 if not registry.exists(cipher_name):
                                     available = ", ".join(registry.list_names())
-                                    if not args.quiet:
-                                        eprint(
-                                            f"Error: Unknown cipher '{cipher_name}'. "
-                                            f"Available: {available}",
-                                            file=sys.stderr,
-                                        )
-                                    return 1
+                                    eprint(
+                                        f"Error: Unknown cipher '{sanitize_for_display(cipher_name)[:80]}'. "
+                                        f"Available: {available}",
+                                        file=sys.stderr,
+                                    )
+                                    raise _DispatchFailed()
 
                                 if not registry.is_available(cipher_name):
-                                    if not args.quiet:
-                                        eprint(
-                                            f"Error: Cipher '{cipher_name}' not available. "
-                                            "Install required dependencies.",
-                                            file=sys.stderr,
-                                        )
-                                    return 1
+                                    eprint(
+                                        f"Error: Cipher '{sanitize_for_display(cipher_name)[:80]}' not available. "
+                                        "Install required dependencies.",
+                                        file=sys.stderr,
+                                    )
+                                    raise _DispatchFailed()
 
                             # Run diversity validation (if not disabled)
                             if not getattr(args, "no_diversity_check", False):
@@ -10454,15 +15381,14 @@ def main_with_args(args=None):
 
                                     # Abort if errors or strict mode with warnings
                                     if has_error or (strict_mode and has_warning):
-                                        if not args.quiet:
-                                            eprint(
-                                                "\nCascade diversity validation failed. "
-                                                "Use --no-diversity-check to bypass.",
-                                                file=sys.stderr,
-                                            )
+                                        eprint(
+                                            "\nCascade diversity validation failed. "
+                                            "Use --no-diversity-check to bypass.",
+                                            file=sys.stderr,
+                                        )
                                         # Pre-encryption abort: the dispatch
                                         # finally announces the orphan (gitlab#223).
-                                        return 1
+                                        raise _DispatchFailed()
 
                                 except ImportError:
                                     # Validator not available, skip
@@ -10573,23 +15499,25 @@ def main_with_args(args=None):
                                         _ciphertext_on_disk = True
                                         if not args.quiet:
                                             eprint(
-                                                f"Data successfully hidden in image: {output_file}"
+                                                f"Data successfully hidden in image: {sanitize_for_display(str(output_file))}"
                                             )
                                     else:
-                                        eprint(f"Steganography error: {result.message}")
+                                        eprint(
+                                            f"Steganography error: {sanitize_for_display(str(result.message))}"
+                                        )
                                         # Stego failed: no usable encrypted output
                                         # survives; the dispatch finally announces
                                         # the orphan (gitlab#223).
-                                        return 1
+                                        raise _DispatchFailed()
                                 else:
                                     # Fallback to normal file output
                                     os.replace(temp_output, output_file)
                                     _ciphertext_on_disk = True
                             except Exception as e:
-                                eprint(f"Steganography error: {e}")
+                                eprint(f"Steganography error: {sanitize_for_display(str(e))}")
                                 # Stego failed: the dispatch finally announces
                                 # the orphan (gitlab#223).
-                                return 1
+                                raise _DispatchFailed()
                         else:
                             # Normal file output
                             os.replace(temp_output, output_file)
@@ -10602,8 +15530,10 @@ def main_with_args(args=None):
                         if os.path.exists(temp_output):
                             os.remove(temp_output)
                             temp_files_to_cleanup.remove(temp_output)
-                except Exception as e:
-                    # Clean up the temp file in case of any error
+                except BaseException as e:
+                    # Clean up the temp file whatever ends the block: an error, an exit
+                    # or a failed branch that raises _DispatchFailed (no Exception) - the
+                    # latter two used to leave the temp file to the cleanup at exit
                     if os.path.exists(temp_output):
                         os.remove(temp_output)
                         if temp_output in temp_files_to_cleanup:
@@ -10625,6 +15555,15 @@ def main_with_args(args=None):
 
             # Handle stdout output for stdin input
             if output_file is None:
+                if getattr(args, "keystore", None):
+                    # gitlab#325: this path has no keystore handling; it would
+                    # encrypt to a throw-away key and still exit 0.
+                    _abort_keystore_encrypt(
+                        KeystoreRefusal(
+                            "--keystore is not supported when encrypting to standard "
+                            "output; give an output file with -o"
+                        )
+                    )
                 # Encrypt stdin to stdout - create temporary output file first
                 import tempfile
 
@@ -10674,7 +15613,7 @@ def main_with_args(args=None):
                     else:
                         available_presets = ", ".join(CASCADE_PRESETS.keys())
                         eprint(
-                            f"Error: Unknown cascade preset '{args.cascade}'. "
+                            f"Error: Unknown cascade preset '{sanitize_for_display(str(args.cascade))[:80]}'. "
                             f"Available: {available_presets}",
                             file=sys.stderr,
                         )
@@ -10693,7 +15632,7 @@ def main_with_args(args=None):
                         if not registry.exists(cipher_name):
                             available = ", ".join(registry.list_names())
                             eprint(
-                                f"Error: Unknown cipher '{cipher_name}'. "
+                                f"Error: Unknown cipher '{sanitize_for_display(cipher_name)[:80]}'. "
                                 f"Available: {available}",
                                 file=sys.stderr,
                             )
@@ -10701,7 +15640,7 @@ def main_with_args(args=None):
 
                         if not registry.is_available(cipher_name):
                             eprint(
-                                f"Error: Cipher '{cipher_name}' not available. "
+                                f"Error: Cipher '{sanitize_for_display(cipher_name)[:80]}' not available. "
                                 "Install required dependencies.",
                                 file=sys.stderr,
                             )
@@ -10892,24 +15831,24 @@ def main_with_args(args=None):
                                 hasattr(args, "keystore_password_file")
                                 and args.keystore_password_file
                             ):
-                                try:
-                                    with open(args.keystore_password_file, "r") as f:
-                                        keystore_password = f.read().strip()
-                                except Exception as e:
-                                    if not args.quiet:
-                                        eprint(
-                                            f"Warning: Failed to read keystore password from file: {e}"
-                                        )
-                                        keystore_password = getpass.getpass(
-                                            "Enter keystore password: "
-                                        )
+                                # gitlab#339: an unreadable file is handled by the helper.
+                                keystore_password = _keystore_password_from_file(
+                                    args.keystore_password_file, args
+                                )
                             else:
-                                keystore_password = getpass.getpass("Enter new keystore password: ")
-                                confirm = getpass.getpass("Confirm new keystore password: ")
+                                keystore_password = _prompt_password(
+                                    "Enter new keystore password: "
+                                )
+                                confirm = _prompt_password("Confirm new keystore password: ")
                                 if keystore_password != confirm:
                                     if not args.quiet:
                                         eprint("Passwords do not match")
                                     raise ValueError("Keystore passwords do not match")
+
+                            _remember_keystore_password(args, keystore_password)
+                            _gate_additional_new_password(
+                                args, keystore_password, "Keystore password"
+                            )
 
                             # Create the keystore
                             keystore = PQCKeystore(args.keystore)
@@ -10919,41 +15858,37 @@ def main_with_args(args=None):
                             if not args.quiet:
                                 eprint(f"Created new keystore at {args.keystore}")
                         else:
-                            # Abort
-                            if not args.quiet:
-                                eprint(f"Encryption aborted: Keystore not found at {args.keystore}")
-                            return 1
+                            # Abort (gitlab#325: with exit status 1 -- the bare `return 1`
+                            # here was discarded and the run ended as a success)
+                            _abort_keystore_encrypt(
+                                KeystoreRefusal(
+                                    "the keystore file does not exist (use "
+                                    "--auto-create-keystore to create it)"
+                                )
+                            )
 
                     # Get keystore password if needed
                     keystore_password = None
                     if hasattr(args, "keystore_password") and args.keystore_password:
                         keystore_password = args.keystore_password
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
-                        try:
-                            with open(args.keystore_password_file, "r") as f:
-                                keystore_password = f.read().strip()
-                        except Exception as e:
-                            if not args.quiet:
-                                eprint(f"Warning: Failed to read keystore password from file: {e}")
-                                keystore_password = getpass.getpass("Enter keystore password: ")
+                        # gitlab#339: an unreadable file is handled by the helper.
+                        keystore_password = _keystore_password_from_file(
+                            args.keystore_password_file, args
+                        )
                     else:
-                        keystore_password = getpass.getpass("Enter keystore password: ")
+                        keystore_password = _prompt_password("Enter keystore password: ")
 
-                    # Check if we should auto-generate a key
-                    key_id = getattr(args, "key_id", None)
-                    # Always auto-generate a key if we're using a keystore with PQC algorithm
-                    # and no key_id is provided, or explicitly requested with --auto-generate-key
-                    if (key_id is None and args.algorithm.startswith("kyber")) or getattr(
-                        args, "auto_generate_key", False
-                    ):
-                        # Set the auto_generate_key flag for the auto_generate_pqc_key function
-                        if not hasattr(args, "auto_generate_key") or not args.auto_generate_key:
-                            if not args.quiet:
-                                eprint("Auto-generating key for keystore")
-                            setattr(args, "auto_generate_key", True)
-                        # Auto-generate key
-                        # This will update hash_config with key_id
-                        auto_generate_pqc_key(args, hash_config)
+                    _remember_keystore_password(args, keystore_password)
+
+                    # The key pair the file is encrypted to comes from the keystore
+                    # (gitlab#325); aborts with exit 1 when it is not available.
+                    pqc_keypair, key_id = _keystore_keypair_for_encrypt(
+                        args,
+                        hash_config,
+                        password,
+                        pqc_keypair if "pqc_keypair" in locals() else None,
+                    )
 
                     # Encrypt using keystore integration
                     success = encrypt_file_with_keystore(
@@ -10974,6 +15909,8 @@ def main_with_args(args=None):
                         pqc_store_private_key=args.pqc_store_key,
                         hidden_header=_hidden_for_encrypt(args, _hidden_second_password),
                         second_password=_hidden_second_password,
+                        force_password=bool(getattr(args, "force_password", False)),
+                        keystore_policy_args=args,
                     )
                 else:
                     # Handle cascade encryption parameters
@@ -10992,12 +15929,11 @@ def main_with_args(args=None):
 
                             registry = CipherRegistry.default()
                         except ImportError:
-                            if not args.quiet:
-                                eprint(
-                                    "Error: Cipher registry not available for cascade mode",
-                                    file=sys.stderr,
-                                )
-                            return 1
+                            eprint(
+                                "Error: Cipher registry not available for cascade mode",
+                                file=sys.stderr,
+                            )
+                            raise _DispatchFailed()
 
                         # Determine cipher chain (preset or custom)
                         if args.cascade is True:
@@ -11005,14 +15941,13 @@ def main_with_args(args=None):
                             if "," in args.algorithm:
                                 cipher_names = [c.strip() for c in args.algorithm.split(",")]
                             else:
-                                if not args.quiet:
-                                    eprint(
-                                        "Error: --cascade requires comma-separated algorithms "
-                                        "(e.g., --cascade --algorithm aes-256-gcm,chacha20-poly1305) "
-                                        "or a preset (e.g., --cascade=standard)",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                eprint(
+                                    "Error: --cascade requires comma-separated algorithms "
+                                    "(e.g., --cascade --algorithm aes-256-gcm,chacha20-poly1305) "
+                                    "or a preset (e.g., --cascade=standard)",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
                         elif args.cascade in CASCADE_PRESETS:
                             # Preset mode
                             cipher_names = CASCADE_PRESETS[args.cascade]
@@ -11021,44 +15956,40 @@ def main_with_args(args=None):
                                     f"Using cascade preset '{args.cascade}': {' → '.join(cipher_names)}"
                                 )
                         else:
-                            if not args.quiet:
-                                available_presets = ", ".join(CASCADE_PRESETS.keys())
-                                eprint(
-                                    f"Error: Unknown cascade preset '{args.cascade}'. "
-                                    f"Available: {available_presets}",
-                                    file=sys.stderr,
-                                )
-                            return 1
+                            available_presets = ", ".join(CASCADE_PRESETS.keys())
+                            eprint(
+                                f"Error: Unknown cascade preset '{sanitize_for_display(str(args.cascade))[:80]}'. "
+                                f"Available: {available_presets}",
+                                file=sys.stderr,
+                            )
+                            raise _DispatchFailed()
 
                         # Validate minimum 2 ciphers
                         if len(cipher_names) < 2:
-                            if not args.quiet:
-                                eprint(
-                                    "Error: Cascade mode requires at least 2 ciphers",
-                                    file=sys.stderr,
-                                )
-                            return 1
+                            eprint(
+                                "Error: Cascade mode requires at least 2 ciphers",
+                                file=sys.stderr,
+                            )
+                            raise _DispatchFailed()
 
                         # Validate that all ciphers exist and are available
                         for cipher_name in cipher_names:
                             if not registry.exists(cipher_name):
                                 available = ", ".join(registry.list_names())
-                                if not args.quiet:
-                                    eprint(
-                                        f"Error: Unknown cipher '{cipher_name}'. "
-                                        f"Available: {available}",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                eprint(
+                                    f"Error: Unknown cipher '{sanitize_for_display(cipher_name)[:80]}'. "
+                                    f"Available: {available}",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
 
                             if not registry.is_available(cipher_name):
-                                if not args.quiet:
-                                    eprint(
-                                        f"Error: Cipher '{cipher_name}' not available. "
-                                        "Install required dependencies.",
-                                        file=sys.stderr,
-                                    )
-                                return 1
+                                eprint(
+                                    f"Error: Cipher '{sanitize_for_display(cipher_name)[:80]}' not available. "
+                                    "Install required dependencies.",
+                                    file=sys.stderr,
+                                )
+                                raise _DispatchFailed()
 
                         # Run diversity validation (if not disabled)
                         if not getattr(args, "no_diversity_check", False):
@@ -11104,13 +16035,12 @@ def main_with_args(args=None):
 
                                 # Abort if errors or strict mode with warnings
                                 if has_error or (strict_mode and has_warning):
-                                    if not args.quiet:
-                                        eprint(
-                                            "\nCascade diversity validation failed. "
-                                            "Use --no-diversity-check to bypass.",
-                                            file=sys.stderr,
-                                        )
-                                    return 1
+                                    eprint(
+                                        "\nCascade diversity validation failed. "
+                                        "Use --no-diversity-check to bypass.",
+                                        file=sys.stderr,
+                                    )
+                                    raise _DispatchFailed()
 
                             except ImportError:
                                 # Validator not available, skip
@@ -11185,6 +16115,7 @@ def main_with_args(args=None):
 
                 # Handle steganography if requested
                 if success and hasattr(args, "stego_hide") and args.stego_hide:
+                    encrypted_data = None
                     try:
                         # Get steganography plugin
                         stego_plugin = _get_steganography_plugin(quiet=args.quiet)
@@ -11218,13 +16149,19 @@ def main_with_args(args=None):
 
                             if result.success:
                                 if not args.quiet:
-                                    eprint(f"Data successfully hidden in image: {output_file}")
+                                    eprint(
+                                        f"Data successfully hidden in image: {sanitize_for_display(str(output_file))}"
+                                    )
                             else:
-                                eprint(f"Steganography error: {result.message}")
-                                return 1
+                                eprint(
+                                    f"Steganography error: {sanitize_for_display(str(result.message))}"
+                                )
+                                _report_output_after_failed_hide(output_file, encrypted_data)
+                                raise _DispatchFailed()
                     except Exception as e:
-                        eprint(f"Steganography error: {e}")
-                        return 1
+                        eprint(f"Steganography error: {sanitize_for_display(str(e))}")
+                        _report_output_after_failed_hide(output_file, encrypted_data)
+                        raise _DispatchFailed()
 
             if success:
                 # Feature #2: wrap the finished file in ASCII armor if requested.
@@ -11242,7 +16179,7 @@ def main_with_args(args=None):
                         "encryption_completed",
                         "info",
                         {
-                            "input_file": str(args.input),
+                            "input_file": str(getattr(args, "_original_input", None) or args.input),
                             "output_file": str(output_file),
                             "algorithm": (
                                 args.algorithm.value
@@ -11256,7 +16193,24 @@ def main_with_args(args=None):
                 if not args.quiet:
                     # Skip leading newline for stdout/stderr to avoid blank line
                     prefix = "" if output_file in ("/dev/stdout", "/dev/stderr") else "\n"
-                    eprint(f"{prefix}File encrypted successfully: {output_file}")
+                    eprint(
+                        f"{prefix}File encrypted successfully: {sanitize_for_display(str(output_file))}"
+                    )
+                if getattr(args, "json", False):
+                    from .json_output import emit_json
+
+                    emit_json(
+                        {
+                            "action": "encrypt",
+                            "input": args.input,
+                            "output": output_file,
+                            "algorithm": (
+                                args.algorithm.value
+                                if hasattr(getattr(args, "algorithm", None), "value")
+                                else str(getattr(args, "algorithm", None))
+                            ),
+                        }
+                    )
 
                     # The generated password was disclosed BEFORE the
                     # encryption ran (gitlab#152). Disclosing it here, as
@@ -11268,10 +16222,8 @@ def main_with_args(args=None):
                     # nothing from scrollback, a pipe, or a log.
 
                 # If shredding was requested and encryption was successful
-                if args.shred and not args.overwrite:
-                    if not args.quiet:
-                        eprint("Shredding the original file as requested...")
-                    secure_shred_file(args.input, args.shred_passes, args.quiet)
+                # gitlab#349: also skips (loudly) when -o names the input.
+                _shred_input_after_success(args, args.output)
 
                 # Keep LAST in this block: post-processing above (armor
                 # rewrite, audit log, shred) can still fail, and those
@@ -11296,13 +16248,26 @@ def main_with_args(args=None):
                 sys.exit(1)
 
         elif args.action == "decrypt":
+            # (--json output-path validation happens in the early guard,
+            # before password resolution - gitlab#270 F2.)
             # Check if asymmetric mode by reading metadata
             try:
                 import base64
                 import json
 
                 with open(args.input, "rb") as f:
-                    content = f.read()
+                    # gitlab#339: only the header is needed here, never the
+                    # payload; the header itself has no size limit on this line.
+                    content = _read_header_for_asymmetric_probe(f)
+                    # gitlab#427: a recipient-mode file written with
+                    # --hidden-header has no plain header to look at. Its
+                    # header is peeled here - with the second password for a
+                    # keyed one - so that the file takes the recipient-mode
+                    # route below; it used to fall through to the password
+                    # path, which has no password for it.
+                    content = _peeled_detection_prefix(
+                        args.input, content, _hidden_second_password, _hidden_for_decrypt(args)
+                    )
                     # Check if it's the new format: base64(metadata):base64(data)
                     if b":" in content:
                         colon_pos = content.index(b":")
@@ -11323,162 +16288,303 @@ def main_with_args(args=None):
                                 # Note: key_identity should already be set by auto-detection
                                 if not hasattr(args, "key_identity") or not args.key_identity:
                                     eprint(
-                                        "ERROR: No matching identity found. This should not happen after auto-detection.",
+                                        _NO_IDENTITY_FOR_RECIPIENT_FILE,
                                         file=sys.stderr,
                                     )
                                     sys.exit(1)
 
-                                # First load identity metadata to check protection level
-                                recipient_metadata = store.get_by_name(
-                                    args.key_identity, load_private_keys=False
-                                )
-                                if recipient_metadata is None:
-                                    eprint(
-                                        f"ERROR: Identity '{args.key_identity}' not found ❌",
-                                        file=sys.stderr,
+                                # gitlab#349: settle the output path BEFORE any
+                                # credential prompt. Without -o the name is
+                                # derived from the basename and the path is
+                                # reserved atomically (O_EXCL|O_NOFOLLOW), so an
+                                # existing file, a dangling symlink or a
+                                # race-planted entry refuses the run up front.
+                                reserved_output = None
+                                # gitlab#350: an armored input was rebound to its
+                                # de-armored temp copy; the user's file decides
+                                # the in-place target and the derived name.
+                                source_input = getattr(args, "_original_input", None) or args.input
+                                if args.overwrite:
+                                    output_file = source_input
+                                elif args.output:
+                                    output_file = args.output
+                                    reserved_output = _claimed_reservation_for(args, output_file)
+                                else:
+                                    output_file = _asymmetric_derived_output(source_input)
+                                    # 1.4 line (gitlab#423): release 1.4.9 wrote over a file at the
+                                    # derived name; the user's own single-named regular file is
+                                    # replaced as there, everything else stays refused
+                                    _replaces_derived = _claim_replaceable_derived_output(
+                                        args, output_file
                                     )
-                                    sys.exit(1)
-
-                                # Determine if passphrase is needed
-                                from .identity_protection import ProtectionLevel
-
-                                recipient_passphrase = None
-                                if (
-                                    not recipient_metadata.protection
-                                    or recipient_metadata.protection.level
-                                    != ProtectionLevel.HSM_ONLY
-                                ):
-                                    recipient_passphrase = getpass.getpass(
-                                        f"Passphrase for identity '{args.key_identity}': "
+                                    reserve_error = (
+                                        None
+                                        if _replaces_derived
+                                        else _reserve_output_path(output_file)
                                     )
+                                    if reserve_error:
+                                        _report_asymmetric_output_error(
+                                            args, output_file, reserve_error
+                                        )
+                                        sys.exit(1)
+                                    if not _replaces_derived:
+                                        reserved_output = output_file
+                                        # Any exit before success (wrong passphrase,
+                                        # missing sender, Ctrl-C) must not leave the
+                                        # empty reservation behind, or the retry
+                                        # would be refused with "exists".
+                                        temp_files_to_cleanup.append(reserved_output)
 
-                                # Clear passphrase prompt line immediately in quiet mode
-                                if args.quiet and recipient_passphrase:
-                                    sys.stderr.write("\033[F\033[K")
-                                    sys.stderr.flush()
-
+                                completed = False
                                 try:
-                                    recipient = store.get_by_name(
-                                        args.key_identity,
-                                        passphrase=recipient_passphrase,
-                                        load_private_keys=True,
+                                    # First load identity metadata to check protection level
+                                    recipient_metadata = store.get_by_name(
+                                        args.key_identity, load_private_keys=False
                                     )
-                                    if recipient is None:
+                                    if recipient_metadata is None:
                                         eprint(
                                             f"ERROR: Identity '{args.key_identity}' not found ❌",
                                             file=sys.stderr,
                                         )
                                         sys.exit(1)
-                                except Exception as e:
-                                    error_msg = (
-                                        f"ERROR: Failed to load identity '{args.key_identity}'"
-                                    )
-                                    if str(e):
-                                        error_msg += f": {e}"
-                                    error_msg += " ❌"
-                                    eprint(error_msg, file=sys.stderr)
-                                    sys.exit(1)
-                                finally:
-                                    # Clean up passphrase from memory
-                                    if "recipient_passphrase" in locals() and recipient_passphrase:
-                                        from .secure_memory import secure_memzero
 
-                                        secure_memzero(recipient_passphrase)
+                                    # Determine if passphrase is needed
+                                    from .identity_protection import ProtectionLevel
 
-                                # Load sender public key for verification
-                                sender_public_key = None
-                                skip_verification = getattr(args, "skip_verification", False)
-
-                                if not skip_verification:
-                                    if hasattr(args, "verify_from") and args.verify_from:
-                                        sender = store.get_by_name(
-                                            args.verify_from,
-                                            passphrase=None,
-                                            load_private_keys=False,
+                                    recipient_passphrase = None
+                                    if (
+                                        not recipient_metadata.protection
+                                        or recipient_metadata.protection.level
+                                        != ProtectionLevel.HSM_ONLY
+                                    ):
+                                        recipient_passphrase = _prompt_password(
+                                            f"Passphrase for identity '{sanitize_for_display(str(args.key_identity))}': "
                                         )
-                                        if sender is None:
+
+                                    # Clear passphrase prompt line immediately in quiet mode
+                                    if args.quiet and recipient_passphrase:
+                                        sys.stderr.write("\033[F\033[K")
+                                        sys.stderr.flush()
+
+                                    try:
+                                        recipient = store.get_by_name(
+                                            args.key_identity,
+                                            passphrase=recipient_passphrase,
+                                            load_private_keys=True,
+                                        )
+                                        if recipient is None:
                                             eprint(
-                                                f"ERROR: Sender identity '{args.verify_from}' not found ❌",
+                                                f"ERROR: Identity '{args.key_identity}' not found ❌",
                                                 file=sys.stderr,
                                             )
                                             sys.exit(1)
-                                        sender_public_key = sender.signing_public_key
-                                    else:
-                                        # Try to load sender from metadata
-                                        sender_key_id = (
-                                            metadata.get("asymmetric", {})
-                                            .get("sender", {})
-                                            .get("key_id")
-                                        )
-                                        if sender_key_id:
-                                            sender = store.get_by_fingerprint(
-                                                sender_key_id,
+                                    except Exception as e:
+                                        error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(args.key_identity))}'"
+                                        if str(e):
+                                            error_msg += f": {sanitize_for_display(str(e))}"
+                                        error_msg += " ❌"
+                                        eprint(error_msg, file=sys.stderr)
+                                        sys.exit(1)
+                                    finally:
+                                        # Clean up passphrase from memory
+                                        if (
+                                            "recipient_passphrase" in locals()
+                                            and recipient_passphrase
+                                        ):
+                                            from .secure_memory import secure_memzero
+
+                                            secure_memzero(recipient_passphrase)
+
+                                    # Load sender public key for verification
+                                    sender_public_key = None
+                                    sender_signing_algorithm = None  # gitlab#413
+                                    sender_display_name = None
+                                    skip_verification = getattr(args, "skip_verification", False)
+
+                                    if not skip_verification:
+                                        if hasattr(args, "verify_from") and args.verify_from:
+                                            sender = store.get_by_name(
+                                                args.verify_from,
                                                 passphrase=None,
                                                 load_private_keys=False,
                                             )
-                                            if sender:
-                                                sender_public_key = sender.signing_public_key
-
-                                # Determine output file
-                                if args.overwrite:
-                                    output_file = args.input
-                                elif args.output:
-                                    output_file = args.output
-                                else:
-                                    output_file = (
-                                        args.input.rsplit(".", 1)[0]
-                                        if "." in args.input
-                                        else args.input + ".dec"
-                                    )
-
-                                # Decrypt
-                                try:
-                                    plaintext = decrypt_file_asymmetric(
-                                        input_file=args.input,
-                                        output_file=output_file,
-                                        recipient=recipient,
-                                        sender_public_key=sender_public_key,
-                                        skip_verification=skip_verification,
-                                        quiet=args.quiet,
-                                        progress=args.progress,
-                                        verbose=args.verbose,
-                                        hidden_header=_hidden_for_decrypt(args),
-                                        second_password=_hidden_second_password,
-                                        allow_high_kdf_cost=getattr(
-                                            args, "allow_high_kdf_cost", False
-                                        ),
-                                    )
-
-                                    try:
-                                        if not args.quiet:
-                                            eprint("\nAsymmetric decryption successful! ✅")
-                                            # Show decrypted content as last line with blank line before
-                                            eprint()
-                                            print(plaintext.decode("utf-8", errors="replace"))
-                                        else:
-                                            # In quiet mode, show only decrypted content
-                                            print(plaintext.decode("utf-8", errors="replace"))
-
-                                        # Shred original if requested
-                                        if args.shred:
-                                            secure_shred_file(
-                                                args.input,
-                                                args.shred_passes,
-                                                args.quiet,
+                                            if sender is None:
+                                                eprint(
+                                                    f"ERROR: Sender identity '{sanitize_for_display(str(args.verify_from))}' not found ❌",
+                                                    file=sys.stderr,
+                                                )
+                                                sys.exit(1)
+                                            sender_public_key = sender.signing_public_key
+                                            sender_display_name = getattr(sender, "name", None)
+                                            sender_signing_algorithm = getattr(
+                                                sender, "signing_algorithm", None
                                             )
-                                    finally:
-                                        # Clean up plaintext from memory
-                                        from .secure_memory import secure_memzero
+                                        else:
+                                            # Try to load sender from metadata
+                                            sender_key_id = (
+                                                metadata.get("asymmetric", {})
+                                                .get("sender", {})
+                                                .get("key_id")
+                                            )
+                                            if sender_key_id:
+                                                sender = store.get_by_fingerprint(
+                                                    sender_key_id,
+                                                    passphrase=None,
+                                                    load_private_keys=False,
+                                                )
+                                                if sender:
+                                                    sender_public_key = sender.signing_public_key
+                                                    sender_display_name = getattr(
+                                                        sender, "name", None
+                                                    )
+                                                    sender_signing_algorithm = getattr(
+                                                        sender, "signing_algorithm", None
+                                                    )
 
-                                        secure_memzero(plaintext)
+                                    # Determine output file
+                                    # gitlab#349: the output path is settled above
+                                    # (before the passphrase prompt); ``reserved``
+                                    # names a file this run created and must drop
+                                    # again if decryption fails.
 
+                                    # gitlab#350: the reservation is re-opened by path
+                                    # for the write; refuse one that was swapped since.
+                                    if reserved_output is not None:
+                                        swap_error = _check_reserved_output(reserved_output)
+                                        if swap_error:
+                                            _refuse_swapped_reserved_output(
+                                                args, reserved_output, swap_error
+                                            )
+                                            sys.exit(1)
+
+                                    # gitlab#415: an ARMORED file decrypted in place. args.input is the
+                                    # de-armored temporary copy, so for the core this is a write to another
+                                    # file - and the user's only ciphertext was truncated and rewritten in
+                                    # place. The plaintext is staged beside it (exclusive, no link followed,
+                                    # owner-only), synced and renamed over it; a failed run leaves the
+                                    # armored file as it was.
+                                    _in_place_stage = None
+                                    _fallback_copy = None
+                                    if args.overwrite and source_input != args.input:
+                                        _in_place_stage = _stage_in_place_plaintext(output_file)
+                                        if _in_place_stage:
+                                            temp_files_to_cleanup.append(_in_place_stage)
+                                        else:
+                                            # Written through: until the write is done the
+                                            # de-armored copy is the only complete ciphertext.
+                                            # It leaves the cleanup list now, so that no exit -
+                                            # an error, a signal - removes it while the user's
+                                            # file is half written.
+                                            _fallback_copy = args.input
+                                            if _fallback_copy in temp_files_to_cleanup:
+                                                temp_files_to_cleanup.remove(_fallback_copy)
+                                            _in_place_fallback[0] = _FallbackWrite(
+                                                output_file, _fallback_copy
+                                            )
+                                    # Decrypt
+                                    try:
+                                        # gitlab#321: the return value (a bytes copy of the
+                                        # plaintext) is not bound: the output file is the
+                                        # plaintext's only destination.
+                                        decrypt_file_asymmetric(
+                                            input_file=args.input,
+                                            output_file=_in_place_stage or output_file,
+                                            recipient=recipient,
+                                            sender_public_key=sender_public_key,
+                                            sender_signing_algorithm=sender_signing_algorithm,
+                                            sender_display_name=sender_display_name,
+                                            skip_verification=skip_verification,
+                                            quiet=args.quiet,
+                                            progress=args.progress,
+                                            verbose=args.verbose,
+                                            hidden_header=_hidden_for_decrypt(args),
+                                            second_password=_hidden_second_password,
+                                            allow_high_kdf_cost=getattr(
+                                                args, "allow_high_kdf_cost", False
+                                            ),
+                                        )
+                                        if _in_place_stage:
+                                            _install_in_place_plaintext(
+                                                _in_place_stage, output_file
+                                            )
+                                            temp_files_to_cleanup.remove(_in_place_stage)
+                                        try:
+                                            # synced, marked complete, and only then the copy is removed
+                                            _complete_fallback_write(args, _in_place_fallback[0])
+                                        except Exception:
+                                            pass  # a failing message must not end a completed run
+                                    except BaseException as e:
+                                        # Neither a part nor - after an interrupt between the write and
+                                        # the rename - a complete copy of the plaintext is left beside
+                                        # the user's file, or plainly unlinked: it is overwritten first.
+                                        _discard_in_place_stage(
+                                            _in_place_stage, temp_files_to_cleanup
+                                        )
+                                        _written = (
+                                            _fallback_copy is not None
+                                            and _replacement_was_written(e)
+                                        )
+                                        # After a write-through was attempted the run ends HERE, whatever
+                                        # happens while it is reported: an error raised by a message (a
+                                        # closed stderr) must never fall through to another decryption
+                                        # route below.
+                                        try:
+                                            if _written:
+                                                # Only the mode change after the write failed: the file
+                                                # holds the complete plaintext, so the run succeeded (as
+                                                # rekey says).
+                                                _complete_fallback_write(
+                                                    args, _in_place_fallback[0]
+                                                )
+                                                _fallback_note(
+                                                    args,
+                                                    f"{sanitize_for_display(str(output_file))} was decrypted in place, "
+                                                    "but its permissions could not be set; check the mode of the file.",
+                                                    error=False,
+                                                )
+                                            else:
+                                                _settle_fallback_ciphertext_copy(
+                                                    args,
+                                                    _in_place_fallback[0],
+                                                    interrupted=not isinstance(e, Exception),
+                                                )
+                                        except Exception:
+                                            if _fallback_copy is not None and not _written:
+                                                sys.exit(1)
+                                        if not _written:
+                                            if not isinstance(e, Exception):
+                                                raise  # an interrupt or an exit keeps its meaning
+                                            try:
+                                                _report_asymmetric_decrypt_failure(args, e)
+                                            finally:
+                                                sys.exit(1)
+                                    # gitlab#349: the reservation IS the result now.
+                                    # Commit it before anything else can fail, so no
+                                    # exit cleanup or discard can ever touch it.
+                                    if reserved_output in temp_files_to_cleanup:
+                                        temp_files_to_cleanup.remove(reserved_output)
+                                    completed = True
+                                    _reserved_outputs.clear()  # gitlab#359: committed
+                                    try:
+                                        # gitlab#321: the plaintext was written to
+                                        # output_file; it is never echoed to stdout.
+                                        _report_asymmetric_decrypt_success(args, output_file)
+                                        _shred_input_after_success(args, output_file)
+                                    except Exception as e:
+                                        eprint(
+                                            "WARNING: post-processing after a successful decryption "
+                                            f"failed: {sanitize_for_display(str(e) or type(e).__name__)}; "
+                                            f"the plaintext was written to "
+                                            f"{sanitize_for_display(output_file)} and was kept."
+                                        )
+                                        sys.exit(1)
                                     sys.exit(0)
-                                except Exception as e:
-                                    eprint(
-                                        f"ERROR: Asymmetric decryption failed: {e}",
-                                        file=sys.stderr,
-                                    )
-                                    sys.exit(1)
+                                finally:
+                                    # gitlab#349: a wrong passphrase, a missing sender or Ctrl-C
+                                    # must not leave the empty reservation behind (the retry
+                                    # would be refused with "exists").
+                                    if not completed:
+                                        _discard_reserved_output(reserved_output)
                         except Exception:
                             # Not asymmetric format, continue with normal decryption
                             pass
@@ -11500,7 +16606,7 @@ def main_with_args(args=None):
                             # Note: key_identity should already be set by auto-detection
                             if not hasattr(args, "key_identity") or not args.key_identity:
                                 eprint(
-                                    "ERROR: No matching identity found. This should not happen after auto-detection.",
+                                    _NO_IDENTITY_FOR_RECIPIENT_FILE,
                                     file=sys.stderr,
                                 )
                                 sys.exit(1)
@@ -11524,8 +16630,8 @@ def main_with_args(args=None):
                                 not recipient_metadata.protection
                                 or recipient_metadata.protection.level != ProtectionLevel.HSM_ONLY
                             ):
-                                recipient_passphrase = getpass.getpass(
-                                    f"Passphrase for identity '{args.key_identity}': "
+                                recipient_passphrase = _prompt_password(
+                                    f"Passphrase for identity '{sanitize_for_display(str(args.key_identity))}': "
                                 )
 
                             # Clear passphrase prompt line immediately in quiet mode
@@ -11546,9 +16652,9 @@ def main_with_args(args=None):
                                     )
                                     sys.exit(1)
                             except Exception as e:
-                                error_msg = f"ERROR: Failed to load identity '{args.key_identity}'"
+                                error_msg = f"ERROR: Failed to load identity '{sanitize_for_display(str(args.key_identity))}'"
                                 if str(e):
-                                    error_msg += f": {e}"
+                                    error_msg += f": {sanitize_for_display(str(e))}"
                                 error_msg += " ❌"
                                 eprint(error_msg, file=sys.stderr)
                                 sys.exit(1)
@@ -11561,6 +16667,8 @@ def main_with_args(args=None):
 
                             # Load sender public key for verification
                             sender_public_key = None
+                            sender_signing_algorithm = None  # gitlab#413
+                            sender_display_name = None
                             skip_verification = getattr(args, "skip_verification", False)
 
                             if not skip_verification:
@@ -11572,11 +16680,15 @@ def main_with_args(args=None):
                                     )
                                     if sender is None:
                                         eprint(
-                                            f"ERROR: Sender identity '{args.verify_from}' not found ❌",
+                                            f"ERROR: Sender identity '{sanitize_for_display(str(args.verify_from))}' not found ❌",
                                             file=sys.stderr,
                                         )
                                         sys.exit(1)
                                     sender_public_key = sender.signing_public_key
+                                    sender_display_name = getattr(sender, "name", None)
+                                    sender_signing_algorithm = getattr(
+                                        sender, "signing_algorithm", None
+                                    )
                                 else:
                                     # Try to load sender from metadata
                                     sender_key_id = (
@@ -11592,6 +16704,10 @@ def main_with_args(args=None):
                                         )
                                         if sender:
                                             sender_public_key = sender.signing_public_key
+                                            sender_display_name = getattr(sender, "name", None)
+                                            sender_signing_algorithm = getattr(
+                                                sender, "signing_algorithm", None
+                                            )
                                         else:
                                             eprint(
                                                 f"WARNING: Sender with fingerprint {sender_key_id} not found in store",
@@ -11604,31 +16720,72 @@ def main_with_args(args=None):
                                             sys.exit(1)
 
                             # Determine output file
+                            # gitlab#350: the user's file, not the de-armored temp copy
+                            source_input = getattr(args, "_original_input", None) or args.input
+                            reserved_output = None
                             if args.overwrite:
-                                output_file = args.input
-                                temp_dir = os.path.dirname(os.path.abspath(args.input))
+                                output_file = source_input
+                                temp_dir = os.path.dirname(os.path.abspath(source_input))
                                 temp_suffix = f".{__import__('uuid').uuid4().hex[:12]}.tmp"
                                 temp_output = os.path.join(
-                                    temp_dir, os.path.basename(args.input) + temp_suffix
+                                    temp_dir, os.path.basename(source_input) + temp_suffix
                                 )
+                                # gitlab#415: created here - exclusively, without
+                                # following a link, owner-only - instead of by the
+                                # writer's plain open; re-checked below like every
+                                # other reservation, removed on any failed exit.
+                                reserve_error = _reserve_output_path(temp_output)
+                                if reserve_error:
+                                    _report_asymmetric_output_error(
+                                        args, temp_output, reserve_error
+                                    )
+                                    sys.exit(1)
+                                temp_files_to_cleanup.append(temp_output)
+                                reserved_output = temp_output
                             elif args.output:
                                 output_file = args.output
                                 temp_output = output_file
+                                reserved_output = _claimed_reservation_for(args, output_file)
                             else:
-                                # Remove .enc extension if present
-                                if args.input.endswith(".enc"):
-                                    output_file = args.input[:-4]
-                                else:
-                                    output_file = args.input + ".dec"
+                                output_file = _asymmetric_derived_output(source_input)
+                                # 1.4 line (gitlab#423): release 1.4.9 wrote over a file at the
+                                # derived name; the user's own single-named regular file is
+                                # replaced as there, everything else stays refused
+                                _replaces_derived = _claim_replaceable_derived_output(
+                                    args, output_file
+                                )
+                                reserve_error = (
+                                    None if _replaces_derived else _reserve_output_path(output_file)
+                                )
+                                if reserve_error:
+                                    _report_asymmetric_output_error(
+                                        args, output_file, reserve_error
+                                    )
+                                    sys.exit(1)
+                                if not _replaces_derived:
+                                    temp_files_to_cleanup.append(output_file)
+                                    reserved_output = output_file
                                 temp_output = output_file
+
+                            # gitlab#350: refuse a reservation swapped since it was made
+                            if reserved_output is not None:
+                                swap_error = _check_reserved_output(reserved_output)
+                                if swap_error:
+                                    _refuse_swapped_reserved_output(
+                                        args, reserved_output, swap_error
+                                    )
+                                    sys.exit(1)
 
                             # Decrypt
                             try:
-                                plaintext = decrypt_file_asymmetric(
+                                # gitlab#321: return value (plaintext copy) not bound.
+                                decrypt_file_asymmetric(
                                     input_file=args.input,
                                     output_file=temp_output,
                                     recipient=recipient,
                                     sender_public_key=sender_public_key,
+                                    sender_signing_algorithm=sender_signing_algorithm,
+                                    sender_display_name=sender_display_name,
                                     skip_verification=skip_verification,
                                     quiet=args.quiet,
                                     progress=args.progress,
@@ -11643,40 +16800,33 @@ def main_with_args(args=None):
                                     import shutil
 
                                     shutil.move(temp_output, output_file)
-
-                                try:
-                                    if not args.quiet:
-                                        eprint("\nAsymmetric decryption successful! ✅")
-                                        # Show decrypted content as last line with blank line before
-                                        eprint()
-                                        print(plaintext.decode("utf-8", errors="replace"))
-                                    else:
-                                        # In quiet mode, show only decrypted content
-                                        print(plaintext.decode("utf-8", errors="replace"))
-
-                                    # Shred original if requested
-                                    if args.shred:
-                                        from .crypt_utils import shred_file
-
-                                        shred_file(args.input, passes=args.shred_passes)
-                                finally:
-                                    # Clean up plaintext from memory
-                                    from .secure_memory import secure_memzero
-
-                                    secure_memzero(plaintext)
-
-                                sys.exit(0)
-
+                                    if temp_output in temp_files_to_cleanup:
+                                        temp_files_to_cleanup.remove(temp_output)
                             except Exception as e:
-                                eprint(
-                                    f"ERROR: Asymmetric decryption failed: {e}",
-                                    file=sys.stderr,
-                                )
+                                _report_asymmetric_decrypt_failure(args, e)
                                 if args.debug:
                                     import traceback
 
                                     traceback.print_exc()
                                 sys.exit(1)
+                            # gitlab#349: commit the result before post-processing.
+                            if output_file in temp_files_to_cleanup:
+                                temp_files_to_cleanup.remove(output_file)
+                            _reserved_outputs.clear()  # gitlab#359: committed
+                            try:
+                                # gitlab#321: the plaintext was written to
+                                # output_file; it is never echoed to stdout.
+                                _report_asymmetric_decrypt_success(args, output_file)
+                                _shred_input_after_success(args, output_file)
+                            except Exception as e:
+                                eprint(
+                                    "WARNING: post-processing after a successful decryption "
+                                    f"failed: {sanitize_for_display(str(e) or type(e).__name__)}; "
+                                    f"the plaintext was written to "
+                                    f"{sanitize_for_display(output_file)} and was kept."
+                                )
+                                sys.exit(1)
+                            sys.exit(0)
 
             except (json.JSONDecodeError, FileNotFoundError, KeyError):
                 # Not asymmetric or can't read metadata - continue with symmetric decryption
@@ -11798,13 +16948,32 @@ def main_with_args(args=None):
                     if args.verbose:
                         eprint(f"Warning: Could not check file for deprecated algorithms: {e}")
             if args.overwrite:
-                output_file = args.input
+                # gitlab#415 (as gitlab#350 did for the asymmetric branches):
+                # the file to overwrite is the one the user named. For an
+                # ASCII-armored input args.input is the de-armored temporary
+                # copy - the plaintext was written beside that copy in the
+                # temp directory and renamed over it, the user's file stayed
+                # encrypted and the run reported success.
+                overwrite_target = getattr(args, "_original_input", None) or args.input
+                output_file = overwrite_target
                 # Create a temporary file for the decryption
-                temp_dir = os.path.dirname(os.path.abspath(args.input))
+                temp_dir = os.path.dirname(os.path.abspath(overwrite_target))
                 temp_suffix = f".{uuid.uuid4().hex[:12]}.tmp"
                 temp_output = os.path.join(
-                    temp_dir, f".{os.path.basename(args.input)}{temp_suffix}"
+                    temp_dir, f".{os.path.basename(overwrite_target)}{temp_suffix}"
                 )
+                # gitlab#415 review: created here - exclusively, without
+                # following a link, owner-only - before the first plaintext
+                # byte, instead of by the writer's plain open (umask mode,
+                # through a planted link). The mode of the user's file is
+                # applied after the write, as before.
+                _temp_reserve_error = _reserve_output_path(temp_output)
+                if _temp_reserve_error:
+                    eprint(
+                        "Error: the temporary file for --overwrite could not be created "
+                        f"beside the input: {_temp_reserve_error}"
+                    )
+                    sys.exit(1)
 
                 # Add to cleanup list
                 temp_files_to_cleanup.append(temp_output)
@@ -11864,14 +17033,21 @@ def main_with_args(args=None):
                                     if not args.quiet:
                                         eprint(f"Extracted {len(encrypted_data)} bytes from image")
                                 else:
-                                    eprint(f"Steganography extraction error: {result.message}")
-                                    return 1
+                                    eprint(
+                                        f"Steganography extraction error: {sanitize_for_display(str(result.message))}"
+                                    )
+                                    raise _DispatchFailed()
                         except Exception as e:
-                            eprint(f"Steganography extraction error: {e}")
-                            return 1
+                            eprint(
+                                f"Steganography extraction error: {sanitize_for_display(str(e))}"
+                            )
+                            raise _DispatchFailed()
 
                     # Get original file permissions before doing anything
-                    original_permissions = get_file_permissions(actual_input_file)
+                    # (of the user's file where the input is a de-armored copy)
+                    original_permissions = get_file_permissions(
+                        overwrite_target if overwrite_target != args.input else actual_input_file
+                    )
 
                     # Handle PQC key operations for decryption
                     pqc_private_key = None
@@ -11917,7 +17093,7 @@ def main_with_args(args=None):
                                         keyfile_password = password
                                     else:
                                         # Ask for the keyfile password
-                                        keyfile_password = getpass.getpass(
+                                        keyfile_password = _prompt_password(
                                             "Enter password to decrypt the private key in keyfile: "
                                         ).encode()
 
@@ -11953,9 +17129,7 @@ def main_with_args(args=None):
                                                 "Successfully decrypted private key from keyfile"
                                             )
                                     except Exception as e:
-                                        eprint(
-                                            f"Error decrypting private key: {e}. Wrong password?"
-                                        )
+                                        eprint(_keyfile_unwrap_failure_text(e))
                                         eprint("Decryption may fail without a valid private key.")
                                         pqc_private_key = None
                                 else:
@@ -11983,17 +17157,12 @@ def main_with_args(args=None):
                         elif (
                             hasattr(args, "keystore_password_file") and args.keystore_password_file
                         ):
-                            try:
-                                with open(args.keystore_password_file, "r") as f:
-                                    keystore_password = f.read().strip()
-                            except Exception as e:
-                                if not args.quiet:
-                                    eprint(
-                                        f"Warning: Failed to read keystore password from file: {e}"
-                                    )
-                                    keystore_password = getpass.getpass("Enter keystore password: ")
+                            # gitlab#339: an unreadable file is handled by the helper.
+                            keystore_password = _keystore_password_from_file(
+                                args.keystore_password_file, args, decrypting=True
+                            )
                         else:
-                            keystore_password = getpass.getpass("Enter keystore password: ")
+                            keystore_password = _prompt_password("Enter keystore password: ")
 
                         # Determine key ID if not provided
                         key_id = getattr(args, "key_id", None)
@@ -12008,6 +17177,12 @@ def main_with_args(args=None):
                                 "If decryption fails, please specify the key ID with --key-id parameter."
                             )
 
+                        # gitlab#415: prompts sat between the reservation and
+                        # this write; the reservation must still be ours.
+                        _temp_swap_error = _check_reserved_output(temp_output)
+                        if _temp_swap_error:
+                            _refuse_swapped_reserved_output(args, temp_output, _temp_swap_error)
+                            sys.exit(1)
                         # Decrypt using keystore integration
                         success = decrypt_file_with_keystore(
                             actual_input_file,
@@ -12025,6 +17200,12 @@ def main_with_args(args=None):
                             second_password=_hidden_second_password,
                         )
                     else:
+                        # gitlab#415: prompts sat between the reservation and
+                        # this write; the reservation must still be ours.
+                        _temp_swap_error = _check_reserved_output(temp_output)
+                        if _temp_swap_error:
+                            _refuse_swapped_reserved_output(args, temp_output, _temp_swap_error)
+                            sys.exit(1)
                         # Use standard decryption
                         success = decrypt_file(
                             actual_input_file,
@@ -12048,8 +17229,11 @@ def main_with_args(args=None):
                             second_password=_hidden_second_password,
                         )
                     if success:
-                        # Apply the original permissions to the temp file
-                        os.chmod(temp_output, original_permissions)
+                        # gitlab#415: the owner bits of the ciphertext's mode only. A
+                        # .enc that arrived by scp or a checkout is commonly 0644, and
+                        # the full mode left the plaintext readable by everybody
+                        # (the recipient-mode path clamps likewise).
+                        os.chmod(temp_output, original_permissions & 0o700)
 
                         # Replace the original file with the decrypted file
                         os.replace(temp_output, output_file)
@@ -12057,13 +17241,18 @@ def main_with_args(args=None):
                         # Successful replacement means we don't need to clean
                         # up the temp file
                         temp_files_to_cleanup.remove(temp_output)
+                        # gitlab#349: --shred has nothing separate to wipe here;
+                        # say so instead of staying silent.
+                        _shred_input_after_success(args, output_file)
                     else:
                         # Clean up the temp file if it exists
                         if os.path.exists(temp_output):
                             os.remove(temp_output)
                             temp_files_to_cleanup.remove(temp_output)
-                except Exception as e:
-                    # Clean up the temp file in case of any error
+                except BaseException as e:
+                    # Clean up the temp file whatever ends the block: an error, an exit
+                    # or a failed branch that raises _DispatchFailed (no Exception) - the
+                    # latter two used to leave the temp file to the cleanup at exit
                     if os.path.exists(temp_output):
                         os.remove(temp_output)
                         if temp_output in temp_files_to_cleanup:
@@ -12114,7 +17303,7 @@ def main_with_args(args=None):
                                     keyfile_password = password
                                 else:
                                     # Ask for the keyfile password
-                                    keyfile_password = getpass.getpass(
+                                    keyfile_password = _prompt_password(
                                         "Enter password to decrypt the private key in keyfile: "
                                     ).encode()
 
@@ -12148,7 +17337,7 @@ def main_with_args(args=None):
                                     if not args.quiet:
                                         eprint("Successfully decrypted private key from keyfile")
                                 except Exception as e:
-                                    eprint(f"Error decrypting private key: {e}. Wrong password?")
+                                    eprint(_keyfile_unwrap_failure_text(e))
                                     eprint("Decryption may fail without a valid private key.")
                                     pqc_private_key = None
                             else:
@@ -12217,11 +17406,13 @@ def main_with_args(args=None):
                                 if not args.quiet:
                                     eprint(f"Extracted {len(encrypted_data)} bytes from image")
                             else:
-                                eprint(f"Steganography extraction error: {result.message}")
-                                return 1
+                                eprint(
+                                    f"Steganography extraction error: {sanitize_for_display(str(result.message))}"
+                                )
+                                raise _DispatchFailed()
                     except Exception as e:
-                        eprint(f"Steganography extraction error: {e}")
-                        return 1
+                        eprint(f"Steganography extraction error: {sanitize_for_display(str(e))}")
+                        raise _DispatchFailed()
 
                 # Check if we should use keystore integration
                 if hasattr(args, "keystore") and args.keystore:
@@ -12230,15 +17421,12 @@ def main_with_args(args=None):
                     if hasattr(args, "keystore_password") and args.keystore_password:
                         keystore_password = args.keystore_password
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
-                        try:
-                            with open(args.keystore_password_file, "r") as f:
-                                keystore_password = f.read().strip()
-                        except Exception as e:
-                            if not args.quiet:
-                                eprint(f"Warning: Failed to read keystore password from file: {e}")
-                                keystore_password = getpass.getpass("Enter keystore password: ")
+                        # gitlab#339: an unreadable file is handled by the helper.
+                        keystore_password = _keystore_password_from_file(
+                            args.keystore_password_file, args, decrypting=True
+                        )
                     else:
-                        keystore_password = getpass.getpass("Enter keystore password: ")
+                        keystore_password = _prompt_password("Enter keystore password: ")
 
                     # Determine key ID if not provided
                     key_id = getattr(args, "key_id", None)
@@ -12284,13 +17472,16 @@ def main_with_args(args=None):
                         second_password=_hidden_second_password,
                     )
                 if success:
+                    _reserved_outputs.clear()  # gitlab#359: the plaintext is committed
                     # Security audit log for successful decryption
                     if security_logger:
                         security_logger.log_event(
                             "decryption_completed",
                             "info",
                             {
-                                "input_file": str(args.input),
+                                "input_file": str(
+                                    getattr(args, "_original_input", None) or args.input
+                                ),
                                 "output_file": str(args.output),
                                 "service": "cli",
                             },
@@ -12299,13 +17490,24 @@ def main_with_args(args=None):
                     if not args.quiet:
                         # Skip leading newline for stdout/stderr to avoid blank line
                         prefix = "" if args.output in ("/dev/stdout", "/dev/stderr") else "\n"
-                        eprint(f"{prefix}File decrypted successfully: {args.output}")
+                        eprint(
+                            f"{prefix}File decrypted successfully: {sanitize_for_display(str(args.output))}"
+                        )
+                    if getattr(args, "json", False):
+                        from .json_output import emit_json
+
+                        emit_json(
+                            {
+                                "action": "decrypt",
+                                "input": getattr(args, "_original_input", None) or args.input,
+                                "output": args.output,
+                            }
+                        )
 
                 # If shredding was requested and decryption was successful
-                if args.shred and success:
-                    if not args.quiet:
-                        eprint("Shredding the encrypted file as requested...")
-                    secure_shred_file(args.input, args.shred_passes, args.quiet)
+                if success:
+                    # gitlab#349: also skips (loudly) when -o names the input.
+                    _shred_input_after_success(args, args.output)
             else:
                 # Handle PQC key operations for decryption to screen
                 pqc_private_key = None
@@ -12351,7 +17553,7 @@ def main_with_args(args=None):
                                     keyfile_password = password
                                 else:
                                     # Ask for the keyfile password
-                                    keyfile_password = getpass.getpass(
+                                    keyfile_password = _prompt_password(
                                         "Enter password to decrypt the private key in keyfile: "
                                     ).encode()
 
@@ -12385,7 +17587,7 @@ def main_with_args(args=None):
                                     if not args.quiet:
                                         eprint("Successfully decrypted private key from keyfile")
                                 except Exception as e:
-                                    eprint(f"Error decrypting private key: {e}. Wrong password?")
+                                    eprint(_keyfile_unwrap_failure_text(e))
                                     eprint("Decryption may fail without a valid private key.")
                                     pqc_private_key = None
                             else:
@@ -12412,15 +17614,12 @@ def main_with_args(args=None):
                     if hasattr(args, "keystore_password") and args.keystore_password:
                         keystore_password = args.keystore_password
                     elif hasattr(args, "keystore_password_file") and args.keystore_password_file:
-                        try:
-                            with open(args.keystore_password_file, "r") as f:
-                                keystore_password = f.read().strip()
-                        except Exception as e:
-                            if not args.quiet:
-                                eprint(f"Warning: Failed to read keystore password from file: {e}")
-                                keystore_password = getpass.getpass("Enter keystore password: ")
+                        # gitlab#339: an unreadable file is handled by the helper.
+                        keystore_password = _keystore_password_from_file(
+                            args.keystore_password_file, args, decrypting=True
+                        )
                     else:
-                        keystore_password = getpass.getpass("Enter keystore password: ")
+                        keystore_password = _prompt_password("Enter keystore password: ")
 
                     # Determine key ID if not provided
                     key_id = getattr(args, "key_id", None)
@@ -12475,6 +17674,15 @@ def main_with_args(args=None):
                         eprint(
                             "\nDecrypted successfully, but content is binary and cannot be displayed."
                         )
+                # gitlab#350: the screen is the plaintext's only destination,
+                # so the input is never shredded here -- but silently ignoring
+                # the flag is not acceptable either (printed regardless of
+                # --quiet, like every other --shred skip).
+                if getattr(args, "shred", False):
+                    eprint(
+                        "Note: --shred is ignored when decrypting to the screen; "
+                        "the input was not removed."
+                    )
 
         elif args.action == "rekey":
             # Re-encrypt file with a new password
@@ -12511,17 +17719,32 @@ def main_with_args(args=None):
                 use_xor = getattr(args, "use_xor_composition", False)
                 use_independent_xor = getattr(args, "independent_xor", False)
 
+                rekey_xor_mode = None
                 if use_independent_xor:
                     # Latest independent-XOR-only format (M2 decision 2026-07-10).
                     rekey_format_version = LATEST_STABLE_FORMAT_VERSION
                 elif use_xor:
                     rekey_format_version = 13  # Sequential XOR stays pinned at v13
+                    rekey_xor_mode = "sequential"  # gitlab#387
                 else:
-                    rekey_format_version = None  # Inherit from file
+                    rekey_format_version = None  # Inherit from file (and its topology)
+
+                # gitlab#415: an ASCII-armored input was de-armored into a
+                # temporary copy (args.input). Rekeyed "in place" - without
+                # -o, or with -o naming the input - that copy is rewritten and
+                # the result is armored again and installed over the user's
+                # file below; only then is the rekey reported as done.
+                _armored_original = getattr(args, "_original_input", None)
+                _rekey_output = getattr(args, "output", None)
+                _rearmor_in_place = bool(_armored_original) and (
+                    not _rekey_output or _same_existing_file(_rekey_output, _armored_original)
+                )
+                _rekey_problem = None
+                _rekey_outcome = {}
 
                 success = _rekey_file(
                     input_file=args.input,
-                    output_file=getattr(args, "output", None),
+                    output_file=None if _rearmor_in_place else _rekey_output,
                     old_password=password,
                     new_password=rekey_password,
                     quiet=args.quiet,
@@ -12539,6 +17762,17 @@ def main_with_args(args=None):
                     kdf_workers=getattr(args, "kdf_workers", None),
                     new_algorithm="cascade" if rekey_cascade_mode else new_algorithm,
                     new_format_version=rekey_format_version,
+                    # gitlab#387: format 13 alone would be written on the
+                    # independent path; --use-xor-composition means sequential.
+                    xor_mode=rekey_xor_mode,
+                    # ... and the topology the KDF configuration above was
+                    # prepared for, so a source swapped since the pre-flight
+                    # header read cannot get the other topology's rounds.
+                    expect_independent=_cli_single_pass_kdf_rounds(args),
+                    allow_drop_recovery=getattr(args, "allow_drop_recovery", False),
+                    allow_drop_second_factor=getattr(args, "allow_drop_second_factor", False),
+                    announce_completion=not _rearmor_in_place,
+                    outcome=_rekey_outcome,
                     cascade=rekey_cascade_mode,
                     cipher_names=rekey_cipher_names,
                     cascade_hash=rekey_cascade_hash,
@@ -12549,22 +17783,84 @@ def main_with_args(args=None):
                     pbkdf2_iterations=getattr(args, "pbkdf2_iterations", 0),
                 )
 
+                if success and _rearmor_in_place:
+                    _rekey_problem = _install_rearmored_rekey(args)
+                    if _rekey_problem is None:
+                        # what rekey_file left to the caller that installs
+                        if _rekey_outcome.get("previous_pepper") is not None:
+                            from .crypt_core import rekey_previous_pepper_note
+                            from .json_output import add_warning
+
+                            _pepper_note = rekey_previous_pepper_note(
+                                _rekey_outcome["previous_pepper"]
+                            )
+                            add_warning(_pepper_note)
+                            if not args.quiet:
+                                eprint(f"Note: {_pepper_note}")
+                        if not args.quiet:
+                            eprint("Rekey completed successfully.")
+                    else:
+                        # gitlab#414: the pepper stored for the file that was
+                        # not installed belongs to nothing
+                        if _rekey_outcome.get("created_peppers"):
+                            from .crypt_core import (
+                                rekey_delete_created_peppers,
+                                rekey_undeleted_pepper_text,
+                            )
+
+                            _undeleted = rekey_undeleted_pepper_text(
+                                rekey_delete_created_peppers(
+                                    pepper_plugin_instance, _rekey_outcome["created_peppers"]
+                                )
+                            )
+                            if _undeleted:
+                                _rekey_problem = f"{_rekey_problem} {_undeleted}"
+                        success = False
+                        # said under --quiet as well: the file still opens
+                        # with the password the user meant to retire
+                        eprint(f"Error: {_rekey_problem}")
+                elif success and _armored_original and not args.quiet:
+                    eprint(
+                        "Note: the input is ASCII-armored; the output is written in binary "
+                        "form (the armor command armors it)."
+                    )
+
                 if success:
                     exit_code = 0
+                    # gitlab#422: the rewrite is committed - the file opens with
+                    # the new password whatever happens after this line
+                    args._rekey_committed = True
                 else:
                     exit_code = 1
                     if not args.quiet:
                         eprint("Rekey operation failed.", file=sys.stderr)
+                if getattr(args, "json", False):
+                    from .json_output import emit_json, emit_json_error
+
+                    if success:
+                        # the file the user named, not the de-armored copy
+                        emit_json({"action": "rekey", "input": _armored_original or args.input})
+                    else:
+                        emit_json_error(_rekey_problem or "Rekey operation failed")
 
             except Exception as e:
                 exit_code = 1
-                if not args.quiet:
-                    if args.debug:
+                # gitlab#414: a refusal is the reason the user has to act on
+                # (gitlab#403) - shown under --quiet as well, and it is the
+                # --json error document.
+                _refused = crypt_errors.is_refusal(e)
+                if not args.quiet or _refused:
+                    if args.debug and not args.quiet:
                         import traceback
 
                         traceback.print_exc()
                     else:
                         eprint(f"Rekey failed: {e}", file=sys.stderr)
+                if getattr(args, "json", False):
+                    from .json_output import document_emitted, emit_json_error
+
+                    if not document_emitted():
+                        emit_json_error(str(e) if _refused else "Rekey operation failed")
 
         elif args.action == "shred":
             # Direct shredding of files or directories without
@@ -12575,7 +17871,15 @@ def main_with_args(args=None):
 
             if not matched_paths:
                 if not args.quiet:
-                    eprint(f"No files or directories match the pattern: {args.input}")
+                    eprint(
+                        f"No files or directories match the pattern: {sanitize_for_display(str(args.input))}"
+                    )
+                if getattr(args, "json", False):
+                    from .json_output import emit_json_error
+
+                    emit_json_error(
+                        f"No files or directories match the pattern: {sanitize_for_display(str(args.input))}"
+                    )
                 exit_code = 1
             else:
                 # If there are multiple files/dirs to shred, inform the user
@@ -12586,38 +17890,30 @@ def main_with_args(args=None):
 
                 # Process each matched path
                 for path in matched_paths:
+                    if _is_link_to_a_directory(path):
+                        # gitlab#421: "link/" is not a link for islink(), so
+                        # --recursive shredded the tree the link points to
+                        eprint(
+                            f"Error: {sanitize_for_display(str(path))} is a link to a "
+                            "directory; it is not followed. Nothing was removed."
+                        )
+                        overall_success = False
+                        continue
                     # Special handling for directories without recursive flag
                     if os.path.isdir(path) and not args.recursive:
-                        # Directory detected but recursive flag not provided
-                        if args.quiet:
-                            # In quiet mode, fail immediately without
-                            # confirmation
-                            if not args.quiet:
-                                eprint(
-                                    f"Error: {path} is a directory. "
-                                    f"Use --recursive to shred directories."
-                                )
+                        # gitlab#421: without --recursive nothing below a
+                        # directory is touched. The prompt used to promise
+                        # "only empty directories will be removed" and then
+                        # shredded the whole tree.
+                        if not _remove_empty_directory_only(path, args.quiet):
                             overall_success = False
-                            continue
-                        else:
-                            # Ask for confirmation since this is potentially
-                            # dangerous
-                            confirm_message = (
-                                f"WARNING: {path} is a directory but --recursive flag is not specified. "
-                                f"Only empty directories will be removed. Continue?"
-                            )
-                            if request_confirmation(confirm_message):
-                                success = secure_shred_file(path, args.shred_passes, args.quiet)
-                                if not success:
-                                    overall_success = False
-                            else:
-                                eprint(f"Skipping directory: {path}")
-                                continue
+                        continue
                     else:
                         # File or directory with recursive flag
                         if not args.quiet:
                             eprint(
-                                f"Securely shredding {'directory' if os.path.isdir(path) else 'file'}: {path}"
+                                f"Securely shredding {'directory' if os.path.isdir(path) else 'file'}: "
+                                f"{sanitize_for_display(str(path))}"
                             )
 
                         success = secure_shred_file(path, args.shred_passes, args.quiet)
@@ -12627,9 +17923,38 @@ def main_with_args(args=None):
                 # Set exit code to failure if any operation failed
                 if not overall_success:
                     exit_code = 1
+                if getattr(args, "json", False):
+                    from .json_output import emit_json
 
+                    emit_json(
+                        {
+                            "action": "shred",
+                            "pattern": args.input,
+                            "matched": len(matched_paths),
+                            "success": overall_success,
+                        }
+                    )
+
+    except _DispatchFailed:
+        # gitlab#420: a failure that used to "return 1" from inside this try.
+        # The return left exit_code at 0, so the reservation of -o was kept
+        # as a result and the process ended with status 0.
+        exit_code = 1
+    except SystemExit as _se:
+        # gitlab#359: a non-zero exit is a failed run for the output reservation
+        if _se.code not in (0, None):
+            _dispatch_failed = True
+        raise
+    except KeyboardInterrupt:
+        # SIGINT normally reaches signal_handler (which releases the
+        # reservation itself); this covers a raise from code that resets
+        # the handler.
+        _dispatch_failed = True
+        raise
     except Exception as e:
-        if not args.quiet:
+        # gitlab#403: a refusal is the reason the user has to act on, not
+        # progress output - --quiet does not silence it.
+        if not args.quiet or crypt_errors.is_refusal(e):
             eprint(f"\nError: {e}")
         # A --random-password-out orphan is announced by the finally below
         # (gitlab#223), which also covers the SystemExit/return-1 sites this
@@ -12660,8 +17985,70 @@ def main_with_args(args=None):
                 _warn_orphan_random_password(args, ciphertext_maybe_written=_ciphertext_on_disk)
             except Exception:
                 pass
+        # gitlab#422: the keyring entry is written only for a run that succeeded.
+        if getattr(args, "_keyring_store_pending", False):
+            _leaving = sys.exc_info()[1]
+            _succeeded = (
+                not _dispatch_failed
+                and exit_code in (0, None)
+                and (
+                    _leaving is None
+                    or (isinstance(_leaving, SystemExit) and _leaving.code in (0, None))
+                )
+            )
+            if args.action == "rekey":
+                # The rewrite decides, not the exit status: once it is
+                # committed the new password is the one to keep, even if a
+                # later step of the run failed; before that nothing is stored.
+                _succeeded = bool(getattr(args, "_rekey_committed", False))
+            if _succeeded:
+                try:
+                    _keyring_secret = password
+                    if args.action == "rekey":
+                        # the password the file opens with from now on
+                        _keyring_secret = rekey_password or password
+                    _store_password_in_keyring(args, _keyring_secret)
+                except Exception:
+                    # never replace the outcome of the run (see the note above)
+                    try:
+                        eprint(
+                            "Error: could not store the password in the keyring. "
+                            "Do not discard your only copy of it."
+                        )
+                    except Exception:
+                        pass
+            elif getattr(args, "keyring_store", None):
+                try:
+                    eprint(
+                        "Note: the password was not stored in the keyring: the run did "
+                        "not complete."
+                    )
+                except Exception:
+                    pass
+        # gitlab#359: a reserved explicit output that a FAILED run never filled is
+        # removed (still empty), so the retry is not blocked; a completed run
+        # keeps its output even when the plaintext is legitimately empty.
+        if _reserved_outputs:
+            if _dispatch_failed or exit_code not in (0, None):
+                _discard_reserved_outputs(_reserved_outputs)
+            else:
+                _reserved_outputs.clear()  # committed: atexit must not touch it
+        # gitlab#423: committed or released, nothing of this run is a claim any
+        # more (a long-lived process judged a later run by these entries)
+        forget_all_output_claims()
+        clear_hidden_peel_cache()  # gitlab#427: nor a peeled header
 
     # Exit with appropriate code
+    # One document per JSON invocation (gitlab#270 F4): a failed operation
+    # whose path never reached an emitter still owes its caller an error
+    # envelope (details are on stderr as before).
+    if getattr(args, "json", False) and exit_code not in (0, None):
+        from .json_output import document_emitted, emit_json_error, pending_error_reason
+
+        if not document_emitted():
+            # gitlab#409: a reason that derives from the request or a public
+            # header alone is carried; everything else stays generic
+            emit_json_error(pending_error_reason() or "operation failed (see stderr for details)")
     sys.exit(exit_code)
 
 

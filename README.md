@@ -4,7 +4,7 @@ A Python-based file encryption tool with modern ciphers, post-quantum algorithms
 
 Built to encrypt anything from grandma's pie recipe to the nuclear launch codes — with parameters to satisfy every paranoia level in between. Sensible, secure defaults out of the box; fully tunable KDF chains and cipher choices when you want to crank the cost to match the threat.
 
-> **Looking for the stable release?** The latest stable version is [v1.4.8](https://github.com/jahlives/openssl_encrypt/releases/tag/v1.4.8) on the releases/1.4.x branch.
+> **Looking for the stable release?** The latest stable version is [v1.4.10](https://github.com/jahlives/openssl_encrypt/releases/tag/v1.4.10) on the releases/1.4.x branch — a **security & maintenance release**; upgrading from 1.4.9 is recommended.
 
 ## History
 
@@ -26,10 +26,10 @@ While the source code is public, usage is subject to strict ethical conditions. 
 ### Prohibited Use Cases
 By using this software, you agree that it shall **not** be used for:
 
-* **Violations of Human Rights:** Usage by any entity that undermines the [UN Universal Declaration of Human Rights](https://github.com/jahlives/openssl_encrypt/blob/main/LICENSE#L51) is strictly prohibited (See [License Section 2.1](https://github.com/jahlives/openssl_encrypt/blob/main/LICENSE#L51)).
-* **Mass Surveillance:** The software may not be used for bulk, warrantless monitoring or data collection (See [License Section 2.2.a](https://github.com/jahlives/openssl_encrypt/blob/main/LICENSE#L58)).
+* **Violations of Human Rights:** Usage by any entity that undermines the [UN Universal Declaration of Human Rights](https://github.com/jahlives/openssl_encrypt/blob/main/LICENSE#L58) is strictly prohibited (See [License Section 3.1](https://github.com/jahlives/openssl_encrypt/blob/main/LICENSE#L58)).
+* **Mass Surveillance:** The software may not be used for bulk, warrantless monitoring or data collection (See [License Section 3.1.21](https://github.com/jahlives/openssl_encrypt/blob/main/LICENSE#L159)).
 * **Government Intelligence Agencies:** Usage by agencies (such as NSA, GCHQ, etc.) or their contractors for offensive cyber operations or domestic spying is not permitted under this license.
-* **Military & Weapons:** Usage by or for the defense industry, specifically for the development of lethal weaponry, targeting systems, or military-grade surveillance equipment (See [License Section 2.2](https://github.com/jahlives/openssl_encrypt/blob/main/LICENSE#L58)).
+* **Military & Weapons:** Usage by or for the defense industry, specifically for the development of lethal weaponry, targeting systems, or military-grade surveillance equipment (See [License Section 3.1.22](https://github.com/jahlives/openssl_encrypt/blob/main/LICENSE#L163)).
 
 
 ### Why this License?
@@ -49,7 +49,7 @@ For deep-dives into the cryptographic design and security policies of this proje
 * **[Security Policy](SECURITY.md)**: Threat model and non-goals, supported versions, cryptographic standards, anti-oracle policy, source-code integrity, and how to responsibly disclose vulnerabilities.
 
 ### Key Security Features at a Glance:
-* **Post-Quantum Ready**: Hybrid encryption using NIST-standardized KEMs (HQC, CROSS, MAYO).
+* **Post-Quantum Ready**: Hybrid encryption with the NIST-standardized ML-KEM (FIPS 203) at three security levels; files written with the historical HQC, MAYO and CROSS hybrids remain readable.
 * **Deterministic AEAD**: AES-SIV support for maximum protection against nonce-misuse.
 * **Metadata Integrity**: Cryptographic binding of headers to prevent tampering (on AEAD-supported ciphers).
 * **Memory-Hard KDF + RandomX**: Argon2id (and Balloon) memory-hardness bounds an attacker's guess rate — the primary, load-bearing defense against ASIC/GPU brute-force clusters. The STANDARD template also chains **RandomX** (10 rounds) as genuine **defense-in-depth**: it is *not* a memory-hard KDF and does not replace Argon2id's per-guess cost, but it earns its anti-ASIC value a different way — RandomX is heavily optimized for commodity CPUs (it is Monero's anti-ASIC proof-of-work), so a general-purpose CPU is already near-optimal and custom silicon is highly unlikely to beat it. Net: Argon2id memory remains the primary cost lever; RandomX makes specialized hardware an even worse bet on top of it.
@@ -58,12 +58,44 @@ For deep-dives into the cryptographic design and security policies of this proje
 * **Threefish-512/1024**: Native AEAD ciphers with 256/512-bit post-quantum security margins.
 * **Streaming Chunked Encryption**: Constant-memory authenticated encryption for multi-gigabyte files (format v12).
 ---
-## 🚀 What's New in v1.4.8
+## 🚀 What's New in v1.4.10
 
-**Current Release:** v1.4.8 | **Status:** Stable | **Tests:** 3100+ passing
+**Current Release:** v1.4.10 | **Type:** Security & maintenance release | **Status:** Stable | **Tests:** 7200+ passing
+
+- **Security fixes (1.4.10)**: this release resolves the advisories 2026-44 to 2026-69 in [SECURITY.md](SECURITY.md) — among them: `encrypt --algorithm X` without a hash or KDF option wrote the default cascade instead of X since 1.4.2, so a request for `ml-kem-*-hybrid` produced a file without post-quantum protection (ADVISORY 2026-57 — check such files with `info` and re-encrypt them); files encrypted by 1.4.2 to 1.4.9 with a RandomX option but without `--enable-randomx` can have a key that does not depend on the password (ADVISORY 2026-56 — check such files with `info` and re-encrypt them); a cascade file's key re-wrap reused per-layer keys and nonces; GPG signature verification matched a fingerprint by suffix; asymmetric decrypt echoed the plaintext to stdout; the default `encrypt` route applied no password policy; a crafted header could hide KDF cost from the decrypt ceilings; the key of a portable drive was a single SHA-256 when its configuration asked for stages the drive does not run; `--argon2-preset` given alone never ran Argon2; and the plugin "sandbox" did not contain plugin code. Found by the pre-release review of 1.4.10 itself: in a signed recipient-mode file written by 1.4.9 another recipient could replace the content while the signature still verified (ADVISORY 2026-60); an in-place `rekey` of an ASCII-armored file reported success and left the file under its old password (ADVISORY 2026-62 — repeat such rekeys); `rekey` silently dropped a file's hardware token or remote pepper (ADVISORY 2026-61 — check rekeyed files with `info`); a PBKDF2 count from a template or the API was recorded and counted as key stretching although the default derivation never runs PBKDF2 (ADVISORY 2026-63 — `info` marks such files "recorded, not applied"); several failures exited with status 0 (ADVISORY 2026-64); `shred` of a directory without `--recursive` destroyed the tree (ADVISORY 2026-65); and output files were written through a link planted at the output name (ADVISORY 2026-67). Upgrading is recommended; SECURITY.md says for each advisory whether existing files, drives or credentials need action.
+- **Everything 1.4.9 can decrypt, 1.4.10 can decrypt**: the fixes refuse to *write* weak or unreadable data and warn about existing data; they do not strand it. Where an earlier release silently skipped a key-derivation stage or substituted a hash, decryption reproduces that with a warning that names the problem (some cases need the documented recovery setting, which the error message names). `derive-password` keeps deriving the values 1.4.9 derived and warns about options that never had an effect. `info` reports, without your password, which files should be re-encrypted before moving to 1.5.
+- **Command lines that behave differently (1.4.10)**: `rekey` of a file bound to a hardware token or remote pepper refuses unless the second factor is given again or `--allow-drop-second-factor` is; `encrypt -o` and `rekey -o` refuse an existing output file, while `decrypt` still replaces an existing file of your own and says so; an output name that is a link to a regular file, a hard-linked file or another user's file is refused; `shred` refuses a populated directory without `--recursive` and any link to a directory; `--keyring-store` stores the password only after success (the new one on `rekey`); `encrypt --for-identity` always uses AES-256-GCM and says so when another cipher is requested; it refuses a recipient that is not ML-KEM-768 and a signer that is not ML-DSA-65 (ADVISORY 2026-69: earlier releases wrote a file such a recipient cannot decrypt); `keystore export-qr` without `--public-only` and without the new `--include-private` still exports the private key, as before, but now warns that the image holds it unencrypted and that the 1.5 line refuses this command line; `--include-private` exports the private key with the same warning about the unencrypted image, `--public-only` exports the public key only, and the two together are refused; a template with a PBKDF2 count is refused on the default derivation; with `CRYPT_PASSWORD` exported an explicit password option is still ignored, as before, but now with a warning (the 1.5 line uses the option). Failures that used to exit 0 now exit 1.
+- **Key derivation fails closed (1.4.10)**: a configured Argon2, Balloon, Scrypt, HKDF or RandomX stage that cannot run stops the encryption instead of silently deriving a weaker key; hash options that were recorded but never applied are refused; the writer refuses combinations whose output no reader accepts (the historical `hqc-*`, `mayo-*` and `cross-*` hybrids are read-only now — use `ml-kem-*-hybrid`).
+- **Plugins are trusted code, and processor plugins are confined (1.4.10)**: see [Plugin trust model](#plugin-trust-model). On Linux the worker process for pre- and post-processor plugins is confined by the kernel to the capabilities the plugin declared.
+- **Keystore writes are locked and atomic (1.4.10)**: two runs adding a key at the same time no longer lose one, and `encrypt`/`decrypt` in the sub-command form honour `--keystore-path` and the other keystore options (they were silently ignored). Write `--keystore-password` in full; the abbreviation `--keystore-pass` is ambiguous there now.
+- **Weak additional passwords are reported (1.4.10)**: a new second password, keystore password or USB master password that fails the password policy prints a warning. 1.4.10 continues; the 1.5 line will refuse it unless `--force-password` is given.
+- **Keyserver keys are confirmed on the terminal (1.4.10)**: the trust question for a key fetched from a keyserver is asked and answered on the terminal only; piped input no longer confirms a key and `keyserver import --no-trust-prompt` is removed. Responses are size-limited while they are received.
+- **Several hardware tokens (1.4.10)**: with more than one YubiKey connected, `--hsm-serial N` or `OPENSSL_ENCRYPT_HSM_SERIAL=N` names the one to use.
+- **Legacy tkinter GUI removed (1.4.10)**: `crypt_gui.py` and `--gui-legacy` are gone; `--gui` starts the separately installed desktop application.
+- **No behaviour switch through `PYTEST_CURRENT_TEST` (1.4.10)**: production code no longer relaxes the password policy or changes its error handling when that environment variable happens to be set.
+
+- **Desktop GUI moved to its own project (1.4.10)**: the in-tree Flutter GUI (`desktop_gui/`) is removed from this repository; it is now developed and released separately as `openssl_encrypt_gui`, and this repository builds the CLI only. `--gui` now launches an *installed* GUI — resolved via `OPENSSL_ENCRYPT_GUI`, a known install location, the GUI Flatpak, or an `openssl-encrypt-gui` launcher on `PATH` — and tells you where to get it when none is found (the legacy tkinter interface and `--gui-legacy` are removed).
+- **CLI-only Flatpak (1.4.10)**: `com.opensslencrypt.OpenSSLEncrypt` is now the command-line app with all dependencies prebuilt (liboqs, pcsc-lite, Threefish); the desktop GUI ships as its own Flatpak app (`com.opensslencrypt.OpenSSLEncryptGui`, built from the GUI project). Existing installs of the old id upgrade in place to the CLI-only app.
+- **Uniform JSON output across the CLI (1.4.10)**: `--json` now works on the version/config reporters, the verifiers, the operations (`encrypt`, `decrypt`, `rekey`, `sign`, `armor`, `dearmor`, `shred`, `create-usb`, `derive-password`) and the grouped subcommands (`keyserver`, `hsm`, `identity`, `plugin`), each emitting exactly one `{"status": …, "data": …}` envelope document on stdout while human reports stay on stderr. The surface is fail-closed: `--json` on a command without a JSON emitter is refused instead of ignored, payload-carrying operations refuse stream output targets so a report can never share stdout with plaintext, failures arrive as JSON error documents, and a test pins every endpoint's emitted keys to the capabilities manifest's allowlist. JSON documents never carry secrets (booleans like `has_api_token`, never the token itself).
+- **`crypt capabilities` — machine-readable capability manifest (1.4.10)**: prints a JSON manifest of what this CLI build supports (commands, flags, features, JSON endpoints/fields), introspected from the live parsers so it cannot drift — built so the separately-released GUI can gate its screens on the CLI version it is actually paired with.
+- **Fixes (1.4.10)**: the YubiKey touch prompt is echoed to stderr so a GUI driving the CLI as a subprocess can surface it; README refreshed for the 1.4.9 release plus a documentation-vs-code staleness sweep.
+
+## What's New in v1.4.9
+
+**Released:** 2026-08-12 | **Type:** Security & maintenance release
 
 Everything that landed since v1.4.1:
 
+- **Pre-authentication hardening batch (1.4.9)**: decryption, keystore, identity and portable-USB paths now refuse crafted key-derivation cost parameters (Argon2 memory, scrypt `N`, balloon `space_cost`) before any password work — peak memory is estimated and refused above an 8 GiB ceiling (overridable per file), with a hard KDF *time* ceiling on top; untrusted length/count fields are bounded (decrypt auto-detection, FLAC steganography, multi-QR import); and a large terminal-escape/output-injection batch escapes control characters on every surface that prints untrusted metadata (contact fingerprints, keyserver prompts, `info`, signature fields).
+- **Recovery slots bound to the file (1.4.9)**: recovery-slot presence is now cryptographically bound to the wrapped key, so slots can no longer be stripped from a file's header while normal password decryption silently succeeds; adding or removing a slot requires the primary password. Files gain the protection once re-encrypted or once a slot is added/removed on 1.4.9.
+- **Portable USB genuinely encrypted (1.4.9)**: the "encrypted workspace" previously derived a key and never used it, leaving the directory in cleartext — new `seal`/`unlock` commands manage a real AES-256-GCM authenticated vault (re-create the drive to get it); USB integrity verification now records an allowlist of every file on the tool tree and flags anything added afterward, including planted autorun payloads; `create-usb`/`verify-usb` got a broad hardening batch (no private keys copied to the drive, no drive secrets on the command line, symlink/named-pipe refusal).
+- **Plugins must be signed by default (1.4.9)**: unsigned or unverifiable third-party plugins are refused unless `OPENSSL_ENCRYPT_PLUGIN_SIGNATURE_POLICY=warn`/`off` is set deliberately; built-in trust is now an allowlist scoped to the shipped subtree, and trust-anchor enrollment requires the full key fingerprint.
+- **Cryptographic wrapping & format hygiene (1.4.9)**: `.pqc` key files wrap the post-quantum private key with Argon2id instead of weak PBKDF2-SHA256 (re-save a key file to upgrade); the 10k-iteration PBKDF2 dual-encryption verifier is no longer written or trusted; the remote pepper is sealed with a salted memory-hard wrap key; the plaintext-hash confirmation oracle was removed from the file header; files embedding an unencrypted PQC private key are refused.
+- **Credentials via environment variables (1.4.9)**: the second password, signer passphrase, and recovery codes/passphrases can be supplied through dedicated `OPENSSL_ENCRYPT_*` environment variables — each read once and cleared; plus a secret-redaction batch (`--debug` argv dump, keyserver bearer token, HSM pepper buffers).
+- **CLI management & JSON output (1.4.9)**: new `plugin pepper` (TOTP 2FA, dead-man's switch) and `plugin integrity` (four-outcome verification) command groups; machine-readable output for `analyze-security`, `smart-recommendations`, `telemetry status`, `generate-password`, `identity list`, and the recovery-slot commands; `verify-signature --json` answers on every outcome.
+- **CLI reliability (1.4.9)**: seven documented commands that failed with "invalid choice" (`create-usb`, `verify-usb`, and the plugin commands) now run, with command routing derived from the parser so the drift cannot recur; global flags (`--debug`, `--verbose`, `--quiet`) work after every subcommand; `--parallel-kdf` actually parallelizes v13/v14 files; `rekey`/`decrypt` onto the input path no longer truncates it; `--pqc-keyfile` actually saves the key file; `analyze-config` no longer crashes and scores the flags you actually pass.
+- **Desktop GUI parity screens — work in progress (1.4.9)**: many screens landed (steganography extraction, password generator, secure shred, rekey, recovery slots, verify-signature, batch-tab parity, PQC controls), but the GUI is **not** the recommended interface for 1.4.9 — the CLI is. The GUI is being extracted into its own project and rewritten as a single unified application; until that ships, treat it as a preview.
+- **Compatibility (1.4.9)**: no default on-disk format change — files written by 1.4.8 and 1.4.9 are compatible and all earlier files decrypt unchanged. Some protections apply only to data re-processed on 1.4.9: re-encrypt (or touch a recovery slot) to bind slots, re-create portable USB drives, re-save `.pqc` key files.
 - **Format version 14 is the default write format (1.4.8)**: new encryptions derive keys with the independent-XOR robust combiner — as strong as the *strongest* configured KDF component instead of a sequential cascade's weakest link — from a length-prefixed TLV seed (unambiguous password/salt/pepper boundaries), and PQC files bind the KEM key to the full transcript (algorithm, AEAD, encapsulation ciphertext). Sequential XOR stays available as an opt-in pinned at format v13; every existing file decrypts unchanged.
 - **Cross-line PQC compatibility (1.4.8)**: PQC KEM keys for format v12+ files now derive identically to the 1.5.x line (HKDF-SHA256), so PQC files finally interoperate across both maintenance lines; files from releases up to 1.4.7 remain fully decryptable via an authenticated legacy retry.
 - **`check-password` & pattern-aware strength (1.4.8)**: a read-only subcommand reports password strength (pattern-aware category, entropy, weakness warnings, policy pass/fail) with `--json` for scripting; strength feedback now detects dictionary words, keyboard walks, sequences and dates instead of trusting raw character-space entropy (optional `zxcvbn`, built-in fallback), with an opt-in `--strict-strength` gate.
@@ -84,7 +116,9 @@ Everything that landed since v1.4.1:
 - **Platform support**: Python 3.11+ required; Python 3.14 fully supported including the Threefish native extension (PyO3 0.26)
 
 **Release History:**
-- **v1.4.8** (Current) - Format v14 default (independent-XOR TLV seed, KEM transcript binding), cross-line PQC compatibility, `check-password` + pattern-aware strength, signed per-package plugin manifests, security-review fix batch
+- **v1.4.10** (Current) - Security & maintenance release: advisories 2026-44 to 2026-69 resolved, fail-closed key derivation with full decrypt compatibility for 1.4.9 files, kernel-confined plugin worker, CLI-only Flatpak, uniform `--json` output and the `capabilities` manifest
+- **v1.4.9** - Security & maintenance release: pre-authentication KDF cost ceilings, authenticated recovery slots, genuinely encrypted portable-USB workspace, plugin signing by default, environment-variable credentials, `plugin pepper`/`plugin integrity` CLIs, JSON output batch, seven broken commands fixed
+- **v1.4.8** - Format v14 default (independent-XOR TLV seed, KEM transcript binding), cross-line PQC compatibility, `check-password` + pattern-aware strength, signed per-package plugin manifests, security-review fix batch
 - **v1.4.7** - Documentation/packaging release: README and PyPI project page updated for the 1.4.6 feature set (no functional changes)
 - **v1.4.6** - PIV/PKCS#11 HSM backend, source-code integrity manifest, envelope encryption with O(header) rekey, detached ML-DSA-65 signing, ASCII armor, Independent XOR v13 default, sequential-XOR KDF-cost fix (ADVISORY 2026-02), streaming decrypt fix
 - **v1.4.5** - Security dependency update (CVE fixes) and flatpak pin CI guard
@@ -107,9 +141,9 @@ Sequential encryption using multiple cipher algorithms with chained HKDF key der
 - Attacker must break all ciphers to decrypt data
 - Minimum 2 ciphers required, supports unlimited cascade depth
 - Each layer adds entropy to the next layer's key derivation
-- CLI support: presets via `--cascade standard` / `--cascade paranoia`, or a custom chain via `--cascade --algorithm "aes-256-gcm,chacha20-poly1305,xchacha20-poly1305"`
+- CLI support: `--cascade --algorithm "aes-256-gcm,chacha20-poly1305,xchacha20-poly1305"`
 - Automatic cipher diversity validation
-- New metadata format V8
+- Introduced with metadata format v8
 
 **Example:**
 ```bash
@@ -172,6 +206,47 @@ Client plugin for encrypted file metadata hash verification with mTLS authentica
 - OPT-IN by default (disabled until explicitly enabled)
 - Configuration: `~/.openssl_encrypt/plugins/integrity.json`
 
+
+### Plugin trust model
+
+Plugins are trusted code. A plugin that is loaded runs with your privileges;
+which plugins are loaded is decided by the signature gate (by default only
+plugins signed by a key you enrolled with `plugin trust-key`, or shipped
+with the package). Keep `OPENSSL_ENCRYPT_PLUGIN_SIGNATURE_POLICY` at its
+default `enforce`.
+
+Pre- and post-processor plugins are executed in a separate worker process.
+On Linux that worker is confined by the kernel before the plugin's code is
+loaded into it, to what the plugin itself declared:
+
+- without `READ_FILES`: no access to files outside its scratch directory,
+  its own data directory and (read-only) the plugin's own file or package
+  directory, the Python runtime and the system libraries - contents through Landlock (kernel
+  5.13 or newer), permissions, ownership, attributes and timestamps
+  through the syscall filter. `READ_FILES` lifts the file restriction for
+  reading and writing;
+- without `EXECUTE_PROCESSES`: no program execution and no new processes;
+- without `NETWORK_ACCESS`: no sockets at all; with it IPv4 / IPv6 only -
+  never the unix sockets of your session (D-Bus, ssh-agent, gpg-agent,
+  display);
+- never: signals to or limits of other processes, the terminal, inherited
+  descriptors, kernel keyrings, System V IPC, tracing other processes.
+
+A confined worker can still see whether a path exists and read its
+metadata. The syscall filter exists for x86-64 and aarch64; on other
+architectures only the Landlock part applies. A malicious plugin that is
+loaded is not contained by any of this - its module-level code and
+`initialize()` run in the main process; the confinement limits what the
+`execute()` step of a processor plugin can do.
+
+On other systems only in-interpreter guards apply, which plugin code can
+bypass. `OPENSSL_ENCRYPT_PLUGIN_OS_SANDBOX=require` refuses to run such a
+plugin without the kernel confinement; `=off` disables it. Every other
+plugin type (HSM, pepper, keyserver, telemetry, ...), every plugin's
+`initialize()` and the module-level code of a plugin at load time run
+inside the main process and are not confined. See SECURITY.md,
+ADVISORY 2026-54.
+
 ### Identity-Based Asymmetric Encryption
 
 Enhanced asymmetric key handling with improved format and HSM integration.
@@ -186,11 +261,11 @@ Enhanced asymmetric key handling with improved format and HSM integration.
 
 Centralized cryptographic algorithm registration and validation framework.
 
-- Cipher Registry: 12+ symmetric encryption algorithms
-- Hash Registry: 15+ cryptographic hash functions
+- Cipher Registry: 8 symmetric encryption algorithms
+- Hash Registry: 12 cryptographic hash functions
 - KDF Registry: 8 key derivation functions
-- KEM Registry: 9 Key Encapsulation Mechanisms (Kyber, ML-KEM, HQC)
-- Signature Registry: 15 post-quantum signature algorithms
+- KEM Registry: 6 Key Encapsulation Mechanisms (ML-KEM, HQC — HQC is registered for reading historical files; encrypting with it is refused since 1.4.10)
+- Signature Registry: 14 post-quantum signature algorithms
 - CLI command: `crypt list-algorithms`
 - Security level indicators and validation
 
@@ -208,30 +283,30 @@ Centralized cryptographic algorithm registration and validation framework.
   devices always yields identical peppers. Algorithm-agnostic across
   Ed25519 and RSA-2048/3072/4096; non-deterministic schemes (ECDSA,
   RSA-PSS) are rejected. New flags: `--hsm-pkcs11-lib PATH` (required),
-  `--hsm-piv-slot {9a,9c,9d,9e}`, `--hsm-biometric`. Requires
+  `--hsm-piv-slot {9a,9d,9e}` (9c is refused), `--hsm-biometric`. Requires
   `python-pkcs11` (`pip install -r requirements-hsm.txt`). See
-  [docs/PIV_BACKEND.md](docs/PIV_BACKEND.md) for setup.
+  [PIV_BACKEND.md](openssl_encrypt/docs/PIV_BACKEND.md) for setup.
 - **OnlyKey support** (`--hsm onlykey` / `--hsm onlykey-only`, slots 1..12)
   alongside YubiKey. Same HMAC-SHA1 wire protocol — fleets mixing
   YubiKey and OnlyKey devices loaded with the same 20-byte secret are
   deterministic across either backend. See
-  [docs/hardware-tokens.md](docs/hardware-tokens.md) for setup and
-  [docs/migration-from-yubikey-only.md](docs/migration-from-yubikey-only.md)
+  [hardware-tokens.md](openssl_encrypt/docs/hardware-tokens.md) for setup and
+  [migration-from-yubikey-only.md](openssl_encrypt/docs/migration-from-yubikey-only.md)
   for adding OnlyKey to an existing YubiKey fleet.
 
 ### `info` action — encrypted file inspection with CLI reconstruction
 
-`openssl_encrypt info <file>` reads the metadata of an encrypted file
+`openssl-encrypt info -i <file>` reads the metadata of an encrypted file
 without decrypting it. In addition to the human-readable summary, the
 output now ends with a "Reconstructed CLI" section showing the
-`openssl_encrypt encrypt` command that would produce equivalent
+`encrypt` command line that would produce equivalent
 encryption settings on a fresh file. Salt and per-file random values
 are deliberately NOT reconstructed (only the deterministic
 configuration: cipher / cascade chain, KDFs, hash rounds, HSM binding,
 pepper).
 
 ```bash
-$ openssl_encrypt info myfile.enc
+$ openssl-encrypt info -i myfile.enc
 File Information:
   Format Version:    9
   ...
@@ -260,24 +335,47 @@ encryption, encrypted archives) from a memorable input.
 ```bash
 # Basic: derive a 32-byte key from a password (auto-generated salt
 # echoed to stderr so you can reproduce)
-openssl_encrypt derive-password --enable-argon2 --argon2-rounds 10
+openssl-encrypt derive-password --enable-argon2 --argon2-rounds 10
 
 # Reproducible (specify the salt)
-openssl_encrypt derive-password --salt 0123456789abcdef0123456789abcdef \
+openssl-encrypt derive-password --salt 0123456789abcdef0123456789abcdef \
     --enable-argon2 --argon2-rounds 10
 
 # Confirm the password twice — guards against typos that would
 # silently produce a wrong-but-valid-looking output
-openssl_encrypt derive-password --confirm --enable-argon2 --argon2-rounds 10
+openssl-encrypt derive-password --confirm --enable-argon2 --argon2-rounds 10
 
 # Mix in a hardware token: same password + same salt + same hardware
 # secret = same output. Re-provisioning the token changes the output
 # (a stderr reminder fires when --hsm is used without --salt).
-openssl_encrypt derive-password --hsm yubikey --salt 0123...abcdef \
+openssl-encrypt derive-password --hsm yubikey --salt 0123...abcdef \
     --enable-argon2 --argon2-rounds 10
-openssl_encrypt derive-password --hsm onlykey --hsm-slot 3 --salt 0123...abcdef \
+openssl-encrypt derive-password --hsm onlykey --hsm-slot 3 --salt 0123...abcdef \
     --enable-argon2 --argon2-rounds 10
 ```
+
+Enable a password-stretching stage (`--enable-argon2`, `--enable-scrypt`, `--enable-balloon`
+or `--enable-randomx`): without one the value is only hashed, which does not slow down
+guessing the password - the command prints a warning, and release 1.5.0 refuses it.
+Each `--enable-*` stage needs its rounds option here (`--argon2-rounds`, `--scrypt-rounds`,
+`--balloon-rounds`, `--randomx-rounds`, at least 1): without it the stage does not run.
+`--enable-scrypt` additionally needs `--scrypt-n` (a power of two, for example 16384).
+An Argon2, scrypt or Balloon stage without its rounds still derives the value of earlier
+releases (stretched by a PBKDF2 fallback instead of the stage) and prints a warning; release
+1.5.0 refuses it and cannot derive that value, so move whatever it protects to a value
+derived with real rounds.
+At least one stage has to do real work: scrypt with N of at least 1024 and N×r of at least
+131072 (for example `--scrypt-n 16384 --scrypt-r 8`), Balloon with a space cost of 65536 and a
+time cost of 3 or more, RandomX with at least one round and an output of 32 bytes, or Argon2. A command line below that still derives the value of
+release 1.4.9 and prints a warning (also in the `--json` document); release 1.5.0 refuses
+it. `--enable-randomx` without `--randomx-rounds` is a different case: the enabled stage
+stops the PBKDF2 fallback, and without hash rounds the command returns the password itself
+as the value (ADVISORY 2026-55): the warning says so - do not use it.
+Options the action does not apply are reported with a warning (release 1.5.0 refuses them): `--argon2-time`,
+`--argon2-memory`, `--argon2-hash-len`, `--argon2-type`, `--argon2-preset` (the Argon2 stage
+runs as Argon2id with time cost 3 and 64 MiB; use `--argon2-rounds` and
+`--argon2-parallelism` to change the work), `--balloon-hash-len`, `--kdf-rounds`, `--pbkdf2-iterations`, the
+templates, and stage options without the stage's `--enable-*` flag.
 
 ### Diceware Passphrase Generation
 
@@ -286,13 +384,13 @@ alternative to character-based generation:
 
 ```bash
 # Default: 10 words from the bundled EFF Large Wordlist (~129 bits of entropy)
-openssl_encrypt generate-password --dice
+openssl-encrypt generate-password --dice
 
 # Customize word count and separator
-openssl_encrypt generate-password --dice --dice-count 7 --dice-sep -
+openssl-encrypt generate-password --dice --dice-count 7 --dice-sep -
 
 # Bring your own wordlist (EFF format or plain text)
-openssl_encrypt generate-password --dice --dice-list ~/my-wordlist.txt
+openssl-encrypt generate-password --dice --dice-list ~/my-wordlist.txt
 ```
 
 The bundled wordlist is the [EFF Large Wordlist for Passphrases](https://www.eff.org/dice)
@@ -311,16 +409,16 @@ or an interactive prompt (in that order of precedence).
 
 ```bash
 # Interactive prompt; human-readable report on stderr
-openssl_encrypt check-password
+openssl-encrypt check-password
 
 # From an environment variable, JSON report on stdout
-CRYPT_PASSWORD='correct horse battery staple' openssl_encrypt check-password --json
+CRYPT_PASSWORD='correct horse battery staple' openssl-encrypt check-password --json
 
 # Use as a scriptable gate: non-zero exit if it fails the policy
-echo -n "$pw" | openssl_encrypt check-password --password-policy paranoid --strict-strength
+echo -n "$pw" | openssl-encrypt check-password --password-policy paranoid --strict-strength
 
 # Quick check via -p (discouraged: visible in shell history and process list)
-openssl_encrypt check-password -p 'candidate-password'
+openssl-encrypt check-password -p 'candidate-password'
 ```
 
 Pattern-aware detection uses the optional `zxcvbn` package when installed and a
@@ -432,10 +530,10 @@ Complete overhaul of the desktop GUI with advanced cryptographic features and im
 
 ### Backward Compatibility
 
-- Compatible with v3, v4, v5, v6, v7, and v8 encrypted files
+- Compatible with all earlier encrypted files: v3–v14 decrypt unchanged
 - Automatic format detection and migration
-- V3-V8 metadata formats deprecated due to security vulnerability (read-only support maintained)
-- V9 metadata format (current) with secure chained salt derivation
+- V3–V8 metadata formats deprecated due to security vulnerability (read-only support maintained; the cost-bypassing v8/v10 sequential-XOR variants are refused for *new* files)
+- V14 metadata format (current): independent-XOR robust combiner with a length-prefixed TLV seed and KEM transcript binding
 - **Re-encryption strongly recommended for ALL files with format version < v9 or encrypted with code version < 1.4.0**
 ---
 ## Known Issues
@@ -444,9 +542,9 @@ Complete overhaul of the desktop GUI with advanced cryptographic features and im
 **Note:** HQC (Hamming Quasi-Cyclic) post-quantum cryptography is not functional in v1.2.x releases due to fork-safety issues in liboqs on certain AMD64 systems. Files encrypted with HQC algorithms (hqc-128, hqc-192, hqc-256) cannot be decrypted reliably in these versions.
 
 - ✅ **Other PQC algorithms work correctly**: Kyber/ML-KEM, Dilithium, Falcon, SPHINCS+, and all other supported post-quantum algorithms function as expected in v1.2.x
-- ✅ **HQC fully supported in v1.3.0+**: The issue has been resolved in version 1.3.0 and later through improved multiprocessing handling
+- ✅ **HQC files decrypt in v1.3.0+**: The issue has been resolved in version 1.3.0 and later through improved multiprocessing handling. Since 1.4.10 HQC is read-only: existing HQC files remain decryptable, encrypting with HQC is refused (use `ml-kem-*-hybrid`)
 
-**Recommendation:** If you need to encrypt or decrypt files using HQC algorithms, please upgrade to version 1.3.0 or later.
+**Recommendation:** If you need to decrypt files that use HQC algorithms, use version 1.3.0 or later.
 
 **For v1.2.x users:** If you have files encrypted with HQC, you can:
 1. Upgrade to v1.3.0+ to decrypt them
@@ -541,7 +639,7 @@ The architecture provides several security properties:
 |GPU/ASIC parallelization|Memory-hardness of Argon2id/Balloon caps guesses-per-second; raise Argon2id memory to harden further|
 |Rainbow tables          |Dynamic per-round salts prevent precomputation                   |
 |Time-memory trade-offs  |Memory-hard KDFs penalize trading memory for computation         |
-|Quantum key recovery    |Hybrid PQC modes (ML-KEM, HQC) for key encapsulation             |
+|Quantum key recovery    |Hybrid PQC modes (ML-KEM) for key encapsulation                  |
 
 > **Note:** sequential chaining is *not* listed as the anti-parallelization defense. Chaining only serializes the work *within* a single guess; it cannot prevent an attacker from evaluating many guesses concurrently. Per-guess cost (memory-hardness), not the chaining, is what bounds attacker throughput.
 
@@ -571,14 +669,14 @@ The v1.3.0 codebase received an independent security review:
 - **Medium findings**: 3 (defense-in-depth improvements, not blocking)
 - **Dependencies**: pip-audit clean, zero known vulnerabilities
 
-See <SECURITY_REVIEW_v1.3.0.md> for the full report.
+See [SECURITY_REVIEW_v1.3.0.md](openssl_encrypt/docs/SECURITY_REVIEW_v1.3.0.md) for the full report.
 
 ### Source-Code Integrity
 
 Core cryptographic/security source files are covered by a PGP-signed integrity
 manifest. Verify with `openssl-encrypt verify-integrity` (a convenience tripwire) or,
 authoritatively, with `gpg` against the out-of-band fingerprint published in
-[SECURITY.md](SECURITY.md). Full runbook: [docs/SOURCE_INTEGRITY.md](docs/SOURCE_INTEGRITY.md).
+[SECURITY.md](SECURITY.md). Full runbook: [SOURCE_INTEGRITY.md](openssl_encrypt/docs/SOURCE_INTEGRITY.md).
 
 ---
 ## Features
@@ -595,8 +693,8 @@ Modern AEAD (Authenticated Encryption with Associated Data) ciphers:
 |XChaCha20-Poly1305|✅ Recommended |Extended nonce (192-bit)           |
 |AES-SIV           |✅ Supported   |Deterministic encryption           |
 |Fernet            |✅ Default     |AES-128-CBC + HMAC, simple API     |
-|AES-OCB3          |⚠ Decrypt only|Deprecated in v1.2.0               |
-|Camellia          |⚠ Decrypt only|Deprecated in v1.2.0               |
+|AES-OCB3          |⚠ Deprecated  |Since v1.2.0; warns on new encrypts|
+|Camellia          |⚠ Deprecated  |Since v1.2.0; warns on new encrypts|
 
 ### Post-Quantum Cryptography
 
@@ -607,12 +705,9 @@ Hybrid encryption combining classical symmetric ciphers with post-quantum KEMs:
 - **ML-KEM** (FIPS 203): ML-KEM-512, ML-KEM-768, ML-KEM-1024
 - **Kyber**: Kyber-512, Kyber-768, Kyber-1024 (original implementation)
 
-**NIST Selected (2025):**
+**Read-only historical hybrids (decrypt only; encryption is refused since 1.4.10 — use `ml-kem-*-hybrid` for new files):**
 
 - **HQC**: HQC-128, HQC-192, HQC-256
-
-**Signature Schemes (for authenticated encryption):**
-
 - **MAYO**: MAYO-1, MAYO-2, MAYO-3, MAYO-5
 - **CROSS**: CROSS-R-SDPG-1, CROSS-R-SDPG-3, CROSS-R-SDPG-5
 
@@ -625,7 +720,7 @@ Hybrid encryption combining classical symmetric ciphers with post-quantum KEMs:
 |Scrypt  |Memory-hard       |✅ Supported   |GPU-resistant               |
 |HKDF    |Extract-and-expand|✅ Supported   |Key expansion               |
 |RandomX |CPU-hard          |✅ Supported   |Anti-ASIC (from Monero)     |
-|PBKDF2  |Iterative         |⚠ Decrypt only|Deprecated in v1.2.0        |
+|PBKDF2  |Iterative         |⚠ Deprecated  |In no profile; `encrypt` refuses `--pbkdf2-iterations`|
 
 ### Hash Functions
 
@@ -635,7 +730,7 @@ For key derivation chaining:
 - **SHA-3 Family** (FIPS 202): SHA3-512, SHA3-384, SHA3-256, SHA3-224
 - **BLAKE Family**: BLAKE2b, BLAKE3
 - **SHAKE** (XOF): SHAKE-256, SHAKE-128
-- **Legacy**: Whirlpool (decrypt only in v1.2.0+)
+- **Legacy**: Whirlpool (deprecated since v1.2.0; warns on use)
 
 ### Additional Security Features
 
@@ -667,7 +762,7 @@ For key derivation chaining:
 
 ### Flatpak (Recommended)
 
-The easiest way to install with all dependencies included (Python, liboqs, liboqs-python, Flutter GUI):
+The easiest way to install with all dependencies included (Python, liboqs, liboqs-python, pcsc-lite, Threefish). This is the command-line app; the desktop GUI is a separate Flatpak (`com.opensslencrypt.OpenSSLEncryptGui`):
 
 ```bash
 # Add the repository
@@ -682,7 +777,6 @@ flatpak run com.opensslencrypt.OpenSSLEncrypt --help
 
 **Benefits:**
 - All dependencies pre-installed (including liboqs and Python bindings)
-- Flutter Desktop GUI included
 - Sandboxed environment
 - Automatic updates
 - Works on any Linux distribution
@@ -694,18 +788,17 @@ flatpak run com.opensslencrypt.OpenSSLEncrypt --help
 git clone https://github.com/jahlives/openssl_encrypt.git
 cd openssl_encrypt/flatpak
 
-# Build and install locally (includes Flutter GUI)
-./build-flatpak.sh --build-flutter --local-install
+# Build and install locally
+./build-flatpak.sh --local-install
 
 # Or install as development branch (recommended for testing, runs parallel to stable)
-./build-flatpak.sh --build-flutter --dev-install
+./build-flatpak.sh --dev-install
 
 # Run the locally installed flatpak
 flatpak run com.opensslencrypt.OpenSSLEncrypt
 ```
 
 **Build options:**
-- `--build-flutter` - Build Flutter Desktop GUI before packaging
 - `--local-install` - Install as stable branch (overwrites production)
 - `--dev-install` - Install as development branch (parallel to production, recommended)
 - `-f, --force` - Force clean build cache
@@ -715,7 +808,7 @@ See `flatpak/README.md` for detailed build instructions.
 ### PyPI / Source Installation
 
 **Requirements:**
-- Python 3.11+ (3.12 or 3.13 recommended)
+- Python 3.11 - 3.14 (3.12 or 3.13 recommended; 3.14 builds blake3 and the RandomX binding from source and needs a Rust toolchain; 3.15 is refused until the pinned wheels ship 3.15 builds)
 
 **Core Dependencies:**
 ```
@@ -727,9 +820,8 @@ blake3>=1.0.0
 
 **Optional Dependencies:**
 ```
-liboqs-python          # Extended PQC support (HQC, ML-DSA, etc.)
+liboqs-python          # Extended PQC support (ML-KEM / ML-DSA; decrypting historical HQC files)
                        # Requires liboqs (https://github.com/open-quantum-safe/liboqs)
-tkinter                # GUI (usually included with Python)
 zxcvbn                 # Pattern-aware password strength estimation
                        # (falls back to a built-in heuristic when absent)
 ```
@@ -746,14 +838,119 @@ cd openssl_encrypt
 pip install -e .
 ```
 
-**Note:** For full post-quantum support (HQC, ML-DSA), you need to manually install liboqs and liboqs-python. The Flatpak version includes these by default.
+**Note:** For full post-quantum support (ML-KEM, ML-DSA, and decrypting historical HQC files), you need to manually install liboqs and liboqs-python. The Flatpak version includes these by default.
+
+**RandomX KDF binding:** the RandomX stage is served by the project-owned
+`openssl-encrypt-randomx` package (the `randomx_native` module — Rust/PyO3
+bindings over the official tevador/RandomX v1.1.10 tree, vendored and
+commit-pinned; source and release process: https://gitlab.rm-rf.ch/world/openssl_encrypt_randomx). It installs on every
+architecture, including aarch64, where the abandoned PyPI `RandomX` binding
+could not import. Where no matching wheel exists for your platform or Python
+version, pip builds the sdist, which needs a Rust toolchain (`cargo`).
+Installs from `requirements.txt`/`requirements-prod.txt`, `pip install
+openssl_encrypt`, and the Flatpak build all ship it automatically; manual
+install is just:
+
+```bash
+pip install openssl-encrypt-randomx
+```
+
+**Threefish ciphers:** `threefish-512` / `threefish-1024` are served by the
+`openssl-encrypt-threefish` extension (`threefish_native`), which is NOT on
+PyPI — it is built from the `threefish_native/` directory in this repository
+with maturin and needs a Rust toolchain. The Flatpak builds it in; a source
+checkout must do it once per environment:
+
+```bash
+pip install maturin
+pip install ./threefish_native
+```
+
+**Verify your environment:** the catalogue is file-independent and never
+touches a key, so run it on every fresh installation. It prints a ✓/✗ per
+supported algorithm with the missing package and install step, the optional
+libraries and HSM backends with their versions, and a summary; `--check`
+exits 1 when anything supported is unavailable (for scripts and CI):
+
+```bash
+python -m openssl_encrypt.crypt list-algorithms --check
+```
+
+A file that names an algorithm this environment cannot run still fails with
+the generic decryption error only after the full key-derivation chain — by
+design, errors never tell a caller which part failed. Run the catalogue
+first; use `--debug` locally to see the underlying exception.
+
+### Recovering legacy files with dropped KDF stages
+
+Older versions could silently skip a configured key-derivation stage
+(Argon2, Balloon, Scrypt, HKDF, or RandomX) when its library failed or was
+missing, writing a file whose metadata still lists the stage. Such files
+cannot be decrypted by a healthy installation — the derived key never
+matches. Current versions refuse to derive a weakened key instead
+(gitlab#287/#288).
+
+If you hold such a legacy file, decrypt it ONE last time with the explicit
+opt-in recovery setting, then re-encrypt it with a healthy setup:
+
+```bash
+# <stage> is one of: argon2, balloon, scrypt, hkdf, randomx
+OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=<stage> \
+  python -m openssl_encrypt.crypt decrypt -i legacy.enc -o recovered.txt
+
+python -m openssl_encrypt.crypt encrypt -i recovered.txt -o healthy.enc
+```
+
+The setting works only for decryption — encryption always refuses a
+weakened key, and rekey never derives a NEW key through it (managing
+recovery slots on such a file only rewraps under the byte-identical
+existing key). It accepts a comma-separated list of stages and prints a
+loud warning whenever it is used. `OPENSSL_ENCRYPT_ALLOW_DROPPED_RANDOMX=1`
+remains a working alias for the RandomX stage.
+
+#### Files whose RandomX stage ran zero times (ADVISORY 2026-56)
+
+Releases 1.4.2 to 1.4.9 recorded a RandomX stage with zero rounds when
+`encrypt` was given a RandomX option (`--randomx-mode fast`, `--randomx-height`,
+`--randomx-hash-len`) without `--enable-randomx`. If nothing else stretched the
+key, such a file decrypts with any password. `info` shows
+"key derivation stage ran zero times: randomx". Release 1.4.10 still decrypts
+these files and prints a warning that `--quiet` does not suppress; decrypt them
+and encrypt the data again, and treat the content as disclosed and
+unauthenticated. `add-recovery` and `remove-recovery` refuse such a file, and
+`rekey` re-encrypts it with a new file key. `OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1`
+makes decryption refuse such files.
+
+### Files written under `--quiet` with legacy PBKDF2 configs
+
+On the 1.4.x line, older versions derived a DIFFERENT key under `--quiet`
+than with normal output for legacy-chain configurations involving PBKDF2
+(gitlab#289) — such files only decrypt at the verbosity they were written
+with. Decryption keeps that behavior by default, so nothing changes for
+same-verbosity use; to decrypt at the OTHER verbosity, force the variant
+explicitly (then re-encrypt):
+
+```bash
+# file was written with --quiet, decrypting loudly:
+OPENSSL_ENCRYPT_LEGACY_QUIET_KDF_FALLBACK=1 \
+  python -m openssl_encrypt.crypt decrypt -i legacy.enc -o recovered.txt
+# file was written loudly, decrypting with --quiet:
+OPENSSL_ENCRYPT_LEGACY_QUIET_KDF_FALLBACK=0 \
+  python -m openssl_encrypt.crypt decrypt --quiet -i legacy.enc -o recovered.txt
+```
+
+Encryption always uses the normal-output derivation now, so newly written
+files decrypt at any verbosity.
+
+
 ---
 ## Usage
 
 ### Command-Line Interface
 
 ```bash
-# Basic encryption (Fernet, default settings)
+# Basic encryption (default profile: AES-256-GCM + ChaCha20-Poly1305 cascade,
+# Argon2 + RandomX key derivation)
 python -m openssl_encrypt.crypt encrypt -i file.txt -o file.txt.enc
 
 # AES-GCM with Argon2
@@ -761,9 +958,13 @@ python -m openssl_encrypt.crypt encrypt -i file.txt -o file.txt.enc \
     --algorithm aes-gcm \
     --enable-argon2 --argon2-rounds 3
 
-# Post-quantum hybrid encryption
+# Post-quantum hybrid encryption (--pqc-store-key keeps the private key in
+# the file, encrypted with the password; without it, a key file or a
+# keystore the command is refused, because nobody could decrypt the result)
+# Releases 1.4.2 to 1.4.9 wrote the default cascade for this command line
+# instead (ADVISORY 2026-57): check such files with `info`.
 python -m openssl_encrypt.crypt encrypt -i file.txt -o file.txt.enc \
-    --algorithm ml-kem-768-hybrid
+    --algorithm ml-kem-768-hybrid --pqc-store-key
 
 # Using security templates
 python -m openssl_encrypt.crypt encrypt -i file.txt --quick      # Fast, good security
@@ -783,19 +984,22 @@ python -m openssl_encrypt.crypt generate-password 20
 ### Graphical User Interface
 
 ```bash
-python -m openssl_encrypt.crypt_gui
-# or
+# Desktop GUI (the separate openssl_encrypt_gui project; must be installed)
 python -m openssl_encrypt.cli --gui
+
 ```
 
-### Flutter Desktop GUI
-
-Cross-platform GUI available for Linux, macOS, and Windows. See the [User Guide](openssl_encrypt/docs/user-guide.md#flutter-desktop-gui-installation) for installation.
+The desktop GUI is developed and released in its own project
+(`openssl_encrypt_gui`); `--gui` launches an installed copy (found through
+`OPENSSL_ENCRYPT_GUI`, a known install location, the GUI Flatpak or an
+`openssl-encrypt-gui` launcher on `PATH`). The legacy tkinter interface
+(`--gui-legacy`, `crypt_gui.py`) is removed in 1.4.10. The CLI is the
+recommended interface for 1.4.10.
 
 ### Keystore Operations
 
 ```bash
-# Create keystore
+# Create keystore (global options go BEFORE the subcommand)
 python -m openssl_encrypt.modules.keystore_cli --keystore keys.pqc create
 
 # Encrypt with a PQC algorithm using the keystore (a keypair is
@@ -809,20 +1013,25 @@ python -m openssl_encrypt.modules.keystore_cli --keystore keys.pqc list-keys
 ---
 ## Configuration Templates
 
-Pre-configured security profiles in `templates/`:
+Built-in security profiles, selected with `--quick`, `--standard` or `--paranoid`
+(`--standard` is what `encrypt` uses when no hash or KDF option is given):
 
-|Template       |Use Case                      |KDF                    |Rounds|Time |
-|---------------|------------------------------|-----------------------|------|-----|
-|`quick.json`   |Fast encryption, good security|Argon2                 |1     |~1s  |
-|`standard.json`|Balanced (default)            |Argon2 + SHA3          |3     |~5s  |
-|`paranoid.json`|Maximum security              |Argon2 + Balloon + SHA3|10+   |~60s+|
+|Option      |Use Case                      |Key derivation                                                              |Cipher                                 |Time   |
+|------------|------------------------------|----------------------------------------------------------------------------|---------------------------------------|-------|
+|`--quick`   |Fast encryption, good security|Argon2id (32 MB) + SHA-256/SHA3-512 rounds                                  |AES-GCM-SIV                            |~1-2s  |
+|`--standard`|Balanced (default)            |Argon2id (64 MB, 10 rounds) + RandomX (light) + SHA3-512/BLAKE3 rounds      |AES-256-GCM → ChaCha20-Poly1305 cascade|~10-20s|
+|`--paranoid`|Maximum security              |Argon2id (128 MB, 200 rounds) + Scrypt + Balloon + extended hash-round chain|XChaCha20-Poly1305                     |~60s+  |
+
+No profile uses PBKDF2. `--template NAME` loads `NAME.json` (or `.yaml` / `.yml`) from
+`openssl_encrypt/templates/`; the `quick.json`, `standard.json` and `paranoid.json` shipped
+there are separate files with their own settings (`--template standard` is not `--standard`).
+See the [User Guide](openssl_encrypt/docs/user-guide.md#security-templates).
 ---
 ## Project Structure
 
 ```
 openssl_encrypt/
 ├── crypt.py                 # CLI entry point
-├── crypt_gui.py             # Tkinter GUI
 ├── modules/
 │   ├── crypt_core.py        # Core encryption/decryption
 │   ├── crypt_cli.py         # CLI implementation
@@ -837,9 +1046,8 @@ openssl_encrypt/
 │   ├── keystore_cli.py      # Keystore management
 │   ├── password_policy.py   # Password validation
 │   ├── dbus_service.py      # D-Bus integration (Linux)
-│   └── plugin_system/       # Plugin sandbox
-├── unittests/
-│   ├── unittests.py         # Main test suite (950+ tests)
+│   └── plugin_system/       # Plugin loading, signature gate, worker confinement
+├── unittests/               # Modularized test suite (7200+ tests, domain-specific files)
 │   └── testfiles/           # Test vectors (password: 1234)
 ├── templates/               # Security profiles
 └── docs/                    # Documentation
@@ -851,9 +1059,9 @@ openssl_encrypt/
 |------------------------------------------------------------------|----------------------------------------------|
 |[User Guide](openssl_encrypt/docs/user-guide.md)                  |Installation, usage, examples, troubleshooting|
 |[Keystore Guide](openssl_encrypt/docs/keystore-guide.md)          |PQC key management, dual encryption           |
-|[Security Documentation](openssl_encrypt/docs/security.md)        |Architecture, threat model, best practices    |
+|[Security Policy](SECURITY.md)                                    |Threat model, standards, disclosure process   |
 |[Algorithm Reference](openssl_encrypt/docs/algorithm-reference.md)|Cipher and KDF specifications                 |
-|[Metadata Formats](openssl_encrypt/docs/metadata-formats.md)      |File format specs (v3, v4, v5)                |
+|[On-Disk Format Specification](openssl_encrypt/docs/FORMAT.md)     |Self-contained decryptor spec (v14/v13, streaming, cascade, PQC, legacy)                |
 |[Development Setup](openssl_encrypt/docs/development-setup.md)    |Contributing, CI/CD, testing                  |
 ---
 ## Testing

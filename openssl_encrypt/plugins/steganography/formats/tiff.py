@@ -34,6 +34,7 @@ from ..core import (
     SteganographyConfig,
     SteganographyUtils,
 )
+from ..core.limits import refuse_oversized_image
 
 # Set up module logger
 logger = logging.getLogger(__name__)
@@ -224,6 +225,7 @@ class TIFFSteganography(SteganographyBase):
         try:
             # Load TIFF image
             image = Image.open(io.BytesIO(stego_data))
+            refuse_oversized_image(image)  # gitlab#419
 
             if image.format not in self.SUPPORTED_FORMATS:
                 raise CoverMediaError(f"Unsupported format: {image.format}")
@@ -302,71 +304,98 @@ class TIFFSteganography(SteganographyBase):
             return {"steganography_suitable": False, "error": str(e)}
 
     def _hide_in_tiff(self, image: Image.Image, binary_data: str) -> Image.Image:
-        """Hide data in TIFF using LSB method adapted for TIFF characteristics"""
-        try:
-            # Convert image to numpy array for manipulation
-            img_array = np.array(image)
-            original_shape = img_array.shape
+        """Hide data in TIFF using LSB method adapted for TIFF characteristics
 
-            # Handle different TIFF bit depths
-            if img_array.dtype == np.uint16:
-                # For 16-bit TIFF, work with lower byte only
-                working_array = (img_array & 0xFF).astype(np.uint8)
-                is_16bit = True
-            else:
-                # For 8-bit TIFF, work directly
-                working_array = img_array.astype(np.uint8)
-                is_16bit = False
+        Args:
+            image: The opened cover.
+            binary_data: The bits to hide, as a string of ``0`` / ``1``.
 
-            # Flatten array for processing
-            if len(working_array.shape) == 3:
-                flat_pixels = working_array.flatten()
-            else:
-                flat_pixels = working_array.flatten()
+        Returns:
+            A new image of the cover's mode that carries the bits.
 
-            # Generate pixel order (crypto shuffle if password provided)
-            pixel_indices = list(range(len(flat_pixels)))
-            if self.password and self.config.randomize_pixel_order:
-                SteganographyUtils.crypto_seeded_shuffle(pixel_indices, self.shuffle_key)
+        Raises:
+            CoverMediaError: The cover's samples are neither 8-bit nor 16-bit
+                unsigned integers (bilevel, 32-bit and floating-point TIFFs).
+            Exception: Anything else that goes wrong. Nothing is caught here:
+                the cover itself is never handed back as the result
+                (gitlab#388).
+        """
+        # Convert image to numpy array for manipulation
+        img_array = np.array(image)
+        original_shape = img_array.shape
 
-            # Hide data in pixels
-            data_index = 0
-            for pixel_idx in pixel_indices:
-                if data_index >= len(binary_data):
-                    break
+        # Handle different TIFF bit depths
+        sample = img_array.dtype
+        if sample.kind == "u" and sample.itemsize == 2:
+            # For 16-bit TIFF (either byte order), work with lower byte only
+            img_array = img_array.astype(np.uint16)
+            working_array = (img_array & 0xFF).astype(np.uint8)
+            is_16bit = True
+        elif sample.kind == "u" and sample.itemsize == 1:
+            # For 8-bit TIFF, work directly
+            working_array = img_array.copy()
+            is_16bit = False
+        else:
+            # Bilevel, 32-bit integer and floating-point samples: the bits
+            # would not survive the conversion back (they never did)
+            raise CoverMediaError(
+                f"TIFF pixel format {image.mode!r} is not supported for hiding "
+                "(8-bit and 16-bit unsigned samples only); convert the cover first"
+            )
 
-                # Modify pixel LSB
-                bit_value = int(binary_data[data_index])
-                original_value = flat_pixels[pixel_idx]
-                modified_value = (original_value & self.clear_mask) | bit_value
-                flat_pixels[pixel_idx] = modified_value
-                data_index += 1
+        # Flatten array for processing
+        if len(working_array.shape) == 3:
+            flat_pixels = working_array.flatten()
+        else:
+            flat_pixels = working_array.flatten()
 
-            # Reshape back to original dimensions
-            if len(original_shape) == 3:
-                modified_array = flat_pixels.reshape(original_shape)
-            else:
-                modified_array = flat_pixels.reshape(original_shape)
+        # Generate pixel order (crypto shuffle if password provided)
+        pixel_indices = list(range(len(flat_pixels)))
+        if self.password and self.config.randomize_pixel_order:
+            SteganographyUtils.crypto_seeded_shuffle(pixel_indices, self.shuffle_key)
 
-            # Handle 16-bit reconstruction
-            if is_16bit:
-                # Reconstruct 16-bit array with modified lower bytes
-                final_array = (img_array & 0xFF00) | modified_array.astype(np.uint16)
-            else:
-                final_array = modified_array
+        # Hide data in pixels
+        data_index = 0
+        for pixel_idx in pixel_indices:
+            if data_index >= len(binary_data):
+                break
 
-            # Create modified image
-            if is_16bit:
-                # PIL handles 16-bit TIFF specially
-                modified_image = Image.fromarray(final_array, mode=image.mode)
-            else:
-                modified_image = Image.fromarray(final_array.astype(np.uint8), mode=image.mode)
+            # Modify pixel LSB
+            bit_value = int(binary_data[data_index])
+            original_value = flat_pixels[pixel_idx]
+            modified_value = (original_value & self.clear_mask) | bit_value
+            flat_pixels[pixel_idx] = modified_value
+            data_index += 1
 
-            return modified_image
+        # Reshape back to original dimensions
+        if len(original_shape) == 3:
+            modified_array = flat_pixels.reshape(original_shape)
+        else:
+            modified_array = flat_pixels.reshape(original_shape)
 
-        except Exception as e:
-            logger.error(f"TIFF hiding failed: {e}")
-            return image  # Return original on error
+        # Handle 16-bit reconstruction
+        if is_16bit:
+            # Reconstruct 16-bit array with modified lower bytes
+            final_array = (img_array & 0xFF00) | modified_array.astype(np.uint16)
+        else:
+            final_array = modified_array
+
+        # Create modified image from the raw samples, in the cover's own mode.
+        # Not fromarray(..., mode=...): Pillow 13 refuses a mode for 16-bit
+        # data, and an array's shape does not tell P, LA or CMYK apart. A
+        # 16-bit cover keeps its byte order.
+        if is_16bit:
+            order = ">u2" if image.mode.endswith("B") else "<u2"
+            samples = final_array.astype(order).tobytes()
+        else:
+            samples = np.ascontiguousarray(final_array).tobytes()
+        modified_image = Image.frombytes(image.mode, image.size, samples)
+        if modified_image.mode != image.mode or modified_image.size != image.size:
+            raise CoverMediaError(
+                f"TIFF pixel format {image.mode!r} could not be rebuilt for hiding"
+            )
+
+        return modified_image
 
     def _extract_from_tiff(self, image: Image.Image) -> str:
         """Extract data from TIFF using LSB analysis"""
@@ -640,9 +669,8 @@ def create_tiff_test_image(
     try:
         # Create test pattern
         if bit_depth == 16:
-            # Create 16-bit test pattern
-            img_array = np.random.randint(0, 65535, (height, width, 3), dtype=np.uint16)
-            mode = "I;16"  # 16-bit integer mode
+            # Create 16-bit test pattern (one channel: Pillow's 16-bit mode)
+            img_array = np.random.randint(0, 65535, (height, width), dtype=np.uint16)
         else:
             # Create 8-bit test pattern
             img_array = np.zeros((height, width, 3), dtype=np.uint8)
@@ -653,10 +681,9 @@ def create_tiff_test_image(
                     img_array[y, x, 0] = (x + y) % 256  # Red gradient
                     img_array[y, x, 1] = (x * 2) % 256  # Green pattern
                     img_array[y, x, 2] = (y * 2) % 256  # Blue pattern
-            mode = "RGB"
 
-        # Convert to PIL Image
-        image = Image.fromarray(img_array, mode=mode)
+        # Convert to PIL Image (the mode follows from shape and sample type)
+        image = Image.fromarray(img_array)
 
         # Save as TIFF with specified compression
         output_buffer = io.BytesIO()

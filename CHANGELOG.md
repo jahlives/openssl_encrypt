@@ -5,6 +5,2730 @@ All notable changes to the openssl_encrypt project will be documented in this fi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.10] - 2026-12-23
+
+### Removed
+
+- **The legacy tkinter GUI and two unreachable modules are removed**
+  (gitlab#338). `crypt_gui.py` with its settings module
+  `modules/crypt_settings.py` was the old tkinter interface; it had open
+  defects and is replaced by the separate `openssl_encrypt_gui`
+  application, which `--gui` starts. `--gui-legacy` now reports the
+  removal and exits with status 2. `modules/hsm_cli.py` and
+  `modules/pqc_keystore.py` were never reachable from the program (the
+  live HSM commands and the keystore are in `crypt_cli.py` and
+  `keystore_cli.py`) and go together with the tests that covered only
+  them. The integrity manifest needs a new signature for this change.
+
+- **`keyserver import --no-trust-prompt` is removed** (gitlab#403). The
+  option only worked while the test variable `OPENSSL_ENCRYPT_TESTING=1`
+  was set; for everyone else it made the import fail with an internal
+  message. A key fetched from a keyserver is now always confirmed by the
+  user, and the command line offers no way to skip that step.
+
+- **The in-tree desktop GUI (`desktop_gui/`) is removed from this repository**
+  (gitlab#265, `docs/gui-split-unified-plan.md` P14): the Flutter desktop GUI is
+  now maintained and released as its own project, `openssl_encrypt_gui`. The
+  Flatpak manifest's GUI copy step, the two CLI-repo GUI-vs-parser lint tests
+  (their cross-repo role is replaced by the GUI repo's contract tests), the
+  `--build-flutter` build-script path, and the CI Flatpak build/publish jobs are
+  removed with it; the combined GUI + CLI Flatpak is built from the GUI repo.
+  This repository now builds the CLI only. Docs point at the GUI project for
+  building and installing the GUI, and `--gui` resolves an installed GUI (see the
+  launcher change below).
+
+### Changed
+
+- **Flatpak build** (gitlab#388). `build-flatpak.sh` adds the flathub
+  remote and installs the runtime and SDK per user, the cmake and ninja
+  build modules are no longer shipped in the image, and an informational
+  CI job audits the Flatpak lockfile with a hash-locked pip-audit.
+
+- **CI: the full unit-test suite runs on `ci/*` scratch branches and exports
+  junit results; `scripts/ci_test_run.py` pushes, polls and compares**
+  (gitlab#345, github#200). The GitLab host (runner tag `high-cpu`) already
+  carries the exact hash-pinned test environment, so it now serves as the
+  remote executor for the TDD baseline/after comparison: the `test` job
+  writes `junit.xml` (exported as a junit report, kept on failure), runs
+  automatically and blocking on `ci/*` branches, while `test-fallback` stays
+  off them and `source-integrity-verify` is advisory there (the manifest is
+  stale on every candidate until the maintainer re-signs; development and
+  release branches keep it blocking). The helper pushes a candidate revision
+  to `ci/<name>`, creates the pipeline, downloads the junit artifact, diffs it
+  by test id against the last successful `test` job of the target branch (or
+  a given pipeline / file), reports regressions and exits non-zero on them;
+  `--compare` works offline. No untested commit ever lands on a development
+  branch. Feature branches keep their manual, non-blocking `test` job.
+  A test pins the CI contract.
+
+- **`python_requires` gains an upper bound: `>=3.11,<3.15`** (gitlab#344,
+  github#199). The pinned production wheels have no Python 3.15 builds
+  (`blake3` 1.0.5 up to cp313, `rpds-py` 0.30.0 up to cp314,
+  `openssl-encrypt-randomx` 1.0.0 cp313) and their sdist build backends do
+  not support 3.15 yet, so an install on 3.15 aborted part-way through the
+  hash-pinned requirements. pip now refuses up front with a clear message;
+  3.14 stays supported (it builds blake3 and the RandomX binding from source).
+  A test pins the bound to the newest Python classifier and to the README
+  requirements line so the three cannot drift apart.
+
+- **FORMAT.md 1.4.3 evidence note (spec version unchanged; no normative
+  change)** (gitlab#312, github#190). §14.11 carries an informative note
+  that the independent Rust writer, regenerated under the 1.4.3 `key_id`
+  rule, was reported from the clean-room environment as accepted unmodified
+  by both production readers with full Dilithium3 signature verification;
+  the placeholder-id history is preserved. That report's evidence (artifact
+  hash and size, command log, reader commits) is held outside this
+  repository and is not re-verifiable here, so the §14.18 recipient-mode
+  "independent writer exercised" / "production reader accepted" cells stay
+  "no" with a pointer to the note (an earlier edit had marked them "yes";
+  reverted 2026-12-13 — a run without committed evidence does not count).
+  The "independent writer exercised" column is defined as an implementation
+  written from the specification with §14 as the writer contract.
+  `FORMAT_1_4_3_RECIPIENT_KEY_ID.md` records the same in an addendum. No
+  fingerprint rule, wire format, cryptography, fixture, vector or source
+  changed; on-disk `format_version` remains 14.
+
+- **FORMAT.md integrity lint pins the 1.4.3 evidence update** (gitlab#312,
+  github#190). `test_format_md_integrity.py` now requires the §14.11
+  interoperability-report block, the §14.18 recipient-mode row with its
+  "no" cells and the "a row is marked no until such a run has exercised it"
+  / "neither does a run whose evidence is not committed" column rule,
+  forbids the withdrawn §14.18 wording (both the pre-evidence sentence and
+  the reverted "yes" cells), and raises the line-count floor to 6650 — a
+  scripted edit that regenerates §14.18 from an older template no longer
+  passes silently.
+
+- **The RandomX binding source moved to its own repository**
+  (`world/openssl_encrypt_randomx`, history preserved via subtree split): the
+  in-tree `randomx_native/` directory is gone and CI no longer builds it. The
+  test jobs run against the published `openssl-encrypt-randomx` wheel that
+  the hash-pinned requirements already install; the `randomx-wheel` and
+  manual `publish-randomx-pypi` jobs now live in the binding's repository.
+  The in-tree vendored-source integrity test skips (it already required a
+  source checkout); the binding's API/vector tests still run.
+
+- **RandomX installs as the published `openssl-encrypt-randomx` 1.0.0 on
+  every architecture** (gitlab#293, github#172; gitlab#285 follow-up, review
+  F3): all install surfaces — `requirements.txt`, `requirements-prod.in`,
+  `requirements-prod.txt`, `requirements-dev.txt`, `setup.py`
+  `install_requires`, and the flatpak manifest (the two arch-split modules
+  collapsed into one) — now pin the project-owned binding, replacing the
+  abandoned PyPI `RandomX` package and retiring the commit-pinned aarch64
+  fork workaround (gitlab#282/#284). ARM64 installs get the RandomX KDF out
+  of the box. The pin-consistency tests
+  (`test_flatpak_pin_consistency.py`, `test_install_requires_metadata.py`)
+  now enforce that neither legacy source reappears and that every surface
+  pins the same version. Recorded 1.0.0 artifact hashes in
+  `requirements.txt`; full `--require-hashes` mode remains a separate
+  all-dependencies step. The Windows helper
+  `scripts/build_local_deps.ps1` still builds the legacy upstream binding
+  locally (the runtime binding preference accepts it as fallback).
+
+- **The RandomX KDF now prefers the project-owned `randomx_native`
+  bindings** (gitlab#285, github#163): binding selection in
+  `modules/randomx.py` is `randomx_native` → PyPI `randomx` → `pyrx`, each
+  candidate probed in its own subprocess first (a broken extension dying
+  with SIGILL must not take the process down, and a crashing preferred
+  binding must not mask a working fallback); the registry KDF selects
+  `randomx_native` → `randomx` per call, with per-candidate subprocess
+  availability probes. The
+  availability probe accepts either VM binding, so a host with only
+  `randomx_native` installed is fully RandomX-capable, and
+  `check-deps`/`version` report which binding serves. KDF output is
+  byte-identical across bindings — pinned by the new
+  `test_randomx_binding_preference.py` (fresh-subprocess selection tests,
+  per-call fallback in the registry KDF, output equality for both the
+  registry KDF and the legacy `randomx_kdf` chain) and verified end-to-end
+  by cross-binding encrypt/decrypt of real files in both directions.
+
+- **The Flatpak under `com.opensslencrypt.OpenSSLEncrypt` is now the CLI-only
+  app** (gitlab#267, github#142, `docs/flatpak-two-app-split.md` P1–P3): with
+  the two-app Flatpak split, the desktop GUI is its own Flatpak app
+  (`com.opensslencrypt.OpenSSLEncryptGui`, built from `openssl_encrypt_gui`),
+  and this repository's Flatpak ships the command-line tool with all
+  dependencies prebuilt (liboqs, pcsc-lite, the Python stack, Threefish).
+  Existing installs of the old id upgrade in place to the CLI-only app; former
+  combined-package users install the GUI app once under its new id. The
+  manifest drops the GUI-only sandbox permissions (X11/Wayland, dri, a11y,
+  ipc, GDK backend) and the leftover `x11-tools` module; the in-Flatpak `--gui`
+  flag now prints where to get the GUI app instead of failing on a missing
+  bundle; the desktop entry opens the CLI in a terminal; the CI
+  `flatpak-build[:clean]`/`flatpak-publish[:clean]` jobs are revived CLI-only
+  (no Flutter step); and the repository web pages list both apps (the landing
+  page and shared assets are kept byte-identical with the GUI repo, which
+  deploys to the same server directory). The metainfo feature list no longer
+  claims a GUI interface.
+
+- **`--gui` now resolves an *installed* desktop GUI, not a build in this tree**
+  (gitlab#265, `docs/gui-split-unified-plan.md` P12): the desktop GUI is becoming
+  a separate application (its own project, `openssl_encrypt_gui`), so the
+  launcher no longer looks for a Flutter bundle under `desktop_gui/build`. It
+  resolves, in order: `OPENSSL_ENCRYPT_GUI`, a known fixed install location
+  (including the in-Flatpak bundle), the installed Flatpak app, then an
+  `openssl-encrypt-gui` launcher on `PATH`. When none is found it now tells the
+  user to install the separate GUI / Flatpak instead of pointing at
+  `flutter build`. The override, no-shell, and refuse-rather-than-fall-back
+  invariants are unchanged.
+
+### Added
+
+- **`list-algorithms` names the missing dependency, probes libraries and HSM
+  backends, and gains `--check`** (gitlab#341, github#196). Every unavailable
+  algorithm now shows the install step and package (e.g. `pip install
+  ./threefish_native -- package openssl-encrypt-threefish`) instead of
+  "requires additional package"; new Libraries and HSM backends sections list
+  `openssl-encrypt-threefish`, `argon2-cffi`, `blake3`, `openssl-encrypt-randomx`,
+  `liboqs-python`, `yubikey-manager`, `fido2` and `python-pkcs11` with their
+  versions; a closing "N of M supported algorithms available" summary lists
+  the fix for each missing one; `--check` exits 1 when anything supported is
+  unavailable so a fresh venv can be validated in one command. `--json` keeps
+  its five name lists and adds `algorithms` (per-algorithm `available` +
+  `missing_dependency`), `libraries`, `hsm_backends` and `summary`;
+  `list-available-algorithms` reads from the same table (adds `package` and
+  `install` per library, and resolves each algorithm's `required_library`
+  from it -- the hand-written mapping had left `whirlpool` at `null` on
+  1.4.x while listing the library); `check-pqc`'s install hint comes from
+  the table as well instead of a hard-coded `pip install liboqs-python`.
+  One table in `registry/dependencies.py` feeds all of them.
+  File-independent by design: nothing here runs on the encrypt or decrypt
+  path, which keeps its full-chain, generic-error behaviour.
+
+- **FORMAT.md 1.4.3: asymmetric `key_id` is the identity fingerprint**
+  (gitlab#312, github#190; `FORMAT_1_4_3_RECIPIENT_KEY_ID.md`). The Rust
+  writer interoperability run showed that the spec's description of
+  `asymmetric.recipients[].key_id` / `sender.key_id` as opaque identity-layer
+  identifiers let a clean-room writer emit placeholders that no production
+  reader can open (recipient lookup fails before decapsulation although the
+  ML-KEM / wrap-v3 / payload construction is correct). §9.2 now states the
+  normative rule — `key_id` MUST equal the identity fingerprint, matched by
+  exact string comparison, the sender resolved by the same string — and
+  defines the v2 fingerprint completely (domain tag
+  `openssl_encrypt-identity-fingerprint-v2`, length-prefixed algorithm names
+  and raw public keys, SHA-256, colon-separated lowercase hex); §14.11 is
+  aligned and placeholders are declared non-conforming. Verified against both
+  lines' writer, reader and identity store; an independent file carrying the
+  spec-computed fingerprints decrypts on 1.4.x and 1.5.x with full Dilithium3
+  signature verification. New `test_format_recipient_key_id.py`; integrity
+  lint pins the wording. No production behaviour, fixture or writer KAT
+  changed; on-disk `format_version` stays 14. Documentation and tests only.
+
+- **FORMAT.md 1.4.2: clarifications from the independent Rust writer
+  clean-room run** (gitlab#312, github#190;
+  `FORMAT_1_4_2_RUST_WRITER_FOLLOWUP.md`). The Rust writer reproduced 25 of 25
+  deterministic §14.17 vectors byte for byte on its frozen pre-exposure
+  implementation with 0 blocking ambiguities, 0 contradictions and 0 missing
+  rules; its one implementation bug (a generic crate whose `dilithium3`
+  module produced the FIPS 204 form) motivates §9.2 / §14.11 now pinning the
+  recipient signature primitive by wire sizes as well as by name and
+  generation: CRYSTALS-Dilithium round 3 `Dilithium3` under `ML-DSA-65`,
+  public key 1952 bytes, signature 3293 bytes; the 3309-byte FIPS 204 ML-DSA-65
+  signature MUST NOT be substituted. §8.2 / §14.9 declare the Shamir share
+  `created_at` text informational and non-canonical (`+00:00` and `Z` both
+  conforming); §14.17 states the deterministic vector count as 24 canonical +
+  wk30 compatibility = 25 and keeps the Python rehearsal's 23 / 24 historically
+  correct. Integrity lint and writer-KAT tests pin the sizes and wording. No
+  production behaviour, fixture or writer KAT changed; on-disk `format_version`
+  stays 14. Documentation and tests only.
+
+- **FORMAT.md 1.4.1: corrections from the source-blind Python writer
+  rehearsal** (gitlab#312, github#190; `FORMAT_1_4_WRITER_FOLLOWUP.md`). An
+  independent writer implemented from FORMAT.md 1.4 alone and frozen before
+  seeing the writer KATs reproduced 23 of 24 computable vectors byte for byte
+  with zero implementation bugs; its records are kept unchanged under
+  `_independent_python_writer/`. The single miss and the wording it exposed
+  are corrected: §14.6 `layer_info[].cipher` carries the canonical registry
+  name while `cipher_chain` and the HKDF info keep the literal alias; §14.4
+  states that the envelope KEK is the §5.5-finalised key (raw `K` keys only a
+  cascade master); §14.17 spells out the deterministic-vector scrypt entry
+  (`rounds: 10` is metadata-visible); §8.2 / §14.9 declare Shamir share-file
+  JSON whitespace non-normative; §9.2 / §14.11 restate that `key_id` values
+  come from the identity layer. Integrity lint and writer-KAT tests pin the
+  corrected rules. No production behaviour, fixture or writer KAT changed;
+  on-disk `format_version` stays 14. Documentation and tests only.
+
+- **FORMAT.md 1.4: the normative encryption / writer contract**
+  (gitlab#312, github#190; `WRITER_SPEC_RESOLUTION.md`). The on-disk
+  specification described only the decryptor; a new §14 specifies what a
+  conforming *writer* chooses, emits, refuses, serialises and randomises —
+  writer profiles and version selection, the exact metadata serialisation
+  (Python-default separators, insertion order per path, the canonical sparse
+  `hash_config` / `kdf_config` shape), every random value with its length,
+  the key-derivation input policy, the forward operations of single-cipher,
+  cascade, streaming, envelope, recovery-slot, PQC-hybrid, recipient-mode,
+  hidden-container and armor writing, the hash-field rules, an allowed /
+  prohibited combination matrix, the refusal list and a writer coverage
+  matrix. Every rule was verified against the production writers of both
+  lines (33 findings W-1 … W-33) or labelled as a canonical choice. Four
+  reader statements proven wrong on the way were corrected (§5.1 zero-round
+  scrypt/Balloon entries are accepted; §9.1 PQC `aes-siv` S2V components,
+  `xchacha20-poly1305` 12-byte construction, the 1.5.x Threefish data cipher
+  and the HQC status; §11 `hkdf_hash` reader set of five). New deterministic
+  writer KATs (`scripts/format_spec_writer_kat.py`, 31 vectors under
+  `testfiles/format_spec/writer_kat/` generated by the production writer with
+  injected random values and a frozen clock — 22 byte-identical on both
+  lines, PQC / recipient vectors frozen) and `test_format_writer_kats.py`
+  (byte-exact regeneration, reference and clean-room decryption, the refusal
+  matrix, known writer defects pinned as expected failures). The clean-room
+  decryptor gained the PQC `aes-siv` / `xchacha20-poly1305` / 1.5.x Threefish
+  data ciphers. On-disk `format_version` stays 14; no existing fixture
+  changed. Writer defects found: gitlab#313 (HQC hybrids unreadable),
+  gitlab#314 (fv-12 non-streaming, cascade `hkdf_hash` names, cascade flag
+  with a single-cipher algorithm, streaming `chunk_size` bounds), gitlab#315
+  (1.4.x PQC data-cipher mislabelling). Documentation and tests only.
+
+- **FORMAT.md 1.3.2: RF-1, the standard-container payload decoder**
+  (gitlab#306; `FORMAT_1_3_2_RF1.md`). The Rust external-conformance run
+  rejected 15 of 63 production files because each ends with a `0x0A` after
+  the Base64 payload, which the specification never allowed. §3.3 now states
+  the reference rule (non-validating decode: non-alphabet bytes discarded
+  anywhere, bytes after the padded final quantum ignored, missing pad
+  rejected; readers MUST accept one trailing LF, which every file of the
+  older fixture corpora carries), §3.2 that the metadata region stays strict, and §10 that the
+  reference verifies `encrypted_hash` over the decoded blob (earlier text said
+  it does not). `test_format_rf1_payload_decoding.py` pins the contract on
+  temporary copies of committed fixtures. Documentation and tests only.
+
+- **FORMAT.md 1.3.1: three targeted corrections from the Rust clean-room
+  review** (gitlab#306; `FORMAT_1_3_FOLLOWUP.md`). Appendix A.3 now states
+  that below v7 every keyed-stage round, `shake256` included, derives its
+  per-round value from `SHA256(salt ‖ ascii(i))` (the `buf[0:32]` rule begins
+  at v7); §13.39 labels its cascade-layer values by chunk index (the 1.3
+  values were chunk 2 of three) and adds chunks 0 and 1; §4/§5.2/§5.3/§5.4
+  agree that `argon2.hash_len` is ignored while `randomx.hash_len` is consumed
+  (default `key_length`, output at most 32 bytes). Two RandomX-free v5 corpus
+  files pin the A.3 rule; regression and lint tests added. Documentation
+  only — no format change.
+
+- **FORMAT.md 1.3: maintainer resolution of the Go conformance runs against
+  the current and the 1,028-file historical corpus** (gitlab#306, github#188;
+  `SPEC_REVIEW_RESOLUTION.md` is the maintainer-side record, the review
+  artifacts `CONFORMANCE_*.md` / `HISTORICAL_CONFORMANCE_*.md` are kept
+  unchanged). Verified against the writer, the reader and frozen fixtures and
+  corrected in the specification: the **Threefish CTR counter placement**
+  (§7.1.3: `counter = nonce[16:] ‖ uint64_le(i) ‖ zeros`, i.e. immediately
+  after the nonce tail — spec 1.1/1.2 put it at `block-16`, which only every
+  one-block vector could not expose; affects every multi-block Threefish file
+  of every version), the sequential key-length rule when scrypt or Balloon
+  yield 32 bytes for AES-SIV / Threefish on v ≤ 9 (§5.4/§5.5: AES-SIV takes
+  the 32-byte K as-is, Threefish always HKDF-expands), the pre-v7 PBKDF2
+  round salt (A.3: full 32-byte `SHA256(salt ‖ ascii(i))` for every round),
+  the v3 PBKDF2 count (A.1: the count nested in the flat `hash_config`; the
+  top-level `pbkdf2_iterations` is unused), the dropped-stage rule (§5.3: a
+  stage whose recorded parameters fail deterministically, e.g. scrypt `n = 0`,
+  was never run), the AES-SIV cascade layer layout (§7.2: `SIV ‖ ct`, no
+  stored nonce), the three named XChaCha nonce-format-1 constructions with
+  their context rule (§7.1.1: 1-S first 12 stored bytes, 1-C HKDF funnel,
+  1-T derived nonce), the historical signature-key hybrids `mayo-*` /
+  `cross-*` (A.9: AES-256-GCM under HKDF of the private key; fv 5–6 only) and
+  the simulation PQC payloads (`TESTDATA`, intentionally unsupported). Review
+  claims disproved by production: the `test1_<cipher>` credential is `1234`
+  (the Go failures were the A.1/A.3 defects), and the v5 Kyber "layout
+  difference" is the simulation marker. Seventeen more vectors (§13.49–13.65:
+  multi-block Threefish-512/-1024 with key, nonce, ciphertext, tag, counter
+  and keystream blocks; NFD password; fv-9 AES-SIV/Threefish with scrypt and
+  Balloon; short keyed-stage buffer; RandomX-free XChaCha 1-S and 1-C corpus
+  files; MAYO/CROSS, v3 flat, v5 pre-v7, v7 dropped-stage and AES-OCB3 corpus
+  files snapshotted under `format_spec/corpus/`), a five-level coverage matrix
+  (specified / production / clean-room / production ciphertext / end-to-end),
+  `unittests/test_format_spec_13_regressions.py` (each test fails under the
+  1.2 wording), the clean-room decryptor extended accordingly, and
+  `unittests/testfiles/CORPUS_MANIFEST.json` recording credential, on-disk
+  version and reference decryption status of every historical fixture.
+
+- **FORMAT.md 1.2: the Go clean-room review resolved with verified normative
+  rules and fixtures** (gitlab#306, github#188; follow-up of gitlab#305). An
+  independent Go decryptor written from spec 1.1 alone (`SPEC_REVIEW_HANDOFF.md`,
+  kept unchanged at the repository root as the review record) found nine
+  BLOCKING ambiguities and two evidence gaps. Each was verified against the
+  reference implementation and the fixture corpus before the rule was written:
+  §5.3 sequential hash buffer (fixed length, truncating copy, unchanged tail —
+  A-1); §5.5 no-KDF finalisation (the 44-byte standard-Base64 text is the key
+  for fernet / Threefish / cascade / PQC hybrids; xchacha, aes-gcm-siv and
+  aes-ocb3 are unreachable on that branch and MUST be rejected — A-2); §7.3
+  streaming AES-SIV discards the derived chunk nonce (A-3); §7.2 cascade HKDF
+  info carries the literal `cipher_chain` string, aliases included (A-4);
+  §2 canonical JSON is integers-only and readers MUST reject floats (A-5);
+  §8.1 `dek_slot_count` 0 carries no slot MAC (A-6); §3.1 armor header-line
+  rule (A-7); §2 passwords are UTF-8 with no normalisation (A-8); §5.2 Balloon
+  `rounds` ignored (A-9); B-29 / B-40 / B-54 / B-55 / B-56 / B-57. Two defects
+  the review could not see were found during verification and corrected:
+  §7.1.1 XChaCha nonce-format-1 one-shot files use the first 12 stored bytes
+  directly (spec 1.1 described the HKDF funnel, which applies only to cascade
+  layers), and §9.2 recipient-mode signatures are liboqs `Dilithium3` under
+  the `ML-DSA-65` name. §8.2 now specifies the 1.5.x Shamir share file format
+  and reconstruction. Evidence: 18 new 1.4.x-written fixtures (§13.28–13.45:
+  sequential no-KDF variants, mixed hash stages, Whirlpool, alias cascade,
+  streaming AES-SIV, three-chunk 1.4.x cascade streaming, STANDARD template
+  without RandomX, UTF-8 password, envelope aes-siv / no-slots / PQC slot,
+  recipient wrap_version 3), Shamir and XChaCha-format-1 sections from existing
+  fixtures (§13.46, §13.47), a derivation-layer pepper KAT (§13.48,
+  `pepper_kat.json`), Threefish block-cipher known answers (§7.1.3), the
+  literal `metadata_b64` of every standard-container vector, and a rebuilt
+  coverage matrix (§13.0). `docs/examples/cleanroom_decryptor.py` implements
+  every new rule (Shamir and PQC slots, recipient mode, format-1 contexts,
+  Threefish checkpoints); `unittests/test_format_md_integrity.py` is a
+  structural lint that fails when headings, appendices, cited vectors or the
+  line-count floor disappear; `scripts/format_spec_section.py` renders a §13
+  section from a fixture. Test-only key files (`recipient_kem_private.bin`,
+  `sender_sig_public.bin`) are exported from the pre-existing fixture
+  identities.
+
+- **FORMAT.md rewritten as a self-contained decryptor specification**
+  (gitlab#305, github#187): `openssl_encrypt/docs/FORMAT.md` 1.0 lets a third
+  party implement a decryptor without reading the source. format_version 14
+  and 13 are specified completely (TLV seed, independent- and sequential-XOR
+  derivation with every hash/KDF component byte-exact, per-cipher final key
+  transform, the PBKDF2 `kdf_flag_variant` rule), v12 streaming, cascade,
+  ASCII armor, the hidden container (keyed and keyless outer keys), envelope
+  files with the password path and the four slot types, both PQC modes
+  (including `wrap_version` 3 and the v14 KEM transcript binding), pepper
+  mixing, the on-disk identifier registry, a version table with the 1.5.x
+  read-side removals and the cascade-over-streaming line divergence, a legacy
+  appendix for v3–v11, a full Balloon definition, and a maintainer code map
+  instead of inline source citations. Stale claims corrected: `original_hash`
+  is optional/advisory and no longer written, `encrypted_hash` is only
+  presence-checked, only eight hash stages exist (six inert keys documented),
+  the streaming nonce prefix is 16 bytes, the DEK wrap is AAD-bound to the slot
+  count. §13 embeds 16 worked vectors with every intermediate value; the
+  vector files live under `unittests/testfiles/format_spec/` (manifest +
+  password) and `docs/examples/cleanroom_decryptor.py` is an implementation
+  written from the document alone that decrypts all of them —
+  `test_format_spec_vectors.py` pins both the reference tool and the
+  clean-room decryptor against the vectors. `docs/metadata-formats.md` is
+  reduced to a deprecation stub pointing at FORMAT.md.
+  Follow-up (external review): the clean-room decryptor now also implements
+  Threefish-512/1024 as a pure-Python block cipher, the PQC hybrid
+  single-keypair path (v14 transcript binding, v13 HKDF key, v13 bare-SHA256
+  retry), recovery-slot unlock for the passphrase and recovery-code types,
+  and the 1.5.x cascade-over-streaming scheme 2; vectors 13.17–13.26 and a
+  coverage matrix (§13.0) record exactly which specified paths are
+  independently exercised and which are not (recipient mode, pqc/shamir
+  slots, legacy ciphers, peppers). Fixed in the decryptor: the slot-count
+  check now runs whenever `dek_slot_count` is present; assertions replaced by
+  explicit checks; a "specification test tool only" banner added. Spec
+  clarifications: slot wraps go through the same HKDF wrap-key step as the
+  primary wrap; fingerprint construction is out of scope (callers supply
+  their `key_id`). The coverage matrix distinguishes three evidence levels
+  (normatively specified, clean-room tested, golden vector available).
+
+- **Backward-compatibility test corpus committed on the 1.4.x line**: the
+  `openssl_encrypt/unittests/testfiles/` vectors that so far existed in git
+  only on the 1.5.x line (`v5/test1_fp1xx_*` Flatpak-era format vectors,
+  `v7/`, `v12/`, `openpgp/`, `openpgp_pubkey/`) are now tracked here too,
+  byte-identical to their 1.5.x versions. The 1.4.x suite already exercised
+  the `v5/test1_fp1xx_*` files through `test_pqc.py`'s v5 discovery whenever
+  they happened to be present in the working tree; tracking them makes that
+  coverage deterministic instead of depending on untracked files surviving a
+  branch switch. Eight of the Flatpak-era vectors do not decrypt on this line
+  and are marked as expected failures with their root cause
+  (`_XFAIL_FLATPAK_FILES_V5` in `test_pqc.py`): five blake3 vectors with
+  `format_version <= 6` (the 1.4.x key stretching always uses the enlarged
+  blake3 buffer, the originating releases used the exact-size buffer, so the
+  derived key differs) and three `ml-kem-*-chacha20` vectors whose algorithm
+  name is absent from the 1.4.x metadata schemas. Both causes are fixed on the
+  1.5.x line (commit 808693b1) and not yet ported. No production code change.
+
+- **`info` reports decryptability and 1.5.x upgrade readiness**
+  (gitlab#298, github#177, 1.4.x port): a new Compatibility section (human
+  view) and top-level `compatibility` key (`--json`, registered in the
+  capabilities manifest `json_fields`). On this line every legacy component
+  still decrypts, so blockers are only missing local dependencies
+  (`whirlpool`, `threefish_native`, `liboqs-python`) — but files using
+  components that v1.5.0 removed (sequential PBKDF2 chain, Whirlpool,
+  Camellia, non-streaming AES-OCB3, aes-ocb3 PQC data cipher) are listed as
+  `upgrade_blockers` with "rekey before upgrading" guidance. The assessment
+  (`assess_decrypt_compatibility`) is computed exclusively from the public
+  header metadata — no password ever influences it, so `info` cannot become
+  a password oracle — and never aborts on a crafted header. Streaming
+  AES-OCB3 files and legacy kyber-named hybrids decrypt on fixed 1.5.x and
+  are reported as notes. Pinned by `test_info_compatibility_298.py`.
+
+- **CI: manual `publish-randomx-pypi` job uploads the openssl-encrypt-randomx
+  release artifacts to PyPI** (gitlab#285, github#163): play-button job in the
+  publish stage that twine-uploads exactly the `randomx-wheel` job's
+  integrity-gated, vector-smoked `randomx-dist/` artifact, replacing the
+  local-upload release recipe (which remains documented as fallback). Reuses
+  the account-scoped `PYPI_API_TOKEN_PROD` CI variable — the first upload
+  creates the PyPI project and needs account scope (trusted publishing is
+  unavailable on self-hosted GitLab).
+
+- **Project-owned RandomX KDF bindings: `randomx_native` /
+  `openssl-encrypt-randomx`** (gitlab#285, github#163): a new Rust/PyO3
+  extension under `randomx_native/` wraps the official tevador/RandomX C
+  library — vendored verbatim in-tree and pinned at v1.1.10
+  (`f9ae3f235183`, the exact commit the abandoned PyPI binding vendors;
+  provenance in `RANDOMX_PIN`, introspectable at runtime via
+  `RANDOMX_UPSTREAM_COMMIT`) — following the `threefish_native` precedent.
+  The public surface matches what the KDF uses (`RandomX(key, full_mem=…)`,
+  `calculate_hash` → 32 bytes) and output is byte-identical, pinned three
+  ways by `test_randomx_native_bindings.py`: the official RandomX v1.1.10
+  test vectors, byte-equivalence against the reference binding (including
+  the exact `kdf_registry` and `modules/randomx` chaining patterns), and
+  fast-mode/light-mode agreement. Security posture (hardened further by
+  the pre-push security review): W^X JIT pages (`secure=True`) by default
+  with `jit`/`strict` controls and honest degradation reporting
+  (`requested_flags`/`degraded`); a project-owned exception shim so
+  page-protection or allocation failures inside the C library surface as
+  Python exceptions instead of aborting the process; hardware-AES
+  intrinsics compiled in but runtime-gated (no `-march=native`, portable
+  wheels, no soft-AES cache-timing side channel on AES-capable CPUs);
+  empty keys refused; validated dataset-init thread counts; key/message
+  copies held in zeroizing buffers with `calculate_hash_into` for
+  wipeable digests (the C library's own unwiped internal key copies are
+  documented as residuals, and fast mode releases the cache — and its key
+  copy — right after dataset init); no network at build time; a committed
+  `Cargo.lock`; a sha256 manifest over the vendored tree recomputed by
+  the test suite; and a build that rejects fast-math flags (they would
+  change KDF output). The KDF prefers these bindings when they are
+  installed — see the binding-preference entry under Changed.
+
+- **`list-recovery` reports shamir K-of-N parameters** (gitlab#278,
+  github#157, 1.5.x port): shamir slots cannot be created on this line
+  (the secret-sharing module is 1.5.x-only) but 1.5.x-authored files are
+  listable here; their shamir slot entries now carry `threshold` and
+  `num_shares` in `--json` (and render as `type="shamir" (2 of 3)` in the
+  human view), so a GUI can show "needs 2 of 3 shares" without parsing
+  raw metadata. The values come from the untrusted plaintext header and
+  are passed through only when both validate as ints with
+  `2 <= K <= N <= 255` (the 1.5.x creation invariant) — malformed values
+  are omitted, not echoed. Malformed-file parse errors on this path now
+  surface as `ValidationError` (API callers catching `ValueError` should
+  adjust). Hardened alongside (security-review follow-ups): malformed
+  header container shapes now fail as `ValidationError` instead of
+  leaking raw internal exceptions through the credential-free listing;
+  human-view fields are quoted so a crafted slot id cannot forge the
+  K-of-N suffix; and the human view states that listed metadata is
+  unauthenticated until decrypt. Pinned by
+  `test_list_recovery_shamir_278.py` (crafted-header omission,
+  container-shape, and forgery cases).
+
+- **Uniform JSON output — remaining review follow-ups** (gitlab#270,
+  github#146): `decrypt --json` without a usable output path is refused
+  *before* any password source is consumed, so a scripted caller keeps its
+  `CRYPT_PASSWORD`/fd/keyring credential for the corrected retry; the
+  fail-closed `--json` guard now keys on the curated JSON-endpoint set
+  instead of parser routing (`crypt --json config-wizard` is refused, not
+  silently ignored); JSON mode emits exactly one document even on failure
+  paths (shred no-match, sign refusal, create-usb errors, missing FIDO2
+  stack — which previously escaped as a raw NameError — and a generic
+  fallback envelope on any failed exit); and a new test enforces that every
+  endpoint's emitted keys stay within the capabilities manifest's curated
+  `json_fields`, making the manifest the allowlist for JSON payloads.
+
+- **Uniform JSON output — security-review fixes** (gitlab#268, review
+  2026-08-13): JSON mode now refuses *stream* output targets (`-`,
+  `/dev/stdout`) for `decrypt`, `encrypt` (including implicit stdout with
+  stdin input) and `armor`/`dearmor`, not just a missing `-o` — the payload
+  is attacker-influenceable content that could forge an envelope line on the
+  shared stream. `derive-password --json`'s exit code no longer relies on a
+  fail-open `locals()` lookup; `encrypt --json` reports the canonical
+  algorithm name (`aes-gcm`, not the enum repr); the shared `--json` flag
+  uses `default=SUPPRESS` like the hand-written declarations it generalizes.
+
+- **Uniform JSON output, Phase 3 + docs** (gitlab#268, github#144): the
+  grouped commands' reporting subcommands emit JSON — `keyserver status` /
+  `keyserver cache-stats` (status fields only; `has_api_token` is a boolean,
+  never the token), `hsm fido2-status` (public credential metadata only) and
+  `identity show` (raw public metadata, display safety at the consumer per
+  gitlab#183) join the pre-existing `keyserver search`/`show-pending`,
+  `identity list/export` and `plugin pepper`/`integrity` JSON. The
+  `keyserver`, `hsm` and `plugin` groups are registered in the capabilities
+  manifest, and the user guide gains a "Machine-Readable Output (--json)"
+  section documenting the envelope and conventions.
+
+- **Uniform JSON output, Phase 2** (gitlab#268, github#144): the operations
+  report their results as JSON. `encrypt`, `decrypt`, `rekey`, `sign`,
+  `armor`, `dearmor`, `shred` and `create-usb` emit the status/data envelope
+  on completion (progress stays on stderr; exit codes unchanged; failures
+  arrive as JSON error documents in JSON mode). `decrypt --json` requires an
+  output path — the report cannot share stdout with the plaintext.
+  `derive-password --json` carries the derived key in the envelope
+  (stdout-only, like generate-password; the raw byte format is refused in
+  JSON mode), and `generate-password`'s pre-existing bare document is
+  registered as-is.
+
+- **Uniform JSON output, Phase 1c** (gitlab#268, github#144): the verifiers
+  are JSON-capable and registered. `verify-integrity --json` and
+  `verify-signature --json` (pre-existing bare documents) are frozen and
+  listed in the capabilities manifest; `verify-usb --json` wraps its result
+  in the status/data envelope, reports exceptions as a JSON error document
+  in JSON mode, and keeps its exit-code semantics.
+
+- **Uniform JSON output, Phase 1b** (gitlab#268, github#144): the file/config
+  reporters are JSON-capable. `list-plugins`, `plugin-info` and
+  `security-info` emit the status/data envelope (`plugin-info --json` also
+  reports "not found" as a JSON error document); `analyze-config` and
+  `template list` gain `--json` as an alias for their pre-existing
+  `--output-format json` / `--format json` (frozen document shapes); `info
+  --json` (pre-existing bare metadata document) is registered. The monolithic
+  parser's global `--json` — previously silently ignored by every action
+  except `info` — is now fail-closed: an action without a JSON emitter
+  refuses it. All six endpoints registered in the capabilities manifest.
+
+- **Uniform JSON output, Phase 1a** (gitlab#268, github#142/#144,
+  `docs/total-json-output-plan.md`): `version`, `show-version-file`,
+  `list-algorithms`, `check-argon2` and `check-pqc` gain `--json`, emitting
+  exactly one `{"status": "ok", "data": …}` envelope document on stdout while
+  the human reports stay on stderr; `list-available-algorithms`' existing bare
+  JSON document is registered as-is (its GUI consumer predates the envelope).
+  All six are now listed in the capabilities manifest's
+  `json_endpoints`/`json_fields`, so the separately-shipped GUI can gate on
+  the JSON surface per CLI version. `--json` on a not-yet-converted command
+  stays refused (fail-closed) instead of being accepted and ignored.
+
+- **`crypt capabilities` — machine-readable capability manifest** (gitlab#265,
+  github#140): a new `capabilities` command prints a JSON manifest of what this
+  CLI build supports — `schema_version`, `cli_version`, `line`, `commands`,
+  `flags`, `features`, `command_flags`, `json_endpoints`, `json_fields` — so a
+  single, separately-released desktop GUI can gate its screens and options on
+  the CLI it is paired with, instead of a hardcoded version→feature matrix (see
+  `docs/gui-split-unified-plan.md`, P1). `commands` come from the CLI's
+  authoritative command list and `flags` are introspected from the live
+  parser(s) (including the per-command subparser), so the manifest cannot drift
+  from what the CLI actually accepts; `features` are computed from that
+  introspected surface, so a feature reports `false` automatically when its
+  command/flag is absent (e.g. steganography on a line that dropped it). The
+  manifest contains only public names — never a secret value — and is
+  independent of the process environment.
+
+### Security
+
+- **Recipient mode checks identity algorithms and key lengths before it uses a key (gitlab#427, ADVISORY 2026-69)** — `encrypt --for-identity` always used ML-KEM-768 for the recipients and ML-DSA-65 for the signature, whatever algorithm an identity had been created with. For an ML-KEM-512 recipient the command exited 0 and wrote a file that this recipient can never decrypt, after handing an 800-byte key to a routine that expects 1184 bytes; an ML-DSA-44 signer produced a file whose signature never verifies; larger keys failed with an unrelated error. A recipient that is not ML-KEM-768 or a signer that is not ML-DSA-65 is now refused, with the identity's name, before anything is read or written, and the key-encapsulation and signature wrappers compare key, ciphertext and signature lengths with the algorithm's before every call into the native library (also for detached signatures, key bundles and recovery slots). `identity create` prints a note for an identity that cannot be used for file encryption. A file written by 1.4.9 for mixed recipients still decrypts for its ML-KEM-768 recipients. Also fixed: `decrypt --with-key` of a recipient-mode file with a hidden header ended in an internal error (the default output of the 1.5 line; `--hidden-header` on the 1.4 line).
+- **Follow-ups from the closing review of the combined fixes (gitlab#414, gitlab#415, gitlab#419, gitlab#421, gitlab#423, gitlab#424)** — `decrypt --overwrite` leaves the plaintext with the owner bits of the ciphertext's mode only (a 0644 ciphertext used to become a 0644 plaintext); recipient-mode `decrypt --overwrite` of an armored file stages the plaintext beside the file and renames it instead of truncating the only ciphertext in place; a rekey never deletes the pepper of a file it has already installed, and a header-only rekey keeps the recovery slots of a file whose derivation carries an inert PBKDF2 record next to real stretching; `shred -r link/.` and similar spellings no longer reach the tree behind a link, and a hard-linked file is refused on the 1.5 line and wiped with a warning on the 1.4 line; a streamed decryption into a pipe or device writes into it instead of replacing it with a file; the steganography output refuses a link (1.4 line); every password prompt of the package answers an undecodable byte with the fixed message; per-run state is cleared when a run begins, so a program that calls the command line twice in one process no longer acts on the first run's file; an identity save refuses instead of sweeping the backups of a failed rollback; only a literal `true` from the integrity server is a pass; directories for decrypted drive data are created owner-only, and `verify-usb` says "checked only in part" (`fully_covered` in `--json`) for files larger than a digest covers.
+- **A signed recipient-mode file binds its content to the signature (gitlab#413, ADVISORY 2026-60)** — the sender's ML-DSA signature covers the metadata, which holds a SHA-256 digest of the encrypted content, but decryption never compared the content with that digest. A co-recipient of a file written by 1.4.9 (who can derive the content key) could keep the signed metadata byte for byte, replace the content, and the other recipients saw "Signature verified" on the forged content; files written by 1.4.0 to 1.4.8 carry a second signed digest of the plaintext that was checked. Decryption now compares the content with the signed digest in constant time, before any key is unwrapped or derived, and refuses a mismatch (also with `--no-verify`). A signed file without a usable digest is refused on the 1.5 line and decrypts with a warning on the 1.4 line (no release wrote such a file). The signature algorithm named by the file has to be the sender identity's; "Signature verified" is printed only after the digest check and shows the sender's local identity name next to the fingerprint. `docs/FORMAT.md` (1.5.1) makes the comparison a MUST, and the clean-room decryptor does it.
+- **`rekey` does not drop a file's hardware token or remote pepper without being told to (gitlab#414, ADVISORY 2026-61)** — rekeying a file that was bound to a hardware token (`--hsm`) or a remote pepper without giving that option again decrypted it with the token or pepper and wrote the new file without it: afterwards the password alone opened the file, with exit status 0 and no message. `rekey` now refuses before the old password or the token is used unless the same kind of second factor is given again or the new option `--allow-drop-second-factor` is; the written header is checked for the factors before the file is installed. `rekey --pepper` seals a new pepper under the new password (the previous one stays on the server and a note names it; a pepper created by a failed run is removed again), a token of another kind than the file's is refused up front, a hidden header stays hidden, and a refusal is shown under `--quiet` and is the `--json` error document.
+- **An in-place `rekey` or `decrypt --overwrite` of an ASCII-armored file changes that file (gitlab#415, ADVISORY 2026-62)** — armored input is de-armored into a temporary copy, and the in-place operations then worked on that copy: `rekey -i secret.asc` exited 0 and left the file under the old password (a password rotated after a leak stayed valid, and `--json` named the temporary path), and `decrypt -i secret.asc --overwrite` wrote the plaintext into the temporary directory and left the user's file encrypted. Both now act on the user's file: a rekeyed file is armored again and installed only if the file still holds the bytes that were read; the plaintext of `decrypt --overwrite` is written to an exclusively created owner-only file beside the target (symmetric and recipient mode) and never to the temporary directory. `decrypt -i /dev/stdin --overwrite`, which discarded the plaintext with exit status 0, is refused.
+- **A PBKDF2 count is no longer recorded or counted where PBKDF2 does not run (gitlab#416, ADVISORY 2026-63)** — the independent-XOR key derivation (available since 1.4.0, the default since 1.4.8) never runs PBKDF2, but a PBKDF2 count from a template (`encrypt -t`), from `rekey --pbkdf2-iterations` or from the API's `hash_config` was written into the header and counted as key stretching by the check that refuses an unstretched configuration. A configuration of "HKDF plus one million PBKDF2 iterations" or "PBKDF2 only" therefore wrote a file whose key is not stretched at all, in a fraction of a second, under a header that claims the iterations. Now the command line refuses a template with a count and `rekey --pbkdf2-iterations` on that derivation; the API refuses a count when nothing else stretches the key and otherwise drops it with a warning that `--quiet` does not suppress; the count is never recorded there. Two API-only routes that produced the same result are closed: `encrypt_file_with_keystore` without a configuration now uses the standard default, and the fast rekey of an envelope file falls back to a full re-encryption when the source derivation stretches nothing. The 1.5 line, which has no PBKDF2 stage at all, applies the rule on every derivation. `info` marks a recorded count as "recorded, not applied". Decryption is unchanged; no shipped template carries a count.
+- **`keystore export-qr` creates key images exclusively and owner-only; the private key is an explicit choice (gitlab#417, ADVISORY 2026-58)** — the image library opened the output path like any file: with the mode the umask leaves (world-readable as a rule), through a link at that name and over an existing file, while the image of a private export holds the decrypted private key. Every image is now created exclusively and without following a link, owner-only (0600) when it holds a private key and 0644 for a public-only export; an existing name is refused, and a failed or incomplete export removes the files it created. New option `--include-private`: the 1.5 line refuses an export that names neither `--public-only` nor `--include-private`; the 1.4 line keeps the 1.4.9 command line (private key by default) and warns, also under `--quiet`. Both options together are refused.
+- **Portable drive: decrypted data is never written through a link (gitlab#418, ADVISORY 2026-59)** — `unlock` created `data/unlocked` with `mkdir(exist_ok=True)` and then resolved it, so a link planted under that name on the drive sent the vault's cleartext wherever it pointed, off the drive, while the tool reported "unlocked into data/unlocked"; the drive's own script did the same with `data/decrypted`. The destination (and `data/` itself) is now claimed as a real directory and opened without following a link, every member directory is created and opened relative to its parent, and files are written to an exclusive sibling and renamed into place; a link, junction or non-directory is refused with a message that says how to go on. `verify-usb` reports a link at `data/unlocked` or `data/decrypted` as an added entry. Also: the size of every listed file is recorded in the drive's integrity manifest and a changed size counts as tampering (manifests without sizes verify as before, and 1.4.9 ignores the new keys); files larger than the 1 GiB a digest covers are named as covered only in part (`partially_covered_files` in `--json`), and `create-usb` refuses such a file before anything is written.
+- **A failed run exits with a failure status (gitlab#420, ADVISORY 2026-64)** — several failures inside the command dispatch ended with exit status 0 and, under `--quiet`, without a message: an unknown or unavailable cipher in a `--cascade` chain, a cascade that fails the diversity rule, an unknown cascade preset, a failed steganography step (1.4 line), and `verify-usb` / `create-usb` without their path. A script that checks the exit status took a file that was never written for encrypted. All of them now exit 1, print the reason also under `--quiet`, leave no empty output file behind and produce the `--json` error document; the entry points (`openssl-encrypt`, `python -m openssl_encrypt`, `crypt.py`) pass the returned status on.
+- **`shred` of a directory needs `--recursive` (gitlab#421, ADVISORY 2026-65)** — `shred -i DIR` without `--recursive` asked one yes/no question and then destroyed the whole tree; a script that pipes "y" (or a habitual answer) lost everything below a directory it had named by mistake, and a link to a directory given with a trailing slash was followed. Without `--recursive` an empty directory is now removed and a populated one is refused with nothing touched; the question is gone. A link to a directory is refused with and without `--recursive`, also when written with a trailing slash.
+- **`--keyring-store` stores the password that protects the file, and only after success (gitlab#422, ADVISORY 2026-66)** — `rekey --keyring-store LABEL` stored the old password under the label, so the keyring entry no longer opened the file and the password that had just been retired stayed in the keyring; `decrypt --keyring-store` with a wrong password stored the wrong password although the run failed. The store now happens after the operation succeeded: the new password for `rekey` (once the rewrite is committed), the generated one for `encrypt --random`, the one that opened the file for `decrypt`. After a failed run nothing is stored and a note says so.
+- **Output files are created exclusively and never written through a planted link or pipe (gitlab#423, ADVISORY 2026-67)** — outputs other than the input file were written with a plain open: a link at the output name was followed (the derived name `<input>.encrypted` was not even reserved), so in a directory others can write to, the target of a planted link was overwritten and set to mode 0600, and a new output existed with the umask's mode until the mode was set. One writer now serves encryption, decryption, streamed encryption, the keystore key-id rewrite and detached signatures: a new file is created exclusively and owner-only; an existing file has to be the user's own, single-named and still the file that was reserved; a link to a regular file, a hard-linked file and another user's file are refused before the password is asked; a pipe or socket is written only if it was there when the output was claimed and belongs to the user; a device (also through a link such as `/dev/mapper/...`) is written as before. `encrypt --shred` does not shred the input unless the ciphertext is in a regular file. On the 1.4 line `decrypt -o` still replaces an existing own file as 1.4.9 did, now with a note; `encrypt` and `rekey` refuse an existing output (gitlab#359).
+- **No part of a password appears in an encoding error (gitlab#424, ADVISORY 2026-68)** — a password that is not valid in the locale's encoding (from `--password-file`, `--password-fd`, the environment or the prompt) ended in a traceback or error text that named the offending byte or character and its position (`0xe4 in position 4`). Password files and descriptors are now read with the same decoding plus `surrogateescape`, so such a password works and gives the same bytes on encryption and decryption; the prompts and standard input answer with a fixed message without byte or position. Every password that was accepted before produces the same key.
+- **Recipient mode records the cipher it uses and answers a request for another one (gitlab#425)** — `encrypt --for-identity` always encrypts the content with AES-256-GCM; `--algorithm` was only written into the header as a label and `--encryption-data` was not used, so `encrypt --for-identity B --algorithm chacha20-poly1305` exited 0 with AES-256-GCM data under a header naming ChaCha20-Poly1305, and the note added with gitlab#411 wrongly said the cipher is chosen with `--encryption-data`. The header now always names AES-GCM. A typed `--algorithm`, `--encryption-data`, `--crypto-family` or `--quantum-safe` asking for another cipher is refused on the 1.5 line before anything is written; the 1.4 line writes AES-256-GCM and says so, also under `--quiet` and in the JSON document. Decryption never read the label: existing files decrypt as before.
+- **Hardening batch from the 1.4.10 release review (gitlab#419)** — no change to any file format; existing files, drives and identities open as before.
+  - *No installation at import:* without an importable `whirlpool` module, importing the package ran `pip install` for an unpinned, unhashed package (and on Python 3.13 asked the package index without a timeout); it could also create a link inside site-packages. Importing now installs, downloads and links nothing: an installed build for the running interpreter is loaded in memory, so a fresh install reads Whirlpool files without a link; the explicit `whirlpool-setup` command and the post-install step still make the link (1.4 line; the 1.5 line has no such module).
+  - *Remote pepper name:* the name is read from the header of the file being decrypted, before the password is checked, and went into the request URL as it was, so `../profile` or `x?y=` sent an authenticated request to another path of the user's pepper server. It is now one percent-encoded URL segment; names with `/`, dot segments, empty or over-long names are refused before any request. The 1.4 line still reaches the pepper that 1.4.9 effectively requested for names with `?`, `#`, `%` or control characters (only after a not-found answer); the 1.5 line refuses control characters and has no fallback.
+  - *`.pqc` key file:* only the private key is inside the file's wrap, so somebody with write access could replace the public key and every later `encrypt --pqc-keyfile` went to that key. Encrypt now checks that the stored public key belongs to the private key and refuses otherwise. Where the private key does not unlock, or the key file is of the earliest unwrapped kind, the 1.5 line refuses and the 1.4 line goes on with a warning that `--quiet` does not suppress.
+  - *Stored content hash:* decrypt skipped the comparison with the stored plaintext hash for three literal contents (leftover scaffolding, `b"Hello World"` among them). It is compared for every content; the 1.4 line still returns such a content on a mismatch, with a warning. A stored value that cannot be a hash is a mismatch.
+  - *Identities:* name, algorithm and fingerprint patterns no longer accept a trailing line break (`"alice\n"` beside `alice`); an identity stored that way by 1.4.9 still loads on the 1.4 line with a warning. `Identity.save` writes every file to an exclusive sibling and renames, with backups that are rolled back on failure; public-key files are no longer written through a link; leftovers of an interrupted save (which hold the previous private key) are removed by the next save and reported on load. Lookup by fingerprint checks the reloaded identity.
+  - *Keyserver:* the configuration file is written owner-only to a sibling and renamed, never through a link; `keyserver import <address | fingerprint>` and `--use-keyserver` with either reach the keyserver instead of ending with "Invalid identity name".
+  - *Integrity plugin:* every request has a timeout (the old session attribute had no effect, a stalled server could hang encrypt or decrypt); `decrypt --verify-integrity` without a verdict (plugin missing, not configured, request failed) stops on the 1.5 line unless confirmed at the terminal and warns on the 1.4 line, also under `--quiet` and in the JSON document.
+  - *FIDO2:* when the client library does not return the processed `prf` / `hmac-secret` result, the plugin returns an error instead of using the raw extension output, which differs on every call and wrote files whose pepper could never be derived again.
+  - *Steganography:* extraction refuses an image above about 89 megapixels on every extractor (LSB, JPEG, TIFF, WebP); `OPENSSL_ENCRYPT_STEGO_MAX_PIXELS` raises the limit.
+  - *Keystore tool `create-usb`:* a new drive's key comes from the drive default (as `crypt.py create-usb` since gitlab#205) instead of PBKDF2-HMAC-SHA256 at 100 000 iterations, and the default grows with `--security-profile`; an existing drive keeps the derivation it was created with, and the result says so.
+  - *PIV backend documentation:* the key used for the pepper must serve nothing else (its signature over a public challenge is the secret); slot 9a is a default, not a recommendation.
+  - *Command line:* user-supplied names (templates, keyring labels, identities, steganography messages, numbers shown by `info`) are escaped before they are printed; the show-secrets state is reset on every run; a missing Argon2 library is refused on encrypt, rekey and derive-password before anything is written; `--stego-hide` without the plugin is refused up front, while `decrypt --stego-extract` without it decrypts the input as before and now says so (1.4 line). An explicit password source (`-p`, `--password-file`, `--password-fd`, `--keyring-load`) used together with an exported `CRYPT_PASSWORD`: releases up to 1.4.9 silently used the environment variable; the 1.4 line still does and now warns, the 1.5 line uses the explicit source.
+- **An algorithm given on the command line is no longer replaced by the default cascade (gitlab#411, ADVISORY 2026-57)** — since 1.4.2, `encrypt --algorithm X` without any hash or KDF option (and with `--standard`) applied the standard profile, whose cascade preset then replaced the requested algorithm: the file was written as AES-256-GCM followed by ChaCha20-Poly1305. `encrypt --algorithm ml-kem-768-hybrid --pqc-store-key` generated a key pair and wrote a symmetric cascade file with no post-quantum part; the only trace were two status lines that `--quiet` suppresses. `rekey --algorithm` behaved the same. An algorithm given on the command line (other than `fernet`) now wins over the cascade of the default profile and of `--standard`; the profile's key derivation (Argon2 and RandomX on the independent-XOR path) stays. `--algorithm fernet` is still replaced by the profile, with a note. Option combinations that cannot all be honoured are refused before any password, key file or output is touched: `--cascade PRESET` together with a single `--algorithm`, a cipher chain in `--algorithm` without `--cascade`, `--cascade` without a usable chain (it used to leave an empty output file with exit status 0), an ML-KEM algorithm on a host without liboqs (it used to be turned into AES-GCM), `rekey --algorithm ml-kem-...`, and `rekey` of a post-quantum file without an explicit `--algorithm` (it used to write a symmetric cascade). `encrypt --for` with an `--algorithm` other than the cipher it writes is refused on the 1.5 line and noted on the 1.4 line. The alias options of the legacy command form (`--quantum-safe`, `--for-archival`, `--crypto-family`, `--fast`, `--secure`, `--for-personal`, `--for-business`, `--for-compliance`) now select the algorithm their help names on `encrypt` and `rekey`, or are refused; before, none of them selected an algorithm (`--quantum-safe pq-high` wrote a file without a post-quantum part). This changes what some of them write: `--fast` AES-GCM instead of Fernet, `--secure` and `--for-personal` AES-GCM instead of AES-GCM-SIV, `--for-business` XChaCha20-Poly1305, `--for-archival` ML-KEM-1024 with XChaCha20-Poly1305 (needs a place for the private key), `--for-compliance` AES-GCM and a keystore, `--crypto-family` the named cipher instead of the cascade. Alias combinations that contradict each other or a template option are refused; on every action other than `encrypt` and `rekey` the aliases behave as before. A refused or interrupted run no longer calls a password file at `--random-password-out` removable unless that run wrote it, and `--keyring-store` stores the password only once the options are settled. KDF parameter options that the default profile does not apply when given alone (for example `--scrypt-n`, `--argon2-time`, `--balloon-space-cost`, `--hkdf-algorithm`) are named in a note that `--quiet` does not suppress. `encrypt` without `--algorithm` is unchanged.
+- **Files whose key does not depend on the password (gitlab#409, ADVISORY 2026-56)** — releases 1.4.2 to 1.4.9 recorded a RandomX stage with zero rounds when `encrypt` was given a RandomX option at a non-default value (`--randomx-mode fast`, `--randomx-height N`, `--randomx-hash-len N`) without `--enable-randomx`; the option also replaced the default Argon2 + RandomX profile. On the independent-XOR key derivation (the default of 1.4.8 and 1.4.9, `--independent-xor` in 1.4.2 to 1.4.7) the zero-round component cancels the component that carries the password: when nothing else reached the key — no other KDF stage and no rounds of a hash this derivation applies (SHA-384, SHA-224, SHA3-384, SHA3-224 and SHAKE-128 rounds are recorded but not run by it) — the file decrypts with any password. No writer produces such a file any more, also not through the Python API. The 1.4 line still decrypts existing ones and prints a warning that `--quiet` does not suppress and that names the file in the `warnings` member of the `--json` document; the 1.5 line refuses them unless `OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=randomx-zero-round` is set. `add-recovery` and `remove-recovery` refuse such a file, and `rekey` re-encrypts it with a new file key. `info` and the compatibility assessment show "key derivation stage ran zero times: randomx". Where rounds of an applied hash or another KDF stage ran, the key still depends on the password and the texts say that the stage merely contributed nothing. `OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1` makes both lines refuse such files.
+- **Dependencies: Pillow 13.0.0, urllib3 2.8.0, certifi 2026.11.20 (gitlab#388)** — the dependency audit of the pinned runtime set reported known advisories for Pillow 12.3.0 (all fixed in 13.0.0), urllib3 2.7.0 (PYSEC-2026-4175, PYSEC-2026-4176, PYSEC-2026-4177; fixed in 2.8.0) and certifi 2026.1.4 (PYSEC-2026-4320; fixed in 2026.10.18). `setup.py` and `requirements-prod.in` now require `Pillow>=13.0.0,<14.0.0`, `urllib3>=2.8.0,<3.0` and `certifi>=2026.10.18`; `requirements-prod.txt`, `requirements-dev.txt` and both Flatpak lock files carry the new pins and hashes. pip-audit reports no known vulnerabilities for the production and the Flatpak lock.
+- **Plugin worker: not dumpable, parent-death signal protected, ioctl allow-list (gitlab#402)** — the confined worker clears its dumpable flag before plugin code or the plugin's context is handled; the system-call filter refuses `prctl(PR_SET_DUMPABLE)`, `prctl(PR_SET_PDEATHSIG)` with any signal but SIGKILL and `prctl(PR_SET_CHILD_SUBREAPER)`. A worker that holds neither the file nor the execute capability gets a list of allowed ioctl requests (TCGETS, TCGETS2, TIOCGWINSZ, FIONREAD, FIONBIO, FIONCLEX, FIOCLEX; with the network capability also SIOCGIFNAME and SIOCGIFINDEX) instead of a list of refused ones. With the confinement switched off the worker stays debuggable.
+- **Keystore paths: checked directory chain, descriptor-based load and save, content-based change check (gitlab#405)** — the directories on the way to a keystore are resolved one component at a time and opened without following links; the load and the save (lock, temporary file, replace, sync) work relative to that directory instead of looking the name up again. A linked directory or file has to belong to the user or to root. A keystore path that leads to something other than a regular file is refused. The changed-on-disk check compares size and SHA-256. When an encryption copies its key into the keystore, the result of the copy is checked before the file header is changed, and a keystore created on the way follows the password policy and `--force-password` of the run.
+- **`derive-password`: minimum work, and no "derived" value that is the password (gitlab#398, gitlab#407, ADVISORY 2026-55)** — `derive-password --enable-randomx` without `--randomx-rounds` and without hash rounds printed the hex of the password followed by the salt as the derived value. A scrypt stage below N 16384 with r 8, a Balloon stage below 2 MiB of state or time cost 3, or a RandomX stage whose output is cut below 32 bytes (`--randomx-hash-len`), with no stage of real work beside it, was accepted without a word. The 1.5 line refuses these configurations and, as a backstop, any result that starts with the password. The 1.4 line keeps deriving the values release 1.4.9 derived and prints a warning that `--quiet` does not suppress and that is carried in the `warnings` member of the `--json` document. `--randomx-hash-len` below 32 is refused by the file writers on the 1.5 line and warned about on the 1.4 line; a value that is no integer is refused on both.
+- **Password policy: options only tighten; custom list adds to the shipped lists (gitlab#405)** — with `--custom-password-list` the shipped common-password lists were skipped, so a short custom list made the check accept passwords it refuses without the option; the custom list is now used in addition. The encrypt gates build their policy in one place. The recovery passphrase check of `add-recovery` honours `--min-password-length`, `--min-password-entropy`, `--strict-strength` and `--custom-password-list`; a value that would weaken the selected level, or `--disable-common-password-check`, is refused before the file is opened (`--force-password` stays the one override). A policy that cannot be applied, for example an unreadable custom list, is reported as such in the `--json` error document.
+- **Plugin worker: further system calls refused** (gitlab#402). The
+  system-call filter also refuses the fs-verity, inode-version,
+  encryption-policy and btrfs subvolume-flag ioctls for every plugin, and
+  file leases and pipe resizing. A worker whose host has died exits before
+  loading the plugin.
+
+- **A failed streamed decryption overwrites its staged output**
+  (gitlab#384). The temporary `.part` file is overwritten through its own
+  descriptor before the name is removed, and a leftover is always
+  reported.
+
+- **PQC data cipher is never substituted** (gitlab#385). The native PQC
+  path refuses to write ChaCha20-Poly1305 under the `xchacha20-poly1305`
+  label when the XChaCha implementation cannot be loaded, and an unknown
+  data-cipher label is refused before any KEM operation. On the 1.5 line
+  decryption fails closed as well; on the 1.4 line only encryption
+  changes and every existing file decrypts as before.
+
+- **Key material handling in the liboqs wrappers** (gitlab#381, hardening).
+  KEM shared secrets are no longer copied into immutable objects on the
+  way to the password wrap and the recovery-slot key, and a secret shorter
+  than 32 bytes is refused. Registry signing uses the caller's wipeable
+  key buffer, decapsulation frees its native key object, and wrapper
+  objects free their native state exactly once. An algorithm that the
+  installed liboqs has not enabled is reported as unavailable.
+
+- **Keyserver client: bounded transfers, terminal-only trust confirmation**
+  (gitlab#381, gitlab#403). A response is limited to 1 MiB while it is
+  received (also for redirect answers, which are never followed), must be
+  uncompressed, and has a total time budget. A key fetched from a
+  keyserver is confirmed on the terminal; standard input is not read for
+  it, so piping an answer no longer confirms a key, and without a terminal
+  the key is not trusted. Every open of the key cache refuses a symbolic
+  link. `cache_ttl_seconds` and `cache_max_entries` must be integers
+  (1.4 line: other values load with a warning as before). After an
+  anonymous registration the client ID is written to an owner-only file
+  whose path is printed, and shown on screen only on a terminal.
+
+- **Password policy for additional new passwords** (gitlab#351). A new
+  second password on `encrypt`, a new keystore password (creation, master
+  password change, separate key password) and the master password of
+  `create-usb` are checked against the password policy. The 1.5 line
+  refuses a password that fails it unless `--force-password` is given;
+  the 1.4 line prints a warning and continues. Passwords that open
+  existing data are never checked. The custom common-password list is
+  read with size and entry limits; a list that cannot be used is an error
+  on the 1.5 line and a warning on the 1.4 line, and an option that
+  weakens the selected policy level is named. On the 1.5 line
+  `derive-password` refuses the policy options it never applied.
+
+- **Bounded reads while detecting and checking files** (gitlab#339).
+  Detecting whether an input is an asymmetric file no longer reads the
+  whole file into memory; only the header is read. The streaming chunk size
+  from a header is validated where it is used. Base64 key and signature
+  fields of identities and key bundles are limited to 256 KiB and identity
+  key files to 1 MiB. On the 1.5 line `verify` holds a header prefix only
+  and walks a streaming payload from disk, `identity import` parses with
+  the bounds the 1.4 line already had, the age scrypt work factor is
+  capped at what the memory limit can serve, and malformed OpenPGP secret
+  key packets end in a format error instead of a traceback.
+
+- **Recovery with a passphrase checks the total key-derivation cost first**
+  (gitlab#339). A recovery passphrase is tried against every passphrase
+  slot of a file, and each try is a full Argon2id run with parameters read
+  from the unauthenticated header, so a crafted file could ask for several
+  minutes of work within the per-slot limits. The summed estimate now goes
+  through the same time and memory ceilings as the main key derivation,
+  and `recover` accepts `--allow-high-kdf-cost` as the override. Slot
+  sets written by this program are far below the ceiling.
+
+- **HSM device binding: the serial stays out of new 1.5 files and out of the
+  log; a device can be named when several are connected** (gitlab#355).
+  A file encrypted with a YubiKey names the device it was encrypted with so
+  that decryption challenges the right one. The 1.5 line now records a
+  salted Argon2id digest of the serial (`hsm_config.device_tag`) instead of
+  the serial; the 1.4 line keeps recording `hsm_config.device_serial`.
+  Both lines read both forms and refuse a file that carries both. The
+  digest makes recovering the serial by enumeration expensive and keeps it
+  out of `--info`; it cannot stop someone who already knows a serial from
+  confirming it against a file. The log line for "recorded device is not
+  connected" no longer contains serials. With several tokens connected and
+  none named by the file, `--hsm-serial N` or
+  `OPENSSL_ENCRYPT_HSM_SERIAL=N` chooses the device (it wins over the
+  recorded one; a named device that is not connected is refused). An
+  identity command with several tokens connected now says so instead of
+  "no slot configured". The `derive-password --hsm` help states that the raw
+  token response is used and that neither slot nor device is stored.
+  FORMAT.md §5.6 specifies the digest with a test vector.
+
+- **Production code no longer behaves differently when `PYTEST_CURRENT_TEST`
+  is set** (gitlab#338, gitlab#351). The variable - which any process can
+  carry - switched off the three password-policy gates of `encrypt`, added
+  the detail text to error messages, let raw exceptions and a different
+  exception type through in several places, and made the writer store a
+  16-byte nonce where 12 are used. All of these switches are gone; the
+  test suite asks for what it needs explicitly (`set_error_details`,
+  `--force-password`, `OPENSSL_ENCRYPT_TESTING=1` for the trust callback
+  used by tests). A PQC hybrid file whose recorded content hash did not match used
+  to "bypass" the check outside the test suite and hand back empty
+  content; that is an integrity error now, as for every other algorithm.
+- **Header- and error-derived text is escaped before it is printed**
+  (gitlab#339, gitlab#385). The remote pepper plugin name and the cascade
+  cipher chain from a file header, the PQC data-cipher label in the
+  mismatch message, the key name read from a QR code, the algorithm of a
+  keystore entry, and the exception text of the keystore commands went to
+  the terminal as they were; control and escape sequences in them are now
+  neutralised and over-long values cut.
+
+- **Small hardening items from the residual reviews** (gitlab#339,
+  gitlab#381). `constant_time_compare(None, b"")` returned True - a missing
+  value now never equals a present one; the legacy `original_hash` check of
+  the asymmetric path compares in constant time and treats a recorded value
+  that is no string as a mismatch; an Argon2 `type` that is no string no
+  longer crashes the configuration handling; `encrypt --for` writes its
+  output without following a symbolic link at the destination, like the
+  other writers; a protected file whose secure deletion failed is left with
+  the mode it had (it stayed owner-readable and -writable); the portable
+  drive code passes its key buffer to AES-GCM without an extra immutable
+  copy.
+
+- **The plugin "sandbox" did not contain plugin code; the worker process is
+  now confined by the kernel** (gitlab#303, gitlab#302, ADVISORY 2026-54,
+  GHSA-hpm4-x8c3-495q, GHSA-mfpv-pq4w-727m; CWE-693). Every restriction of
+  the plugin sandbox lived inside the interpreter that runs the plugin, and
+  plugin code could step around all of them: a plugin declaring no
+  capability reached the live `os` module through `posixpath.os` and could
+  read, write and delete any file of the user, start programs and open
+  connections. On top of that the encrypt / decrypt pipeline offered every
+  plugin the file capability, whatever the plugin had declared. On Linux
+  the worker process that runs pre- and post-processor plugins is now
+  confined by the kernel to what the plugin itself declared, before the
+  plugin's code is loaded into it (new module
+  `plugin_system/os_sandbox.py`: system calls through `ctypes`, no new
+  dependency):
+  - it leaves the user's session - no terminal, no inherited descriptors,
+    no agent variables; its output reaches the terminal through the host,
+    sanitised;
+  - Landlock (kernel 5.13+): no file contents outside its scratch
+    directory, its own data directory, the plugin's own file or package
+    directory and the Python runtime unless it holds `READ_FILES`; no
+    program execution unless `EXECUTE_PROCESSES`;
+  - a seccomp filter (x86-64, aarch64) for what Landlock does not mediate:
+    no change of permissions, ownership, attributes or timestamps by path
+    unless `READ_FILES`; no socket of any kind unless `NETWORK_ACCESS`,
+    and then IPv4 / IPv6 only - the session's unix sockets (D-Bus,
+    ssh-agent, gpg-agent, display) stay out of reach; no new process
+    unless `EXECUTE_PROCESSES`; never a signal to, a limit of or a trace
+    of another process, kernel keyrings, System V IPC, io_uring or new
+    namespaces;
+  - the worker is handed plain values and the validated bytes of the
+    plugin file instead of a pickled plugin object; whatever it leaves
+    running is killed after the run; a plugin can no longer claim the
+    data directory of a shipped plugin by choosing its id, and the
+    tool's own data under `~/.openssl_encrypt` is never readable as a
+    plugin's "code directory".
+  `OPENSSL_ENCRYPT_PLUGIN_OS_SANDBOX=require` refuses to run such a plugin
+  where the confinement is unavailable, `=off` disables it, any other
+  value is an error. The documentation no longer describes the plugin
+  system as a sandbox for untrusted code: every other plugin type, every
+  plugin's `initialize()` and module-level plugin code at load time run in
+  the main process, and the signature gate decides which code is trusted.
+  For plugin authors: a plugin is confined to the capabilities it
+  declares - declare what it uses (`READ_FILES` for files outside its own
+  directories, also for `chmod` / `copy2`; `EXECUTE_PROCESSES` to start a
+  process); a single-file plugin cannot import a helper module next to it
+  in the worker (make it a package). What a plugin prints is shown as `[plugin <id>] ...`. Side
+  effect: processor plugins loaded from a directory
+  outside the package could not be executed in the worker at all (the
+  plugin object could not be transferred); they run now.
+- **Portable drive key was `SHA-256(password || salt)` when the configuration
+  asked for stages the drive does not run** (gitlab#399, ADVISORY 2026-52).
+  The drive's key derivation runs hash rounds only (sha512, sha256,
+  sha3_256, sha3_512, blake2b, blake3, shake256; whirlpool on 1.4.x) and
+  silently ignored every other entry of the configuration: the Argon2 /
+  scrypt / Balloon / HKDF / RandomX sub-dicts, `pbkdf2_iterations`, and hash
+  names it has no branch for (sha384, sha224, sha3_384, sha3_224, shake128,
+  blake2s). When no entry applied, the key was one SHA-256 of password and
+  salt - and the salt is on the drive in plain text. Reproduced on 1.4.9:
+  `keystore create-usb --enable-argon2 --argon2-rounds 10 <path>` (the
+  keystore command) and `create-usb --sha384-rounds 1000` (the main
+  command) each made such a drive; its workspace vault, an included
+  keystore and the integrity seal were not protected by any password
+  stretching. `create-usb` with its default (sha512 x 600000) is not
+  affected.
+  Creation now **refuses** a configuration that asks for a stage the drive
+  derivation does not run, one to which no stage applies, hash rounds whose
+  module is missing (BLAKE3 was replaced by BLAKE2b unsaid), and one the
+  drive would not accept back when it is opened. Only the stages that run
+  are stored on the drive, so a drive made through the keystore command
+  with hash rounds opens with its own `crypt.py` (it did not: the stored
+  configuration carried the switched-off KDF entries, which the drive-side
+  check rejects). The keystore command no longer announces "Argon2 with
+  PBKDF2 fallback" for its default, which is PBKDF2-HMAC-SHA256.
+  An affected drive can still be opened the way it could before - with the
+  same options given to `keystore verify-usb`, and by its own script for
+  what that script sealed (on a drive made with KDF options it derived with
+  PBKDF2, not being able to read the stored configuration) - and a warning
+  says that the drive is not protected the way its configuration says.
+  **Action:** save the drive's files, remove the `openssl_encrypt_portable`
+  directory from the drive (a re-creation over it would stop at the old
+  vault, which the new configuration cannot open) and create the drive
+  again with `create-usb` and its defaults or `--sha512-rounds`. Treat its
+  password, and the keys of an included keystore, as exposed if the drive
+  was out of your hands.
+- **`--argon2-preset` alone never ran Argon2 on the sequential chain**
+  (gitlab#394, ADVISORY 2026-53). The implicit rounds fill ran before the preset enabled the
+  stage, so `--argon2-preset low|medium|high|paranoid` without
+  `--enable-argon2` / `--argon2-rounds` recorded Argon2 as enabled with
+  `rounds: 0`. On the sequential derivation (`--use-xor-composition`; the
+  default derivation of older releases, by inspection of their code - not
+  re-run) the stage's loop then ran zero times: the tool printed "Using
+  Argon2", the header lists Argon2 with the preset's parameters, and the key
+  was derived without it. On the default independent-XOR derivation the same
+  command failed instead. The preset now fills the default rounds (10, or
+  `--kdf-rounds`), as `--enable-argon2` always did - so a preset run now
+  costs ten Argon2 passes unless `--argon2-rounds` says otherwise; RandomX enabled by one
+  of its options (`--randomx-mode`, ...) had the same defect and gets the
+  same fill. Since gitlab#391 the sequential chain also refuses to write an
+  enabled stage with rounds below 1. **Action:** a file encrypted with
+  `--argon2-preset` alone on the sequential derivation is protected by its
+  hash rounds and other KDFs only; re-encrypt it. An affected file's header
+  records `argon2.enabled: true` with `argon2.rounds: 0`.
+- **Decrypt cost estimate: the cost model now matches the derivation's real
+  runtime** (gitlab#393, part of ADVISORY 2026-51). gitlab#392 made sure every
+  header entry is costed; the figures themselves were still too low for some
+  stages, so a crafted header could run for many times the 120 s ceiling
+  before the password check. Measured against the executors and corrected:
+  a hash round costs the raw digest plus the loop's own per-round work (the
+  estimate was 7 to 15 times too low); Balloon is linear in `space_cost`
+  (not `space ** 0.85`), a block step is `1 + 3 * delta` hash calls, and the
+  sequential chain's `parallelism` instances add up and contend; Argon2 with
+  fewer lanes than the benchmark's four is slower, and every pass pays for
+  starting its lanes (256 lanes with a large `time_cost` and little memory
+  ran far longer than estimated); with `--parallel-kdf` the pure-Python
+  stages contend for the interpreter and are costed accordingly. Hash stages
+  that no derivation path executes no longer count. The keystore's own gate
+  now checks estimated time as well as memory for Argon2, scrypt and the
+  legacy PBKDF2 method (which had no gate), and refuses Argon2 parameters
+  outside what any writer produces (`time_cost` above 64, `parallelism`
+  above 16) or members that are not positive integers.
+  The 120 s ceiling is unchanged (maintainer decision). **Compatibility:**
+  configurations that really take minutes to unlock are now above it and ask
+  for confirmation on a terminal, or need `--allow-high-kdf-cost` when run
+  unattended: sequential-derivation files (`--use-xor-composition`, and files
+  of releases whose default derivation was sequential) with default Balloon
+  settings (65536 / 3 / 4) and more than three Balloon rounds - the CLI's
+  default there is 10 - and the `paranoid` template on the sequential
+  derivation. Files of the default (independent-XOR) derivation are not
+  affected: `paranoid` estimates about 51 s (114 s with `--parallel-kdf`).
+  The constants are ratios to the benchmark table's raw hash speed, measured
+  on one host; `test_cost_model_393.py` re-checks them within a factor of
+  two wherever the tests run.
+- **Decrypt cost ceilings: a crafted header could hide KDF cost from the
+  estimate** (gitlab#392, ADVISORY 2026-51, GHSA-rp9p-phcm-pq4x). Before any
+  KDF runs, decrypt estimates the cost of the file's key derivation from its
+  (untrusted) header and refuses above 8 GiB of memory or 120 s unless
+  `--allow-high-kdf-cost` is given. Several header shapes made the estimate
+  come out lower than what the derivation then did: (1) a negative `rounds`
+  in one KDF entry contributed negative time and cancelled the cost of
+  another stage; (2) `rounds: 0` estimated a scrypt, balloon or hkdf stage at
+  0 s, while the default (independent-XOR) derivation runs these once
+  whatever `rounds` says; (3) a KDF entry placed directly in
+  `derivation_config.hash_config` instead of `kdf_config` reached the
+  derivation but was not estimated at all - an Argon2 entry there ran with
+  its own `memory_cost` (64 GiB in the reproduction, estimated at 64 KB);
+  (4) hash rounds in a table nested inside `hash_config` ran on the
+  sequential chain without being estimated; (5) members a header left out
+  were estimated with one derivation path's defaults whichever path ran the
+  file (sequential Balloon: about 175 times too low), sequential Balloon
+  time ignored `parallelism`, and asymmetric decrypt - which always derives
+  on the sequential chain - let the header's `xor_mode` pick the cheaper
+  defaults; (6) an entry that could not be estimated counted as over the
+  memory ceiling but as 0 s, and a failed estimate was checked for memory
+  only. The estimator now costs every entry a derivation path can read
+  (`kdf_config`, the flat `hash_config` entry, the nested shapes and nested
+  hash tables) for the path that runs the file, treats a stage as running
+  if any of them enables it, counts at least one pass for scrypt / balloon /
+  hkdf, models Balloon's `delta` and (relative to the benchmark's 4
+  instances) its `parallelism`, and records an entry it cannot cost as over
+  BOTH ceilings; the ceiling checks refuse NaN and negative figures.
+  The cost model itself and the keystore's gate are corrected separately
+  (gitlab#393, above). On the default path the recorded `rounds` of scrypt /
+  balloon / hkdf no longer multiplies the estimate (one pass runs), so files
+  written before gitlab#337 with `rounds: 10` there estimate lower than
+  before. Compatibility: a file whose header carries a
+  negative or non-integer KDF `rounds` (the reference never wrote one,
+  except an explicitly negative `--hkdf-rounds` before gitlab#390) now needs
+  `--allow-high-kdf-cost` to decrypt; for what else is above the ceiling since
+  gitlab#393 see that entry.
+- **Plugin sandbox: the child-to-parent result channel no longer unpickles
+  plugin output** (gitlab#316, ADVISORY 2026-46, GHSA-m33q-5hq7-4w55). The
+  process-isolated executor read the worker's result with
+  `multiprocessing.Queue.get()`, i.e. `pickle.loads()` on bytes the untrusted
+  child produced: a plugin whose source passed the AST scan controlled the
+  object it returned (or the raw bytes on the queue's pipe) and could run
+  arbitrary code in the HOST process via `__reduce__`, outside every sandbox
+  restriction. The channel is now a one-way pipe read with a size-capped
+  `recv_bytes`; the payload is a JSON document of a fixed schema (`status`,
+  `message`, `data` with JSON types and base64-tagged `bytes`, depth and size
+  limits) that the parent validates and rebuilds into a `PluginResult`
+  explicitly. Pickle streams, malformed documents and oversized results become
+  error results without being evaluated. The exported but unused
+  `IsolatedPluginExecutor` (a restricted-`__builtins__` `exec` with its own
+  `Queue.get()` result path, trivially escapable) is removed (gitlab#317).
+  The parent reads the pipe with a deadline-bounded frame reader (poll-based;
+  a watchdog variant on Windows) while the child runs, so a large result is
+  drained instead of deadlocking and a stalled or partial frame can never
+  hang the host past the plugin timeout; the result sink is an allowlist (pipe
+  connection, or an in-process `queue.Queue` for direct callers) so no
+  multiprocessing queue can ever carry results again. Tests:
+  `test_sandbox_result_channel_316.py` (real spawned round trips incl. a
+  raising plugin, a 400 KB result and a child that exits non-zero after
+  sending; a `__reduce__` payload that must not fire; partial-frame and
+  oversized-frame handling; sink allowlist; source-level pins).
+- **GPG signature verification binds to the full fingerprint with exact
+  equality** (gitlab#318, ADVISORY 2026-47, GHSA-g775-3c2p-qpcp).
+  `verify_detached` accepted the expected fingerprint when either value was a
+  suffix of the other, and `TrustAnchor` documented 16-character key ids as
+  acceptable, so a key ground to end in a trusted anchor's short id (a
+  tractable collision) passed the anchor check for plugin signatures and for
+  the source-integrity manifest, which share the verifier. Both values must
+  now be full fingerprints (40 or 64 hex) and identical; two equal short ids
+  are rejected too. Enrollment already enforced this (gitlab#136). Tests:
+  `test_fingerprint_exact_match_318.py`.
+- **Asymmetric decrypt no longer echoes the plaintext to stdout**
+  (gitlab#321, ADVISORY 2026-48, GHSA-45rm-255x-rvwj). After
+  `decrypt_file_asymmetric` had written the plaintext to the output file, the
+  CLI also `print()`ed the whole plaintext in both the quiet and the
+  non-quiet branch — so with `-o` it landed in terminal scrollback, `script`
+  transcripts, pipes and the GUI's captured stdout as well, and under
+  `--json` it preceded the envelope, breaking the one-document rule. The
+  asymmetric route always writes a file (`-o`, `--overwrite` or the name
+  derived from the input), so that file is now the plaintext's single
+  destination: plain mode reports success on stderr only, `--json` emits
+  exactly one `{"action": "decrypt", "input", "output"}` document like the
+  symmetric path, and `-o /dev/stdout` still delivers the plaintext once,
+  from the writer. Tests: `test_asymmetric_decrypt_stdout_321.py` (file,
+  quiet, `--json`, derived output name, source pin).
+- **The default `encrypt` route now enforces the password policy; `rekey`
+  validates the new password** (gitlab#322, ADVISORY 2026-49,
+  GHSA-rw52-ccm6-h467). The `encrypt` subcommand offered `--force-password`
+  ("force acceptance of weak passwords") but declared none of the policy
+  options, and the compatibility layer then set the policy to `none` for it,
+  so no password given with `-p`, the environment variable, `--password-file`
+  or the prompt was ever checked, while the documentation advertised a
+  `standard` default. `rekey` accepted `--password-policy` and never
+  consulted it, and offered `strict`, a level the policy engine does not
+  know. Both subcommands now share one option group (`--password-policy`
+  with the real levels `minimal`/`basic`/`standard`/`paranoid`, default
+  `standard`; `--min-password-length`, `--min-password-entropy`,
+  `--strict-strength`, `--disable-common-password-check`,
+  `--custom-password-list`); `none` is not a choice, `--force-password` is
+  the single documented override. The compatibility default for subcommands
+  without the group is `standard`. The rekey NEW password is validated on
+  the argument, file, environment and prompt paths (on refusal the prompt
+  buffers are wiped before exiting). The gates apply to `encrypt` only:
+  `decrypt` and the rekey OLD password share the password-resolution block
+  and an existing credential is never refused by a policy, so files
+  encrypted with weak passwords stay decryptable. A refusal under `--json`
+  is exactly one error document (the encrypt gates exited past the final
+  gate before), and the reason plus the `--force-password` hint are printed
+  even under `--quiet`. The compat default also means `generate-password`
+  and `encrypt --random` now honour the policy minimum (a requested length
+  below it is raised with a note; `generate-password` gained the policy
+  group and `--force-password` to keep a shorter length). The policy
+  options use argparse types that never echo an invalid token (a
+  mis-ordered password); `check-password` stops echoing too, and the
+  length/entropy minimums must be positive and finite (zero, negative or
+  `nan` used to disable the check they configure). The legacy monolithic
+  parser still offers `--password-policy none`; for `encrypt` it is now
+  refused with exit 2 instead of disabling the gates, and the single
+  prompt of `--quiet encrypt` is gated like the confirmed prompt.
+  Behaviour change: on the subcommand route `rekey --password-policy none`
+  and `strict` are rejected with exit 2 before anything is written (the
+  legacy route maps `none` to `standard`). `encrypt --random` refuses, like
+  every other password source, when the generated password fails the
+  caller's own override.
+  The policy engine itself applied the explicit overrides
+  (`--min-password-length`, `--min-password-entropy`,
+  `--disable-common-password-check`) only when no level was set, which never
+  happens, so every CLI accepted and silently discarded them; they now apply
+  on top of the selected level (effective for `encrypt`, `rekey`,
+  `generate-password` and `encrypt --random`, the commands that expose
+  them; a generated `--random` password that fails the caller's own
+  override is now refused instead of silently used). The legacy monolithic
+  parser's and `derive-password`'s policy options use the same non-echoing
+  types, and `derive-password` no longer offers the `strict` pseudo-level. Known residual: the `PYTEST_CURRENT_TEST`
+  environment variable still disables the three pre-existing encrypt gates
+  (env-var, `-p` and confirmed-prompt paths; the quiet-prompt and rekey gates
+  have no such escape) — test scaffolding, tracked as gitlab#351 with the
+  other policy residuals. Weak passwords in existing CLI tests now pass
+  `--force-password` explicitly. Tests: `test_encrypt_password_policy_322.py`.
+- **Keyserver client: certificate pinning enforced on the TLS connection;
+  fetched keys bound to the requested identity** (gitlab#323, ADVISORY
+  2026-50, GHSA-6v8j-7r3c-725p). The pinning adapter overrode
+  `HTTPAdapter.cert_verify` and read `conn.sock`, but requests calls that hook
+  with the connection POOL before any connection exists, so with pinning
+  configured every request failed with `AttributeError` — pinning was never
+  functional, and a deployment that enabled it could only switch it off. The
+  pin now lives in the urllib3 connection: after the TLS handshake (after CA
+  and hostname verification) the peer certificate of THAT connection is
+  hashed and the connection is torn down unless the SHA-256 is pinned; the
+  pin is additional to CA/hostname verification (an unverified connection is
+  refused rather than pinned-only); pins are normalised (case, colons) and
+  validated; an adapter without pins is refused and so is a configuration
+  with `enable_cert_pinning` but no `cert_fingerprints` (it used to run
+  unpinned with a debug-level note); the pinned pool class subclasses
+  whatever HTTPS pool class the manager already uses, so SOCKS or HTTP
+  proxies keep working and are pinned too; if the urllib3 hook is missing
+  the adapter refuses instead of running unpinned, and `urllib3>=2,<3` is
+  now a declared dependency. The keyserver session never follows redirects
+  (a 307 from a configured server would re-POST the login body to an
+  attacker-chosen URL; a redirect to `http://` would leave the pinned
+  adapter). `keyserver enable`/`disable` rewrote the configuration file
+  without the pin fields, silently un-pinning the next run; the file now
+  round-trips them, and the credential-file paths must be absolute (a
+  missing path used to become the CWD-relative file `None`).
+  Separately, a bundle fetched for an identifier was verified only by its own
+  self-signature and then cached and returned for that identifier even when
+  it named a different identity: the search endpoint's first result was
+  taken blindly, the cache matched fingerprints by prefix and let the newest
+  of several same-name rows win, and the resolver prompted the user to trust
+  whatever came back. A hostile or compromised keyserver could answer a
+  lookup for `alice` with a validly self-signed `alice-backup` bundle and the
+  sender would encrypt to it. A bundle must now name the requested
+  identifier itself (`PublicKeyBundle.matches_identifier`: full fingerprint by
+  value, email case-insensitively, name exactly; a prefix is never an
+  identifier); search results are filtered the same way and the fingerprint
+  endpoint must return that fingerprint; the number of search candidates
+  examined is bounded; the cache matches exactly, refuses to choose between
+  several keys for one name or address, and ignores a row whose stored name
+  disagrees with its bundle; the resolver re-checks the binding before the
+  trust prompt. The keyserver guide no longer documents fingerprint-prefix
+  search, and the plugin's own test suite (not run by CI) was brought in
+  line with the new contract. Tests:
+  `test_keyserver_pinning_binding_323.py` (a live local TLS server with
+  correct, wrong, mixed and differently formatted pins, pin-plus-CA
+  refusal, empty-pin refusal, plugin mounting; binding of search, legacy and
+  fingerprint responses, cache exactness/ambiguity, resolver refusal before
+  the prompt).
+
+- **YubiKey / OnlyKey hardware pepper: HKDF-normalised, domain-separated,
+  bound to the device** (gitlab#324, hardening). The two HMAC-SHA1
+  challenge-response plugins returned the device's raw 20-byte response as
+  the pepper (the PIV plugin already HKDF-normalises its signature) and
+  always challenged the first enumerated device, while the file recorded only
+  the slot — with two devices connected the pepper silently came from
+  whichever enumerated first and decryption failed opaquely on another
+  enumeration order. New files record `hsm_config.pepper_derivation =
+  "hkdf-sha256-v1"`: the response is run through HKDF-SHA256 (salted with
+  the challenge, fixed domain-separation label) into a 32-byte pepper, and
+  `hsm_config.device_serial` names the YubiKey that was used; decryption
+  challenges that device, accepts another single connected device holding
+  the same secret (fleets keep working, YubiKey ↔ OnlyKey included) and
+  refuses when several devices are connected and none matches — neither
+  plugin falls back to the first device anywhere any more (OnlyKey exposes no
+  serial over the OTP protocol, so exactly one may be connected). Files
+  written before this change carry no derivation and keep decrypting with
+  the raw response; an unknown derivation or malformed serial in a file is
+  refused before any device is challenged (both fields are AAD-bound on
+  envelope files), and a plugin of the family that answers with any other
+  derivation than the one requested is refused on encryption. Identity
+  protection records the same derivation (new
+  identities HKDF, existing ones unchanged). FORMAT.md §5.6 documents the
+  derivation with a test vector. Found alongside: OnlyKey slot auto-detection classified failures by
+  message text and aborted on the first slot without a secret (the
+  rejection text itself contains "button-press"), so auto-detection only
+  worked when slot 1 held the secret — it now branches on a typed reason;
+  `derive-key --hsm` and the `hsm *-test` commands keep the raw response
+  explicitly (derived passwords stay reproducible); the derivation module
+  and both plugins are in the source-integrity allowlist. Tests:
+  `test_hsm_cr_pepper_324.py`. On this
+  line the plugin's yubikey-manager availability probe had been reduced to a
+  no-op (always "available"); it is restored.
+
+- **Keystore decrypt path can no longer hand the file's own embedded PQC
+  private key to the decryptor as an explicit key** (gitlab#357, hardening).
+  `get_pqc_key_for_decryption` resolved the key id from the file's own
+  metadata and, for the `EMBEDDED_PRIVATE_KEY` sentinel, returned
+  `encryption.pqc_private_key` verbatim without checking `pqc_key_encrypted`;
+  `decrypt_file_with_keystore` passed it on as the explicit key, which skips
+  the gitlab#229 default-deny gate — the one condition that lets a crafted
+  hybrid file decrypt under any password. The branch was unreachable in every
+  shipped release (a later function-local `import base64` left the name
+  unbound at that point and the error was swallowed), so this is latent, not
+  an advisory. The helper now returns no key for the sentinel: the core's
+  embedded-key handling (password-decrypted when marked encrypted, refused
+  otherwise) is the only consumer. Tests:
+  `test_keystore_embedded_key_bypass_357.py`.
+
+- **PQC adapter refuses an unknown data cipher instead of falling back to
+  AES-GCM** (gitlab#356, hardening). `ExtendedPQCipher` (the liboqs path used
+  for the HQC, MAYO and CROSS hybrids) ended its cipher dispatch in a
+  warning-and-AES-GCM fallback, so a label it did not know — a typo on
+  encryption, a removed cipher or a crafted header on decryption — was
+  processed as AES-GCM and the file carried a label that did not describe its
+  contents. The label is now validated at construction and the dispatch fails
+  closed in both directions, matching the native ML-KEM implementation
+  (gitlab#295). Tests: `test_pqc_adapter_unknown_cipher_356.py`.
+
+- **`secure_shred_file` no longer follows symbolic links** (gitlab#358,
+  hardening). The function canonicalised its argument with `realpath()`
+  first, so a symlink given as the shred target shredded whatever it pointed
+  at — a link planted in a shared directory, or a file the user had merely
+  linked to and then encrypted with `--shred`; symlinked members of a
+  shredded directory were followed the same way, and the recursive call
+  dropped `secure_mode`. A link given as the target is now refused (shred
+  the target explicitly if that is intended), a link inside a directory is
+  unlinked without being followed, `secure_mode` propagates, and the
+  overwrite always opens with O_NOFOLLOW; the entry is inspected and made
+  writable through a descriptor (never by path), non-regular files are
+  refused, and a shred that did not complete is reported as a failure instead
+  of a success. Tests: `test_shred_symlink_358.py`.
+
+- **encrypt never echoes an unencodable password character** (gitlab#360,
+  hardening). A password from `CRYPT_PASSWORD` or `--password` containing a
+  lone surrogate (what Python produces for an undecodable byte in the
+  environment) made the strict UTF-8 encode raise a `UnicodeEncodeError`
+  whose text embeds the character and its position, printed by the generic
+  error handler. The encode now uses `surrogateescape` (the byte round-trips
+  as the same password byte, as rekey already did) and fails with a fixed
+  message for the one shape that cannot be encoded; the interactive prompts and
+  the portable USB helper encode the same way. Tests:
+  `test_encrypt_password_encoding_360.py`.
+
+- **USB wrapper writes decrypted content to stdout** (gitlab#361,
+  hardening). The generated `crypt.py` on a portable drive decrypted to a
+  temp file and emitted text content through its stderr helper (binary
+  content already went to stdout), so plaintext landed in the diagnostic
+  stream — captured by logs, lost from pipelines. Both cases now write the
+  bytes to stdout; status lines stay on stderr. Tests:
+  `test_usb_helper_stdout_361.py`.
+
+- **verify-usb uses the drive's security profile** (gitlab#362,
+  github#213). `verify_usb_integrity` always built a STANDARD creator, so
+  the PBKDF2 fallback (used when no hash configuration can be recovered)
+  derived the wrong key for a HIGH_SECURITY or PARANOID drive and reported a
+  good drive as tampered. The profile recorded on the drive at creation
+  (`data/.workspace`) is now read back, and `--security-profile` on
+  `verify-usb` overrides it for drives created before the marker existed;
+  `create-usb` keeps `standard` as its default. Tests:
+  `test_verify_usb_profile_362.py`.
+
+- **liboqs wrappers: correct mechanism names and an honest verify()**
+  (gitlab#365, github#214). `pqc_liboqs.LIBOQS_ALGORITHM_MAPPING` named the
+  ML-KEM and ML-DSA mechanisms with underscores and the SLH-DSA ones by their
+  FIPS label; liboqs enables only the hyphenated ML-* names and
+  `SPHINCS+-SHA2-*f-simple`, so those wrappers could not be constructed, and
+  `PQSigner.sign` called a `import_secret_key()` that current liboqs-python
+  no longer has. The mapping and the signer are fixed (the live ML-DSA path
+  was `pqc_signing.PQCSigner`, which was unaffected). `PQCSigner.verify`
+  turned every exception into `False`; a backend or mechanism error is now
+  logged and raised as `SignatureVerificationError`, so a misconfiguration
+  can no longer fail every verification silently — liboqs itself still
+  answers `False` for a bad, truncated or malformed signature or key, and an
+  over-long public key is a bad key, not an error. Every per-call signer
+  (the wrappers and the signature registry) now frees the binding object
+  after signing so its copy of the private key is cleansed. Tests:
+  `test_pqc_liboqs_names_365.py`.
+
+- **Telemetry server URL must be https** (gitlab#366, hardening).
+  `TELEMETRY_SERVER_URL` was used as-is and the uploader attached the API key
+  as a bearer token to whatever it was; `verify=True` only matters once the
+  scheme is https, so a plain-http or scheme-less URL sent the key in
+  cleartext. The URL is validated once (configuration, key manager, uploader
+  and at every request): https only, plain http accepted for localhost alone,
+  no credentials, query or fragment; the error never echoes the URL. The API
+  key file and its directory are created owner-only from the start, and a
+  server-supplied `Retry-After` is clamped. Tests:
+  `test_telemetry_server_url_366.py`.
+
+- **Plugin configuration refuses to store credentials** (gitlab#367,
+  hardening). Configuration keys that looked like credentials only produced
+  a warning and the value was written to the plaintext
+  `~/.openssl_encrypt/plugins/<id>/config.json`. A key that IS a credential
+  (`password`, `secret`, `api_key`, `token`, `private_key`, ... with a
+  non-empty string value, nested values included) is now refused with a
+  pointer to the project convention of owner-only secret files referenced by
+  `*_file` keys; reference, identifier, hash and setting keys (`*_file`,
+  `*_path`, `*_env`, `*_id`, `*_name`, `*_url`, `*_hash`, ...) and numbers,
+  booleans and empty placeholders are unaffected; camelCase and kebab-case
+  names are recognised. A credential a plugin stored before this rule is
+  kept (with a warning) so the plugin can still be enabled or disabled, but
+  no new one can be written. Tests:
+  `test_plugin_config_credentials_367.py`.
+
+- **An existing explicit `--output` is refused instead of silently replaced**
+  (gitlab#359, github#212). `encrypt`, `decrypt` and `rekey` handed an
+  explicit `-o/--output` straight to the core, which opened it with a plain
+  `open(path, "wb")`; a typo or a reused name destroyed an existing file —
+  possibly the only copy of another ciphertext — without warning. The path is
+  now checked before any password is consumed and reserved atomically
+  (O_CREAT|O_EXCL|O_NOFOLLOW, as the default decrypt name has been since
+  gitlab#349): an existing regular file, directory or symbolic link to one is
+  refused; devices, FIFOs and sockets (by type, not by name) and
+  `--overwrite` (in place) are unaffected; a directory archive is still
+  extracted into `--output` (gitlab#320); an empty reservation is released on
+  every failed exit (usage error, policy refusal, error, Ctrl-C) so the retry
+  is not blocked, while a non-empty partial output is kept and named in the
+  refusal. Two related fixes landed with it: encrypting a large file onto its
+  own path without `--overwrite` no longer streams (streaming truncated the
+  input before reading it), and asymmetric ciphertext is written owner-only
+  (0600) like every other output. Tests: `test_output_overwrite_gate_359.py`.
+
+- **Remote pepper names are random per encryption** (gitlab#370, hardening).
+  The server-side name was `sha256(abspath(input))`: encrypting a second file
+  at the same path replaced the first blob through `update_pepper`, making
+  the first ciphertext undecryptable, the server learned a stable hash of the
+  client's path, and the description carried the file name. Each encryption
+  now stores a fresh random name (recorded in the file as before), the
+  description is generic, and an existing name is refused instead of
+  replaced. Tests: `test_remote_pepper_random_id_370.py`.
+
+- **Configuration templates: YAML validated like JSON, `--template quick`
+  works again, schema bounds for every KDF stage** (gitlab#372, github#223).
+  A YAML template was applied after a bare `yaml.safe_load` with no schema
+  and no size limit while JSON templates were validated; the schema required
+  `pbkdf2_iterations`, which the shipped `quick.json` dropped on purpose
+  (gitlab#271), so `encrypt --template quick` exited 1; the schema had no
+  bounds for balloon, HKDF, RandomX or the other hash stages; and weaker,
+  unshipped `.yml` twins of the shipped templates sat in the package tree.
+  Both formats now go through the same structure limits and schema,
+  `pbkdf2_iterations` is optional, every stage the core honours is bounded,
+  a template that enables no derivation stage at all is refused, and the
+  `.yml` twins are removed. Tests: `test_template_schema_372.py`.
+
+- **Flatpak manifest installs exact pins only** (gitlab#373, github#224).
+  `yubikey-manager`, `fido2` and `maturin` were installed from floating
+  version ranges. The ranges are pinned, CI builds the Threefish extension
+  with the same `maturin` pin, and the pin-consistency test parses every
+  `pip install` (quoted or not, several specs per command) and flags any
+  non-exact install, any package declared nowhere and any HSM pin outside
+  the range `requirements-hsm.txt` declares. `--require-hashes` for the HSM
+  extras followed in gitlab#378 (next entry).
+
+- **Flatpak installs Python packages from hash-pinned lockfiles only**
+  (gitlab#378, github#240, follow-up of gitlab#373). The manifest pinned the
+  packages it named but installed them without `--require-hashes` and
+  without `--no-deps`, so their transitive dependencies (the
+  `yubikey-manager` / `fido2` stack in particular) were resolved at build
+  time at whatever version was current, unhashed (CWE-494). The manifest now
+  carries no versions: it installs `flatpak/requirements-flatpak-build.txt`
+  (the build tools maturin, setuptools, wheel, swig) and then
+  `flatpak/requirements-flatpak.txt` (the complete runtime set, HSM
+  libraries included) with `--require-hashes --no-deps --ignore-installed`,
+  wheels only except the named source builds (`openssl-encrypt-randomx`,
+  `pyscard`; on 1.4.x also `whirlpool-py311`); those and `liboqs-python`
+  (pinned by commit) build with `--no-build-isolation` against the
+  hash-checked build tools instead of ones pip would download unhashed. The
+  runtime lockfile is resolved for the Flatpak runtime's Python (3.12) and
+  constrained to `requirements-prod.txt`, so shared packages carry identical
+  pins. The Rust crates of `openssl-encrypt-randomx` and `threefish_native`
+  were locked separately (gitlab#388, next entry). A review marker tied to the digest of `requirements-hsm.txt`
+  forces a re-review of the HSM pins whenever that file changes (it does not
+  detect new upstream releases or advisories), and a stricter pin test (exact
+  install set and options, every command list scanned, included module
+  files and common installer-hiding shell constructs rejected) guards the
+  manifest.
+  `build-flatpak.sh` installs the runtime version the manifest names (it
+  hard-coded a different one). In-app and documentation install hints for
+  FIDO2 now quote the range `requirements-hsm.txt` requires
+  (`fido2>=2.0.0,<3.0.0`, was `>=1.1.0`). The Flatpak does not ship
+  `python-pkcs11` (PIV backend; unchanged, now documented). No
+  flatpak-builder run backs this change yet; the install steps were
+  exercised with pip on Python 3.12.
+
+- **Rust crates of the native extensions are locked, and the Flatpak
+  lockfiles are re-derived in CI** (gitlab#388, residuals of gitlab#378).
+  `threefish_native/Cargo.lock` was git-ignored and every build ran plain
+  `maturin build`, so a clean build compiled the newest semver-compatible
+  release of the Threefish cipher's dependencies (pyo3, threefish, poly1305,
+  subtle, zeroize, rand) - unreviewed and not reproducible. The lockfile is
+  now tracked, on the integrity-protected file list, and enforced:
+  `locked = true` in the crate's `pyproject.toml` covers every maturin
+  build (`pip install ./threefish_native` included) and the scripted builds
+  in CI and the Flatpak manifest pass `--locked` as well (cargo refuses a
+  missing or outdated lockfile and verifies each crate against the recorded
+  checksum). The Flatpak's `openssl-encrypt-randomx` source build uses the
+  `Cargo.lock` shipped in its hash-checked sdist
+  (`MATURIN_PEP517_ARGS=--locked`). The Flatpak lockfiles are now resolved
+  with a recorded upload cut-off, which makes them reproducible: the new CI
+  job `flatpak-lock-check` re-derives both with a hash-pinned resolver
+  (`scripts/check_flatpak_locks.py`) and fails when a package, version or
+  hash differs from what the inputs resolve to; the informational job
+  `flatpak-lock-freshness` reports when a regeneration would pick up new
+  releases. `build-flatpak.sh` works from its own directory, and the pin test
+  additionally pins the project module's commands, the build options of
+  every module and the runtime version CI installs. Still open: crates are
+  downloaded at build time (not vendored), no vulnerability audit of the
+  Rust or Flatpak dependencies, build tools remain in the app image, and no
+  flatpak-builder run has validated the manifest yet.
+
+- **Keyserver login prefers the refresh token and no longer stores the
+  password silently** (gitlab#374, hardening; related to gitlab#354).
+  `keyserver login` replayed the account password from a plaintext (0600)
+  file on every login and re-saved it each time, although a refresh token
+  was available. With no password given, a stored refresh token is used
+  first (only against the selected server, and only when the server confirms
+  it belongs to the named client id), the password is only the fallback,
+  and the password is persisted only on explicit request
+  (`remember_password` / `--remember-password`). The CLI handles the
+  server's "password required" answer by prompting (or `--password-file`)
+  instead of reporting a generic failure. Tests in the plugin's
+  `test_password_login.py`.
+
+- **Key material is held in wipeable buffers where it used to be zeroised in
+  name only** (gitlab#329, hardening). `secure_memzero()` cannot clear an
+  immutable `bytes` object, yet identity protection, the identity helpers, the
+  PQC keystore and the PQC adapter passed `bytes` (or a throwaway
+  `bytearray(bytes)` copy) to it, so Argon2-derived keys, the keystore master
+  key, cached private keys and raw KEM shared secrets stayed in the heap. The
+  KDF outputs, the keystore master key and key cache, the identity encryption
+  keys and the shared-secret containers are now `bytearray`s wiped in
+  `finally` blocks (the cache is wiped on `clear_cache()` and eviction, the
+  master key on every wrong-password path), the secure heap zeroes a block
+  before unlocking it, and the remaining unwipeable copies (library inputs
+  that require `bytes`) are documented at the site. Tests:
+  `test_zeroization_329.py`.
+
+- **W-24 PQC data-cipher labels decrypt again on 1.4.x** (gitlab#380,
+  github#225). The gitlab#356 fail-closed cipher dispatch refused the
+  `threefish-512`/`threefish-1024`/`fernet`/`camellia` labels that the 1.4.x
+  PQC writer itself still records over AES-GCM bytes (W-24), so files written
+  by this line could not be decrypted by it. Those labels are now explicit
+  aliases of AES-GCM here (with a note); unknown labels stay refused.
+
+- **CI runner script: baseline selection survives expired artifacts**
+  (gitlab#348). `scripts/ci_test_run.py` picked the newest successful `test`
+  job and crashed when its junit artifact had expired, and once saved a JSON
+  error body as a baseline. It now walks the candidates lazily newest-first
+  (successful jobs, then failed ones that still carry a complete junit) and
+  warns loudly when the baseline is a failed job, skips artifacts that are
+  missing, oversized or not XML, validates `--baseline-file` and `--compare`
+  inputs, accepts `--baseline-job <id>` (one baseline source at a time,
+  positive ids only), lists the still-failing tests, and writes the after
+  junit 0600.
+
+- **liboqs signer objects holding a secret key are freed** (gitlab#369,
+  hardening). `PQCSigner.generate_keypair` and the fourteen registry signature
+  classes created an `oqs.Signature`, exported the secret key and never
+  `free()`d it, so the binding's buffer with the raw private key stayed in
+  memory for the process lifetime; the registry's sign path also "wiped" a
+  throwaway copy of the key. Keypairs are now generated on a throwaway object
+  that is freed (the long-lived registry object only verifies), size queries
+  free their object too, the long-lived verifier objects can be closed
+  (guarded, exactly once), the dead wipe is replaced by an honest comment, and the
+  declared MAYO-5 public key size is corrected (5008 bytes).
+  Tests: `test_liboqs_signer_lifetime_369.py`.
+
+- **RF-1 payload decoding no longer depends on CPython's lenient base64**
+  (gitlab#346). The non-streaming reader decoded the base64 payload with
+  `base64.b64decode(validate=False)`, whose tolerance for stray bytes after
+  the padded final quantum changed in CPython 3.13.x and made two format
+  tests fail. `crypt_core.payload_decode()` now implements FORMAT.md §3.3
+  explicitly (discard non-alphabet bytes, truncate after the quantum
+  containing the first `=`, require a correctly padded final quantum, then
+  strict decoding) and both decrypt paths use it; every existing format
+  fixture decodes byte-identically. The clean-room decryptor implements the
+  same rule, and FORMAT.md §3.3 carries a dated amendment naming the
+  reference implementation and the (crafted-input-only) behaviour delta. Tests: `test_format_rf1_payload_decode_346.py`.
+
+- **Built-in plugin trust is a per-line code fact** (gitlab#376). The plugin
+  manager's built-in allow-list named `steganography` on both maintenance
+  lines although that package ships on 1.4.x only, so on 1.5.x a directory
+  planted under that name would have inherited built-in trust (no signature,
+  AST or TOCTOU gate). The list now holds exactly the installed packages this line
+  ships (`examples`, which is not a package, is no longer trusted), is matched by exact on-disk name (a variant casing is a different,
+  untrusted directory) and is pinned against the shipped tree by tests
+  instead of being probed from the plugins directory at run time. Tests:
+  `test_plugin_builtin_allowlist_376.py`.
+
+- **Keyserver plugin hardening residuals** (gitlab#354). The on-disk cache
+  database and its directory are created 0600/0700, a pre-existing cache
+  directory must be private (it is checked, never chmod'ed) and an existing
+  file is inspected and tightened through a non-following descriptor (a
+  planted symlink or a foreign-owned file is refused); `KeyserverConfig.validate()`
+  checks server URLs (HTTPS, no credentials, query or fragment), numeric
+  settings (type and range), pinning and paths in a sensible order, runs on
+  load, before save and when the plugin starts; every server response body
+  is bounded before it is parsed; tokens handed out by the server are validated (shape and length) before
+  anything is persisted and the proof-of-possession challenge is validated
+  before it is signed; fingerprints and
+  registration ids are validated before they become URL path segments (wire
+  format unchanged); login errors never echo the server body (the request
+  carried the password); the registration polling loop fails fast on
+  redirects and client errors. Tests:
+  `plugins/keyserver/unittests/test_hardening_354.py`.
+
+- **Asymmetric CLI residuals after gitlab#349** (gitlab#350). With an armored
+  (`.asc`) input the derived output landed in `$TMPDIR` next to the dearmored
+  temp copy and `--shred` shredded that copy instead of the input; `--overwrite`
+  wrote the plaintext into the temp copy that exit cleanup then deleted. The
+  original path is now recorded before the swap and used for the derived
+  output, `--overwrite` and `--shred`. `--shred-passes` must be at least 1 on
+  every parser (the shred helper clamps a smaller library value and warns);
+  a failure in the post-processing after a successful asymmetric encryption
+  is reported as such (the ciphertext is kept) instead of "encryption
+  failed"; `--shred` when decrypting to the screen prints a note and keeps
+  the input; the reserved output file (derived or explicit `-o`) is re-checked
+  through an `O_NOFOLLOW` descriptor (regular, owned, empty) right before
+  the asymmetric decryption writes it, and the core's distinct-destination
+  write itself no longer follows a symbolic link to a regular file (a link
+  to a stream such as `/dev/stdout` still works). `--shred-passes` is
+  bounded to 1..100 and the de-armored temp copy is shredded too. Tests: `test_asymmetric_cli_residuals_350.py`.
+
+- **Portable USB seal/unlock refuses a downgraded drive; shred edge cases**
+  (gitlab#368, gitlab#369 item 3). The generated `crypt.py` derived the
+  vault key from the security profile recorded in `data/.workspace`, a file
+  outside the integrity manifest, so an evil maid could lower the recorded
+  profile (and drop `config/hash_config.json`) to make the next `seal`
+  derive at a weaker KDF setting. The helper now proves the derived key by
+  opening `.integrity`; a wrong password or a missing/unreadable integrity
+  file is refused before the vault is touched, and when the authenticated
+  profile sealed inside disagrees with the marker the sealed one is used
+  with a loud warning. `secure_shred_file` escapes every
+  path and OS error it prints, can shred a file without owner-read
+  permission (write-only descriptor, never a by-path chmod) and refuses a
+  0000 file fail-closed. Tests: `test_usb_seal_profile_368.py`,
+  `test_shred_edge_cases_368.py`.
+
+- **Zeroization residuals after gitlab#329** (gitlab#379, hardening). The
+  liboqs KEM shared secret was wrapped in `SecureBytes` only after the
+  immutable copy had already been handed to the KDF, so the later "wipe"
+  zeroed a throwaway; `PQCipher` now keeps the secret in a wipeable container
+  from the moment liboqs returns it (also in the `decaps_cb` fallback, wiped
+  even when the callback raises) and `PasswordWrapper` accepts that
+  container instead of forcing another copy. `change-master-password` on the
+  PQC keystore wipes every key it derived and restores the previous in-memory
+  state when the re-load, re-encryption or save fails, and clears the
+  plaintext key cache afterwards. `secure_memzero` no longer swallows
+  `KeyboardInterrupt` (it finishes the wipe first), and the cached HSM pepper
+  is a `SecureBytes`. Tests: `test_zeroization_379.py`.
+
+- **`DEBUG=1` in the environment no longer switches on detailed errors and
+  raw-exception passthrough** (gitlab#343, hardening). `get_debug_mode()`
+  fell back to `os.environ["DEBUG"] == "1"`, and the SecureError message
+  builder, the two `details` sites in `secure_error_handler` and
+  `secure_memory` read the variable directly, so a `DEBUG=1` exported for an
+  unrelated tool silently made this tool print failure causes and skip the
+  error wrapping and timing jitter. `--debug` (`set_debug_mode(True)`) is now
+  the only switch, and it also surfaces details in SecureError messages,
+  which previously only the environment variable did; `reset_debug_mode()`
+  added. `PYTEST_CURRENT_TEST` handling is unchanged. Tests:
+  `test_debug_env_trigger_343.py`.
+
+- **Cascade envelope DEK re-wrap no longer reuses every layer's (key, nonce)**
+  (gitlab#319, ADVISORY 2026-45, GHSA-m6gc-3343-m4hc). A cascade envelope file
+  wraps its random data key (DEK) under the same cipher chain as the payload;
+  the cascade derives each layer's key *and nonce* from HKDF(wrap_key, salt),
+  and the wrap used a fixed salt on the assumption that a DEK is wrapped once
+  per password key. `add-recovery` / `remove-recovery` re-wrap the same DEK
+  under the same password key with a different slot-count AAD, so two header
+  versions of one file carried two AEAD outputs under identical (key, nonce)
+  on every layer — enough for an attacker holding both to recover the layer
+  authentication keys and forge a wrap for `dek_slot_count 0`, defeating the
+  slot-stripping defense of ADVISORY 2026-44 for cascade envelopes (plain
+  AES-GCM envelopes draw a random wrap nonce and were never affected). Every
+  cascade wrap now draws its own random 32-byte salt, written as
+  `encryption.cascade_wrap_salt` (excluded from the bulk AAD like
+  `wrapped_dek`); `encrypt`, `rekey`, `add-recovery` and `remove-recovery`
+  all redraw it. A file without the field is read with the legacy fixed salt;
+  a file with the field never falls back to it, and a malformed field is
+  rejected. Existing cascade envelope files are healed by their next `rekey`,
+  `add-recovery` or `remove-recovery`. FORMAT.md 1.5.0 (§8.1 reader rule,
+  §14.8 writer rule, §6.2 AAD exclusion); writer KAT wk16 regenerated; the
+  pre-fix wk16 bytes are kept as a legacy fixture; on-disk `format_version`
+  remains 14. Regression tests: `test_cascade_wrap_salt_319.py`.
+
+- **Independent-path KDF entries with `rounds: 0` are rejected cleanly; USB
+  copy filter covers raw test keys** (gitlab#307, security review of the
+  FORMAT.md 1.2 change set). A crafted v14 header with an argon2 or randomx
+  entry that is `enabled` with `rounds: 0` passed the schema and crashed
+  `compute_kdf_independent` with an internal `UnboundLocalError`; both
+  branches now raise `ValidationError` for non-integer or `< 1` rounds (the
+  writer never produced such files — it failed the same way on encrypt), and
+  FORMAT.md §5.1/§5.2 state that a reader MUST reject the entry. The USB
+  project-copy filter's name-based second layer gains the `_private.bin`
+  suffix so the raw test key shipped with the FORMAT.md 1.2 vectors is
+  excluded at every depth, not only by the `unittests` directory rule. The
+  clean-room decryptor example is pruned from the distribution and its
+  intermediates dump is opt-in and mode 0600.
+
+- **PQC decrypt no longer logs raw ciphertext-payload bytes at DEBUG level**
+  (gitlab#304 security review, finding 4; hardening, no advisory):
+  `PQCipher._decrypt_impl` logged the first 50 bytes of the encrypted payload
+  at three sites (one of them unconditionally) and the first 20 bytes of the
+  encapsulated key, all outside the `debug_secret()` redaction chokepoint.
+  Plain `--debug` sets the root logger to DEBUG (and feeds the desktop GUI's
+  persistent debug log), and for legacy TESTDATA-form payloads those bytes
+  are plaintext. Every one of them is now logged only in debug mode and only
+  as a redacted fingerprint. Pinned by `test_pqc_decrypt_debug_redaction_304.py`
+  (behavioural test plus an AST scan of `pqc.py` that rejects any f-string
+  field or logging/print argument that subscripts anything or references a
+  secret-named value in any form, with only `len`/`type`/`debug_secret` and
+  size-like identifiers exempt, so the sites a stub cannot reach and wrapped
+  or whole-value dumps are covered too).
+
+- **Plugin sandbox hardening: `__getattribute__`/getattr-alias traversal and
+  the unguarded `os.posix_spawn`/`exec*`/`fork` primitives** (gitlab#302,
+  GHSA-mfpv-pq4w-727m; CWE-693): closes several plugin sandbox-escape vectors a
+  zero-capability plugin could use. The AST validator's dangerous-dunder
+  blocklist omitted `__getattribute__`, so `object.__getattribute__(obj,
+  "__mro__")` — a plain attribute access called with a string name — bypassed
+  the check every other dangerous dunder relies on; the validator now flags
+  `__getattribute__`/`__getattr__`, treats a dangerous attribute name written
+  as a string literal as an escape (closing aliased `getattr`,
+  `operator.attrgetter`, and dunder names inside collection literals), and
+  taint-tracks `getattr` aliases so `f = getattr; f(o, name)` is analysed like
+  a direct call. `operator` and `inspect` join the blocked-module list. The
+  runtime process guard, which patched `subprocess.Popen`, `os.system`,
+  `os.popen` and the eight `spawn*` names, now also blocks `os.posix_spawn`
+  (what `subprocess` uses on POSIX), the `os.exec*` family, and
+  `os.fork`/`os.forkpty`; its restore path is rewritten to be driven by the
+  saved-state keys so it can never again drift out of sync with the block list.
+  Pinned by `test_plugin_sandbox_getattribute_escape.py`. This is
+  defense-in-depth behind the default `ENFORCE` signature policy (exploitation
+  requires a signed-but-malicious/compromised plugin or a `warn`/`off` policy).
+  **This is incremental hardening, not a full fix:** the sandbox is still
+  escapable by a zero-capability plugin through the live `os`/`sys` module
+  objects reachable via other stdlib modules (e.g. `posixpath.os`), tracked as
+  a separate confidential issue (gitlab#303); gitlab#302 stays open and the
+  advisory is withheld until that containment lands.
+
+- **Pin-consistency blind spots closed** (gitlab#286, github#182): the
+  flatpak manifest's liboqs-python install moves from the mutable `@0.12.0`
+  tag to the commit SHA every other install surface already pins
+  (gitlab#252, CWE-494), and the manifest joins the mutable-tag test's file
+  list so the pattern cannot return. The lockfile guard additionally
+  refuses ranged specifiers (`>=`, `<`, …) in the compiled lockfiles — the
+  pre-gitlab#300 `cryptography>=50,<51` range was exactly the entry the
+  flatpak pin-consistency check silently skipped, and ranges also break
+  `--require-hashes` installs.
+
+- **`remove-recovery` revokes exactly one slot, and over-long slot ids are
+  revocable again** (gitlab#256, github#181; F5+F6 of the gitlab#254
+  review): the removal filter dropped EVERY slot sharing an id, so a
+  crafted file with N slots under one id turned the "revokes one slot"
+  confirmation into N revocations — an ambiguous match is now refused with
+  `ValidationError`, before the password is consumed. And because the
+  credential-free listing truncates ids at 256 characters while removal
+  matched the full stored value, a planted longer id was unrevocable
+  through any documented interface — the `--json` listing now marks the
+  truncation (`id_truncated: true`, added to the pinned `SLOT_DOC_KEYS`)
+  and `remove-recovery` accepts the 256-character listed form when it
+  uniquely identifies a slot (colliding prefixes refuse as ambiguous;
+  passing the full id keeps working). Pinned by
+  `test_remove_recovery_ambiguity_256.py`.
+
+- **`--quick` sheds its deprecated defaults and becomes memory-hard**
+  (gitlab#271, github#150): new `--quick` files use `aes-gcm-siv` instead
+  of the deprecated `aes-ocb3` (matching the 1.5.x line and `--standard`'s
+  cipher family — and no longer manufacturing files 1.5.x refuses to
+  decrypt), and the quick KDF enables Argon2id with the "low" preset
+  (time_cost 2, 32 MB, parallelism 2, 1 round) instead of the deprecated
+  non-memory-hard PBKDF2(10k)+hash-rounds stack;
+  `templates/quick.json` matches. Files previously written by `--quick`
+  decrypt unchanged (algorithm and KDF config come from file metadata).
+  Pinned by `test_quick_template_271.py`; verified by a real `--quick`
+  encrypt/info/decrypt roundtrip.
+
+- **Fully hash-pinned lockfiles with `--require-hashes` installs**
+  (gitlab#300, github#179; completes review finding F3 from gitlab#285):
+  `requirements-prod.txt` and `requirements-dev.txt` are regenerated with
+  `pip-compile --generate-hashes`, every consumer of the lockfiles (the two
+  CI jobs installing `requirements-prod.txt`, the static-analysis setup
+  script) installs with `--require-hashes`, and
+  `scripts/update_dependencies.sh` regenerates with `--generate-hashes` so
+  future bumps keep the pins. `test_lockfile_hashes_300.py` guards both:
+  every pinned entry must carry hashes (pip only enforces hash mode when
+  hashes are present, so silently dropping them would downgrade installs
+  without an error) and the refresh script must keep generating them. The
+  loose `requirements.txt` stays range-based by design (dev convenience).
+
+- **`requirements.txt` folds onto the hashed lockfile** (gitlab#301,
+  github#180; completes gitlab#300): the last range-based install surface
+  becomes a one-line include of `requirements-prod.txt`, so the documented
+  `pip install -r requirements.txt` path is now a fully hash-verified
+  install (pip enforces hash-checking through includes). The CI test jobs
+  and the Docker base image install the prod lockfile directly with
+  `--require-hashes`; a guard test pins that no version specifier may creep
+  back into the pointer file, and the exact-pin consistency check now reads
+  the lockfile chain instead. Development tooling lives in the hashed
+  `requirements-dev.txt`.
+
+- **Whirlpool no longer silently substitutes SHA-512, and six no-op hash
+  options are refused** (gitlab#294, github#173; 1.4.x part of the
+  2026-08-23 fail-closed audit): the sequential chain substituted SHA-512
+  for Whirlpool when the module was missing — or even mid-chain on a
+  Whirlpool error — with only a warning, deriving a different key than the
+  metadata claims (the gitlab#288 fail-open class). Both paths now fail
+  closed with `KeyDerivationError` when a key is derived for writing.
+  Decryption reproduces the byte-exact legacy substitution on its own, with
+  a warning, so files written that way keep decrypting (the environment
+  variable `OPENSSL_ENCRYPT_ALLOW_WHIRLPOOL_SHA512_FALLBACK`, which gated
+  this during development, has no effect). Separately,
+  `sha384`, `sha224`, `sha3-384`, `sha3-224`, `blake2s` and `shake128` have
+  live CLI flags and are recorded into metadata but were **never executed by
+  any derivation path on any release** — new encryption, `derive-password`,
+  and USB creation now refuse them (`_reject_unapplied_hash_rounds` in
+  `encrypt_file` plus the two CLI paths that bypass it); encryption with
+  Whirlpool rounds is likewise refused while the module is missing. Decrypt
+  and `verify-usb` keep ignoring recorded no-op rounds, which existing files
+  depend on. Pinned by `test_hash_stage_fail_closed_294.py`.
+
+- **Key derivation no longer depends on prior-call state, and encryption no
+  longer depends on verbosity** (gitlab#289): on the 1.4.x line, the legacy
+  PBKDF2 chain stage set the internal stretch flag only inside the loud
+  display branch — so the SAME configuration derived DIFFERENT keys under
+  `--quiet` vs normal output (through both the 100k fallback and the final
+  key-encoding branch), and files only decrypted at the verbosity they were
+  written with. ENCRYPTION is now verbosity-independent (always the
+  normal-output variant), so no new divergent files can be written;
+  DECRYPTION stays faithful to the pre-fix behavior by default — the
+  variant follows verbosity, because existing files (including the
+  project's own fixture corpus, which is quiet-written) require it — with a
+  documented both-way override (`OPENSSL_ENCRYPT_LEGACY_QUIET_KDF_FALLBACK=1`
+  forces the quiet-variant, `=0` the loud-variant) for cross-verbosity
+  decryption; all variants are pinned byte-exact against pre-fix goldens.
+  `KeyStretch` flags are also reset at `generate_key` entry on both lines —
+  they were class-level state that leaked between calls in one process,
+  silently changing a later derivation's fallback/encoding branch. Also made
+  explicit: v4-structured metadata resolved `pbkdf2_iterations` to a
+  boolean, so the stage always ran exactly ONE iteration regardless of the
+  configured count — format-locked (every existing v4 file was written that
+  way) and now explicit, with the "Applying True rounds" display corrected.
+  New files are additionally **self-describing**: encryption records the
+  flag variant in metadata (`kdf_config.kdf_flag_variant`), and decryption
+  gives that record precedence over both the env override and verbosity —
+  so files written from now on round-trip at ANY verbosity combination
+  (pinned by an end-to-end matrix test), while old files keep the faithful
+  verbosity-following default.
+  The review pass extended coverage to every derivation surface: the
+  ASYMMETRIC path (whose default config carries PBKDF2) now sets the
+  decryption marker and records/reads the variant — pre-fix quiet asym
+  files decrypt via the same override, and new asym files round-trip at
+  any verbosity (pinned by a real-file matrix test); REKEY self-describes
+  the new KEK's variant so rekeyed legacy files round-trip; the
+  `derive-password` command explicitly pins its historical quiet-variant
+  derivation so its externally consumed output stays byte-stable (golden
+  test); encrypt-side v4-shape pbkdf2 configs are refused instead of
+  silently running one iteration; crafted non-integer pbkdf2 rounds fail
+  closed with `ValidationError`; and the recovery variable accepts
+  1/true/yes and 0/false/no, warning loudly on anything else. Note: the
+  `kind_action` class flag (600k-vs-legacy fallback selector) is
+  unchanged in this pass and still process-ambient; it only matters in
+  the already-rare dropped-KDF fallback and is tracked for a follow-up.
+  Regression suite: `test_pbkdf2_kdf_quirks_289.py`.
+- **Every legacy-chain KDF stage now fails closed** (gitlab#288, completing
+  gitlab#287): Argon2, Balloon, Scrypt, and HKDF failures in `generate_key`'s
+  sequential chain previously printed a fallback message and silently
+  derived the key WITHOUT the configured stage, and a
+  requested-but-unavailable stage was skipped with no message at all — the
+  same weakened-key/metadata-mismatch hazard as the RandomX case, with far
+  more reachable triggers (an OOM at a large Argon2 `memory_cost`, a
+  missing `argon2-cffi`). All five stages share one handler: raise
+  `KeyDerivationError`, with a quiet-proof error naming the recovery path
+  and best-effort wiping of the wipeable intermediates (chained key, legacy
+  seed buffer, per-round salts; immutable `bytes` copies remain the
+  documented M10 residual) before the exception propagates. The recovery
+  hatch is generalized to `OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=<stage>[,…]`
+  (decrypt-only, explicit opt-in, per stage, documented in the README;
+  `OPENSSL_ENCRYPT_ALLOW_DROPPED_RANDOMX=1` stays a working alias) and is
+  pinned BYTE-EXACT against the pre-fix fail-open derivations by golden
+  keys computed from the last fail-open commits of each line — all five
+  stages, both failure and unavailability. A NEWLY derived persisted key can never
+  come through the hatch: `_derive_envelope_kek` denies recovery by
+  default and only explicit unwrap callers opt in, so the rekey
+  fast-path's new-KEK (fresh salt) is always derived with the full
+  recorded chain or refused (recovery-slot add/remove rewraps under the
+  byte-identical unwrap KEK with the salt unchanged — no new weakening). The 1.4.x-only PBKDF2 iteration stage is
+  outside this fix's scope (pre-existing, format-locked quirks tracked
+  separately). Regression suite: `test_kdf_stages_fail_closed_288.py`.
+
+- **Two latent defects the fail-open handlers had been hiding were surfaced
+  and repaired** (gitlab#290): the legacy chain's HKDF stage NEVER ran — a
+  function-local `HKDF` import in the Threefish branches shadowed the name
+  for the whole function, so the stage died with `UnboundLocalError` on
+  every invocation and the fail-open handler silently dropped it (on 1.4.x
+  with a side effect: the stage rebound the encryption-algorithm local
+  before dying, changing the final key encoding). The stage is repaired
+  (new legacy-chain encrypts derive real HKDF); legacy hkdf files decrypt
+  via the hatch, whose skip is placed exactly where the old stage died so
+  the historical derivation — side effect included — is reproduced,
+  golden-pinned. And deterministic config-class stage failures
+  (`ValueError`/`TypeError`, e.g. a fixture-corpus v7 file recording
+  scrypt `n=1`) now auto-reproduce the stage-dropped derivation on
+  DECRYPT with a loud warning and no env var — the same parameters failed
+  identically at encrypt time, so the drop is the file's only possible
+  derivation; environmental failures stay fail-closed with the hatch.
+- **The legacy key-derivation chain fails closed when a configured RandomX
+  stage cannot run** (gitlab#287): `generate_key`'s sequential chain caught
+  any RandomX failure, printed "continuing without RandomX", and derived
+  the key WITHOUT the configured stage — weaker derivation than requested,
+  and a key/metadata mismatch that can strand the file (a healthy host
+  replaying the recorded rounds derives a different key). The sibling
+  branch did the same when RandomX was requested but no binding was
+  importable. Both now raise `KeyDerivationError` with a clear message.
+  The branch was nearly unreachable while the abandoned PyPI binding died
+  with SIGILL instead of raising; the project-owned bindings (gitlab#285)
+  surface native failures as exceptions, making it load-bearing. The v14
+  independent-XOR and parallel paths already propagated correctly (the
+  independent path's unavailable-raise is aligned to `KeyDerivationError`
+  as well). The confirmation review hardened the fix further: the raise
+  paths now zeroize the chained partial key and XOR intermediates first;
+  the failure log is sanitized (a crafted file's KDF config can no longer
+  push escape sequences into the log); and a decrypt-only, explicit
+  opt-in recovery hatch (`OPENSSL_ENCRYPT_ALLOW_DROPPED_RANDOMX=1`)
+  reproduces the legacy stage-dropped derivation for files a pre-fix
+  version wrote that way — such files are otherwise undecryptable by any
+  code path; encryption never gets the hatch. The four sibling stages'
+  fail-open fallbacks are tracked as gitlab#288.
+  Regression-pinned by `test_randomx_fail_closed_287.py` (which now runs
+  its branch guards on hosts without any RandomX binding).
+
+- **CI builds and verifies `openssl-encrypt-randomx` artifacts**
+  (gitlab#285): the test jobs build the bindings so their suite (including
+  the vendored-tree integrity check) runs instead of skipping, and a new
+  `randomx-wheel` job produces the wheel + sdist and asserts the official
+  RandomX v1.1.10 vector against the PRODUCED wheel — a mis-flagged or
+  fast-math-poisoned build would otherwise change KDF output silently.
+  The job checks the vendored-tree sha256 manifest BEFORE building, uses
+  no shared pip cache, and pins maturin; the sdist was verified to build
+  standalone; PyPI upload remains a manual maintainer step whose recipe
+  re-runs the same gates (documented in `randomx_native/README.md`).
+
+- **Legacy remote-pepper blobs: named peppers re-sealed in place, and
+  server-side downgrades to the weak wrap are refused** (gitlab#274,
+  ADVISORY 2026-35 follow-up): 1.4.9 hardened the remote-pepper wrap on the
+  write path (v2 Argon2id blob), but a pepper referenced by `--pepper-name`
+  was only ever read, so the advisory's "re-encrypt to re-seal" mitigation
+  never drained legacy blobs for named peppers — they stayed guessable at
+  ~1 SHA-256 per password candidate on a hostile keyserver. Encrypting with
+  a named pepper whose server blob is legacy now re-wraps it to v2 and
+  pushes it back in place (non-fatal, warned, if the push fails). Legacy
+  acceptance is no longer silent or permanent either: every legacy unwrap
+  prints a loud deprecation warning, files record
+  `encryption.pepper_wrap_version` at write time, and decrypt refuses a
+  legacy-format blob for a file that recorded the v2 wrap — a server-side
+  downgrade signature — unless `OPENSSL_ENCRYPT_ALLOW_LEGACY_PEPPER_WRAP=1`
+  is set deliberately (mirroring the legacy-XOR escape-hatch precedent).
+  The recorded version is validated as a plain int, so tampered metadata
+  cannot crash the gate, and files without a recorded version (written by
+  older releases) keep decrypting legacy blobs unchanged.
+  Regression-pinned by `test_legacy_pepper_reseal_274.py` (10 tests).
+  Legacy-wrap read support is planned for removal once blobs are drained.
+
+- **`list-recovery --json` stdout payload re-pinned after the gitlab#278
+  refactor** (gitlab#280, hardening): the #278 port moved the slot payload
+  out of the whitelisted `print()` call into a `_slot_doc` builder, which
+  broke the stdout-leak lint (the suite was red) and, more importantly, its
+  pinned-payload property — a field later added inside the builder (e.g. a
+  slot's `wrap` or `params.salt`) would no longer have tripped the lint on
+  the credential-free listing. The payload is now pinned at the source: a
+  module-level `SLOT_DOC_KEYS` allowlist that `_slot_doc` filters every
+  document through (fail closed — unpinned keys are dropped, so growing the
+  listing's output always requires a visible edit to the constant), with the
+  lint whitelist updated to the new call text. The rendering boundary also
+  re-validates the shamir K-of-N values as plain ints itself (bools
+  excluded) in both the JSON and human views instead of trusting the core
+  listing's validation — a future producer, second caller, or partial
+  revert of the core check can no longer put an unsanitized header string
+  into `--json` or a terminal line. Pinned by
+  `test_stdout_payload_pinning_280.py` (allowlist contents, per-slot-type
+  filtering incl. hostile credential-shaped fields, partial K-of-N pairs,
+  non-int/bool K-of-N values on both views).
+
+- **Crafted `dek_slots` container shapes now fail uniformly as
+  `ValidationError` on all three readers** (gitlab#280, hardening):
+  gitlab#278 gave `list_recovery_slots` container-shape validation, but
+  `add_recovery_slots` and `remove_recovery_slot` read the same untrusted
+  header structure and still surfaced raw internal `AttributeError`s for
+  the same crafted files (a string `encryption` section, a string
+  `dek_slots` whose iteration yields characters, a non-dict slot entry) —
+  an internal-shape disclosure in the error string and an inconsistent
+  failure mode for the same input. All three readers now share one
+  validated accessor (`_validated_slot_container`), and the two write
+  paths refuse a crafted container *before* the primary password is
+  consumed (mirroring the gitlab#277 validate-before-credential rule).
+  Pinned by `test_dek_slot_container_280.py`.
+
+- **Shamir share-set `key_id` normalization in the listing** (gitlab#280,
+  hardening): the type-native `params.shamir.key_id` now wins over a
+  top-level `params.key_id` for shamir slots, so a crafted or stale
+  top-level value cannot relabel a share set (e.g. to mimic a pqc
+  recipient fingerprint), and an empty-string nested `key_id` is omitted
+  exactly like on the top-level path instead of surfacing as `""` where
+  the sibling yields `null`. Pinned by `TestShamirKeyIdNormalization` in
+  `test_list_recovery_shamir_278.py`.
+
+- **`list-recovery --json` carries an in-band unauthenticated-metadata
+  marker** (gitlab#280): the human view already warns that the
+  credential-free listing is unverified until decrypt, but the GUI — the
+  stated consumer — reads `--json`, where a tampered header that
+  under-reports N ("2 of 3" for a real 3-of-5 set) could lead a user to
+  destroy shares they still need. The document now opens with
+  `"metadata_authenticated": false` so a consumer can gate destructive
+  advice on it (additive key; existing consumers reading `slots` are
+  unaffected), and the top-level key set is test-pinned like the per-slot
+  keys. The four recovery endpoints (`list-recovery`, `recover`,
+  `add-recovery`, `remove-recovery`) also declare their JSON fields in the
+  capabilities manifest `json_fields` (gitlab#281), so a GUI can discover
+  `threshold`/`num_shares`/`metadata_authenticated` before relying on
+  them. Pinned by `TestUnauthenticatedMarker` in
+  `test_stdout_payload_pinning_280.py`. NOTE: schema addition must land
+  identically on the 1.5.x line.
+
+- **Credential-free `list-recovery` is bounded end to end** (gitlab#279,
+  hardening): the listing path no longer lets an attacker-sized file
+  dictate memory or output. `_read_envelope_file` gains a `header_only`
+  mode used by the listing that reads the header in bounded chunks up to a
+  2 MB cap (matching `_read_metadata_only`) instead of slurping the whole
+  file — its docstring previously *claimed* an oversized-metadata guard
+  that did not exist — and the full-read mode used by the slot write paths
+  now enforces the same header cap; a deeply-nested JSON bomb
+  (`RecursionError`) is normalized to `ValidationError` like every other
+  parse failure. `list_recovery_slots` materializes at most
+  `MAX_DEK_SLOTS + 1` slot summaries (the unlock paths refuse
+  >`MAX_DEK_SLOTS` anyway, so a crafted multi-thousand-slot header
+  amplified ~30x into memory for nothing), and `list-recovery` caps both
+  views at `MAX_DEK_SLOTS`: the JSON document carries an explicit
+  `truncated: true` marker (declared in the capabilities manifest) so a
+  capped listing can never read as complete, and the human view prints a
+  "showing the first 32" notice instead of flooding the terminal. Pinned
+  by `test_list_recovery_caps_279.py`.
+
+- **Confirmation-review follow-ups on the listing hardening batch**
+  (gitlab#279/#280): the truncated human listing no longer presents the
+  capped length as the file's slot count (it says "more than 32 recovery
+  slot(s)"); the bare-document `--json` endpoints (four recovery commands
+  and `identity list`) now record emission via `mark_emitted()`, so the
+  dispatch guard against a second document after a post-print failure is
+  real instead of inert; the `--json` top level is fail-closed through a
+  pinned `LISTING_DOC_KEYS` exactly like the per-slot keys; the rendering
+  boundary's K-of-N re-validation now defends the full
+  `2 <= K <= N <= 255` invariant, not just the type; the decrypt/recover
+  readers (`_recover_envelope_dek` and the decrypt-time recovery branch)
+  use the shared container validation, so a crafted section can no longer
+  push a raw `AttributeError` into `recover`'s JSON error document; the
+  falsy/truthy asymmetry in the container check is gone (only None/absent
+  and `{}` mean "no slots"); `RECOVERY_SLOTS.md` documents
+  `metadata_authenticated` and `truncated`; and a second 1.5.x-produced
+  golden (`shamir_keyid.enc`, from `add-recovery --add-shares 2-of-3`)
+  pins the share-set `key_id` listing against real producer output.
+
+- **Published package metadata no longer derives from the pip-compile
+  lockfile** (gitlab#283): `setup.py` built `install_requires` by reading
+  `requirements-prod.txt` line-by-line, which (a) let the aarch64 RandomX
+  fork's direct-URL git requirement (gitlab#282) into `Requires-Dist` — PyPI
+  rejects such uploads outright, and the fork would have become install-time
+  trust baked into the published metadata of every aarch64 install — and
+  (b) leaked pip-compile's indented `# via ...` comments into the metadata as
+  invalid requirement strings. Dependencies are now declared explicitly in
+  `setup.py` (RandomX from PyPI only, scoped `platform_machine != "aarch64"`
+  where that build cannot import; arm64 pip users install the commit-pinned
+  fork with the one-liner documented in the README), the dev/hsm extras parse
+  their requirements files with comment- and URL-safe filtering, and a new
+  metadata test suite pins the contract: every declared requirement parses as
+  PEP 508, none is a direct URL, RandomX stays scoped off aarch64, and the
+  declared set cannot drift from `requirements-prod.in`.
+
+- **Flatpak: the aarch64 RandomX fork is confined to aarch64** (gitlab#284):
+  the manifest installed the commit-pinned fork (gitlab#282) on every
+  architecture, making a single-maintainer personal repository the source of
+  a password-KDF stage on x86_64 builds that have a working PyPI package —
+  and RandomX is not fail-loud against tampering, so that trust expansion
+  carried real weight. RandomX now installs from PyPI in an
+  `exclude-arches: ["aarch64"]` module and from the fork only in an
+  `only-arches: ["aarch64"]` module, mirroring the requirements files'
+  platform markers; new manifest tests pin that any git-sourced RandomX
+  stays aarch64-only and that other arches get the PyPI pin.
+
+- **Packaging-metadata follow-ups from the gitlab#283/#284 confirmation
+  review**: the metadata test no longer leaves a rewritten
+  `openssl_encrypt/version.py` behind (snapshot/restore, fixing a parallel
+  test-run flake) and skips outside a repo checkout; the aarch64 RandomX
+  fork's commit pin is now asserted identical across all six files that
+  reference it (manifest, four requirements files, README) so a mutable ref
+  or partial bump fails tests; `read_requirements()` strips inline comments
+  and fails the build on an unexpected direct-URL requirement instead of
+  silently dropping the dependency from an extra; and the dev extra
+  subtracts on normalized package names, so drifted prod pins (e.g. the
+  Windows-only whirlpool marker) no longer leak into `[dev]`.
+
+### Fixed
+
+- **CI: `test-fallback` is tied to the `test` job (gitlab#412)** — `when: on_failure` referred to every job of the earlier stages, so a failed `source-integrity-verify` started the slow fallback job (liboqs built from scratch) on every push to a feature branch while the `test` job itself was shown as skipped. The fallback now names `test` in `needs` and runs only when that job failed.
+- **Streamed decryption: staged output is checked before it becomes the result (gitlab#405)** — the staged plaintext file is compared by identity before every further write and before it is installed. Only a regular file of the expected size with a single link is installed; a staged file that was replaced, moved away or hard-linked in the meantime is refused, and a copy that was moved away is reported so it can be removed.
+- **Keyserver client and trust prompt details (gitlab#405)** — the request deadline now covers the TLS handshake and the request watchdog is disarmed before a connection goes back to the pool. Where the permissions of a credential or data directory cannot be checked (Windows without pywin32) every credential writer warns once. The key trust prompt takes the terminal settings before it prints its question; on Windows an unreadable key or an over-long answer counts as "not trusted".
+- **Portable drive seal: changed files, unconfirmed writes and clean-up (gitlab#398)** — every file is read twice and both reads must give the same SHA-256; a file that changes, appears, grows or shrinks during the seal stops it with nothing sealed or removed. The drive writer reports whether content and rename were confirmed on the medium: when the vault write was not confirmed, the loose files and `config/salt.bin.previous` stay and a warning says so. A sealed file is hashed again and compared by identity before it is removed; what does not match stays and is named. The walk is bounded (256 levels, 1,000,000 entries), and a workspace larger than one vault can hold (2**31 - 1 bytes) is refused before it is read. The vault is the same single AES-256-GCM message as before; drives written by 1.4.9 unlock unchanged and the other way round.
+- **Steganography: hiding is read back before the output is written (gitlab#388, gitlab#408)** — hiding returned the untouched cover on an internal error and the command reported success. The result is now extracted again and compared before anything is written, and the output file is written to a temporary file and renamed into place. 16-bit TIFF covers work with Pillow 13 and keep their byte order. Hiding in JPEG and WAV covers and in bilevel, 32-bit integer and floating-point TIFFs is refused with a message: data hidden in those by earlier releases could not be extracted. Extraction is unchanged; media written by 1.4.9 in the working formats is read as before.
+- **Keystore: every key type a release could store loads again (gitlab#406)** — the keystore schema did not list `ml-kem-512` (and other names a key copied from a file header is stored under), so a keystore that received such a key was refused by every later load. The schema accepts the ML-KEM and kyber spellings of all three parameter sets, `ml-kem-N-chacha20` and the HQC, CROSS and MAYO names; affected keystores open again without any conversion. Before a save, the file about to be written is put through the checks of a load; if it would not load, nothing is written and the error names the key type.
+- **Keystore tool: add-key, list-keys --json, stub commands (gitlab#404)** — `add-key` now generates an ML-KEM-512/768/1024 key pair, stores it under the keystore password and prints the generated key ID on stdout (the private key is never shown). `list-keys --json` writes its document to stdout. `import-key` and `export-key`, which only said that they are not implemented, are usage errors (exit 2) that name `import-qr` / `export-qr` and the Python API. `change-key-password --convert-key-to-separate` warns that the encrypt and decrypt commands cannot use a key with a password of its own.
+- **`encrypt` accepts the streaming options again (gitlab#404)** — `--chunk-size`, `--no-streaming` and `--streaming-threshold` were read by the encrypt action but defined only on the legacy single parser, so every command line that used them ended in "unrecognized arguments". They are defined on the sub-command; `0` means the default, a value that is no valid size is refused before anything is encrypted (one error document under `--json`), and with `--for` or an input that is no regular file a note says that the options change nothing.
+- **ML-KEM encryption without a place for the private key is refused (gitlab#410)** — `encrypt_file` with an ML-KEM algorithm and no `pqc_keypair` generated a pair and lost it; the header carried neither key and the call returned `True`. With `pqc_store_private_key` / `pqc_dual_encrypt_key` the pair is now generated before the header is built and the file decrypts; without either the call is refused before anything is written, as is a malformed pair. `encrypt --algorithm ml-kem-...` without `--pqc-store-key`, `--pqc-keyfile` or `--keystore` generated a key pair, discarded the private key and exited 0 (the warning was suppressed by `--quiet`); it is refused before the key generation. `encrypt_file_with_keystore` with dual encryption and a key ID but without the key pair of that keystore key is refused as well. Existing files are read as before.
+- **Importing the package never prompts or builds** (gitlab#338). A
+  missing liboqs is reported on stderr and the build script is named, not
+  run. The unused `convert_metadata_v4_to_v3` is removed.
+
+- **Refusals say why** (gitlab#403). A refused encryption request prints
+  its reason without `--debug` and under `--quiet`: an option no reader
+  honours, a hash or KDF stage that is never run, RandomX enabled but
+  unavailable, Argon2 missing for the remote-pepper wrap. A downgraded
+  remote-pepper blob and an unencrypted embedded PQC key are named too.
+  Wrong-password and integrity failures, and a missing KDF dependency
+  while decrypting, keep the generic text. Content that failed its
+  integrity check is released before the error is raised.
+
+- **The USB helper names an unknown sealed profile** (gitlab#381) instead
+  of reporting a wrong password or tampering.
+
+- **Keystore and keyfile messages** (gitlab#385). A missing argon2 package
+  is no longer reported as a wrong keyfile password, the keystore keyfile
+  reader warns about unencrypted keyfiles, and long values in keystore
+  listings carry a short fingerprint when they are cut.
+
+- **Keystore writes are serialised and atomic; the sub-commands accept the
+  keystore options** (gitlab#382, gitlab#381). Two runs adding a key at the
+  same time no longer lose one of the keys: writers take a lock
+  (`<keystore>.lock`), the keystore is written through a unique temporary
+  file and renamed into place, and a save over a keystore that another
+  process changed in the meantime is refused. A symlinked keystore is
+  updated at the link target. `encrypt --keystore-path` in the
+  sub-command form was ignored and the file was encrypted to a key that
+  was stored nowhere; `encrypt` and `decrypt` now accept
+  `--keystore`/`--keystore-path`, `--keystore-password-file`,
+  `--key-id` and `--dual-encrypt-key` there. Because of the added
+  options the abbreviation `--keystore-pass` is ambiguous on the
+  sub-commands; write `--keystore-password` in full. An encrypt run tries
+  at most 8 dual-encrypted keystore keys with the file password and then
+  adds a new key (name one with `--key-id`), asks for the keystore
+  password once, and prints only fixed reasons when it aborts over the
+  keystore.
+
+- **`identity change-password` on a hardware-only identity is refused**
+  (gitlab#339). It used to ask for two passphrases, ignore them and report
+  success. Loading a keystore file that other users can read prints a
+  warning (nothing is refused).
+
+- **An unreadable `--keystore-password-file` is reported clearly**
+  (gitlab#339). Under `--quiet` the run used to continue without a
+  keystore password and fail later without saying why; it now prints the
+  reason (never file content) and exits with status 1. Without `--quiet`
+  the 1.5 line stops the same way, while the 1.4 line keeps the prompt
+  that 1.4.9 fell back to, and a quiet decryption on the 1.4 line goes on
+  with a warning as 1.4.9 went on silently. The other `--*-password-file` options of the
+  keystore commands report a failure without quoting file content.
+
+- **The version module names the same license as the package metadata**
+  (gitlab#338). `openssl_encrypt.version` still said MIT; the project
+  license is Hippocratic-3.0, as `setup.py` and the Flatpak metadata
+  already state.
+
+- **Files with Whirlpool rounds written on a system without the whirlpool
+  module decrypt again without a setting** (1.4 line; gitlab#294 follow-up).
+  Releases up to 1.4.9 put SHA-512 in place of a Whirlpool stage that
+  could not run, on writing and on reading alike, so such a file decrypts
+  only that way. Decryption does it again, with a warning that `--quiet`
+  does not suppress; writing stays refused. A failed decryption of a file
+  with an hkdf stage on the sequential key derivation now names
+  `OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=hkdf` (releases up to 1.4.9 wrote
+  those files with the stage skipped, and the failure looked like a wrong
+  password). `derive-password` also keeps the 1.4.9 value when a stage's
+  library is not installed (gitlab#401).
+- **`derive-password` derives the values release 1.4.9 derived again**
+  (gitlab#401). Release 1.4.9 dropped a failing key-derivation stage without
+  a word; in `derive-password` that made `--enable-hkdf` a no-op (the stage
+  always failed there) and likewise a stage whose parameters the KDF rejects
+  (for example `--scrypt-n 1000`, not a power of two). The fail-closed
+  changes of this release made the first derive a different value and the
+  second an error. Both derive the 1.4.9 value again, with a warning that
+  `--quiet` does not suppress and that names the stage that adds nothing.
+  Only `derive-password`: encrypting stays fail-closed. Release 1.5.0 runs
+  the hkdf stage (a different value) and refuses rejected parameters.
+- **The writer no longer produces files that nothing can read** (gitlab#314,
+  gitlab#309, gitlab#313). Five requests wrote a file every reader of this
+  project rejects; they are refused before anything is written, or written
+  in a readable form: `mayo-*` / `cross-*` / `hqc-*` hybrid algorithms (the
+  readers accept them in the historical formats 5 and 6 only), a cascade
+  request with an algorithm other than `cascade`, a cascade HKDF hash
+  outside `sha256` / `sha384` / `sha512` / `sha3-256` / `blake2b`, and a
+  streaming chunk size outside 1024 bytes to 64 MiB are refused; an explicit
+  format version 12 for a file that is not streamed is written as the
+  current format (with a note) instead of a format-12 file without its
+  streaming block - which is how a rekey of a small format-12 file
+  destroyed it. Reading is unchanged.
+- **PQC keyfile unwrapping and the PQC data-cipher list have one
+  implementation each** (gitlab#363, residuals of the gitlab#356/#357
+  review). `keystore_utils.get_pqc_key_for_decryption` unwrapped a
+  `--pqc-keyfile` with a hard-coded PBKDF2-HMAC-SHA256 (100 000 iterations)
+  and ignored the keyfile's `key_kdf` descriptor: a keyfile written since
+  gitlab#131 (Argon2id) silently yielded no key there. The derivation now
+  lives in `modules/pqc_keyfile.py` and both that function and the CLI
+  keyfile reader/writer use it — descriptor honoured, cost bounds checked
+  before Argon2 runs, keyfiles without a descriptor still unwrap with the
+  legacy KDF; a failed unwrap is reported (without details) instead of
+  being silent. The branch is not reached by the command line (which has
+  used the Argon2id reader since gitlab#131), only by callers of the
+  function. The PQC data-cipher set is defined once
+  (`pqc.PQC_DATA_CIPHERS`); the adapter's list, the refusal texts, both
+  `--encryption-data` parsers and (on 1.5.x) the `info` compatibility gate
+  derive from it (the command-line choices are unchanged). On 1.4.x the native
+  `PQCipher` path additionally refuses an unknown data-cipher label instead
+  of substituting AES-GCM (1.5.x has done so since gitlab#295).
+  `keystore list-keys`, `keystore info` and `keystore set-default` escape
+  terminal control characters in values read from the keystore file. A
+  keyfile marked encrypted but lacking its salt is a failed unwrap there
+  (its ciphertext used to be returned as the key). `pqc_keyfile.py` is on
+  the protected-files list (effective with the next signed manifest).
+- **`rounds` above 1 for scrypt, balloon and hkdf is refused on the
+  independent-XOR key derivation instead of being recorded but never
+  applied** (gitlab#337, the KDF analogue of gitlab#294). The default
+  derivation runs each of these three stages exactly once and never reads
+  `rounds`, yet the value was copied into the file's metadata (the CLI filled
+  in 10, the paranoid template 100 / 5 / 50), claiming a work factor the key
+  never received. `encrypt_file` now refuses an enabled entry with `rounds`
+  above 1 on that path, naming the flag. On that path the CLI's implicit
+  default records 1, an explicit `--scrypt-rounds`, `--balloon-rounds` or
+  `--hkdf-rounds` above 1 is refused before anything is written or
+  decrypted, and a template's larger value is recorded as 1 (with a note).
+  Where the file is written on the sequential chain - `encrypt
+  --use-xor-composition`, `encrypt --for`, and `rekey` of a format 7-10
+  file that keeps its format - the value is a real loop and implicit,
+  explicit and template rounds are applied exactly as before. Raise the
+  stage's own cost parameters, or use `--argon2-rounds` /
+  `--randomx-rounds`, for more work. Decryption is unchanged: every
+  existing file derives the same key as before, and the command
+  reconstructed from a file's metadata shows the one pass that was applied
+  (and `--use-xor-composition` for a sequential file). `keystore
+  create-usb` refuses such a configuration as well, instead of dropping to
+  its hash-only fallback key for the drive manifest. The tk settings GUI no
+  longer passes these three rounds options. The separate defect that the
+  sequential chain's hkdf stage overwrites the cipher name before the final
+  key encoding is NOT changed here (gitlab#386).
+- **`rekey` writes the topology it is asked for, and the independent-path
+  hkdf hash is recorded truthfully** (gitlab#387, follow-ups of gitlab#337).
+  `rekey --use-xor-composition` asked for format 13 without a sequential
+  mode, which is written on the independent path: the flag never produced
+  the sequential chain, and a sequential format 13 file rekeyed with its
+  format inherited (custom KDF options, `--quick` or `--template`; the
+  default, `--standard` and `--paranoid` templates always write the latest
+  format) silently became independent. `rekey_file` now resolves version
+  and mode together; the flag writes the sequential chain and an inherited
+  format 13 keeps the source's topology. The CLI hands the topology it
+  prepared the KDF settings for to `rekey_file`, which refuses to write the
+  other one (a source file swapped during the run). On the independent path
+  the hkdf stage is always HKDF-SHA256, yet `--hkdf-algorithm` (sha512 in
+  the paranoid template) was written to the file as if it had been used:
+  new independent-path encryption refuses a value other than sha256, the
+  CLI names the flag in its refusal and records sha256 for a template (with
+  a note); the sequential chain honours the option as before - and now
+  refuses a name it does not implement instead of silently running sha256 -
+  and the command reconstructed from a file shows the hash that actually
+  ran. The tk settings GUI no longer passes the option.
+  `keystore create-usb`: when encrypting the drive's hash manifest failed
+  for any reason, a second format took over - AES-GCM under a key derived
+  from the hash stages alone, with no Argon2 or scrypt, in a layout the
+  documented `decrypt hash_manifest.enc` cannot read. That fallback is
+  removed; a drive whose manifest could not be created says so and keeps no
+  manifest of an earlier run. Decryption
+  is unchanged: existing files, whatever hkdf hash they record, derive the
+  same key as before.
+- **Residuals of gitlab#387: envelope rekey header, `create-usb` manifest**
+  (gitlab#389). Rekeying an envelope file re-wraps its key and writes a new
+  header around the unchanged ciphertext; that header copied the source's
+  key-derivation settings as they were, so a file written before gitlab#337
+  / gitlab#387 kept scrypt / balloon / hkdf `rounds` above 1 or an hkdf
+  hash other than sha256 that the independent-XOR path never applied. The
+  new header now records what the new key is derived with (`rounds` 1,
+  `sha256`), with a note; the cost parameters that do apply are kept, and
+  sequential files are copied unchanged (there the values are real).
+  `keystore create-usb`: a drive whose hash manifest could not be created
+  is now a failure (non-zero exit, JSON error) like a drive whose integrity
+  file could not be created - it used to report success with only
+  `manifest.created: false`; the incomplete drive stays in place. Library
+  callers get scrypt / balloon / hkdf `rounds` above 1 and an hkdf hash
+  other than sha256 (gitlab#337 / gitlab#387) rejected before anything is
+  written. `hash_manifest.enc` and `VERIFY_INTEGRITY.md` are written to a
+  new file that is renamed into place, so a symbolic link planted at either
+  name on the drive is replaced, not followed (a linked parent directory
+  still is). Errors of both `create-usb` commands are printed with control
+  characters escaped. The command reconstructed
+  from a sequential file whose hkdf hash name the chain does not implement
+  shows `--hkdf-algorithm sha256` (what ran) and the recorded name only as
+  a filtered comment.
+- **Residuals of gitlab#389: `create-usb` writes, negative rounds, sequential
+  hkdf rounds** (gitlab#390). `keystore create-usb` / `create-usb`: every
+  file the creation writes (configuration, salt, encrypted keystore,
+  workspace marker and README, integrity file, helper scripts, root autorun
+  files, the copied executable and the project files next to the bundled
+  library) now goes to a new file that is renamed into place, as the hash
+  manifest already did - a symbolic link planted at one of those names on
+  the drive is replaced, not followed, and no longer overwrites what it
+  points to. The installation's directories (`openssl_encrypt_portable`,
+  `config`, `data`, `logs`, `openssl_encrypt_lib`) must be real directories:
+  a symbolic link or a file under one of these names is refused before
+  anything is written. The autorun clash check also sees a dangling link.
+  This covers what is on the drive when creation starts, not a process
+  rearranging the drive while it runs. File modes are as before: scripts
+  executable and documents readable subject to the umask, private files
+  owner-only; a re-created drive gets them afresh (a mode changed by hand
+  on an existing file is not kept). The help of the `keystore create-usb` rounds options says
+  that values above 1 are refused.
+  Negative scrypt / balloon / hkdf `rounds` are refused on the
+  independent-XOR path like values above 1 (only 0, 1 or absent are a
+  truthful record of a stage that runs once); the envelope re-wrap and the
+  reconstructed command treat them the same way.
+  Sequential chain (`--use-xor-composition`): an hkdf stage with more than
+  one round failed at the second round with an internal type error
+  (refusing to encrypt; no file was ever written that way). It now runs as
+  FORMAT.md 5.5 specifies. Files with one hkdf round derive the same key as
+  before.
+- **Residuals of gitlab#390: sequential rounds below 1, drive salt file,
+  junctions, vault extraction** (gitlab#391). Sequential key derivation
+  (`--use-xor-composition`, `encrypt --for`, a rekey that keeps a sequential
+  file): an enabled argon2 / balloon / scrypt / hkdf / randomx stage whose
+  `rounds` is not an integer of at least 1 is refused when encrypting. With 0
+  or a negative value the stage ran zero times while the file recorded it as
+  enabled (for example `--enable-hkdf --hkdf-rounds 0`); existing files
+  decrypt as before, and a rekey that only re-wraps an envelope file's key
+  keeps a sequential source's record as it is. Portable drive: `config/salt.bin`
+  is opened without following links, without blocking, and only as a regular
+  file of at most 4096 bytes - `verify-usb` and the drive's workspace
+  commands refuse anything else (a FIFO there used to hang them, a symbolic
+  link supplied the salt from outside the drive) and `create-usb` replaces it
+  with a fresh salt; an existing regular salt file is still reused on
+  re-creation. Installation directories and entries seen by the integrity
+  scan that are Windows junctions or other link-type reparse points are
+  refused like symbolic links; this check could not be run on Windows here. The workspace
+  vault is unpacked into new owner-only files renamed into place, so a link
+  standing at a member's name is replaced instead of written through, and the
+  sealed vault is no longer chmod-ed by path. FORMAT.md: writer rule for the
+  sequential chain (an enabled stage carries `rounds` >= 1 or omits it) and
+  worked vector 13.66 for an hkdf stage with three rounds, which the
+  clean-room decryptor reads.
+- **Residuals of gitlab#391 / gitlab#394: derive-password options that did
+  nothing, drive salt on re-creation, drive file reads, rekey pre-flight**
+  (gitlab#395).
+  - `derive-password`: `--enable-argon2`, `--enable-scrypt`,
+    `--enable-balloon` or `--enable-randomx` without the matching `--*-rounds`
+    (and `--enable-hkdf --hkdf-rounds 0`) recorded zero rounds, so the stage
+    never ran. On the 1.4 releases the value was then stretched by a PBKDF2
+    fallback instead (100000 chained iterations; nothing at all for RandomX),
+    a value no other command line produces. **Release 1.5.0 refuses** such a
+    command line (it has no PBKDF2 chain and cannot derive that value);
+    **release 1.4.10 keeps deriving the earlier value and prints a warning**
+    that `--quiet` does not suppress. **Action:** move whatever such a value
+    protects to one derived with `--*-rounds 1` or more, using 1.4.x.
+  - `derive-password` and options it never applied (release 1.5.0 refuses
+    them; release 1.4.10 warns and derives the same value as before):
+    `--argon2-time`, `--argon2-memory`, `--argon2-hash-len`, `--argon2-type`,
+    `--argon2-preset` (its Argon2 stage always runs as Argon2id, time cost 3,
+    65536 KiB), `--balloon-hash-len`, `--kdf-rounds`, `--pbkdf2-iterations`,
+    `--quick` / `--standard` / `--paranoid` / `--template`, and any stage
+    option given without the stage's `--enable-*` flag. Removing the option
+    keeps the derived value. The check runs before the password is asked for.
+  - `keystore create-usb` onto an existing drive draws a fresh salt instead
+    of adopting whatever `config/salt.bin` is there. Only when a
+    `config/keystore.encrypted` of the earlier installation stays on the
+    drive (no keystore passed) and opens with the given password is its salt
+    kept; one that does not open stops the creation, naming the two ways out
+    (pass the keystore, or remove the file), instead of being left without
+    its salt. The new salt is written together with the files sealed under it.
+  - On a drive, `config/hash_config.json`, `.integrity`, the workspace marker
+    and the workspace vault are read through one reader that follows no
+    symbolic link, does not block on a FIFO and bounds the size (the same
+    one as the salt file since gitlab#391), in `verify-usb` and in the
+    drive's own `crypt.py`.
+  - Sealing the workspace enumerates without looking through symbolic links
+    or Windows junctions, opens each file without following a link, and
+    stops - before anything is written or removed - when a file cannot be
+    read, instead of leaving it out of the vault.
+  - `rekey_file` (API) refuses a key-derivation configuration the
+    re-encryption would refuse before the old password is tried; the
+    header-only rekey of an envelope file no longer re-emits a sequential
+    header whose enabled stage never ran - the file is re-encrypted in full
+    with the default derivation, and a note says so.
+  - `--argon2-preset` together with `--quick` / `--standard` / `--paranoid` /
+    `--template` prints that it is ignored instead of "Using Argon2 preset"
+    (not with `encrypt --for`, which uses the options).
+  Follow-ups: gitlab#396.
+- **Residuals of gitlab#395: workspace vault on re-creation, seal walk,
+  drive reads** (gitlab#396).
+  - `keystore create-usb` onto a drive that already has
+    `data/workspace.vault` replaced it with a seal of the loose files in
+    `data/` - whatever the vault held was gone, without a word. The vault's
+    files are now **carried over** into the new vault. That needs the old
+    vault to open with the given password (and the drive's old salt); one
+    that does not open stops the creation and names the way out (unlock it
+    with the drive's `crypt.py`, save the files, remove the vault). A loose
+    file with the name of a carried one is not sealed and stays on the drive.
+  - The salt, the key and the new vault are prepared before the first file
+    of the installation is replaced: a kept keystore or an old vault that
+    does not open, or a loose file that cannot be read, leave the drive as it
+    was. The new salt is written together with the vault.
+  - Sealing walks the workspace by directory descriptor where the platform
+    allows it (no gap between examining an entry and opening it, so a
+    directory swapped for a link during the seal is not followed), and the
+    directory that is sealed must itself not be a link. Elsewhere the walk
+    goes by path with the checks of gitlab#395.
+  - The workspace marker and the hash manifest read files of the drive
+    through the bounded no-follow reader; the manifest no longer enumerates
+    with `rglob`.
+  - `crypt.py seal` left a file called `README.txt`, `.workspace` or
+    `workspace.vault` in `data/unlocked/` out of the vault and then deleted
+    it with the other loose files. Those names are now left out only in the
+    directory the vault itself lives in.
+  - If the new vault cannot be written (a full drive), the drive's previous
+    salt is put back, so the old vault stays readable; the vault is written
+    and synced like every other drive file, and a sync that fails (other
+    than "not supported here") stops a drive file from being replaced.
+  - The cleartext tar archive of a seal is encrypted from its own buffer and
+    wiped (no immutable copy).
+  - `encrypt --for` together with `--quick` / `--standard` / `--paranoid` /
+    `--template` says that the template's key-derivation settings are not
+    used there.
+- **Residuals of gitlab#396: fail-closed drive key derivation, derive-password
+  without a stretching stage, rekey and recovery slots, seal clean-up**
+  (gitlab#397).
+  - The portable drive's key derivation **fails closed**: when the configured
+    hash/KDF chain raised (a missing module, a failing stage) the key was
+    silently derived with PBKDF2 instead - a drive sealed, or probed, with
+    less work than its configuration says. Creating a drive now fails in
+    that case; PBKDF2 is used only where no hash configuration is given.
+    Opening an existing drive differs by release: **1.4.10 keeps the
+    stand-in** there, with a warning, so that a drive an earlier release
+    created through that fallback still opens; **1.5.0 fails closed** when
+    opening too (such a drive opens there only with
+    `config/hash_config.json` taken out of the way).
+  - `derive-password` without a password-stretching stage
+    (`--enable-argon2` / `--enable-scrypt` / `--enable-balloon` /
+    `--enable-randomx`) derives from hash rounds only, which does not slow
+    down guessing the password. **Release 1.5.0 refuses** such a command
+    line; **release 1.4.10 prints a warning** (also under `--quiet`) and
+    derives the same value as before. `--enable-scrypt` without `--scrypt-n`
+    ended in an internal error (releases up to 1.4.9 skipped the stage
+    silently): release 1.5.0 refuses it with a message that asks for
+    `--scrypt-n`; release 1.4.10 skips the stage as 1.4.9 did, derives the
+    value 1.4.9 derived, and warns.
+  - `rekey` of an envelope file that cannot take the header-only path
+    (options that change the encryption or key derivation) re-encrypts the
+    file in full; the result is not an envelope file and does not carry the
+    source's recovery slots. That happened without a word. It now prints a
+    note, and **refuses when the source has recovery slots** unless
+    `--allow-drop-recovery` (API: `allow_drop_recovery=True`) confirms it -
+    decided on the header, before the old password is tried. Add new slots
+    afterwards with `add-recovery`.
+  - The drive's `crypt.py seal` removed the whole `data/unlocked` directory
+    after sealing, including what the seal had not taken (a file written
+    or changed while it ran, a FIFO, a link). It now removes exactly the
+    files that are in the vault as they were read, and the directories that
+    became empty, and says how many entries stay.
+  - Re-creation: a loose file gives way to a carried vault file also when
+    only case (or Unicode form) tells the names apart; a drive file the hash
+    manifest cannot read stops the creation instead of being left out of
+    the manifest; a vault that cannot be opened because the salt file is not
+    a regular file, the key derivation failed or memory ran out says so
+    instead of blaming the password.
+- **Residuals of gitlab#397: previous salt kept while a drive is re-created,
+  seal and rekey details** (gitlab#398).
+  - Re-creating a portable drive replaces the salt and the workspace vault
+    one after the other. A run cut off in between (power, a pulled drive)
+    left the old vault next to a salt it was not sealed under. The previous
+    salt now stays on the drive (`config/salt.bin.previous`) until the new
+    vault is in place; the next `create-usb` finds it, opens the old vault
+    with it and carries the files over. The salt that opened the old vault
+    is also the one that is put back when the new vault cannot be written.
+  - The drive's `crypt.py seal` leaves a file that was written to while it
+    was read - also when its size did not change (the vault could hold a mix
+    of old and new content).
+  - `rekey` on the command line always re-encrypts the file in full (it
+    passes an algorithm and a key-derivation configuration of its own; see
+    gitlab#400). A file with recovery slots is therefore refused unless
+    `--allow-drop-recovery` is given - now before the output path is
+    reserved and before any password is asked for, and said once.
+  - `derive-password` on the 1.4 line: nothing that derived a value on
+    1.4.9 is refused any more - options the action never applied and
+    `--enable-scrypt` without `--scrypt-n` are reported with a warning and
+    the value 1.4.9 derived is derived. Release 1.5.0 refuses them.
+- **1.4.x: `--algorithm ml-kem-768-hybrid` (space-separated) works with the
+  templates** (gitlab#383). The entry-point wrapper rewrote a
+  space-separated `--algorithm ml-kem-N-hybrid` to the legacy
+  `kyberN-hybrid` name, which the core refuses to encrypt with on some
+  routes - `encrypt --algorithm ml-kem-768-hybrid --quick` failed with
+  "Security validation check failed", while `--algorithm=ml-kem-768-hybrid`
+  worked. Nothing is rewritten any more; both spellings take the same
+  route. Decryption and the refusal of the legacy `kyber*` names for new
+  encryption are unchanged.
+- **1.4.x: a PQC hybrid file with an unknown data-cipher label decrypts
+  again** (compatibility with 1.4.9). Releases up to 1.4.9 read a data-cipher
+  label they did not know as AES-GCM (and wrote AES-GCM bytes under it), so
+  such a file - written through the API - decrypted there. The fail-closed
+  dispatch of gitlab#356 / gitlab#363 refused it on this line. Decryption
+  takes such a label as AES-GCM again and prints a warning; the AEAD still
+  authenticates the bytes. Encryption with an unknown label stays refused,
+  now before anything is written. (Release 1.5 refuses the label on
+  decryption too.)
+- **1.4.x: PQC hybrid files are no longer written under a data-cipher name
+  that is AES-GCM in disguise** (gitlab#315). The PQC hybrid writer of this
+  line has no Threefish, Fernet or Camellia data cipher; with
+  `--encryption-data threefish-512` (or `threefish-1024`, `fernet`,
+  `camellia`) it encrypted with AES-256-GCM and recorded the requested name
+  (WRITER_SPEC_RESOLUTION W-24) - a file that reads on 1.4.x only and whose
+  header names a cipher that was not used. Such an encryption is now refused
+  before anything is written; `--encryption-data aes-gcm` gives the same
+  bytes under the right name. **Reading is unchanged:** every file written
+  that way keeps decrypting on 1.4.x.
+- **aes-siv is not written with a 32-byte key any more** (gitlab#311). With
+  an explicit legacy format version 9 and scrypt or Balloon as the last
+  key-derivation stage, the sequential chain yields 32 bytes and the file
+  was encrypted with AES-128-SIV although aes-siv means a 64-byte key
+  (AES-256-SIV) everywhere else. Such an encryption is refused; the default
+  format and Argon2 as the last stage are not affected. Reading is unchanged
+  (FORMAT.md 5.5): files written that way keep decrypting.
+- **Sequential derivation with an hkdf stage: Fernet refused up front, the
+  final transform specified** (gitlab#386). On the sequential chain an hkdf
+  stage overwrites the variable that holds the cipher name, so the final key
+  encoding does not take place and the key is the combined value itself.
+  Every cipher works with that key except Fernet, whose encryption failed
+  late with a generic error (`--use-xor-composition --enable-hkdf` with the
+  default algorithm). That combination is now refused before anything is
+  written, naming the ways out. The transform itself is **not changed**:
+  correcting it would change the keys of existing files, so every existing
+  file decrypts exactly as before. FORMAT.md 5.5 states the rule a reader
+  has to reproduce (no Fernet encoding, no Threefish key expansion after an
+  active sequential hkdf stage); §14.4 and WRITER_SPEC_RESOLUTION W-14e
+  carry the writer rule.
+- **Portable drive script printed `{expression}` text** (gitlab#395). The
+  generated `crypt.py` kept doubled braces in eight messages, so it printed
+  e.g. `{Path(input_file).name}` instead of the file name.
+- **`keyserver logout`: remove the stored account password and refresh
+  token, not only the access token** (gitlab#377). `clear-token` deleted the
+  access token alone; a password stored with `--remember-password` and the
+  refresh token stayed on disk with no command to remove them. New
+  `keyserver logout` removes all three (`--keep-password` keeps the
+  password): purely local, works with the plugin disabled, without
+  `requests`, and with a configuration that can no longer be loaded (it then
+  removes the files at the default locations). Each file is overwritten
+  before it is unlinked; a symbolic link (dangling or not) is refused and
+  its target kept; one failing step is exit 1 while the others still run;
+  `--json` gives one document. `login` without `--remember-password` now
+  removes a previously stored password (also one left in cleartext by a
+  pre-gitlab#374 build) and says so. Credential paths in `config.json` must
+  lie inside the plugin data directory (real paths, so no symlinked parent),
+  be three different files and not name `config.json` or the cache — a
+  tampered configuration can no longer aim `save_password`/`logout` at
+  arbitrary files — and a group/world-writable `config.json` is warned
+  about. When a refused configuration names credential files elsewhere
+  (custom paths written by an older build), `logout` never touches them,
+  lists each one that still exists and exits 1 instead of reporting
+  success; an unparseable `config.json` yields a warning that custom
+  locations could not be checked. Actions that need the network stack exit
+  1 (JSON error in `--json` mode) when it is unavailable instead of
+  returning silently. Tests: `test_keyserver_logout_377.py`.
+
+- **OnlyKey challenge-response: private yubikey-manager symbols go through
+  one guarded table** (gitlab#375, monitor). The plugin enumerates and opens
+  the OnlyKey through HID helpers that are not public yubikey-manager API
+  (`ykman.hid.*`, `OtpYubiKeyDevice`, the `PID.YKS_OTP` masquerade value).
+  They are now listed once (`_YKMAN_PRIVATE_SYMBOLS`) and resolved through
+  `_ykman_internal`, which refuses anything outside the table and turns a
+  missing module or attribute into `OnlyKeyUnavailableError` naming the
+  symbol and the install step — instead of an `ImportError` traceback, or of
+  slot detection quietly reporting "no Challenge-Response slot" when the
+  library is absent or incompatible. Identity protection reports it as
+  `HSMNotAvailableError` with the same hint. A dependency bump that renames
+  one of the symbols now fails `test_onlykey_ykman_symbols_375.py` where
+  yubikey-manager is installed. No behaviour change with a working
+  yubikey-manager 5.x.
+
+- **`encrypt --keystore` produced files nothing could decrypt, and
+  `--dual-encrypt-key` was silently dropped** (gitlab#325; the embedded-key
+  bypass in that issue's title was closed by gitlab#357). On the monolithic
+  parser (`-i FILE ... --keystore K encrypt`, the only one that exposes
+  `--keystore`) both encrypt sites discarded the key pair returned by
+  `auto_generate_pqc_key` and never loaded an explicit `--key-id`: a key was
+  added to the keystore and its id recorded in the file, but the file was
+  encrypted to the throw-away pair generated earlier, whose private key was
+  stored nowhere. The run exited 0 and the file could not be decrypted, with
+  or without the keystore. The file is now encrypted to the keystore entry it
+  names (auto-generated, reused, or `--key-id`; the entry's algorithm and
+  dual-encryption status must match the request), and decrypts through the
+  keystore. Fail-closed changes that come with a working keystore path:
+  `--dual-encrypt-key` used to be disabled with a warning whenever
+  `args.password` was unset (always, when the password came from the
+  environment or the prompt) while the file was still flagged dual — it is
+  now applied with the real file password, or refused; an unusable keystore
+  aborts instead of falling back to a throw-away key; `--pqc-store-key`
+  (would embed the shared, long-lived keystore key in every file under that
+  file's password alone), `--pqc-keyfile`, `--key-id` with
+  `--auto-generate-key`, `--key-id` with a keystore file that does not
+  exist, output to stdout, and every algorithm other than `ml-kem-*-hybrid`
+  among the PQC ones (hqc, mayo, cross, `ml-kem-*-chacha20`) are refused
+  together with `--keystore`, before a key file is written or the keystore
+  is created; these aborts and "keystore not found" now exit 1 with
+  the reason on stderr regardless of `--quiet` and leave no empty output file
+  (they used to `return 1` into a discarded value, i.e. exit 0). The helper
+  no longer writes the raw private key and `pqc_private_key_embedded` into
+  `hash_config` (latent: the metadata builder dropped it). On decrypt,
+  `get_pqc_key_for_decryption` reads the dual-encryption flag for every
+  format >= 4 (it stopped at v6, so the gitlab#131 F18 mismatch gate was not
+  reached for current files) and it and `extract_key_id_from_metadata` read
+  `derivation_config.keystore_id` for every format >= 6 instead of taking the
+  first UUID-shaped string in the header. `PQCKeystore.list_keys` reports
+  `dual_encryption`; key selection skips entries that do not open (own key
+  password, another file password) and adds a key instead. Note, unchanged
+  by design: without `--dual-encrypt-key` the file password is not needed to
+  decrypt a keystore-encrypted ML-KEM file — the keystore and its password
+  are; encrypt now says so. Tests: `test_keystore_autogen_key_325.py`.
+  On 1.4.x the monolithic parser is reached when an option only it knows
+  (`--quick`, `--auto-create-keystore`, `--dual-encrypt-key`, ...) directly
+  precedes `encrypt`; ML-KEM names arrive there rewritten to the legacy
+  `kyberNNN-hybrid` spelling, which the keystore helpers treat as the same
+  key type as an `ML-KEM-NNN` entry (same parameter set only).
+
+- **Asymmetric CLI: `--overwrite --shred` destroyed the result, asymmetric
+  `encrypt --shred` raised ImportError, and the default decrypt output name
+  split the whole path** (gitlab#349, github#205). `decrypt --with-key ID
+  -i f.enc --overwrite --shred` replaced `f.enc` in place with the plaintext
+  and then shredded that same path, leaving neither ciphertext nor plaintext
+  behind after a "decryption successful" message; asymmetric `encrypt
+  --overwrite --shred` would have shredded the fresh ciphertext the same
+  way, and asymmetric `encrypt --shred` imported a non-existent
+  `crypt_utils.shred_file`, so success was reported, a traceback followed
+  and the plaintext original stayed on disk. The same loss was reachable on
+  every encrypt/decrypt path, symmetric included, through the supported
+  same-file spelling `-i f -o f --shred`, which the symmetric paths'
+  `not --overwrite` guard did not cover. All five shred sites now go through
+  one helper: the shred is skipped when the input path holds the result
+  (`--overwrite`, or `-o` naming the input by path, symlink or hardlink),
+  and the skip is announced on stderr regardless of `--quiet`, since the
+  previous contents were replaced via a new inode and were never wiped; a
+  failed shred is reported regardless of `--quiet` as well. Without `-o`,
+  the asymmetric decrypt output name was `input.rsplit(".", 1)[0]` on the
+  whole path, so `/home/u/my.dir/file` wrote the plaintext to
+  `/home/u/my`; it is now derived from the basename (strip `.enc`, else
+  append `.dec`), settled before the passphrase prompt, and reserved
+  atomically (`O_CREAT|O_EXCL|O_NOFOLLOW`, 0600) so an existing file, a
+  dangling symlink or a race-planted entry refuses the run up front; the
+  reservation is removed again if decryption fails. Tests:
+  `test_asymmetric_shred_overwrite_349.py`.
+- **Stdout-leak lint on 1.4.x scanned `docs/examples/` and had been red since
+  the gitlab#319 port** (test only). `test_no_stdout_leaks` walked the whole
+  package except `unittests/`, so the standalone conformance report printed
+  by `docs/examples/cleanroom_decryptor.py` (three un-whitelisted `print`
+  calls added with the gitlab#319 cleanroom update) failed the lint on this
+  line. The walk now skips the `examples` directory, as the 1.5.x lint
+  already did. Landed with gitlab#321 (5f7d7a56).
+- **fido2 HSM plugin failed to import without the `fido2` package; HSM
+  auto-load imported every plugin** (gitlab#342, github#197). The plugin
+  guarded its `fido2` imports but used `CtapHidDevice` in method annotations,
+  which Python evaluates at class definition, so a missing `fido2` produced
+  `NameError: name 'CtapHidDevice' is not defined` instead of the plugin's
+  own "FIDO2 library not available" message; `from __future__ import
+  annotations` fixes it. `decrypt_file`'s HSM auto-load discovered and loaded
+  EVERY plugin to find the one named in the file metadata (on 1.4.x that
+  also re-registered the steganography plugin on each HSM decrypt, "already
+  registered, replacing"); it now tries candidates under an `hsm/` directory
+  first and stops at the first match, consulting other directories only when
+  none matched. Re-registering the same plugin class through a second
+  discovery path is now a debug-level no-op that keeps the live
+  registration; a different class under an existing id still warns and
+  replaces. Tests: `test_plugin_hsm_autoload_342.py`.
+
+- **`check-argon2` reported "NOT AVAILABLE" while Argon2 worked** (gitlab#341).
+  `check_argon2_support()` imported `argon2` only in its metadata-fallback
+  branch, so whenever `importlib.metadata` knew the package the following
+  `argon2.low_level` access raised `NameError`, swallowed by the blanket
+  handler into `(False, None, [])`. The import now precedes the version lookup;
+  a regression test pins the check to `ARGON2_AVAILABLE`.
+
+- **Files encrypted before 1.3.5 with BLAKE3 hash rounds decrypt again**
+  (gitlab#304, github#186; ported from 1.5.x commit 808693b1): releases 1.0.3
+  through 1.3.3 (metadata `format_version` 3-6) stretched the password in a
+  buffer of exactly password+salt length and truncated each 64-byte keyed
+  BLAKE3 digest into it. 1.3.5 (commit 843ceb3d, "BLAKE3 Keyed Hashing
+  Integration") enlarged that buffer to a zero-padded 64 bytes whenever
+  BLAKE3 rounds are configured, without gating it by format version, which
+  changed the first BLAKE3 round's input and made every earlier BLAKE3 file
+  fail authentication on 1.3.5 and later, 1.4.x included. The 1.3.5 changelog
+  claim that "BLAKE3 was not used before this bugfix" was wrong. The
+  enlargement now applies only to `format_version >= 7`; legacy formats
+  reproduce the exact-size behaviour and derive the original key. Formats
+  below 7 are now read-only: `encrypt_file` refuses an explicit
+  `format_version < 7` before any side effect (like the existing v8/v10 and
+  future-version refusals), and `rekey` no longer passes an inherited legacy
+  version through to the writer but upgrades the rekeyed file to the current
+  write format (security review finding: a `rekey --blake3-rounds N` of a
+  legacy file would otherwise have written a new file with the weakened
+  truncated derivation). Every file the decrypt-side gate touches failed
+  before, so no currently decryptable file changes, with two known residuals:
+  1.3.4 already wrote `format_version` 7 with the exact-size buffer, so BLAKE3
+  files from that single release remain unreadable (the version gate cannot
+  tell them apart from 1.3.5 files); and a file that 1.3.5 through 1.4.9
+  produced by rekeying a `format_version <= 6` file with BLAKE3 rounds (the
+  inherit-version path above) carries the enlarged-buffer key at a legacy
+  version and is unreadable now, as it is on 1.5.x. Also added the
+  `ml-kem-512/768/1024-chacha20` algorithm names, implemented on this line, to
+  the v5-v11 metadata schema allowlists (they were only listed in v13/v14), so
+  older files using them are no longer rejected as "invalid file format"; v3
+  and v4 are deliberately left out because those formats predate the
+  per-file data-cipher field the chacha20 variants rely on. Regression tests:
+  `test_blake3_legacy_buffer_304.py` (independent reference implementation of
+  both buffer behaviours, boundary v6/v7, schema enum pins, encrypt refusal and
+  rekey upgrade for legacy versions, the explicit-target rekey refusal and the
+  validator bool guard) and the Flatpak-era
+  corpus vectors in `test_pqc.py`: all five BLAKE3 vectors and one
+  `ml-kem-512-chacha20` vector flip from expected-failure to passing; the two
+  remaining `ml-kem-*-chacha20` entries are legacy PQC simulation payloads in
+  a length form that `pqc.decrypt` cannot reach (the generic length branch
+  shadows it), expected failures on 1.5.x too, and stay documented as such. Confirmation-review follow-ups:
+  `rekey_file` validates an explicit `new_format_version` up front, before
+  decrypting the input (non-int, below 7, the sequential-XOR 8/10, or above
+  the latest write format are refused as `RekeyError`; previously
+  `encrypt_file` refused them only after the full decrypt and a temp file);
+  `SecureJSONValidator.validate_metadata` no longer lets a boolean or float
+  look-alike `format_version` (`true == 1`, `1.0 == 1`) pass as a pre-schema
+  document and rejects a non-object top level; and the v5 PQC fixture
+  discovery for the wrong-data tests uses the same classifier as the
+  decryption tests, so the Flatpak-era PQC vectors are covered there too.
+
+- **Flathub changelog page: full regex escape when building the app-id
+  matcher** (CodeQL js/incomplete-sanitization #395): `idPattern` in the
+  static `flatpak/flathub/apps/assets/js/scripts.js` escaped only `.` before
+  building a `RegExp` from the app id. The app id is a trusted constant (the
+  two hardcoded `FLATPAK_APPS` keys), so there was no injection or ReDoS path,
+  but the escape is now complete (`/[.*+?^${}()|[\]\\]/g`) so the helper is
+  correct for any future id and the scanner alert is cleared. No behavior
+  change for the current ids.
+
+- **Install guidance shows the pinned-commit form** (gitlab#253,
+  github#184; gitlab#252 finding 5): the printed liboqs/liboqs-python
+  instructions in `setup.py` and `versions.py` no longer steer users toward
+  the mutable `@<tag>` pattern the executing paths dropped — they show the
+  immutable commit pins (with the tag as a comment) and point at
+  `scripts/build_local_deps.sh`, and both files join the gitlab#252
+  mutable-tag test's scan list (its pattern now also catches the
+  `REQUIRED_`-prefixed placeholder spelling).
+
+- **`verify-usb` no longer false-positives on runtime bytecode**
+  (gitlab#243, github#183): the portable `crypt.py` wrapper suppresses
+  bytecode for itself and every CLI subprocess it spawns
+  (`sys.dont_write_bytecode` + `PYTHONDONTWRITEBYTECODE=1`), so first use
+  never writes `__pycache__/*.pyc` outside the v2 integrity manifest —
+  previously every used drive reported `integrity_ok=False`, training users
+  to ignore the exact evil-maid signal the manifest exists to give. Drives
+  already carrying cached bytecode still flag it (correctly, as added
+  files); delete the `__pycache__` directories once. Pinned by
+  `test_usb_no_bytecode_243.py`, including a behavioral check that the
+  wrapper prologue prevents bytecode next to imported drive modules.
+
+- **`setup.py` parses `--generate-hashes` lockfiles** (gitlab#300,
+  github#179): pip-compile's hash mode writes each requirement as
+  `name==ver \` with indented `--hash=` continuation lines; the extras
+  reader skipped the option lines but left the trailing backslash on the
+  requirement itself, so regenerated hashed lockfiles produced invalid
+  Requires-Dist strings (caught by `test_install_requires_metadata.py`
+  during the gitlab#300 regeneration). The continuation marker is now
+  stripped; pinned by the new hashed-lockfile parser test.
+
+- **RandomX binding selection is no longer fooled by namespace-package
+  shadowing** (gitlab#299, github#178): in a source checkout without
+  `openssl-encrypt-randomx` installed, `import randomx_native` succeeds as an
+  empty namespace package resolving to the repo's `randomx_native/` Rust
+  directory; the availability probes only tested import success (and their
+  subprocess env propagates the parent's `sys.path`, so the probe child saw
+  the same empty package), so the empty module was selected and the RandomX
+  KDF crashed at first use with "module 'randomx_native' has no attribute
+  'RandomX'". Probes now assert the `RandomX` class itself, and both the
+  module-level selection and the registry KDF's per-call import validate the
+  usable surface, falling through to the PyPI binding (or the documented
+  registry error) instead. Pinned by
+  `test_randomx_binding_shadowing_299.py`.
+
+- **CI: the `test-fallback` job installs its build toolchain before pip**
+  (gitlab#291, github#169): the job pip-installed `requirements.txt` as its
+  first step, but on `python:3.13-slim` the pinned `RandomX` and
+  `whirlpool-py311` packages ship no cp313 wheels, so pip built their sdists
+  and failed with `g++` not found — the `build-essential` install only came
+  afterwards. The `apt-get` toolchain step now runs first.
+
+- **CI: the `test-fallback` job generates `version.py` like the `test` job
+  does** (gitlab#292, github#171): the gitlab#273 fix (`python3 setup.py
+  --version` generates the gitignored `openssl_encrypt/version.py`) was only
+  applied to the `test` job, so the two `show-version-file --json` total-json
+  tests failed in `test-fallback` — invisible until gitlab#291 let the job
+  reach pytest at all.
+
+- **RandomX now installs and works on aarch64** (gitlab#282, github#162):
+  the RandomX PyPI binding (1.1.10.post3, `xloem/RandomX-Python` around
+  `tevador/RandomX` v1.1.10) never links the ARM JIT assembly — its
+  `setup.py` references `jit_compiler_a64_static.s` where the vendored
+  file is `.S` — so the extension fails to import on every arm64 install
+  (`undefined symbol: randomx_program_aarch64_cacheline_align_mask1`) and
+  the RandomX KDF stage is unavailable there (the v11+ independent path
+  correctly fails closed, so RandomX-configured files cannot be processed
+  at all on arm64). Requirements now select a one-character-fixed fork
+  (`jahlives/RandomX-Python@101d3e68`, pinned by commit) on
+  `platform_machine == "aarch64"` while non-ARM platforms keep the PyPI
+  package unchanged; the flatpak manifest installs from the fixed fork
+  (identical on x86_64) so ARM flatpak builds work. Verified on
+  Linux/aarch64: the extension builds and imports, and golden files
+  encrypted on x86_64 decrypt correctly — the KDF output is
+  architecture-independent, only the packaging was broken. An upstream
+  fix has been proposed to the binding project.
+
+- **Shamir listing pinned against real 1.5.x producer output**
+  (gitlab#281, github#159): the gitlab#278 tests constructed the very
+  header shape they then asserted on, so a layout mismatch with the actual
+  1.5.x `build_shamir_slot` would have made the K-of-N listing a silent
+  no-op on real files. The 1.5.x golden fixtures (`shamir.enc` +
+  `shamir_share_{1,2,3}.json`) are now part of this line's corpus:
+  `list_recovery_slots` is asserted to report 2-of-3 from the real file
+  (the `params.shamir` nesting was verified against the 1.5.x builder),
+  and the primary password still decrypts it here. `FORMAT.md`'s claim
+  that a shamir slot stores "only `{threshold, num_shares}`" is corrected
+  — the builder also stamps an optional share-set `key_id`.
+
+- **`list-recovery --json` failures now answer with a JSON error
+  document** (gitlab#281, github#159): the recovery dispatch handler
+  printed `Error: ...` to stderr and exited without emitting any JSON —
+  under `--json` a failed invocation produced empty stdout plus a bare
+  exit code, exactly on the crafted-file inputs the gitlab#278/#279/#280
+  hardening turned into clean `ValidationError`s. The handler now emits
+  the standard error envelope on stdout in JSON mode (guarded against
+  double emission; mirrors the 1.5.x gitlab#277 behavior); the human
+  contract is unchanged. Pinned by `test_recovery_json_error_281.py`.
+
+- **Streaming no longer silently writes undecryptable pepper/HSM files**
+  (gitlab#275): the streaming encrypt path built its metadata without the
+  plugin-reference fields the non-streaming path records (`pepper_plugin`,
+  `pepper_name`, `hsm_plugin`, `hsm_slot_used`, `keystore_id`), so a file
+  above the streaming threshold (10 MB default) encrypted with a remote
+  pepper carried no pepper reference — decryption never fetched the pepper,
+  derived a different key, and failed chunk authentication despite the
+  correct password, with no warning at encrypt time. Discovered by the
+  gitlab#274 security review and confirmed by an executed round-trip.
+  Streamed files now record the same plugin metadata as non-streamed ones
+  (including `pepper_wrap_version`, covered by both the raw-header chunk
+  AAD and the envelope AAD), the legacy re-seal works on the streaming path
+  too, and the `keystore_id` extraction is hoisted to a single site so the
+  paths cannot drift again. Regression-pinned by
+  `test_streaming_pepper_275.py` (7 tests, including a wrong-pepper
+  negative and an envelope-streamed case). **Files already written by
+  earlier releases with streaming + remote pepper remain undecryptable**
+  (their AAD-bound header carries no pepper reference, so it cannot be
+  patched); keep their plaintext sources — a decrypt-side recovery option
+  is tracked in gitlab#275.
+
+- **CI test job generates `version.py` before running the suite** (gitlab#273,
+  github#152): `show-version-file --json` correctly reports an error when the
+  generated `openssl_encrypt/version.py` (gitignored, produced from
+  `version.py.template` by `setup.py`) is missing — but the CI `test` job never
+  generated it, so the two total-json tests covering the command failed in CI
+  while passing on any machine where the module had ever been generated.
+  Previously masked by the gpg failures below. The job now runs
+  `python3 setup.py --version` before the suite; no product code change.
+
+- **gpg status-parsing tests no longer require an installed gpg, and CI runs
+  the real-gpg integration tests** (gitlab#272, github#151): the
+  `TestStatusParsing` class in `test_gpg_verify_revoked_expired_232.py` is
+  documented as gpg-free (it drives `verify_detached` from crafted status
+  output by mocking the gpg subprocess), but `verify_detached` resolves the
+  gpg binary from the real system *before* the mocked call, so on any machine
+  without gnupg all nine tests failed with `GpgUnavailableError` — this
+  failed the `test` job on the v1.4.9 tag pipelines and blocked every
+  downstream job, including the PyPI publish. The test helper now patches the
+  resolver alongside the subprocess runner, and the CI `test` job installs
+  gnupg so the `TestRealGpgIntegration` class actually runs on release
+  pipelines instead of silently skipping.
+
+- **README refreshed for the 1.4.9 release**: the stable-release pointer, the
+  "What's New" section, and the release history now describe 1.4.9 (flagged as
+  a security & maintenance release; the metainfo 1.4.9 `<release>` entry
+  carries `urgency="high"` accordingly). A documentation-vs-code sweep also
+  corrected long-stale content: the keystore CLI examples (the referenced
+  `keystore_cli_main` module does not exist — real invocation is
+  `python -m openssl_encrypt.modules.keystore_cli --keystore <path> <command>`,
+  global options before the subcommand; verified by running them), the cascade
+  example (`--cascade` takes no value — the list goes in
+  `--algorithm "aes-256-gcm,chacha20-poly1305,xchacha20-poly1305"`),
+  `shred --shred-passes`, `generate-password` (length is positional), the
+  `--gui`/`--gui-legacy` launch commands, algorithm-registry counts (8 ciphers
+  / 12 hashes / 6 KEMs / 14 signatures), the template table's real KDF stacks
+  (quick = PBKDF2 100k + hash rounds, not Argon2), the "current format v9"
+  leftover (v14 is current), "decrypt only" labels on deprecated algorithms
+  that in fact still encrypt with a warning, the test-suite description
+  (modularized, 4300+ tests), and several dead relative links into
+  `openssl_encrypt/docs/`. The development-branch README additionally carries
+  a "What's New in v1.4.10 (unreleased)" section tracking this line's
+  in-development changes (GUI split, CLI-only Flatpak, uniform JSON output,
+  capabilities manifest).
+
+- **YubiKey touch prompt now reaches a GUI, not just the terminal** (gitlab#265):
+  the Challenge-Response plugin wrote its "Touch your Yubikey" prompt only to the
+  controlling terminal (`/dev/tty`), so an app that drives the CLI as a
+  subprocess and captures stderr — the desktop GUI launched from a terminal —
+  never saw it and could not tell the user to touch the key. When the prompt goes
+  to a real terminal it is now also echoed on stderr (and flushed before the
+  blocking Challenge-Response call), so a capturing GUI can surface a touch
+  prompt too; the terminal behavior is unchanged and no key material or secret is
+  emitted (the slot number is not secret).
+
 ## [1.4.9] - 2026-08-12
 
 ### Added
@@ -1217,21 +3941,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   affected and no advisory is warranted.
 
 ### Fixed
-
-- **README: broken CLI examples** (gitlab#126 / github#52, 2026-07-13,
-  same fix as on the 1.5.x line): the password-generation example used
-  a non-existent `generate --length` invocation (the subcommand is
-  `generate-password` with a positional length), the shred example used
-  `--passes` instead of `--shred-passes`, and the keystore examples
-  invoked a non-existent `openssl_encrypt.keystore_cli_main` module with
-  flags the CLIs don't have — replaced with the real
-  `openssl_encrypt.modules.keystore_cli` workflow (`create`, encrypt
-  with `--keystore-path` auto-generating the keypair, `list-keys`).
-  The cascade example (follow-up, same day) used both a wrong syntax
-  and a non-existent algorithm name: `--cascade` takes a preset
-  (`standard`/`paranoia`) or combines with `--algorithm` for a custom
-  chain, and the cipher is `xchacha20-poly1305`, not `xcha-poly1305`.
-  Documentation only; no code changes.
 
 - **Synced the stdout-leak whitelist with `info --json`'s `ensure_ascii=True`**
   (gitlab#246): `test_no_stdout_leaks` anchors each authorized `print` on its

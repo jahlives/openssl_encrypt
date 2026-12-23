@@ -2,6 +2,15 @@
 
 This documentation explains how to install and build openssl_encrypt for Windows, macOS, and Linux.
 
+> **The desktop GUI now lives in its own project.** The Flutter GUI is
+> maintained and released separately as **openssl_encrypt_gui**
+> (https://gitlab.rm-rf.ch/world/openssl_encrypt_gui) and is no longer built
+> from this repository. Where sections below say `cd desktop_gui` and
+> `flutter build …`, run those in a checkout of `openssl_encrypt_gui` instead;
+> its README is the source of truth for building the GUI on each platform. This
+> repository builds the CLI only. The combined GUI + CLI Flatpak is also built
+> from `openssl_encrypt_gui`.
+
 ## Overview
 
 | Platform | Build System | CLI Packaging | Native Deps |
@@ -23,7 +32,7 @@ flatpak remote-add --if-not-exists openssl-encrypt https://flatpak.rm-rf.ch/open
 # Install
 flatpak install openssl-encrypt com.opensslencrypt.OpenSSLEncrypt
 ```
-Includes all dependencies (Python, liboqs, Flutter GUI) in a sandboxed environment.
+Includes all dependencies (Python, liboqs) in a sandboxed environment. This is the command-line app; the desktop GUI is a separate Flatpak.
 
 ### Option 2: Install from PyPI (Easiest for Windows/macOS)
 ```bash
@@ -216,13 +225,10 @@ pyinstaller --onefile openssl_encrypt/crypt.py --name openssl-encrypt \
     --add-binary "/usr/local/liboqs/lib/liboqs.so:." \
     --add-binary "/usr/local/liboqs/lib/liboqs.so.6:."
 
-# 7. Build Flutter GUI
-cd desktop_gui
-flutter build linux --release
-
-# 8. Or simply build Flatpak (recommended):
+# 7. Or simply build the command-line Flatpak (recommended):
 cd flatpak
-./build-flatpak.sh --build-flutter --local-install
+./build-flatpak.sh --local-install
+# The desktop GUI is built from the separate openssl_encrypt_gui project.
 ```
 
 ### Troubleshooting: liboqs-python
@@ -288,6 +294,5 @@ openssl_encrypt
 │   ├── PyYAML
 │   ├── Pillow, qrcode, pyzbar (Steganography)
 │   └── RandomX (optional, Anti-ASIC KDF)
-└── Flutter GUI
-    └── Dart
+└── Desktop GUI (separate project openssl_encrypt_gui: Flutter / Dart)
 ```

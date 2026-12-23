@@ -56,8 +56,10 @@ class TrustAnchor:
     """A public key trusted to vouch for plugin source.
 
     Attributes:
-        fingerprint: Signing-key fingerprint (may be a 40- or 16-char form;
-            matched suffix-tolerantly by verify_detached).
+        fingerprint: FULL primary-key fingerprint (40 hex chars for v4 keys,
+            64 for v5), as ``_fingerprint_of_public_key`` derives it from the
+            key itself. verify_detached matches it exactly (gitlab#318); a
+            short key id never binds.
         public_key: ASCII-armored public key bytes.
         label: Human-readable origin (file name or built-in label) for logs.
     """

@@ -85,8 +85,11 @@ openssl-encrypt encrypt --hsm yubikey \
 
 **With Post-Quantum Encryption**:
 ```bash
+# --pqc-store-key keeps the private key in the file, encrypted with the password;
+# without it, a key file or a keystore the command is refused (nobody could
+# decrypt the result)
 openssl-encrypt encrypt --hsm yubikey \
-  --algorithm ml-kem-768-hybrid \
+  --algorithm ml-kem-768-hybrid --pqc-store-key \
   input.txt output.enc
 ```
 
@@ -95,8 +98,21 @@ openssl-encrypt encrypt --hsm yubikey \
 1. **Challenge-Response Protocol**:
    - Uses HMAC-SHA1 internally
    - Salt (16 bytes) → Challenge
-   - HMAC-SHA1 Response (20 bytes) → hsm_pepper
+   - HMAC-SHA1 Response (20 bytes) → HKDF-SHA256 (salted with the challenge,
+     fixed domain-separation label) → 32-byte hsm_pepper. Files written before
+     1.5.0 / 1.4.10 used the raw response; the file records which
+     (`hsm_config.pepper_derivation`) and both keep decrypting
    - Deterministic: Same challenge always produces same response
+   - The YubiKey serial is recorded (`hsm_config.device_serial`) and that
+     device is challenged on decryption; files from the 1.5 line record a
+     salted digest of the serial instead (`hsm_config.device_tag`) and are
+     read the same way. With several devices connected and none matching,
+     the tool refuses instead of picking one; `--hsm-serial N` (or
+     `OPENSSL_ENCRYPT_HSM_SERIAL`) names the device to use (OnlyKey exposes
+     no serial, so exactly one OnlyKey may be connected).
+     The digest raises the cost of recovering the serial from a file; it does
+     not hide it from someone who already knows the serial or can narrow it
+     down (serials are printed on the device)
 
 2. **Slot Detection**:
    - Scans slot 1 and slot 2
@@ -190,7 +206,7 @@ signs a deterministic challenge derived from the salt, and the signature is
 normalized into a pepper via HKDF-SHA256 — so the same key on multiple devices
 always yields identical peppers. Only deterministic signature schemes are
 allowed (Ed25519, RSA PKCS#1 v1.5); ECDSA and RSA-PSS are rejected. It uses its
-own flags (`--hsm-pkcs11-lib`, `--hsm-piv-slot {9a,9c,9d,9e}`, `--hsm-biometric`)
+own flags (`--hsm-pkcs11-lib`, `--hsm-piv-slot {9a,9d,9e}`, `--hsm-biometric`)
 and requires `python-pkcs11`. See [PIV_BACKEND.md](PIV_BACKEND.md) for full setup.
 
 ## Future HSM Support

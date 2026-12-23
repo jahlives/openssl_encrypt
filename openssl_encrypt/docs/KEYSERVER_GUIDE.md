@@ -158,7 +158,7 @@ Waiting for email confirmation... (press Ctrl+C to cancel)
 ============================================================
 Client ID:   cd94f345a0067203e01212fb4fa9ff8b
 Token Type:  Bearer
-Token File:  /home/alice/.openssl_encrypt/keyserver/token
+Token File:  /home/alice/.openssl_encrypt/plugins/keyserver/token
 ============================================================
 
 API token has been securely saved.
@@ -171,6 +171,17 @@ openssl-encrypt keyserver register
 ```
 
 Returns immediately with tokens. No email required.
+
+An anonymous registration has no welcome email, so this is the only time you
+get the client ID. It is enough to log in to the account, so it is written to
+a private file (`client_id`, mode `0600`, next to the token file; a numbered
+name such as `client_id.1` if one exists already) and the command prints that
+path. The ID itself is shown only when the command runs in a terminal; when
+its output goes to a pipe or a log file, only the path is printed.
+If the file cannot be written (the data directory must belong to you and be
+closed to other users), the ID is shown on the terminal only; without a
+terminal it is not shown at all, and you register again once the saved tokens
+have expired, because the server keeps only a keyed hash of the ID.
 
 **With a specific server:**
 
@@ -193,8 +204,9 @@ Logging in to keyserver...
 ============================================================
 Client ID:     cd94f345a0067203e01212fb4fa9ff8b
 Token Type:    Bearer
-Token File:    /home/alice/.openssl_encrypt/keyserver/token
-Refresh File:  /home/alice/.openssl_encrypt/keyserver/refresh_token
+Token File:    /home/alice/.openssl_encrypt/plugins/keyserver/token
+Refresh File:  /home/alice/.openssl_encrypt/plugins/keyserver/refresh_token
+Password:      not stored
 ============================================================
 
 API tokens have been securely saved.
@@ -205,6 +217,16 @@ With a specific server:
 ```bash
 openssl-encrypt keyserver login cd94f345a0067203e01212fb4fa9ff8b --server https://keyserver.example.com
 ```
+
+If the server requires the account password, pass it with `--password-file PATH`
+(first line of the file) or run interactively to be prompted; it is never taken
+from the command line. The password is stored (owner-only file) **only** with
+`--remember-password`, and that choice is made anew on every login: a login
+without the flag removes any previously stored password after it succeeds, even
+when that login used the stored password as its credential. The one exception
+is a login served from the stored refresh token -- it verifies no password, so
+it leaves a stored password unchanged. To drop every stored credential at once,
+run `openssl-encrypt keyserver logout`.
 
 ---
 
@@ -295,6 +317,49 @@ openssl-encrypt keyserver login <client_id> --server https://keyserver.example.c
 |----------|----------|-------------|
 | `client_id` | Yes | Client ID from registration |
 | `--server` | No | Specific keyserver URL |
+| `--password-file PATH` | No | Read the account password from the first line of `PATH` (never from argv) |
+| `--remember-password` | No | Store the password (0600 file) for later logins. Default: off |
+
+**Remember/forget rule.** `--remember-password` is decided on every login. Without
+it, a successful password login removes any previously stored password (including
+one left behind by an older release), even if this login used it. With it, the
+password used for this login is (re)stored. A login served from the stored
+refresh token verifies no password and leaves a stored one unchanged either way.
+
+#### `keyserver logout`
+
+Remove every locally stored credential: the access token, the refresh token
+and, by default, the stored account password. Purely local -- nothing is sent to
+the server, the plugin does not need to be enabled (nor does `requests` need to
+be installed), and running it with nothing stored is not an error. If
+`config.json` cannot be loaded, the credentials at the default locations are
+removed and a note says so.
+
+Each file is overwritten once and then deleted. Only regular files inside
+`~/.openssl_encrypt/plugins/keyserver/` are touched: a credential path that a
+`config.json` points elsewhere is refused when the configuration is loaded, and
+a symbolic link in place of a credential file is reported as an error and never
+followed.
+
+```bash
+openssl-encrypt keyserver logout                  # tokens + stored password
+openssl-encrypt keyserver logout --keep-password  # tokens only
+openssl-encrypt keyserver logout --json
+```
+
+Output:
+
+```
+✓ Logged out of keyserver
+  Access token: removed
+  Refresh token: removed
+  Password: removed
+```
+
+| Argument | Required | Description |
+|----------|----------|-------------|
+| `--keep-password` | No | Keep the stored account password; remove only the tokens |
+| `--json` | No | One stdout document: `{"status": "ok", "data": {"access_token": "removed"\|"absent", "refresh_token": ..., "password": "removed"\|"absent"\|"kept"}}` |
 
 ### Key Operations
 
@@ -306,11 +371,11 @@ Search for a public key on the keyserver. **No authentication required.**
 # Search by email
 openssl-encrypt keyserver search alice@example.com
 
-# Search by name
-openssl-encrypt keyserver search "Alice Smith"
+# Search by name (exact identity name)
+openssl-encrypt keyserver search alice
 
-# Search by fingerprint (full or prefix)
-openssl-encrypt keyserver search 3a:4b:5c:d1
+# Search by full fingerprint
+openssl-encrypt keyserver search 3a:4b:5c:d1:...:9f   # all 32 hex pairs
 
 # Output as JSON
 openssl-encrypt keyserver search alice@example.com --json
@@ -321,24 +386,22 @@ openssl-encrypt keyserver search alice@example.com --json
 | `identifier` | Yes | Fingerprint, name, or email to search |
 | `--json` | No | Output in JSON format |
 
-Search priority: exact fingerprint > fingerprint prefix > exact name > exact email.
+The result must name the identifier you asked for: a full fingerprint by value, an email address (case-insensitive), or an identity name (exact). A fingerprint prefix is not an identifier (gitlab#323); the keyserver may still match partial queries internally, but only a bundle that is the requested identity is returned.
 
 #### `keyserver import`
 
 Fetch a key from the keyserver and import it to your local identity store.
 
 ```bash
-# Interactive (prompts for trust confirmation)
+# Prompts for trust confirmation (always; there is no option to skip it)
+# The question is asked on the terminal and answered there: standard input is
+# not read, and a run without a terminal does not import the key.
 openssl-encrypt keyserver import alice@example.com
-
-# Skip trust prompt (use with caution)
-openssl-encrypt keyserver import alice@example.com --no-trust-prompt
 ```
 
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `identifier` | Yes | Fingerprint, name, or email |
-| `--no-trust-prompt` | No | Skip interactive trust confirmation |
 
 #### `keyserver upload`
 
@@ -388,12 +451,14 @@ Output:
 
 ```
 API Token: eyJhbGci...FkSY (masked)
-Token file: /home/alice/.openssl_encrypt/keyserver/token
+Token file: /home/alice/.openssl_encrypt/plugins/keyserver/token
 ```
 
 #### `keyserver clear-token`
 
-Delete the stored API token.
+Delete the stored API **access** token only. The refresh token and any stored
+account password remain; use [`keyserver logout`](#keyserver-logout) to remove
+everything.
 
 ```bash
 openssl-encrypt keyserver clear-token
@@ -480,8 +545,8 @@ The keyserver uses two JWT tokens:
 
 | Token | Lifetime | Stored At | Purpose |
 |-------|----------|-----------|---------|
-| Access token | 60 minutes | `~/.openssl_encrypt/keyserver/token` | API authentication |
-| Refresh token | 7 days | `~/.openssl_encrypt/keyserver/refresh_token` | Obtain new token pair |
+| Access token | 60 minutes | `~/.openssl_encrypt/plugins/keyserver/token` | API authentication |
+| Refresh token | 7 days | `~/.openssl_encrypt/plugins/keyserver/refresh_token` | Obtain new token pair |
 
 Both files are created with `0600` permissions (owner read/write only).
 
@@ -505,9 +570,17 @@ When an authenticated request receives a `401 Unauthorized`:
 | Access token expired (<60 min) | Auto-refreshed transparently | None |
 | Active within 7 days | Refresh token slides forward | None |
 | Inactive 7+ days | Both tokens expired | `keyserver login <client_id>` |
-| Lost client_id | Cannot recover | Re-register with email |
+| Lost client_id | Cannot recover (an anonymous registration saved it in the `client_id` file) | Re-register with email |
 
 **Keep your client_id safe.** It's the only way to re-authenticate if both tokens expire.
+
+### Logging Out
+
+`openssl-encrypt keyserver logout` deletes the access token, the refresh token
+and (unless `--keep-password`) the stored account password from disk. It does
+not contact the server: tokens stay valid until they expire, but nothing on
+this machine can use or renew them any more. Use it before handing over a
+machine or account, or to get rid of a password stored by an older release.
 
 ---
 
@@ -542,8 +615,8 @@ openssl-encrypt keyserver search bob@example.com
 # By name
 openssl-encrypt keyserver search "Bob Jones"
 
-# By fingerprint prefix
-openssl-encrypt keyserver search 3a:4b:5c
+# By full fingerprint
+openssl-encrypt keyserver search 3a:4b:5c:...:9f
 
 # JSON output for scripting
 openssl-encrypt keyserver search bob@example.com --json
@@ -628,12 +701,13 @@ Example:
 | `servers` | list[str] | `["https://keys.openssl-encrypt.org"]` | Keyserver URLs (HTTPS only) |
 | `cache_ttl_seconds` | int | `86400` (24h) | Cache entry lifetime |
 | `cache_max_entries` | int | `1000` | Maximum cached keys |
-| `cache_path` | str | `~/.openssl_encrypt/keyserver/cache.db` | SQLite cache database path |
+| `cache_path` | str | `~/.openssl_encrypt/plugins/keyserver/cache.db` | SQLite cache database path |
+| `password_file` | str | `~/.openssl_encrypt/plugins/keyserver/password` | Stored login password (absolute path required) |
+| `refresh_token_file` | str | `~/.openssl_encrypt/plugins/keyserver/refresh_token` | Stored refresh token (absolute path required) |
 | `connect_timeout_seconds` | int | `10` | TCP connection timeout |
 | `read_timeout_seconds` | int | `30` | HTTP read timeout |
 | `upload_enabled` | bool | `true` | Allow key uploads |
-| `api_token_file` | str | `~/.openssl_encrypt/keyserver/token` | Access token file path |
-| `refresh_token_file` | str | `~/.openssl_encrypt/keyserver/refresh_token` | Refresh token file path |
+| `api_token_file` | str | `~/.openssl_encrypt/plugins/keyserver/token` | Access token file path (absolute path required) |
 | `enable_cert_pinning` | bool | `false` | Enable certificate pinning |
 | `cert_fingerprints` | list[str] | `null` | Expected SHA-256 cert fingerprints |
 
@@ -644,9 +718,22 @@ Example:
 | File | Path | Permissions | Content |
 |------|------|-------------|---------|
 | Config | `~/.openssl_encrypt/plugins/keyserver/config.json` | 0600 | JSON settings |
-| Access token | `~/.openssl_encrypt/keyserver/token` | 0600 | JWT access token |
-| Refresh token | `~/.openssl_encrypt/keyserver/refresh_token` | 0600 | JWT refresh token |
-| Cache | `~/.openssl_encrypt/keyserver/cache.db` | 0600 | SQLite database |
+| Access token | `~/.openssl_encrypt/plugins/keyserver/token` | 0600 | JWT access token |
+| Refresh token | `~/.openssl_encrypt/plugins/keyserver/refresh_token` | 0600 | JWT refresh token |
+| Password | `~/.openssl_encrypt/plugins/keyserver/password` | 0600 | Stored login password (only with `--remember-password`) |
+| Cache | `~/.openssl_encrypt/plugins/keyserver/cache.db` | 0600 | SQLite database |
+
+The three credential files must live inside `~/.openssl_encrypt/plugins/keyserver/`
+(checked on real paths when the configuration is loaded); `config.json` entries
+pointing elsewhere are refused. A `config.json` writable by other users produces
+a warning.
+
+The cache directory must be private. A directory the plugin creates gets mode
+0700. A directory that already exists (for example a `cache_path` you
+configured) is **checked, not changed**: it must belong to you and must not be
+accessible to group or others, otherwise the plugin refuses to start and asks
+you to `chmod 700` it. The database file itself is never opened through a
+symbolic link.
 
 ---
 
@@ -664,10 +751,18 @@ For additional security, you can pin the keyserver's TLS certificate fingerprint
 ```
 
 **How it works:**
-1. Standard TLS verification runs first (hostname, certificate chain)
-2. Server certificate's SHA-256 fingerprint is computed
-3. Compared against the configured list
-4. Connection fails if fingerprint doesn't match
+1. Standard TLS verification runs first (hostname, certificate chain); a
+   connection that skipped it is refused rather than pinned-only
+2. The SHA-256 fingerprint of the peer certificate of each new connection is
+   computed (the check runs inside the connection, right after the handshake)
+3. Compared against the configured list (colons and upper case are accepted)
+4. Connection fails if fingerprint doesn't match; keyserver requests never
+   follow redirects
+
+`enable_cert_pinning: true` with an empty or malformed `cert_fingerprints`
+is a configuration error (the plugin refuses to start) rather than a silent
+fallback to unpinned connections. `keyserver enable`/`disable` preserve the
+pin configuration when they rewrite the file.
 
 **Getting a server's fingerprint:**
 
@@ -715,7 +810,7 @@ Max Entries:    1000
 TTL:            86400 seconds (24 hours)
 Total Accesses: 156
 Most Accessed:  alice@example.com (47 times)
-Cache Path:     /home/alice/.openssl_encrypt/keyserver/cache.db
+Cache Path:     /home/alice/.openssl_encrypt/plugins/keyserver/cache.db
 ```
 
 ---
@@ -788,9 +883,11 @@ refresh_token = config.load_refresh_token()
 config.save_api_token("eyJ...")
 config.save_refresh_token("eyJ...")
 
-# Clear tokens
+# Clear tokens (what `keyserver logout` does; clear_password() is skipped
+# with --keep-password)
 config.clear_api_token()
 config.clear_refresh_token()
+config.clear_password()
 ```
 
 ### Cache Management
@@ -827,11 +924,32 @@ print(f"Cleared {cleared} entries")
 4. **HTTPS-only**: All communication over TLS (with optional certificate pinning)
 5. **Opt-in**: Plugin is disabled by default
 
+### Server Responses
+
+The keyserver is treated as untrusted input:
+
+- A response body is limited to 1 MiB **while it is received**; a larger or
+  endless body is cut off and reported as an error. This includes the body
+  of a redirect response.
+- A compressed response is refused unread (the client asks for
+  `Accept-Encoding: identity`), so the limit always counts real bytes.
+- The whole body must arrive within the read timeout
+  (`read_timeout_seconds`); a server that sends a byte at a time is cut off.
+- Redirects are never followed.
+- A client ID the server issues must consist of letters, digits, `_`, `.` or
+  `-` (at most 255 characters).
+- Tokens the server issues must be plain token strings (at most 8192
+  characters, no whitespace or control characters) before they are stored.
+- A proof-of-possession challenge must carry a 64-digit hexadecimal nonce and
+  a short identifier; anything else is refused.
+
 ### Token Security
 
 - Tokens stored in files with `0600` permissions (owner only)
 - API token excluded from config JSON file
 - Refresh token stored separately
+- Account password stored only on explicit `--remember-password`, re-decided
+  on every login; `keyserver logout` removes it together with both tokens
 - Automatic refresh prevents token exposure in error messages
 - Constant-time comparison on server side prevents timing attacks
 
@@ -887,8 +1005,8 @@ vi ~/.openssl_encrypt/plugins/keyserver/config.json
 The plugin expects `0600` permissions on token files. Fix:
 
 ```bash
-chmod 600 ~/.openssl_encrypt/keyserver/token
-chmod 600 ~/.openssl_encrypt/keyserver/refresh_token
+chmod 600 ~/.openssl_encrypt/plugins/keyserver/token
+chmod 600 ~/.openssl_encrypt/plugins/keyserver/refresh_token
 ```
 
 ### Cache issues
@@ -904,4 +1022,4 @@ openssl-encrypt keyserver cache-clear --force
 - Key may not have been uploaded yet
 - Key may have been revoked
 - Try searching by different identifiers (fingerprint, name, email)
-- Partial fingerprint search works (prefix match)
+- Fingerprint search requires the full fingerprint (a prefix is not an identifier, gitlab#323)

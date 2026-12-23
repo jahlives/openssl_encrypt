@@ -7,9 +7,11 @@ All plugins must inherit from these classes to ensure security boundaries are
 maintained and sensitive data is never exposed to third-party code.
 
 Security Architecture:
-- Zero-trust design: plugins never access passwords, keys, or plaintext
+- The interfaces hand plugins no passwords, keys or plaintext
 - Capability-based security model with explicit permissions
-- Sandboxed execution environment with restricted operations
+- Pre-/post-processor plugins run in a worker process; on Linux the kernel
+  confines it to the capabilities the plugin declared (gitlab#303). Plugin
+  code is trusted code otherwise: the signature gate is the boundary
 - Type-safe interfaces with validation and sanitization
 """
 
@@ -28,7 +30,9 @@ class PluginCapability(enum.Enum):
     Each capability grants specific, limited permissions.
     """
 
-    # File system access (read-only, specific paths)
+    # File system access. Despite the name this lifts the file restrictions
+    # of the worker altogether - reading AND writing (gitlab#303); without it
+    # a processor plugin has its scratch and data directories only.
     READ_FILES = "read_files"
 
     # Metadata manipulation (non-sensitive only)
@@ -251,7 +255,9 @@ class BasePlugin(abc.ABC):
     - Plugins NEVER receive sensitive data (passwords, keys, plaintext)
     - All operations work with encrypted files or safe metadata only
     - Capabilities must be explicitly declared and granted
-    - Execution is sandboxed with resource limits
+    - Pre-/post-processor plugins execute in a worker process with resource
+      limits, confined by the kernel to their capabilities on Linux; other
+      plugin types run in the host process (gitlab#303)
     """
 
     def __init__(self, plugin_id: str, name: str, version: str):

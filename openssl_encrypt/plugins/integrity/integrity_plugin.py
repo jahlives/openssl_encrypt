@@ -101,11 +101,9 @@ class IntegrityPlugin:
                 # Default to system CA bundle
                 self._session.verify = True
 
-            # Set timeouts
-            self._session.timeout = (
-                self.config.connect_timeout_seconds,
-                self.config.read_timeout_seconds,
-            )
+            # gitlab#419: a requests.Session has no timeout attribute (the
+            # assignment that stood here had no effect and every request
+            # could hang for ever); the timeout is passed with each request.
 
         return self._session
 
@@ -135,7 +133,16 @@ class IntegrityPlugin:
         session = self._get_session()
 
         try:
-            response = session.request(method=method, url=url, json=json_data, params=params)
+            response = session.request(
+                method=method,
+                url=url,
+                json=json_data,
+                params=params,
+                timeout=(
+                    self.config.connect_timeout_seconds,
+                    self.config.read_timeout_seconds,
+                ),
+            )
             response.raise_for_status()
             return response.json()
 
@@ -354,11 +361,24 @@ class IntegrityPlugin:
 
         response = self._make_request("POST", "/verify", json_data=request_data)
 
-        match = response.get("match", False)
-        if not match and response.get("warning"):
-            logger.warning(f"INTEGRITY VIOLATION for {file_id}: {response['warning']}")
-
-        return match, response
+        # gitlab#419: only a literal true is a pass. An answer that is no
+        # object, or whose "match" is truthy without being true ("false", 1),
+        # is no verdict - release 1.4.9 took the latter for a pass.
+        if not isinstance(response, dict):
+            raise IntegrityPluginError("The integrity server's answer is not a JSON object")
+        match = response.get("match")
+        if match is True:
+            return True, response
+        if not match:
+            # 1.4 line: an object whose "match" is false, missing, null, 0 or
+            # empty is a MISMATCH, exactly as in release 1.4.9 (which tested
+            # the truth of the member). Taking those for "no verdict" - which
+            # only warns on this line - was weaker than 1.4.9 for them.
+            if response.get("warning"):
+                logger.warning(f"INTEGRITY VIOLATION for {file_id}: {response['warning']}")
+            return False, response
+        # truthy but not true ("false", "true", 1): release 1.4.9 passed these
+        raise IntegrityPluginError("The integrity server's answer carries no verdict")
 
     def verify_batch(self, verifications: List[Dict[str, str]]) -> Dict[str, Any]:
         """

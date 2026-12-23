@@ -26,84 +26,34 @@
 
 ### Overview
 
-The Flutter Desktop GUI provides a cross-platform interface for OpenSSL Encrypt with enhanced usability and native performance. The GUI is available for Linux, macOS, and Windows.
-
-### Prerequisites
-
-#### Linux
-```bash
-# Install Flutter dependencies
-sudo apt-get update
-sudo apt-get install curl git unzip xz-utils zip libglu1-mesa
-
-# Install Flutter SDK
-git clone https://github.com/flutter/flutter.git -b stable
-export PATH="$PATH:`pwd`/flutter/bin"
-flutter doctor
-```
-
-#### macOS
-```bash
-# Install Xcode command line tools
-xcode-select --install
-
-# Install Flutter SDK
-git clone https://github.com/flutter/flutter.git -b stable
-export PATH="$PATH:`pwd`/flutter/bin"
-flutter doctor
-
-# Accept Xcode license
-sudo xcodebuild -license accept
-```
-
-#### Windows
-```powershell
-# Download Flutter SDK from https://flutter.dev/docs/get-started/install/windows
-# Extract to C:\flutter
-# Add C:\flutter\bin to PATH environment variable
-
-# Verify installation
-flutter doctor
-```
+The desktop GUI is a separate application, developed and released in its own
+project, **openssl_encrypt_gui** (https://gitlab.rm-rf.ch/world/openssl_encrypt_gui).
+This repository and its Flatpak (`com.opensslencrypt.OpenSSLEncrypt`) contain
+the command-line tool only; the GUI is not built from here. Building the GUI
+from source needs the Flutter SDK; the prerequisites are in the GUI project's
+README.
 
 ### Installation Options
 
-#### Option 1: Flatpak Installation (Linux only)
+#### Option 1: Flatpak (Linux only)
 
 **Prerequisites**: Flatpak must be installed on your system.
 
-**Option 1A: Install from Custom Repository**
 ```bash
-# Install Flatpak (if not already installed)
-# Ubuntu/Debian:
-sudo apt install flatpak
+# Add the repository
+flatpak remote-add --if-not-exists openssl-encrypt https://flatpak.rm-rf.ch/openssl-encrypt.flatpakrepo
 
-# Fedora:
-sudo dnf install flatpak
+# Install the command-line app
+flatpak install openssl-encrypt com.opensslencrypt.OpenSSLEncrypt
 
-# Add custom repository
-flatpak remote-add --if-not-exists custom-repo https://flatpak.rm-rf.ch/custom-repo.flatpakrepo
-
-# Install OpenSSL Encrypt with Flutter GUI
-flatpak install custom-repo com.opensslencrypt.OpenSSLEncrypt
-
-# Run the GUI application
-flatpak run com.opensslencrypt.OpenSSLEncrypt --gui
+# Run it
+flatpak run com.opensslencrypt.OpenSSLEncrypt --help
 ```
 
-**Option 1B: Build Flatpak Locally**
-```bash
-# Clone the repository
-git clone https://gitlab.rm-rf.ch/world/openssl_encrypt/
-cd openssl_encrypt
-
-# Build and install Flatpak with Flutter GUI
-cd flatpak
-./build-flatpak --build-flutter
-
-# Run the GUI application
-flatpak run com.opensslencrypt.OpenSSLEncrypt --gui
-```
+The desktop GUI is its own Flatpak app (`com.opensslencrypt.OpenSSLEncryptGui`), built
+from the GUI project. To build the command-line Flatpak locally, run
+`./build-flatpak.sh --local-install` in the `flatpak/` directory
+(`--build-flutter` is no longer accepted).
 
 #### Option 2: Manual Installation (All Platforms)
 
@@ -113,26 +63,7 @@ git clone https://gitlab.rm-rf.ch/world/openssl_encrypt/
 cd openssl_encrypt
 ```
 
-**Step 2: Build the Flutter Desktop GUI**
-```bash
-# Navigate to Flutter project directory
-cd desktop_gui
-
-# Get Flutter dependencies
-flutter pub get
-
-# Build for your platform
-# Linux:
-flutter build linux --release
-
-# macOS:
-flutter build macos --release
-
-# Windows:
-flutter build windows --release
-```
-
-**Step 3: Install OpenSSL Encrypt CLI**
+**Step 2: Install OpenSSL Encrypt CLI**
 
 Choose one of the following methods:
 
@@ -144,25 +75,33 @@ pip install openssl_encrypt
 **Method B: Build and Install Locally**
 ```bash
 # From the main project directory
-cd ..  # Back to openssl_encrypt root
 pip install -e .
 ```
 
-**Step 4: Run the Flutter GUI**
-```bash
-# Linux:
-./desktop_gui/build/linux/x64/release/bundle/openssl_encrypt_gui
+**Step 3: Install the Desktop GUI (separate project)**
 
-# macOS:
-open ./desktop_gui/build/macos/Build/Products/Release/openssl_encrypt_gui.app
+The desktop GUI is now maintained and released as its own project,
+**openssl_encrypt_gui** (https://gitlab.rm-rf.ch/world/openssl_encrypt_gui). It
+is no longer built from this repository. Install it one of these ways:
 
-# Windows:
-./desktop_gui/build/windows/x64/runner/Release/openssl_encrypt_gui.exe
-```
+- **Flatpak** — the GUI's own Flatpak app (`com.opensslencrypt.OpenSSLEncryptGui`).
+- **From source** — clone `openssl_encrypt_gui` and follow its README to run
+  `flutter build <linux|macos|windows> --release`, then put the resulting
+  launcher on `PATH` as `openssl-encrypt-gui` (or point `OPENSSL_ENCRYPT_GUI` at
+  it).
+
+**Step 4: Launch the GUI**
+
+With the CLI installed, `openssl-encrypt --gui` locates and starts the installed
+desktop GUI (via the Flatpak, a known install location, `OPENSSL_ENCRYPT_GUI`,
+or an `openssl-encrypt-gui` launcher on `PATH`). You can also start the GUI
+directly.
 
 ### Integration with CLI
 
-The Flutter GUI automatically detects and integrates with the installed OpenSSL Encrypt CLI, providing seamless access to all encryption features through an intuitive interface.
+The desktop GUI shells out to the installed OpenSSL Encrypt CLI and adapts to the
+CLI version it is paired with (via the CLI's `capabilities` manifest), so a
+single GUI build works against the CLI it finds.
 
 ### Troubleshooting Flutter Installation
 
@@ -236,20 +175,6 @@ The installation automatically includes these critical dependencies:
 
 ### Optional Dependencies
 
-#### GUI Support
-The graphical interface requires tkinter:
-
-```bash
-# On Debian/Ubuntu
-sudo apt-get install python3-tk
-
-# On Fedora/CentOS
-sudo dnf install python3-tkinter
-
-# On macOS (with Homebrew)
-brew install python-tk
-```
-
 #### Post-Quantum Cryptography
 For extended post-quantum algorithm support:
 
@@ -298,10 +223,7 @@ print(oqs.get_enabled_kem_mechanisms())
 
 #### Whirlpool Hash Algorithm
 
-The package automatically installs the appropriate Whirlpool module for your Python version:
-
-- **Python 3.11+**: `whirlpool-py311>=1.0.0`
-- **Python 3.10 and below**: `Whirlpool`
+The package requires Python 3.11 or higher and installs the Whirlpool module `whirlpool-py311>=1.0.0` as a dependency.
 
 If you encounter installation issues, see the [Whirlpool Troubleshooting](#whirlpool-troubleshooting) section.
 
@@ -422,7 +344,7 @@ python -m openssl_encrypt.crypt ACTION [OPTIONS]
 
 | Option | Algorithm | Description |
 |--------|-----------|-------------|
-| `--algorithm fernet` | Fernet | AES-128-CBC with HMAC (default) |
+| `--algorithm fernet` | Fernet | AES-128-CBC with HMAC. The parser default, but only written when you give a hash or KDF option yourself; without one, `encrypt` uses the Standard profile and writes its AES-256-GCM → ChaCha20-Poly1305 cascade (see [Security Templates](#security-templates)) |
 | `--algorithm aes-gcm` | AES-GCM | AES-256 with authentication |
 | `--algorithm aes-gcm-siv` | AES-GCM-SIV | Nonce-misuse resistant |
 | `--algorithm chacha20-poly1305` | ChaCha20-Poly1305 | Stream cipher alternative |
@@ -435,19 +357,17 @@ python -m openssl_encrypt.crypt ACTION [OPTIONS]
 | `--algorithm ml-kem-512-hybrid` | ML-KEM-512 + AES | Level 1 (AES-128 equivalent) |
 | `--algorithm ml-kem-768-hybrid` | ML-KEM-768 + AES | Level 3 (AES-192 equivalent) |
 | `--algorithm ml-kem-1024-hybrid` | ML-KEM-1024 + AES | Level 5 (AES-256 equivalent) |
-| `--algorithm hqc-128-hybrid` | HQC-128 + AES | Level 1 (code-based) |
-| `--algorithm hqc-192-hybrid` | HQC-192 + AES | Level 3 (code-based) |
-| `--algorithm hqc-256-hybrid` | HQC-256 + AES | Level 5 (code-based) |
+
+The HQC hybrids (`hqc-128-hybrid`, `hqc-192-hybrid`, `hqc-256-hybrid`) are
+read-only: existing files still decrypt, encrypting with them is refused.
 
 ## Graphical User Interface
 
 ### Launching the GUI
 
 ```bash
-# Method 1: Direct GUI module
-python -m openssl_encrypt.crypt_gui
-
-# Method 2: Via main CLI with --gui flag
+# The desktop GUI is the separate openssl_encrypt_gui application and must
+# be installed; the legacy tkinter interface no longer exists (1.4.10).
 python -m openssl_encrypt.cli --gui
 ```
 
@@ -532,13 +452,14 @@ python -m openssl_encrypt.crypt shred -i "*.tmp" --recursive
 #### Post-Quantum Encryption
 ```bash
 # Encrypt with ML-KEM-768 (recommended for most use cases)
-python -m openssl_encrypt.crypt encrypt -i important.txt --algorithm ml-kem-768-hybrid
+# --pqc-store-key keeps the private key in the file, encrypted with the password;
+# without it, a key file or a keystore the command is refused (nobody could
+# decrypt the result)
+python -m openssl_encrypt.crypt encrypt -i important.txt --algorithm ml-kem-768-hybrid --pqc-store-key
 
 # Maximum security with ML-KEM-1024
-python -m openssl_encrypt.crypt encrypt -i top_secret.pdf --algorithm ml-kem-1024-hybrid
+python -m openssl_encrypt.crypt encrypt -i top_secret.pdf --algorithm ml-kem-1024-hybrid --pqc-store-key
 
-# Alternative quantum-resistant algorithm (HQC)
-python -m openssl_encrypt.crypt encrypt -i data.txt --algorithm hqc-256-hybrid
 ```
 
 #### Custom Security Configuration
@@ -558,15 +479,16 @@ python -m openssl_encrypt.crypt encrypt -i file.txt \
 
 #### Keystore Operations
 ```bash
-# Create a new keystore
-python -m openssl_encrypt.keystore_cli_main create --keystore-path my_keys.pqc
+# Create a new keystore (the keystore tool is a module of its own;
+# --keystore goes before the command)
+python -m openssl_encrypt.modules.keystore_cli --keystore my_keys.pqc create
+
+# Encrypt using the keystore (the first encryption creates the key)
+python -m openssl_encrypt.crypt encrypt -i file.txt \
+    --keystore my_keys.pqc --algorithm ml-kem-768-hybrid
 
 # List keys in keystore
-python -m openssl_encrypt.keystore_cli_main list-keys --keystore-path my_keys.pqc
-
-# Encrypt using keystore key
-python -m openssl_encrypt.crypt encrypt -i file.txt \
-    --keystore my_keys.pqc --use-keystore-key --algorithm ml-kem-768-hybrid
+python -m openssl_encrypt.modules.keystore_cli --keystore my_keys.pqc list-keys
 ```
 
 ## Password Management
@@ -582,11 +504,11 @@ python -m openssl_encrypt.crypt encrypt -i file.txt \
 
 ```bash
 # Generate a 20-character password with all character types
-python -m openssl_encrypt.crypt generate-password --length 20 \
+python -m openssl_encrypt.crypt generate-password 20 \
     --use-lowercase --use-uppercase --use-digits --use-special
 
 # Generate a simple alphanumeric password
-python -m openssl_encrypt.crypt generate-password --length 16 \
+python -m openssl_encrypt.crypt generate-password 16 \
     --use-lowercase --use-uppercase --use-digits
 
 # Generate and use a random password for encryption.
@@ -634,9 +556,9 @@ Pre-configured security profiles for different use cases:
 - **Security Level**: Good
 - **Performance**: High
 - **Configuration**:
-  - Argon2id: 512MB memory, 2 iterations
-  - Single-layer key derivation
-  - PBKDF2: 50,000 iterations
+  - Argon2id: 32 MB memory, time cost 2, parallelism 2, 1 round
+  - Hash rounds: SHA-256 (1,000), SHA3-512 (10,000)
+  - Cipher: AES-GCM-SIV
 
 ```bash
 python -m openssl_encrypt.crypt encrypt -i file.txt --quick
@@ -647,9 +569,10 @@ python -m openssl_encrypt.crypt encrypt -i file.txt --quick
 - **Security Level**: High
 - **Performance**: Medium
 - **Configuration**:
-  - Argon2id: 1GB memory, 3 iterations
-  - PBKDF2: 100,000 iterations
-  - BLAKE2b file hashing
+  - Argon2id: 64 MB memory, time cost 3, parallelism 4, 10 rounds
+  - RandomX: light mode, 10 rounds
+  - Hash rounds: SHA3-512 (10,000), BLAKE3 (10,000)
+  - Cipher: two-layer cascade, AES-256-GCM then ChaCha20-Poly1305
 
 ```bash
 python -m openssl_encrypt.crypt encrypt -i file.txt --standard
@@ -660,43 +583,63 @@ python -m openssl_encrypt.crypt encrypt -i file.txt
 ### Paranoid Template
 - **Use Case**: Maximum security for highly sensitive data
 - **Security Level**: Maximum
-- **Performance**: Low
+- **Performance**: Low (about a minute or more per file)
 - **Configuration**:
-  - Argon2id: 2GB memory, 4 iterations
-  - Multiple KDF layers (Argon2 + PBKDF2 + Scrypt)
-  - All available hash functions
-  - Extended key derivation chains
+  - Argon2id: 128 MB memory, time cost 4, parallelism 8, 200 rounds
+  - Scrypt (n=256, r=16, p=2) and Balloon (space cost 65536, time cost 3), each run once
+  - Hash rounds: SHA-512, SHA-256 and SHA3-256 (10,000 each), SHA3-512 (800,000), BLAKE2b (800,000), SHAKE-256 (400,000)
+  - Cipher: XChaCha20-Poly1305
 
 ```bash
 python -m openssl_encrypt.crypt encrypt -i top_secret.txt --paranoid
 ```
 
+No profile uses PBKDF2. In all three the stages are computed independently
+from the password and combined (`info` on the encrypted file lists every
+stage and its parameters).
+
 ### Custom Templates
 
-Create custom templates in the `./templates` directory:
+`--template NAME` loads `NAME.json` (or `NAME.yaml` / `NAME.yml`) from the
+`templates` directory of the installed package. `NAME` is a file name without
+extension, not a path. The settings go into a `hash_config` object, which must
+name `type` and `algorithm` and enable at least one hash or KDF stage.
+`pbkdf2_iterations` must be 0 (or absent): the default key derivation does not
+run PBKDF2 and refuses a count.
 
 ```bash
+# Locate the template directory of the installed package
+TEMPLATE_DIR=$(python -c "import openssl_encrypt, os; print(os.path.join(os.path.dirname(openssl_encrypt.__file__), 'templates'))")
+
 # Create a custom template file
-cat > ./templates/my_template.json << EOF
+cat > "$TEMPLATE_DIR/my_template.json" << EOF
 {
-    "argon2": {
-        "enabled": true,
-        "rounds": 5,
-        "memory_cost": 1048576,
-        "time_cost": 3
-    },
-    "pbkdf2": {
-        "enabled": true,
-        "iterations": 200000
-    },
-    "sha256": 1000000,
-    "blake2b": 500000
+    "hash_config": {
+        "sha3_512": 100000,
+        "blake2b": 100000,
+        "argon2": {
+            "enabled": true,
+            "time_cost": 3,
+            "memory_cost": 262144,
+            "parallelism": 4,
+            "hash_len": 32,
+            "type": 2,
+            "rounds": 1
+        },
+        "pbkdf2_iterations": 0,
+        "type": "id",
+        "algorithm": "aes-gcm-siv"
+    }
 }
 EOF
 
 # Use your custom template
 python -m openssl_encrypt.crypt encrypt -i file.txt --template my_template
 ```
+
+The package also ships `quick.json`, `standard.json` and `paranoid.json` in
+that directory. They are separate files with their own settings:
+`--template standard` is not the same configuration as `--standard`.
 
 ## Advanced Features
 
@@ -707,32 +650,33 @@ For large files, OpenSSL Encrypt automatically uses streaming chunked encryption
 #### When It Activates
 
 Streaming mode activates automatically when all of the following are true:
-- Input file size is **above 10 MB** (configurable)
+- Input file size is **above 10 MB**
 - An **AEAD algorithm** is selected (AES-GCM, ChaCha20-Poly1305, XChaCha20-Poly1305, AES-GCM-SIV, AES-SIV)
 - Input is a **file** (not piped bytes)
 
-#### CLI Options
+Three options of the `encrypt` command change this:
 
-| Option | Description | Default |
-|--------|-------------|---------|
-| `--chunk-size SIZE` | Chunk size for streaming (e.g., `512K`, `1M`, `4M`) | `1M` |
-| `--no-streaming` | Disable streaming, load entire file into memory | Off |
-| `--streaming-threshold SIZE` | File size threshold for auto-activation | `10M` |
+- `--streaming-threshold SIZE` — the file size from which streaming is used (default `10M`)
+- `--chunk-size SIZE` — the size of one chunk (default `1M`; 1 KiB to 64 MiB)
+- `--no-streaming` — never stream; the whole file is read into memory
 
-#### Examples
+`SIZE` is a number of bytes or a number followed by `K`, `M` or `G`.
+
+```bash
+# Stream every file above 1 MiB, in 512 KiB chunks
+python -m openssl_encrypt.crypt encrypt -i backup.tar -o backup.tar.enc \
+    --algorithm aes-gcm --streaming-threshold 1M --chunk-size 512K
+
+# Encrypt a large file in one piece
+python -m openssl_encrypt.crypt encrypt -i backup.tar -o backup.tar.enc \
+    --algorithm aes-gcm --no-streaming
+```
+
+#### Example
 
 ```bash
 # Encrypt a large file (streaming auto-activates for files >10 MB)
 python -m openssl_encrypt.crypt encrypt -i database_backup.sql --algorithm aes-gcm
-
-# Use larger chunks for better throughput on fast storage
-python -m openssl_encrypt.crypt encrypt -i video.mp4 --algorithm aes-gcm --chunk-size 4M
-
-# Force one-shot encryption (loads entire file into memory)
-python -m openssl_encrypt.crypt encrypt -i largefile.bin --algorithm aes-gcm --no-streaming
-
-# Lower the threshold to stream smaller files
-python -m openssl_encrypt.crypt encrypt -i data.bin --algorithm chacha20-poly1305 --streaming-threshold 1M
 ```
 
 ### Dual Encryption
@@ -741,10 +685,10 @@ Combine password-based encryption with keystore keys for enhanced security:
 
 ```bash
 # Create keystore and encrypt with dual protection
+# (prompts for the file password and the keystore password)
 python -m openssl_encrypt.crypt encrypt -i critical.txt \
     --algorithm ml-kem-768-hybrid \
-    --keystore secure.pqc --use-keystore-key \
-    --password "additional-password"
+    --keystore secure.pqc --auto-create-keystore --dual-encrypt-key
 ```
 
 ### Batch Operations
@@ -766,7 +710,7 @@ done
 ```bash
 # Secure encryption workflow
 python -m openssl_encrypt.crypt encrypt -i sensitive.txt \
-    --algorithm ml-kem-768-hybrid \
+    --algorithm ml-kem-768-hybrid --pqc-store-key \
     --paranoid \
     --shred \
     --progress
@@ -777,6 +721,31 @@ python -m openssl_encrypt.crypt encrypt -i sensitive.txt \
 # 3. Securely delete the original file
 # 4. Show progress during operation
 ```
+
+## Machine-Readable Output (--json)
+
+Most commands support `--json` for scripting and GUI integration
+(gitlab#268). The conventions:
+
+- New JSON endpoints print exactly ONE document on stdout, in the envelope
+  `{"status": "ok", "data": {...}}` on success or
+  `{"status": "error", "error": {"message": "..."}}` on failure. Progress and
+  human reports stay on stderr; exit codes are unchanged.
+- A few older endpoints keep their historical bare documents (e.g. `info`,
+  `list-available-algorithms`, `analyze-config`, `generate-password`,
+  `verify-integrity`, `verify-signature`) — their shapes are frozen.
+- `decrypt --json` requires an output path (`-o`); the JSON report cannot
+  share stdout with the plaintext.
+- Secrets appear only in the stdout document, never in logs
+  (`generate-password`, `derive-password`; the raw byte format is refused in
+  JSON mode).
+- JSON values are raw and deliberately not display-sanitized — escape
+  untrusted fields at your decode boundary before rendering to a terminal.
+- Asking for `--json` from a command that cannot produce it is refused
+  (exit 2) rather than silently ignored.
+- The authoritative, per-version list of JSON-capable commands is the
+  capabilities manifest: `crypt capabilities` (see `json_endpoints` and
+  `json_fields`).
 
 ## Troubleshooting
 
@@ -808,13 +777,14 @@ pip install openssl_encrypt
 **Problem**: `ImportError: No module named 'whirlpool'`
 **Solution**:
 ```bash
-# For Python 3.11+
-pip install whirlpool-py311
+# whirlpool-py311 is a requirement of the package: installing openssl_encrypt
+# with pip brings it in. To install it from the hash-pinned lock file of a
+# source checkout (recommended; the pin and hash are in that file):
+pip install --require-hashes -r requirements-prod.txt
 
-# For older Python versions
-pip install Whirlpool
-
-# Manual setup if needed
+# Manual setup if needed: makes an installed build importable (it links a
+# build made for another Python version). It installs nothing and contacts no
+# server; neither does importing the package.
 python -m openssl_encrypt.modules.setup_whirlpool
 ```
 
@@ -838,21 +808,17 @@ pip install whirlpool-py311  # For Python 3.11+
 # Use quick template for lower memory usage
 python -m openssl_encrypt.crypt encrypt -i file.txt --quick
 
-# Or reduce Argon2 memory
-python -m openssl_encrypt.crypt encrypt -i file.txt \
-    --enable-argon2 --argon2-memory 524288  # 512MB instead of 1GB
+# Or set the Argon2 memory yourself (in KiB; the default profile uses
+# 65536 = 64 MB and additionally runs RandomX)
+python -m openssl_encrypt.crypt encrypt -i file.txt --algorithm aes-gcm-siv \
+    --enable-argon2 --argon2-memory 32768  # 32 MB
 ```
 
 **Problem**: GUI doesn't start
-**Solution**:
-```bash
-# Install tkinter
-sudo apt-get install python3-tk  # Ubuntu/Debian
-sudo dnf install python3-tkinter  # Fedora
-
-# Test tkinter
-python -c "import tkinter; print('Tkinter OK')"
-```
+**Solution**: `--gui` starts the separately installed `openssl_encrypt_gui`
+application. Install it (see "Install the Desktop GUI" above) or set
+`OPENSSL_ENCRYPT_GUI` to its executable; the error message lists the places
+that were searched.
 
 **Problem**: Decryption fails with "Authentication failed"
 **Solution**:
@@ -875,9 +841,9 @@ python -m openssl_encrypt.crypt encrypt -i file.txt --algorithm chacha20-poly130
 # Use quick template
 python -m openssl_encrypt.crypt encrypt -i file.txt --quick
 
-# Reduce hash iterations
-python -m openssl_encrypt.crypt encrypt -i file.txt \
-    --pbkdf2-iterations 50000
+# Set the key-derivation cost yourself instead of using a profile
+python -m openssl_encrypt.crypt encrypt -i file.txt --algorithm aes-gcm-siv \
+    --enable-argon2 --argon2-time 2 --argon2-memory 65536
 ```
 
 #### Post-Quantum Issues
@@ -1005,6 +971,6 @@ python -m openssl_encrypt.crypt decrypt -i file.enc --debug
 
 ---
 
-This user guide provides comprehensive information for using OpenSSL Encrypt effectively and securely. For advanced security topics, refer to the [Security Documentation](security.md).
+This user guide provides comprehensive information for using OpenSSL Encrypt effectively and securely. For the security policy and advisories, refer to [SECURITY.md](../../SECURITY.md).
 
 **Last updated**: March 5, 2026

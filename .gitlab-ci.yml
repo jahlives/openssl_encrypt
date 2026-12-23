@@ -70,6 +70,8 @@ flatpak-pin-check:
   script:
     # Run by path: importing the package would require the full dependency set
     - python openssl_encrypt/unittests/test_flatpak_pin_consistency.py -v
+    # gitlab#388: the native extensions' Rust crates are locked
+    - python openssl_encrypt/unittests/test_rust_crates_locked_388.py -v
   rules:
     - if: $CI_COMMIT_BRANCH == "dev" && $DOCS_ONLY != "true"
     - if: $CI_COMMIT_BRANCH == "testing" && $DOCS_ONLY != "true"
@@ -79,6 +81,71 @@ flatpak-pin-check:
     - if: $CI_COMMIT_BRANCH =~ /^feature\/.*/ && $DOCS_ONLY != "true"
     - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $DOCS_ONLY != "true"
+
+# gitlab#388: the Flatpak lockfiles are what their inputs resolve to on the package
+# index. The resolver (uv, hash-pinned) re-derives both files at the cut-off recorded
+# in the .in files; a package, version or hash that differs fails the job. On feature
+# and merge-request pipelines it runs only when one of its inputs changed (it needs
+# the index, so an outage must not block unrelated work).
+flatpak-lock-check:
+  stage: security
+  image: python:3.13-alpine
+  script:
+    - pip install --require-hashes --no-deps -r flatpak/requirements-lockcheck.txt
+    - python scripts/check_flatpak_locks.py
+  rules:
+    - if: $CI_COMMIT_BRANCH == "dev" && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH == "testing" && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH == "main" && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH == "release" && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH =~ /^releases\/.*/ && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH =~ /^feature\/.*/ && $DOCS_ONLY != "true"
+      changes:
+        - flatpak/requirements-*
+        - requirements-prod.*
+        - requirements-hsm.txt
+        - scripts/check_flatpak_locks.py
+        - .gitlab-ci.yml
+    - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $DOCS_ONLY != "true"
+      changes:
+        - flatpak/requirements-*
+        - requirements-prod.*
+        - requirements-hsm.txt
+        - scripts/check_flatpak_locks.py
+        - .gitlab-ci.yml
+
+# gitlab#388: staleness signal for both Flatpak lockfiles (runtime set incl. the HSM
+# libraries, and the build tools). Resolves without the recorded cut-off and reports
+# what a regeneration today would change. Informational: it never blocks a pipeline.
+flatpak-lock-freshness:
+  stage: security
+  image: python:3.13-alpine
+  allow_failure: true
+  script:
+    - pip install --require-hashes --no-deps -r flatpak/requirements-lockcheck.txt
+    - python scripts/check_flatpak_locks.py --fresh
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^releases\/.*/ && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_BRANCH =~ /^feature\/.*/ && $DOCS_ONLY != "true"
+    - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
+
+# gitlab#388: known-vulnerability signal for everything the Flatpak ships, including
+# the Flatpak-only HSM libraries that no other scan covers. Reads the hash-locked
+# file as it is (no resolution, nothing installed from it). Informational: it never
+# blocks a pipeline. The auditor itself is installed hash-checked from its own lockfile
+# (flatpak/requirements-audit.txt), and the job runs on development branches only:
+# release branches and tags, where the pipeline holds the release credentials, do not
+# run third-party tooling they do not need.
+flatpak-dependency-audit:
+  stage: security
+  image: python:3.13-slim
+  allow_failure: true
+  script:
+    - pip install --require-hashes --no-deps -r flatpak/requirements-audit.txt
+    - pip-audit --disable-pip --require-hashes --no-deps -r flatpak/requirements-flatpak.txt
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^feature\/.*/ && $DOCS_ONLY != "true"
 
 # Source-code integrity manifest verification (signature + protected-file hashes).
 # Verify-only: holds NO private key (signing happens locally, decision D3).
@@ -101,6 +168,11 @@ source-integrity-verify:
     - if: $CI_COMMIT_BRANCH == "release" && $DOCS_ONLY != "true"
     - if: $CI_COMMIT_BRANCH =~ /^releases\/.*/ && $DOCS_ONLY != "true"
     - if: $CI_COMMIT_BRANCH =~ /^feature\/.*/ && $DOCS_ONLY != "true"
+    # gitlab#345: on ci/* scratch branches the manifest is expected to be
+    # stale (every code change invalidates it until the maintainer re-signs),
+    # so the check reports but does not block the test verdict there.
+    - if: $CI_COMMIT_BRANCH =~ /^ci\/.*/
+      allow_failure: true
     - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $DOCS_ONLY != "true"
 
@@ -169,7 +241,7 @@ code-quality-scan:
   image: python:3.13
   before_script:
     - pip install pylint pylint-json2html
-    - pip install -r requirements-prod.txt  # Install dependencies for import analysis
+    - pip install --require-hashes -r requirements-prod.txt  # Install dependencies for import analysis
   script:
     # Run pylint with detailed analysis
     - pylint openssl_encrypt/ --output-format=json:pylint-report.json,text:pylint-report.txt,colorized || true
@@ -199,7 +271,7 @@ type-checking:
   image: python:3.13
   before_script:
     - pip install mypy types-PyYAML types-requests
-    - pip install -r requirements-prod.txt  # Install dependencies for type checking
+    - pip install --require-hashes -r requirements-prod.txt  # Install dependencies for type checking
   script:
     # Run mypy type checking
     - mypy openssl_encrypt/ --config-file mypy.ini --txt-report mypy-report --html-report mypy-html || true
@@ -320,25 +392,39 @@ test:
   variables:
     PQC_QUIET: "true"  # Suppress PQC module initialization messages
   before_script:
-    - pip install -r requirements.txt --break-system-packages
+    - pip install --require-hashes -r requirements-prod.txt --break-system-packages
     - pip install setuptools pytest-xdist pytest-cov --break-system-packages  # Provides pkg_resources, parallel testing, and coverage
-    # Build Threefish Rust extension
-    - apt-get update && apt-get install -y --no-install-recommends cargo patchelf
-    - pip install maturin --break-system-packages
-    - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && cd ..
+    # Generate openssl_encrypt/version.py from its template — it is gitignored,
+    # and show-version-file (total-json tests) fails without it (gitlab#273)
+    - python3 setup.py --version >/dev/null
+    # Build Threefish Rust extension; gnupg so the real-gpg integration tests
+    # run instead of skipping (gitlab#272)
+    - apt-get update && apt-get install -y --no-install-recommends cargo patchelf gnupg g++
+    # gitlab#373/#378: same pin as flatpak/requirements-flatpak-build.txt (checked by test_flatpak_pin_consistency)
+    - pip install maturin==1.16.0 --break-system-packages
+    - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release --locked && cd ..
     - pip install threefish_native/target/wheels/*.whl --break-system-packages
   script:
-    - python3 -m pytest openssl_encrypt/unittests/ -n auto --dist=worksteal -v --durations=20 --cov=openssl_encrypt --cov-report=term --cov-report=html --cov-report=xml
+    - python3 -m pytest openssl_encrypt/unittests/ -n auto --dist=worksteal -v --durations=20 --junitxml=junit.xml --cov=openssl_encrypt --cov-report=term --cov-report=html --cov-report=xml
   artifacts:
+    when: always  # junit is most valuable when tests FAILED
     reports:
+      junit: junit.xml
       coverage_report:
         coverage_format: cobertura
         path: coverage.xml
     paths:
+      - junit.xml
       - htmlcov/
       - coverage.xml
     expire_in: 1 week
   rules:
+    # gitlab#345: ci/* scratch branches are the remote test executor for the
+    # TDD baseline/after comparison (scripts/ci_test_run.py pushes a candidate
+    # commit there, polls this job and diffs its junit against a baseline).
+    # Automatic and blocking, so the pipeline verdict IS the test verdict.
+    - if: $CI_COMMIT_BRANCH =~ /^ci\/.*/
+      allow_failure: false
     # Manual, non-blocking unit tests on the development feature branches:
     # available via the pipeline "play" button, never automatic and never
     # required (GitLab `when: manual` + `allow_failure`). Matches both
@@ -358,28 +444,38 @@ test:
     - if: $CI_COMMIT_TAG && $DOCS_ONLY != "true"
   # Fallback configuration if the custom image is not available
   # This ensures the pipeline still works if the image hasn't been built yet
+  # gitlab#345: retry only on runner failures. A failing test suite is
+  # deterministic -- retrying it on script_failure burned up to three full
+  # ~35-minute attempts per pipeline (e.g. pipeline 4217) for the same result.
   retry:
     max: 2
     when:
       - runner_system_failure
-      - script_failure
 
 # Fallback test job that builds liboqs from scratch
 # This runs only if the main test job fails, typically due to missing image
 test-fallback:
   stage: test
+  # gitlab#412: without this, `when: on_failure` refers to every job of the
+  # earlier stages (a failed source-integrity-verify started this job on each
+  # push to a feature branch); with it, to the test job only.
+  needs: ["test"]
   image: python:3.13-slim
   tags:
     - high-cpu  # Use the runner with most cores for faster test execution
   variables:
     PQC_QUIET: "true"  # Suppress PQC module initialization messages
   before_script:
-    - pip install -r requirements.txt --break-system-packages
-    - pip install pytest pytest-xdist pytest-cov pytest-order setuptools --break-system-packages  # setuptools provides pkg_resources, parallel testing, and coverage
-    # Install dependencies for building liboqs and Threefish (Debian packages).
-    # glibc base so pip uses manylinux wheels for RandomX/whirlpool (matching
-    # dev/prod), keeping the fixture KDF output reproducible.
+    # Install dependencies for building liboqs and Threefish (Debian packages)
+    # BEFORE any pip install: RandomX/whirlpool-py311 ship no cp313 wheels, so
+    # pip builds their sdists from the prod lockfile and needs g++ (gitlab#291).
     - apt-get update && apt-get install -y --no-install-recommends git build-essential cmake ninja-build golang python3-dev libssl-dev pkg-config cargo patchelf
+    - pip install --require-hashes -r requirements-prod.txt --break-system-packages
+    - pip install pytest pytest-xdist pytest-cov pytest-order setuptools --break-system-packages  # setuptools provides pkg_resources, parallel testing, and coverage
+    # Generate openssl_encrypt/version.py from its template — it is gitignored,
+    # and show-version-file (total-json tests) fails without it (gitlab#273,
+    # gitlab#292: the test job gained this step, test-fallback never did)
+    - python3 setup.py --version >/dev/null
     # Clone liboqs at the pinned commit and verify it (gitlab#252, F31): the
     # clone was previously floating on the upstream default branch.
     - git clone --recurse-submodules --branch "$LIBOQS_VERSION" https://github.com/open-quantum-safe/liboqs.git
@@ -395,8 +491,9 @@ test-fallback:
     # Install liboqs Python bindings from the pinned commit (gitlab#252, F33)
     - pip install --user git+https://github.com/open-quantum-safe/liboqs-python.git@$LIBOQS_PYTHON_COMMIT
     # Build Threefish Rust extension
-    - pip install maturin --break-system-packages
-    - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release && cd ..
+    # gitlab#373/#378: same pin as flatpak/requirements-flatpak-build.txt (checked by test_flatpak_pin_consistency)
+    - pip install maturin==1.16.0 --break-system-packages
+    - cd threefish_native && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 maturin build --release --locked && cd ..
     - pip install threefish_native/target/wheels/*.whl --break-system-packages
   script:
     - python3 -m pytest openssl_encrypt/unittests/ -n auto --dist=worksteal -v --durations=20 --cov=openssl_encrypt --cov-report=term --cov-report=html --cov-report=xml
@@ -522,7 +619,10 @@ mirror-github:
       when: manual
       allow_failure: true
 
-# ==================== Flatpak Build Jobs ====================
+# ==================== Flatpak Build Jobs (CLI-only app) ====================
+# Revived after the two-app Flatpak split (docs/flatpak-two-app-split.md P2):
+# this repo builds the CLI-only Flatpak under com.opensslencrypt.OpenSSLEncrypt.
+# No Flutter step - the desktop GUI is its own app built from openssl_encrypt_gui.
 
 flatpak-build:
   stage: build
@@ -541,11 +641,7 @@ flatpak-build:
         - flatpak/repo/
       policy: push
   before_script:
-    - dnf install -y flatpak flatpak-builder git xz unzip which
-    - dnf install -y clang cmake ninja-build gtk3-devel
-    - git clone https://github.com/flutter/flutter.git -b stable --depth 1 /opt/flutter
-    - export PATH="$PATH:/opt/flutter/bin"
-    - flutter precache --linux
+    - dnf install -y flatpak flatpak-builder git xz which python3
     - flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
     - flatpak install -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
     - flatpak install -y flathub org.freedesktop.Sdk.Extension.rust-stable//24.08
@@ -553,12 +649,8 @@ flatpak-build:
     # Extract version from setup.py to use as flatpak branch
     - export FLATPAK_BRANCH=$(grep '^VERSION = ' setup.py | cut -d '"' -f 2)
     - echo "Using version from setup.py as flatpak branch - $FLATPAK_BRANCH"
-    - cd desktop_gui
-    - flutter pub get
-    - flutter build linux --release
-    - cd ..
     - cd flatpak
-    - ./build-flatpak.sh --build-flutter
+    - ./build-flatpak.sh
   rules:
     - if: $CI_COMMIT_BRANCH =~ /^releases\//
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/
@@ -570,13 +662,8 @@ flatpak-build:clean:
     # Extract version from setup.py to use as flatpak branch
     - export FLATPAK_BRANCH=$(grep '^VERSION = ' setup.py | cut -d '"' -f 2)
     - echo "Using version from setup.py as flatpak branch - $FLATPAK_BRANCH"
-    - cd desktop_gui
-    - flutter clean
-    - flutter pub get
-    - flutter build linux --release
-    - cd ..
     - cd flatpak
-    - ./build-flatpak.sh --build-flutter --force
+    - ./build-flatpak.sh --force
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+/
       when: manual
@@ -585,7 +672,7 @@ flatpak-build:clean:
       when: manual
       allow_failure: true
 
-# ==================== Flatpak Publish Jobs ====================
+# ==================== Flatpak Publish Jobs (CLI-only app) ====================
 
 flatpak-publish:
   stage: publish
@@ -647,24 +734,11 @@ flatpak-publish:
 flatpak-publish:clean:
   extends: flatpak-publish
   needs: []
-  before_script:
-    - dnf install -y flatpak flatpak-builder ostree gnupg2 rsync git clang cmake ninja-build gtk3-devel unzip which
-    - git clone https://github.com/flutter/flutter.git -b stable --depth 1 /opt/flutter
-    - export PATH="$PATH:/opt/flutter/bin"
-    - flutter precache --linux
-    - flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-    - flatpak install -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
-    - flatpak install -y flathub org.freedesktop.Sdk.Extension.rust-stable//24.08
-    - echo "$FLATPAK_GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
   script:
     # Extract version from setup.py to use as flatpak branch
     - FLATPAK_BRANCH=$(grep '^VERSION = ' setup.py | cut -d '"' -f 2)
     - 'echo "Using version from setup.py as flatpak branch: $FLATPAK_BRANCH"'
-    - cd desktop_gui
-    - flutter clean
-    - flutter pub get
-    - flutter build linux --release
-    - cd ../flatpak
+    - cd flatpak
     - rm -rf build-dir .flatpak-builder
     - flatpak-builder --disable-rofiles-fuse --repo="$LOCAL_REPO" --gpg-sign="$FLATPAK_GPG_KEY_ID" --default-branch="$FLATPAK_BRANCH" --force-clean build-dir com.opensslencrypt.OpenSSLEncrypt.json
     - ostree summary -u --repo="$LOCAL_REPO" --gpg-sign="$FLATPAK_GPG_KEY_ID"

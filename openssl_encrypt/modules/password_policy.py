@@ -12,12 +12,13 @@ import importlib.resources
 import math
 import os
 import re
+import stat
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .crypt_utils import eprint
+from .crypt_utils import eprint, sanitize_for_display
 
 # Import from local modules
 try:
@@ -39,6 +40,33 @@ try:
 except ImportError:  # pragma: no cover - exercised via the heuristic fallback tests
     _zxcvbn = None
     _HAVE_ZXCVBN = False
+
+# gitlab#351: a word list is user input. It is read as bytes with a bound; the
+# largest lists in common use (rockyou, about 134 MiB) stay well inside it.
+MAX_PASSWORD_LIST_BYTES = 256 * 1024 * 1024
+# ... and the number of entries bounds the memory the digests take (each entry
+# costs roughly 100 bytes in the set); rockyou has about 14.3 million.
+MAX_PASSWORD_LIST_ENTRIES = 20_000_000
+
+# gitlab#351: whether a word list has to be a regular file. The 1.5 line
+# refuses anything else. The 1.4 line reads a pipe (``<(...)``, /dev/stdin) as
+# release 1.4.9 did, within the bounds above.
+PASSWORD_LIST_MUST_BE_REGULAR = False
+
+# gitlab#351: what happens when the list named with --custom-password-list
+# cannot be used. On the 1.5 line the check the user asked for is not replaced
+# by another one without a word: the run is refused. The 1.4 line keeps the
+# behaviour of release 1.4.9 (the default lists are used) and says so.
+CUSTOM_PASSWORD_LIST_MUST_LOAD = False
+
+_NOTES_PRINTED: set = set()
+
+
+def _note_once(text: str) -> None:
+    """Print a policy note on stderr once per process."""
+    if text not in _NOTES_PRINTED:
+        _NOTES_PRINTED.add(text)
+        eprint(text)
 
 
 class PasswordPolicy:
@@ -70,13 +98,13 @@ class PasswordPolicy:
     def __init__(
         self,
         policy_level: str = "standard",
-        min_length: int = 12,
-        require_lowercase: bool = True,
-        require_uppercase: bool = True,
-        require_digits: bool = True,
-        require_special: bool = True,
-        min_entropy: float = ENTROPY_MODERATE,
-        check_common_passwords: bool = True,
+        min_length: Optional[int] = None,
+        require_lowercase: Optional[bool] = None,
+        require_uppercase: Optional[bool] = None,
+        require_digits: Optional[bool] = None,
+        require_special: Optional[bool] = None,
+        min_entropy: Optional[float] = None,
+        check_common_passwords: Optional[bool] = None,
         common_passwords_path: Optional[str] = None,
         strict_strength: bool = False,
     ):
@@ -97,22 +125,88 @@ class PasswordPolicy:
                 of the raw search-space entropy. Enabled automatically for the
                 ``paranoid`` level; can be forced on for any level.
         """
-        # Apply predefined policy level if specified
+        # Baseline: the predefined level (or the historical defaults when no
+        # level is given), then the caller's EXPLICIT overrides on top.
+        # gitlab#322: the overrides used to be applied only when no level was
+        # set -- which never happened -- so --min-password-length,
+        # --min-password-entropy and --disable-common-password-check were
+        # accepted by every CLI and silently discarded.
+        self.loosened: List[str] = []
         if policy_level:
             self._apply_policy_level(policy_level)
         else:
-            # Use provided parameters
+            self.min_length = 12
+            self.require_lowercase = True
+            self.require_uppercase = True
+            self.require_digits = True
+            self.require_special = True
+            self.min_entropy = self.ENTROPY_MODERATE
+            self.check_common_passwords = True
+        _level = {
+            "min_length": self.min_length,
+            "min_entropy": self.min_entropy,
+            "check_common_passwords": self.check_common_passwords,
+            "require_lowercase": self.require_lowercase,
+            "require_uppercase": self.require_uppercase,
+            "require_digits": self.require_digits,
+            "require_special": self.require_special,
+        }
+        if min_length is not None:
             self.min_length = min_length
+        if require_lowercase is not None:
             self.require_lowercase = require_lowercase
+        if require_uppercase is not None:
             self.require_uppercase = require_uppercase
+        if require_digits is not None:
             self.require_digits = require_digits
+        if require_special is not None:
             self.require_special = require_special
+        if min_entropy is not None:
             self.min_entropy = min_entropy
+        if check_common_passwords is not None:
             self.check_common_passwords = check_common_passwords
 
         # strict_strength may already be set by the policy level (paranoid). An
         # explicit True from the caller can only tighten, never loosen it.
         self.strict_strength = getattr(self, "strict_strength", False) or strict_strength
+
+        # gitlab#351: an override may only be noticed when it WEAKENS the
+        # selected level; a silent "paranoid" with a minimum length of 1 is
+        # no paranoid policy. Numbers and option names only - never anything
+        # about a password.
+        _name = policy_level or "default"
+        try:
+            if self.min_length < _level["min_length"]:
+                self.loosened.append(
+                    f"minimum length {self.min_length} instead of {_level['min_length']}"
+                )
+            if self.min_entropy < _level["min_entropy"]:
+                self.loosened.append(
+                    f"minimum entropy {self.min_entropy:g} instead of {_level['min_entropy']:g} bits"
+                )
+        except (TypeError, ValueError):
+            pass
+        if _level["check_common_passwords"] and not self.check_common_passwords:
+            self.loosened.append("common-password check switched off")
+        for _attr, _label in (
+            ("require_lowercase", "lowercase letters"),
+            ("require_uppercase", "uppercase letters"),
+            ("require_digits", "digits"),
+            ("require_special", "special characters"),
+        ):
+            if _level[_attr] and not getattr(self, _attr):
+                self.loosened.append(f"{_label} not required")
+        if self.loosened:
+            _note_once(
+                f"Note: password policy weaker than its level '{_name}': "
+                + "; ".join(self.loosened)
+                + "."
+            )
+        if common_passwords_path and not self.check_common_passwords:
+            _note_once(
+                "Note: the custom common-password list is not used: the common-password "
+                f"check is off at policy level '{_name}' or was switched off."
+            )
 
         # Initialize common password checking if enabled
         self.common_password_checker = None
@@ -384,13 +478,34 @@ class CommonPasswordChecker:
         self.loaded_at_least_one = False
 
         # Try to load passwords from custom path if provided
-        if custom_path and os.path.exists(custom_path):
-            self._load_password_list(custom_path)
+        custom_loaded = False
+        if custom_path:
+            custom_loaded = self._load_password_list(custom_path)
+            if not custom_loaded:
+                shown = sanitize_for_display(str(custom_path))
+                if CUSTOM_PASSWORD_LIST_MUST_LOAD:
+                    # the reason was printed by _load_password_list
+                    eprint(
+                        f"Error: the custom common-password list {shown} cannot be used; "
+                        "refusing to check the password against other lists instead."
+                    )
+                    raise ValidationError("custom common-password list cannot be used")
+                eprint(
+                    f"WARNING: the custom common-password list {shown} is not used; the "
+                    "default lists are used instead. (Release 1.5.0 refuses this.)"
+                )
+        if custom_loaded:
             # #97: custom + embedded is intentional. The old code reached
             # the embedded list only through a forgotten loaded_at_least_one
             # flag; load it explicitly so the semantics are by design, not
             # by accident.
             self._load_embedded_passwords()
+            # gitlab#405 (review): ... and the default lists as well. With a
+            # custom list they used to be skipped, so a one-line custom list
+            # made the check accept what it refuses without the option.
+            for path in self.DEFAULT_PATHS:
+                if os.path.exists(path):
+                    self._load_password_list(path)
             self.loaded_at_least_one = True
         else:
             # Try all default paths
@@ -404,23 +519,168 @@ class CommonPasswordChecker:
                 self._load_embedded_passwords()
                 self.loaded_at_least_one = True
 
-    def _load_password_list(self, path: str) -> None:
+    #: Longest line of a word list that is looked at; longer ones are dropped
+    #: (no password policy accepts or needs a multi-kilobyte "common password").
+    MAX_LIST_LINE_BYTES = 4096
+
+    #: Lists already read in this process, by path as given: the digests, or
+    #: ``None`` for a source that is not a regular file and could not be used.
+    #: One run builds the policy several times (second password, main
+    #: password, keystore password); a pipe can be read only once and must
+    #: apply to every one of those checks (gitlab#351).
+    _LOADED_LISTS: dict = {}
+
+    @classmethod
+    def _list_lines(cls, handle, limit: int, counter: Optional[list] = None):
+        """Yield the lines of a word list read as bytes, with a size bound.
+
+        Lines end at LF, CR or CRLF, as they did when the list was read in
+        text mode. The file is read in blocks and only the new block is
+        scanned, so a list without any line ending is neither one unbounded
+        read nor copied over and over; a line longer than
+        :attr:`MAX_LIST_LINE_BYTES` is dropped.
+
+        Args:
+            handle: The list, opened in binary mode.
+            limit: Most bytes that may be read.
+            counter: If given, a one-element list that receives the number of
+                bytes read.
+
+        Yields:
+            One line (bytes, without its line ending) at a time.
+
+        Raises:
+            ValueError: The list is larger than ``limit`` bytes.
+        """
+        seen = 0
+        carry = b""
+        dropping = False  # inside a line that already exceeded the bound
+        after_cr = False  # the previous block ended in CR: a leading LF belongs to it
+        longest = cls.MAX_LIST_LINE_BYTES
+        while True:
+            block = handle.read(1024 * 1024)
+            if not block:
+                break
+            seen += len(block)
+            if counter is not None:
+                counter[0] = seen
+            if seen > limit:
+                raise ValueError(f"larger than {limit} bytes")
+            if after_cr and block.startswith(b"\n"):
+                block = block[1:]
+            after_cr = block.endswith(b"\r")
+            pieces = block.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+            last = pieces.pop()
+            if pieces:
+                # the first piece completes the line carried over
+                if not dropping and len(carry) + len(pieces[0]) <= longest:
+                    yield carry + pieces[0]
+                carry = b""
+                dropping = False
+                for piece in pieces[1:]:
+                    if len(piece) <= longest:
+                        yield piece
+            if dropping:
+                continue
+            if len(carry) + len(last) > longest:
+                carry = b""
+                dropping = True
+            else:
+                carry += last
+        if carry and not dropping:
+            yield carry
+
+    def _load_password_list(self, path: str) -> bool:
         """
         Load common passwords from a file.
 
+        The file is read as bytes, with a size bound and a bound on the number
+        of entries. A line that is no UTF-8 text is skipped rather than
+        "repaired": dropping its undecodable bytes would store a different
+        password than the list contains (gitlab#351). Where
+        :data:`PASSWORD_LIST_MUST_BE_REGULAR` is set the list has to be a
+        regular file; otherwise a pipe is read as before, within the bounds.
+        A list is read once per process (see :attr:`_LOADED_LISTS`).
+
         Args:
             path: Path to the password file
+
+        Returns:
+            bool: True when the file was read to its end.
         """
+        # A regular file is identified by what it is now, so a list that was
+        # rewritten is read again; anything else can be read only once.
+        key = (str(path),)
         try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    password = line.strip()
+            before = os.stat(path)
+            if stat.S_ISREG(before.st_mode):
+                key += (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        except OSError:
+            pass
+        if key in self._LOADED_LISTS:
+            cached = self._LOADED_LISTS[key]
+            if cached is None:
+                eprint(
+                    "Warning: Could not load common password list from "
+                    f"{sanitize_for_display(str(path))}: it could be read only once and "
+                    "gave no list"
+                )
+                return False
+            self._take(cached)
+            return True
+        hashes = set()
+        regular = True
+        try:
+            flags = os.O_RDONLY
+            if PASSWORD_LIST_MUST_BE_REGULAR:
+                # non-blocking: a FIFO in place of the list must not hang the run
+                flags |= getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags)
+            with os.fdopen(fd, "rb") as f:
+                size = os.fstat(f.fileno())
+                regular = stat.S_ISREG(size.st_mode)
+                if PASSWORD_LIST_MUST_BE_REGULAR and not regular:
+                    raise ValueError("not a regular file")
+                if regular and size.st_size > MAX_PASSWORD_LIST_BYTES:
+                    raise ValueError(f"larger than {MAX_PASSWORD_LIST_BYTES} bytes")
+                counter = [0]
+                for raw in self._list_lines(f, MAX_PASSWORD_LIST_BYTES, counter):
+                    try:
+                        password = raw.decode("utf-8").strip()
+                    except UnicodeDecodeError:
+                        continue
                     if password and len(password) >= 6:  # Only store reasonably sized passwords
                         # Store SHA-256 hash of the password to save memory
-                        self.password_hashes.add(hashlib.sha256(password.encode("utf-8")).digest())
+                        hashes.add(hashlib.sha256(password.encode("utf-8")).digest())
+                        if len(hashes) > MAX_PASSWORD_LIST_ENTRIES:
+                            raise ValueError(f"more than {MAX_PASSWORD_LIST_ENTRIES} entries")
+                if not regular and counter[0] == 0:
+                    # a pipe that was already drained, or that nobody wrote to:
+                    # "loaded, no entries" would silently switch the list off
+                    raise ValueError("it gave no data")
         except Exception as e:
             # Don't raise exception if loading fails - just continue with what we have
-            eprint(f"Warning: Could not load common password list from {path}: {e}")
+            eprint(
+                "Warning: Could not load common password list from "
+                f"{sanitize_for_display(str(path))}: {sanitize_for_display(str(e))}"
+            )
+            if not regular:
+                # it cannot be read again; opening it once more could block
+                self._LOADED_LISTS[key] = None
+            return False
+        self._LOADED_LISTS[key] = frozenset(hashes) if len(hashes) < 100000 else hashes
+        self._take(self._LOADED_LISTS[key])
+        return True
+
+    def _take(self, hashes) -> None:
+        """Add an already loaded list to this checker without copying a large one."""
+        if self.password_hashes or isinstance(hashes, frozenset):
+            self.password_hashes.update(hashes)
+        else:
+            # A large list is shared, not copied. What later gets added to it
+            # (other lists, the embedded baseline) only ever adds passwords
+            # that every checker treats as common anyway.
+            self.password_hashes = hashes
 
     def _load_embedded_passwords(self) -> None:
         """Load the embedded password list."""
@@ -449,7 +709,12 @@ class CommonPasswordChecker:
             return False
 
         # Check if the password hash is in our set
-        password_hash = hashlib.sha256(password.encode("utf-8")).digest()
+        try:
+            password_hash = hashlib.sha256(password.encode("utf-8")).digest()
+        except UnicodeEncodeError:
+            # not text (e.g. bytes carried as lone surrogates): no list of
+            # UTF-8 words can contain it
+            return False
         return password_hash in self.password_hashes
 
 
@@ -788,3 +1053,122 @@ if __name__ == "__main__":
 
     eprint("\nDetailed feedback:")
     eprint(policy.generate_feedback(args.password))
+
+
+#: gitlab#351: whether a NEW second, keystore, keystore-key or USB master
+#: password that fails the policy is refused (the 1.5 line) or only warned
+#: about (the 1.4 line, where scripts that set such passwords keep working).
+ENFORCE_ADDITIONAL_PASSWORD_POLICY = False
+
+
+def policy_from_args(args) -> "PasswordPolicy":
+    """Build the policy the password-policy options of a command line select.
+
+    Options a command does not define (or that hold something else than the
+    option's type, e.g. a stand-in object in a test) are left at the level's
+    value, so the same builder serves every command.
+
+    Args:
+        args: A parsed command line (any object with optional attributes).
+
+    Returns:
+        The selected :class:`PasswordPolicy`; the standard one without options.
+
+    Raises:
+        ValidationError: A custom common-password list that must load cannot be used.
+    """
+
+    def option(name, kinds):
+        value = getattr(args, name, None)
+        if isinstance(value, bool) and bool not in kinds:
+            return None
+        return value if isinstance(value, kinds) else None
+
+    params = {}
+    min_length = option("min_password_length", (int,))
+    if min_length is not None:
+        params["min_length"] = min_length
+    min_entropy = option("min_password_entropy", (int, float))
+    if min_entropy is not None:
+        params["min_entropy"] = min_entropy
+    params["strict_strength"] = option("strict_strength", (bool,)) is True
+    if option("disable_common_password_check", (bool,)) is True:
+        params["check_common_passwords"] = False
+    custom_list = option("custom_password_list", (str,))
+    if custom_list:
+        params["common_passwords_path"] = custom_list
+    level = option("password_policy", (str,)) or "standard"
+    return PasswordPolicy(policy_level=level, **params)
+
+
+def check_additional_new_password(
+    password,
+    what: str,
+    force: bool = False,
+    policy: Optional["PasswordPolicy"] = None,
+    quiet: bool = False,
+    args=None,
+) -> bool:
+    """Check a NEW password other than the main encryption password (gitlab#351).
+
+    For passwords that will protect newly written data: the hidden-header
+    second password on encrypt, a keystore password on creation or change, a
+    separate keystore key password, the USB master password. Never call it for
+    a password that opens existing data.
+
+    Only canned policy text is printed; the password and its strength figure
+    never are.
+
+    Args:
+        password: The candidate (``str``, ``bytes`` or ``bytearray``).
+        what: Name used in messages, e.g. ``"Keystore password"``.
+        force: The user passed ``--force-password``.
+        policy: Policy to apply; when omitted, the one ``args`` selects, else
+            the standard policy.
+        quiet: Suppress the warning in warn-only mode. A refusal is always printed.
+        args: Parsed command line whose policy options select the policy
+            (see :func:`policy_from_args`). It is only looked at when the
+            password is not forced, so ``--force-password`` never depends on
+            a policy option being usable.
+
+    Returns:
+        True when the caller may continue: the password meets the policy, it
+        is forced, or this line only warns. False when the caller must stop.
+    """
+    if force:
+        return True
+    if isinstance(password, (bytes, bytearray)):
+        text = bytes(password).decode("utf-8", "surrogateescape")
+    else:
+        text = str(password)
+    try:
+        if policy is None:
+            policy = policy_from_args(args) if args is not None else PasswordPolicy("standard")
+    except ValidationError:
+        # the selected policy cannot be built (its reason is already printed)
+        eprint(f"{what} validation failed: the password policy cannot be applied")
+        eprint("Use --force-password to bypass validation (not recommended)")
+        return False
+    try:
+        valid, messages = policy.validate_password(text, quiet=True)
+    except Exception:  # noqa: BLE001 - never the exception text: it can quote the password
+        # e.g. a password that is not text (arbitrary bytes from a descriptor)
+        valid = False
+        messages = ["Password is not valid text and cannot be checked against the policy"]
+    if valid:
+        return True
+    informational = ("Password strength:", "Password weakness:")
+    reasons = [msg for msg in messages or [] if not msg.startswith(informational)]
+    if ENFORCE_ADDITIONAL_PASSWORD_POLICY:
+        for msg in reasons:
+            eprint(f"{what} validation failed: {msg}")
+        eprint("Use --force-password to bypass validation (not recommended)")
+        return False
+    if not quiet:
+        for msg in reasons:
+            eprint(f"Warning: {what} is weak: {msg}")
+        eprint(
+            f"Warning: {what} does not meet the password policy. This release continues; "
+            "the 1.5 line refuses such a password unless --force-password is given."
+        )
+    return True

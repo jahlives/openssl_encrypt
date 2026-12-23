@@ -103,7 +103,17 @@ encrypted with such a value stay decryptable.
 
 ```bash
 openssl-encrypt list-recovery -i secret.enc --json
-#   -> {"slots": [{"id": ..., "type": ..., "key_id": ...}]}
+#   -> {"metadata_authenticated": false,
+#       "slots": [{"id": ..., "type": ..., "key_id": ...,
+#                  "threshold": ..., "num_shares": ...}]}
+#
+# metadata_authenticated is always false: the listing is credential-free and
+# everything in it comes from the unauthenticated plaintext header — a
+# consumer must not take destructive advice (e.g. discarding surplus share
+# files) from it (gitlab#280). threshold/num_shares appear only on shamir
+# slots. The slot list is capped at the format's 32-slot bound; a capped
+# document additionally carries "truncated": true (gitlab#279). All fields
+# are declared in the capabilities manifest json_fields.
 
 # A generated code is never written to stdout or stderr in JSON mode — it
 # unwraps the file's key. Name a destination; it is created 0600 and the
@@ -121,6 +131,25 @@ one-time terminal display rather than adding to it.
 > (`recovery_credentials=[{"type": "pqc", "public_key": ..., "kem_algorithm": ...}]`
 > and `decrypt_file(recovery_private_key=...)`); CLI flags for it are a planned
 > follow-up.
+
+### `list-recovery` and shamir slots from 1.5.x files (gitlab#278)
+
+Shamir slots cannot be created on this line, but files authored on 1.5.x
+are listable here. For `type: "shamir"` slots, `list-recovery` reports two
+OPTIONAL extra fields in `--json` — `threshold` and `num_shares` — and
+renders a `(2 of 3)` suffix in the human view. They are surfaced only when
+the header values validate as ints with `2 <= K <= N <= 255` (the 1.5.x
+creation invariant); malformed values are omitted, never echoed. For such
+slots `key_id` is the share-set UUID stamped on the 1.5.x share files (when
+the authoring version recorded one — earlier 1.5.x dev builds did not, and
+those slots list `key_id` as `null`), so multiple share sets stay
+distinguishable.
+
+Everything `list-recovery` reports comes from the **unauthenticated**
+plaintext header: the slot set (including K-of-N) is MAC-bound to the DEK
+and verified only when the file is actually decrypted. Do not discard
+share files based on the listing alone — a tampered header could
+under-report N.
 
 ## Python API
 

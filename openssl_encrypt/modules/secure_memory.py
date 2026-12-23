@@ -18,7 +18,7 @@ import secrets
 import sys
 import time
 
-from .crypt_utils import eprint, prompt_and_read
+from .crypt_utils import eprint, prompt_and_read, prompt_password
 
 
 def get_memory_page_size():
@@ -221,7 +221,7 @@ def secure_memzero(data, full_verification=True, strict=False):
         try:
             scratch = bytearray(data.encode("utf-8") if isinstance(data, str) else data)
             scratch[:] = bytearray(len(scratch))
-        except BaseException:
+        except Exception:
             pass
         return False
 
@@ -229,12 +229,23 @@ def secure_memzero(data, full_verification=True, strict=False):
     # writable memoryview, and SecureBytes (a bytearray subclass) all land here
     # and are zeroed in the caller's own storage, then verified. A readonly
     # memoryview - or any buffer that rejects slice assignment - raises and is
-    # reported as a FAILED wipe rather than a false success.
+    # reported as a FAILED wipe rather than a false success. Only Exception
+    # (BufferError is one) is swallowed: a KeyboardInterrupt / SystemExit
+    # raised inside the wipe must propagate, not be eaten (gitlab#379) -- but
+    # THIS buffer's wipe is completed first, so a Ctrl-C cannot leave it half
+    # zeroed. The caller's later wipes in the same finally are deliberately
+    # sacrificed so the interrupt is honoured (review; archive.py pattern).
     if isinstance(data, (bytearray, memoryview)):
         try:
             data[:] = bytearray(len(data))
             return verify_memory_zeroed(data, full_check=full_verification)
-        except BaseException:
+        except (KeyboardInterrupt, SystemExit):
+            try:
+                data[:] = bytearray(len(data))
+            except Exception:
+                pass
+            raise
+        except Exception:
             return False
 
     # #79/#80: anything still here is not None, not bytes/str, and not a
@@ -255,7 +266,7 @@ def secure_memzero(data, full_verification=True, strict=False):
     try:
         scratch = bytearray(bytes(data))
         scratch[:] = bytearray(len(scratch))
-    except BaseException:
+    except Exception:
         pass
     return False
 
@@ -320,10 +331,11 @@ class SecureMemoryAllocator:
         self.has_minherit = False
         self.supports_madv_dontdump = False
 
-        # Debug mode (disabled by default)
-        self.debug_mode = (
-            os.environ.get("DEBUG") == "1" or os.environ.get("PYTEST_CURRENT_TEST") is not None
-        )
+        # Debug mode (disabled by default): only an explicit --debug
+        # (crypt_errors.set_debug_mode); never a DEBUG env var (gitlab#343).
+        from .crypt_errors import get_debug_mode
+
+        self.debug_mode = get_debug_mode()
         self.quiet = not self.debug_mode  # Quiet mode is the opposite of debug mode
 
         # Memory-locking status, surfaced to callers regardless of debug mode
@@ -820,14 +832,16 @@ class SecureMemoryAllocator:
             None,
         )
         if index is not None:
-            # Get container size before unlocking for tracking
+            # Get container size for tracking
             container_size = len(secure_container)
 
-            # Unlock memory
-            unlock_success = self._try_unlock_memory(secure_container)
-
-            # Securely zero memory and verify
+            # Securely zero memory and verify FIRST, while the pages are still
+            # locked: munlock-ing before the wipe opens a window in which the
+            # still-populated buffer may be paged out to swap (gitlab#329).
             zero_success = secure_memzero(secure_container)
+
+            # Unlock memory (the buffer is already zero at this point)
+            unlock_success = self._try_unlock_memory(secure_container)
 
             # Update allocation tracking (remove by index found via identity)
             del self.allocated_blocks[index]
@@ -1186,7 +1200,7 @@ def secure_input(prompt="Enter sensitive data: ", echo=False):
         if echo:
             user_input = prompt_and_read(prompt)
         else:
-            user_input = getpass.getpass(prompt)
+            user_input = prompt_password(prompt)
 
         # Copy the input to our secure buffer
         buffer.extend(user_input.encode())
@@ -1380,7 +1394,9 @@ def secure_erase_system_memory(trigger_gc=True, full_sweep=False):
         return True
 
     except Exception as e:
-        # Fail silently in production, log in debug mode
-        if os.environ.get("DEBUG") == "1":
+        # Fail silently in production, log only under an explicit --debug
+        from .crypt_errors import get_debug_mode
+
+        if get_debug_mode():
             eprint(f"Error in secure memory erasure: {str(e)}")
         return False

@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import zlib
 from enum import Enum
 from typing import Dict, List, Optional, Tuple, Union
@@ -505,6 +506,179 @@ class QRKeyDistribution:
             raise QRKeyError(f"Failed to parse multi-QR data: {e}")
 
 
+class QRImageTargetError(QRKeyError):
+    """A QR image path that must not be written (gitlab#417)."""
+
+
+def qr_image_paths(output_path: str, count: Optional[int]) -> List[str]:
+    """The file names a QR export writes.
+
+    Args:
+        output_path: The path that was asked for.
+        count: Number of parts of a multi-part export, ``None`` for one image.
+
+    Returns:
+        List[str]: One path per image, in order.
+    """
+    if count is None:
+        return [output_path]
+    base_path = os.path.splitext(output_path)[0]
+    return [f"{base_path}_part_{number:02d}.png" for number in range(1, count + 1)]
+
+
+def owner_only_is_enforceable() -> bool:
+    """Whether a new file can be restricted to its owner on this platform.
+
+    Returns:
+        bool: False on Windows without pywin32 (no DACL can be applied, so a
+        file inherits the permissions of its directory); True elsewhere.
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        from ..file_permissions import _HAS_WIN32
+    except ImportError:
+        from openssl_encrypt.modules.file_permissions import _HAS_WIN32
+    return bool(_HAS_WIN32)
+
+
+def _restrict_to_owner_on_windows(path: str) -> None:
+    """Apply the owner-only DACL to a file this module created (Windows).
+
+    Without pywin32 nothing can be applied; :func:`owner_only_is_enforceable`
+    tells callers so before they write private key material.
+
+    Args:
+        path: The file that was just created.
+    """
+    try:
+        from .. import file_permissions
+    except ImportError:
+        from openssl_encrypt.modules import file_permissions
+    if not getattr(file_permissions, "_HAS_WIN32", False):
+        return
+    dacl = file_permissions._build_dacl(file_permissions.PermissionLevel.OWNER_ONLY)
+    file_permissions._apply_dacl(str(path), dacl)
+
+
+def write_qr_image(image, path: str, private: bool = True) -> None:
+    """Write one QR image to a file this call creates (gitlab#417).
+
+    The image library opened the path like any file: with the mode the umask
+    leaves (world-readable as a rule), through a link at that name and over an
+    existing file. The image of a private export holds the key unencrypted.
+    The file is created exclusively and without following a link - owner-only
+    for a private payload, and never wider than the umask allows for a public
+    one - and the image is written to that descriptor. A failed write removes
+    the file again.
+
+    Args:
+        image: The PIL image.
+        path: The image path.
+        private: Whether the image holds private key material.
+
+    Raises:
+        QRImageTargetError: The path exists or cannot be created.
+        OSError: Writing fails.
+    """
+    shown = repr(str(path))
+    exists = QRImageTargetError(
+        f"{shown} already exists. A key image is never written over an existing file "
+        "or through a link: remove it or give another path."
+    )
+    # One exclusive, binary, no-follow create for every platform. (O_BINARY:
+    # on Windows a descriptor opened without it is in text mode until a file
+    # object puts it into binary mode; a PNG must never pass through that.)
+    flags = (
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        # the umask applies: it can only take bits away, so a private image
+        # is never wider than 0600 and a public one never wider than the
+        # user's own umask allows
+        descriptor = os.open(path, flags, 0o600 if private else 0o644)
+    except FileExistsError:
+        raise exists from None
+    except OSError as error:
+        # nothing was created by this call: nothing is removed
+        raise QRImageTargetError(
+            f"{shown} cannot be created: {error.strerror or type(error).__name__}"
+        ) from None
+    created = True  # from here on the file at ``path`` is this call's
+    if private and sys.platform == "win32":
+        # the mode bits mean nothing there: restrict the file by its DACL
+        try:
+            _restrict_to_owner_on_windows(path)
+        except BaseException:
+            try:
+                os.close(descriptor)
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            raise
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            image.save(handle, format="PNG")
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass  # not every file system syncs; the content is written
+    except BaseException:
+        if created:
+            try:
+                os.unlink(path)  # created by this call (exclusive create)
+            except OSError:
+                pass
+        raise
+
+
+def save_qr_images(qr_images, output_path: str, private: bool = True) -> List[str]:
+    """Write the image(s) of one export; nothing of it stays after a failure.
+
+    Args:
+        qr_images: One PIL image, or the list of parts of a multi-part export.
+        output_path: The path that was asked for.
+        private: Whether the images hold private key material.
+
+    Returns:
+        List[str]: The paths written, in order.
+
+    Raises:
+        QRImageTargetError: A target exists or cannot be created.
+        OSError: Writing fails.
+    """
+    multi = isinstance(qr_images, list)
+    images = qr_images if multi else [qr_images]
+    paths = qr_image_paths(output_path, len(images) if multi else None)
+    for target in paths:
+        if os.path.lexists(target):
+            raise QRImageTargetError(
+                f"{str(target)!r} already exists. A key image is never written over an "
+                "existing file or through a link: remove it or give another path."
+            )
+    written: List[str] = []
+    try:
+        for image, target in zip(images, paths):
+            write_qr_image(image, target, private)
+            written.append(target)
+    except BaseException:
+        for leftover in written:
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
+        raise
+    return written
+
+
 # Convenience functions for easy usage
 def create_key_qr(
     key_data: bytes,
@@ -527,19 +701,17 @@ def create_key_qr(
     qr_dist = QRKeyDistribution()
     qr_images = qr_dist.create_key_qr(key_data, key_name, format_type)
 
-    # Save if output path provided
+    # Save if output path provided. gitlab#417: the payload is treated as
+    # private key material (this helper cannot know better): each image is
+    # created exclusively, owner-only and without following a link.
     if output_path:
-        if isinstance(qr_images, list):
-            # Multi-QR: save with part numbers
-            base_path = os.path.splitext(output_path)[0]
-            for i, img in enumerate(qr_images, 1):
-                part_path = f"{base_path}_part_{i:02d}.png"
-                img.save(part_path)
-                logger.info(f"Saved QR part {i} to: {part_path}")
-        else:
-            # Single QR: save directly
-            qr_images.save(output_path)
-            logger.info(f"Saved QR code to: {output_path}")
+        if not owner_only_is_enforceable():
+            logger.warning(
+                "The QR image cannot be restricted to its owner on this system (Windows "
+                "without pywin32); it inherits the permissions of its directory."
+            )
+        for written in save_qr_images(qr_images, output_path, private=True):
+            logger.info(f"Saved QR code to: {written}")
 
     return qr_images
 

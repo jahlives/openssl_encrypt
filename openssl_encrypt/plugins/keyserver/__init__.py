@@ -24,6 +24,21 @@ Features:
 
 from .cache import KeyserverCache
 from .config import KeyserverConfig
-from .keyserver_plugin import KeyserverPlugin
 
 __all__ = ["KeyserverPlugin", "KeyserverConfig", "KeyserverCache"]
+
+
+def __getattr__(name):
+    """Expose ``KeyserverPlugin`` lazily (PEP 562).
+
+    gitlab#377: the network plugin pulls in ``requests``; resolving it on
+    first use keeps ``KeyserverConfig`` importable without that dependency,
+    so ``keyserver logout`` can always remove stored credentials.
+    ``from openssl_encrypt.plugins.keyserver import KeyserverPlugin`` still
+    raises ImportError when the dependency is missing.
+    """
+    if name == "KeyserverPlugin":
+        from .keyserver_plugin import KeyserverPlugin
+
+        return KeyserverPlugin
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

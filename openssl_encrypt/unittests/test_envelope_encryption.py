@@ -24,6 +24,7 @@ from openssl_encrypt.modules.crypt_core import decrypt_file, encrypt_file, rekey
 from openssl_encrypt.modules.envelope import (
     DEK_SIZE,
     envelope_aad,
+    generate_cascade_wrap_salt,
     generate_dek,
     unwrap_dek,
     unwrap_dek_cascade,
@@ -814,14 +815,15 @@ class TestEnvelopeCascadeWrap(unittest.TestCase):
     def test_cascade_wrap_roundtrip(self):
         kek = secrets.token_bytes(32)
         dek = bytes(generate_dek())
-        wrapped = wrap_dek_cascade(dek, kek, self.CHAIN)
-        self.assertEqual(bytes(unwrap_dek_cascade(wrapped, kek, self.CHAIN)), dek)
+        salt = generate_cascade_wrap_salt()
+        wrapped = wrap_dek_cascade(dek, kek, self.CHAIN, wrap_salt=salt)
+        self.assertEqual(bytes(unwrap_dek_cascade(wrapped, kek, self.CHAIN, wrap_salt=salt)), dek)
 
     def test_cascade_wrap_is_not_single_gcm(self):
         """Cascade wrap differs from (and is larger than) the 60-byte AES-GCM wrap."""
         kek = secrets.token_bytes(32)
         dek = bytes(generate_dek())
-        casc = wrap_dek_cascade(dek, kek, self.CHAIN)
+        casc = wrap_dek_cascade(dek, kek, self.CHAIN, wrap_salt=generate_cascade_wrap_salt())
         gcm = wrap_dek(dek, kek)
         self.assertNotEqual(casc, gcm)
         self.assertGreater(len(casc), len(gcm))  # multi-layer overhead
@@ -830,17 +832,19 @@ class TestEnvelopeCascadeWrap(unittest.TestCase):
     def test_cascade_wrap_wrong_kek_fails(self):
         kek = secrets.token_bytes(32)
         dek = bytes(generate_dek())
-        wrapped = wrap_dek_cascade(dek, kek, self.CHAIN)
+        salt = generate_cascade_wrap_salt()
+        wrapped = wrap_dek_cascade(dek, kek, self.CHAIN, wrap_salt=salt)
         with self.assertRaises(Exception):
-            unwrap_dek_cascade(wrapped, secrets.token_bytes(32), self.CHAIN)
+            unwrap_dek_cascade(wrapped, secrets.token_bytes(32), self.CHAIN, wrap_salt=salt)
 
     def test_cascade_wrap_wrong_chain_fails(self):
         """Unwrapping with a different chain must fail (chain is authenticated)."""
         kek = secrets.token_bytes(32)
         dek = bytes(generate_dek())
-        wrapped = wrap_dek_cascade(dek, kek, self.CHAIN)
+        salt = generate_cascade_wrap_salt()
+        wrapped = wrap_dek_cascade(dek, kek, self.CHAIN, wrap_salt=salt)
         with self.assertRaises(Exception):
-            unwrap_dek_cascade(wrapped, kek, ["chacha20-poly1305", "aes-256-gcm"])
+            unwrap_dek_cascade(wrapped, kek, ["chacha20-poly1305", "aes-256-gcm"], wrap_salt=salt)
 
     def test_cascade_envelope_file_uses_cascade_wrap(self):
         """An end-to-end cascade envelope file stores a cascade-wrapped DEK

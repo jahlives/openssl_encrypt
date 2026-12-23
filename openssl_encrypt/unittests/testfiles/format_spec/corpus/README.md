@@ -1,0 +1,3 @@
+Line-independent snapshots (taken from the 1.4.x tree on 2026-09-18) of the fixture-corpus and recovery-slot files that FORMAT.md §13 cites by path. The per-line corpora under ../../format_versions and ../../recovery_slots differ between the 1.4.x and 1.5.x trees; the published intermediate values belong to THESE copies. DO NOT regenerate.
+
+The key files next to the vectors (`../recipient_kem_private.bin`, `../recipient_kem_public.bin`, `../sender_sig_public.bin`) and the Shamir share files under `recovery_slots/` are PUBLISHED TEST KEYS: they protect nothing and must never be reused for anything.

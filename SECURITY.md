@@ -226,6 +226,391 @@ relevant.
 
 ## Security Advisories
 
+### ADVISORY 2026-69: Recipient Mode Used Identities of Other Algorithms as ML-KEM-768 / ML-DSA-65 — a File Its Recipient Cannot Decrypt, and a Key of the Wrong Length Passed to the Native Library — Resolved
+
+**Severity:** Medium · **CWE-1287** (Improper Validation of Specified Type of Input), **CWE-130** (Improper Handling of Length Parameter Inconsistency)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `identity create` accepts ML-KEM-512/768/1024 and ML-DSA-44/65/87, but `encrypt --for-identity` used every recipient key as an ML-KEM-768 key and every signing key as an ML-DSA-65 key without checking. Measured on 1.4.9: with an ML-KEM-512 recipient the command exits 0 and the file cannot be decrypted by that recipient; with an ML-DSA-44 signer the file's signature never verifies; ML-KEM-1024 and ML-DSA-87 identities fail with an unrelated error and no file.
+
+**Impact:** a file encrypted only for ML-KEM-512 recipients is lost if the plaintext is not kept (for example with `--shred`). The 800-byte key was handed to an encapsulation routine that expects 1184 bytes; what the native library reads beyond the key was not examined. Confidentiality towards third parties was not found to be affected.
+
+**Fixed in 1.4.10 / 1.5.0:** a recipient that is not ML-KEM-768 or a signer that is not ML-DSA-65 is refused before anything is read or written; key, ciphertext and signature lengths are compared with the algorithm's before every call into the native library. Files written by earlier releases decrypt as before for their ML-KEM-768 recipients.
+
+**Mitigation for existing installs:** upgrade to 1.4.10. Use identities created with the default algorithms for file encryption; re-encrypt, from the plaintext, files that were written for an ML-KEM-512 recipient.
+
+**Disclosure:** tracked as gitlab#427 / GHSA-6m45-mw4r-hhcf, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while running the documentation examples.
+
+### ADVISORY 2026-68: Encoding Errors Showed a Byte of the Password and Its Position — Resolved
+
+**Severity:** Low · **CWE-209** (Generation of Error Message Containing Sensitive Information)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** a password containing a byte that is not valid in the locale's encoding — read from `--password-file`, `--password-fd`, the environment or the prompt — ended in an error text or traceback of the form "can't decode byte 0xe4 in position 4".
+
+**Impact:** one byte of the password and its position reach the terminal, a log or a wrapper's captured output.
+
+**Fixed in 1.4.10 / 1.5.0:** password files and descriptors accept such bytes (the same bytes are used on encryption and decryption); prompts and standard input answer with a fixed message. Passwords that were accepted before produce the same key.
+
+**Mitigation for existing installs:** upgrade to 1.4.10; treat a password as partly disclosed if such an error text was logged somewhere others can read.
+
+**Disclosure:** tracked as gitlab#424 / GHSA-mpg6-rpw5-64mq, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-67: Output Files Were Written Through a Link Planted at the Output Name — Resolved
+
+**Severity:** Medium · **CWE-59** (Improper Link Resolution Before File Access), **CWE-367** (Time-of-check Time-of-use Race Condition)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** an output file other than the input was opened like any file. A link at the output name was followed, and the name `encrypt` derives when no `-o` is given (`<input>.encrypted`) was not reserved beforehand. A new output existed with the mode the umask leaves until its mode was set.
+
+**Impact:** in a directory that somebody else can write to, a planted link made `encrypt` or `decrypt` overwrite the file the link points to (any file the user may write) and set it to mode 0600; the plaintext of a decryption could be redirected the same way.
+
+**Fixed in 1.4.10 / 1.5.0:** outputs are created exclusively and owner-only; an existing output has to be the user's own, single-named file; a link to a regular file, a hard-linked file, another user's file and a pipe that appears after the output was claimed are refused, before the password is asked. Devices are written as before. On the 1.4 line `decrypt -o` still replaces an existing own file, as 1.4.9 did.
+
+**Mitigation for existing installs:** upgrade to 1.4.10. Until then: do not encrypt or decrypt into directories that other users can write to.
+
+**Disclosure:** tracked as gitlab#423 / GHSA-r7hj-hv2p-f9wx, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-66: `--keyring-store` Stored the Old Password on `rekey` and a Wrong Password After a Failed `decrypt` — Resolved
+
+**Severity:** Low · **CWE-684** (Incorrect Provision of Specified Functionality), **CWE-522** (Insufficiently Protected Credentials)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `rekey --keyring-store LABEL` wrote the old password to the system keyring under the label. `decrypt --keyring-store LABEL` wrote the password it was given even when the decryption failed.
+
+**Impact:** after a rekey the keyring entry does not open the file, and a password that was retired — possibly because it had leaked — stays in the keyring where the user believes the new one is. A mistyped password is stored as if it were valid.
+
+**Fixed in 1.4.10 / 1.5.0:** the entry is written only after the operation succeeded and holds the password that protects the file (the new one for `rekey`).
+
+**Mitigation for existing installs:** upgrade to 1.4.10 and store the current password again for files that were rekeyed with `--keyring-store`; delete keyring entries that hold retired passwords.
+
+**Disclosure:** tracked as gitlab#422 / GHSA-q77w-89gp-pr95, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-65: `shred` of a Directory Without `--recursive` Destroyed the Whole Tree — Resolved
+
+**Severity:** Medium · **CWE-684** (Incorrect Provision of Specified Functionality)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `shred -i DIR` without `--recursive` asked one yes/no question and then overwrote and deleted everything below the directory. A link to a directory written with a trailing slash (`link/`) was followed.
+
+**Impact:** irreversible loss of data that the command line did not ask to destroy — a habitual or piped "y", or a wildcard that matched a directory, was enough.
+
+**Fixed in 1.4.10 / 1.5.0:** without `--recursive` an empty directory is removed and a populated one is refused with nothing touched; there is no question. A link to a directory is refused with and without `--recursive`.
+
+**Mitigation for existing installs:** upgrade to 1.4.10. Until then: never name a directory to `shred` unless the whole tree is meant.
+
+**Disclosure:** tracked as gitlab#421 / GHSA-cfr4-rgwq-xm74, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-64: Several Failures Ended With Exit Status 0 and No Output File — Resolved
+
+**Severity:** Medium · **CWE-394** (Unexpected Status Code or Return Value), **CWE-252** (Unchecked Return Value)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** some failures inside the command dispatch returned a value that the entry points did not turn into the process exit status: an unknown or unavailable cipher in a `--cascade` chain, a chain that fails the diversity rule, an unknown cascade preset, a failed steganography step, and `verify-usb` / `create-usb` without their path. The process exited 0; under `--quiet` it printed nothing, and under `--json` it produced no document.
+
+**Impact:** a script that checks the exit status treats a file that was never written as encrypted — and may go on to delete the plaintext — or treats a drive that was never verified as verified.
+
+**Fixed in 1.4.10 / 1.5.0:** all of these exit 1, print the reason also under `--quiet`, leave no empty output file and produce the `--json` error document.
+
+**Mitigation for existing installs:** upgrade to 1.4.10. Until then: check that the output file exists and is not empty instead of relying on the exit status, in particular with `--cascade`.
+
+**Disclosure:** tracked as gitlab#420 / GHSA-hm96-rrrr-jgcr, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-63: A PBKDF2 Count Was Recorded and Counted as Key Stretching on a Derivation That Never Runs PBKDF2 — Files With an Unstretched Key — Resolved
+
+**Severity:** Medium · **CWE-916** (Use of Password Hash With Insufficient Computational Effort), **CWE-684** (Incorrect Provision of Specified Functionality)
+**Affected versions:** **1.4.0** up to and including **1.4.9** where the independent-XOR derivation was chosen, by default from **1.4.8** (file format 14) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** the independent-XOR key derivation does not contain a PBKDF2 stage. A PBKDF2 count that reached it — from a template (`encrypt -t`), from `rekey --pbkdf2-iterations`, or from the `hash_config` of an API caller — was nevertheless written into the header, and the check that refuses a configuration without key stretching counted it as stretching. A configuration whose only stretching was PBKDF2 (alone, or next to HKDF, which does not stretch) was accepted and the key was derived from the password without any stretching. Measured on 1.4.9: a template with HKDF and 1,000,000 PBKDF2 iterations encrypts in 0.2 seconds and the header records the iterations. Two API routes gave the same result without a count from the caller: `encrypt_file_with_keystore` without a configuration, and the fast rekey of an envelope file whose derivation stretches nothing.
+
+**Impact:** for such a file every password guess costs an attacker about one hash, so a password that would withstand a stretched derivation can be found by offline guessing. Files whose configuration also had hash rounds, Argon2, Scrypt, Balloon or RandomX keep that stretching; only the PBKDF2 part is missing. The plain command line without a template is not affected: `--quick`, `--standard`, `--paranoid` and the shipped templates carry no PBKDF2 count, and `encrypt --pbkdf2-iterations` was already refused.
+
+**How to recognise an affected file:** `info` of 1.4.10 shows the note "recorded, not applied" for the PBKDF2 rounds of such a file and says what else stretches its key, or that nothing does.
+
+**Fixed in 1.4.10 / 1.5.0:** on that derivation the command line refuses a template with a count and `rekey --pbkdf2-iterations`; the API refuses a count when nothing else stretches the key and otherwise drops it with a warning; a count is never recorded there. The two API routes use a stretching derivation. With `--use-xor-composition` on the 1.4 line PBKDF2 runs and is recorded as before. Decryption is unchanged.
+
+**Mitigation for existing installs:** upgrade to 1.4.10, check files written with a custom template or through the API with `info`, and encrypt again those whose key nothing stretches (and change the password if the file may have been copied).
+
+**Disclosure:** tracked as gitlab#416 / GHSA-jw42-974r-hpxh, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-62: In-Place `rekey` and `decrypt --overwrite` of an ASCII-Armored File Worked on a Temporary Copy — the File Kept Its Old Password, Plaintext Landed in the Temporary Directory — Resolved
+
+**Severity:** High · **CWE-684** (Incorrect Provision of Specified Functionality), **CWE-377** (Insecure Temporary File)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** ASCII-armored input is de-armored into a temporary copy before it is processed. The in-place operations then acted on that copy instead of the user's file. `rekey -i secret.asc` exited 0 and reported success (`--json` named the temporary path) while `secret.asc` was unchanged. `decrypt -i secret.asc --overwrite` wrote the plaintext to a file in the temporary directory and left `secret.asc` encrypted.
+
+**Impact:** a password that was rotated because it had leaked kept opening the file, and the owner had no indication. The plaintext of a `decrypt --overwrite` existed in `$TMPDIR` under the process umask until the temporary file was cleaned up.
+
+**How to recognise an affected file:** an armored file that was rekeyed in place with an affected release still opens with the old password.
+
+**Fixed in 1.4.10 / 1.5.0:** both operations act on the user's file. A rekeyed file is armored again and installed only if the file still holds the bytes that were read. The plaintext of `decrypt --overwrite` is written to an exclusively created, owner-only file beside the target and never to the temporary directory. `decrypt -i /dev/stdin --overwrite` is refused.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 and repeat the rekey of armored files that were rekeyed in place. Until the upgrade: rekey armored files with `-o` to a new file, or de-armor first.
+
+**Disclosure:** tracked as gitlab#415 / GHSA-87r5-hrjg-xm4x, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-61: `rekey` Silently Dropped a File's Hardware Token or Remote Pepper — Resolved
+
+**Severity:** Medium · **CWE-308** (Use of Single-factor Authentication), **CWE-684** (Incorrect Provision of Specified Functionality)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** a file encrypted with a hardware token (`--hsm`) or a remote pepper needs that second factor in addition to the password. `rekey` used the factor to decrypt and, unless the same option was given again for the new file, wrote the result without it. The command exited 0 and said nothing.
+
+**Impact:** after such a rekey the password alone opens the file. An owner who relies on the token or the pepper server as a second factor has lost it without notice.
+
+**How to recognise an affected file:** `info` shows no hardware-token or pepper entry for a file that had one before it was rekeyed.
+
+**Fixed in 1.4.10 / 1.5.0:** `rekey` refuses, before the old password or the token is used, unless the same kind of second factor is given again or `--allow-drop-second-factor` states that dropping it is intended; the written header is checked before the file is installed. `rekey --pepper` seals a new pepper under the new password. Existing files decrypt as before.
+
+**Mitigation for existing installs:** upgrade to 1.4.10, check rekeyed files with `info`, and rekey the affected ones again with the token or pepper option. Until the upgrade: always repeat `--hsm ...` / the pepper options on `rekey`.
+
+**Disclosure:** tracked as gitlab#414 / GHSA-3xc2-vmvf-8jw5, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-60: Signed Recipient-Mode Files Did Not Bind the Encrypted Content to the Signature — a Co-Recipient Could Replace the Content — Resolved
+
+**Severity:** High · **CWE-345** (Insufficient Verification of Data Authenticity), **CWE-347** (Improper Verification of Cryptographic Signature)
+**Affected versions:** **1.4.9** (files written and read by 1.4.9; files written by 1.4.0 to 1.4.8 carry a second signed digest that was checked) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** in a file written with `encrypt --for-identity ... --sign-with ...` the sender's ML-DSA signature covers the metadata. The metadata holds a SHA-256 digest of the encrypted content, but decryption did not compare the content with it. Every recipient of the file can derive the content key. One of them could therefore keep the signed metadata byte for byte, encrypt other content under the same key and pass the file on; the other recipients saw "Signature verified" for content the sender never wrote.
+
+**Impact:** forgery of signed content by somebody who is a legitimate recipient of the original file. Confidentiality is not affected, and somebody who is not a recipient cannot do this.
+
+**Fixed in 1.4.10 / 1.5.0:** decryption compares the content with the signed digest, in constant time and before any key is unwrapped or derived, and refuses a mismatch. A signed file without a usable digest is refused on the 1.5 line and decrypts with a warning on the 1.4 line (no release wrote such a file). The signature algorithm named by the file has to be the sender identity's, and the "verified" line shows the sender's local identity name. `docs/FORMAT.md` 1.5.1 makes the comparison mandatory for other implementations.
+
+**Mitigation for existing installs:** upgrade to 1.4.10. Signed files received through another recipient while 1.4.9 was in use can be checked by decrypting them again with 1.4.10: a replaced content is refused.
+
+**Disclosure:** tracked as gitlab#413 / GHSA-f22v-vmmh-cpm3, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-59: Unlocking a Portable Drive Wrote the Decrypted Data Through a Link Planted on the Drive — Resolved
+
+**Severity:** Low · **CWE-59** (Improper Link Resolution Before File Access)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `unlock` created `data/unlocked` on the drive with "exists is fine" and then resolved it; the drive's own script did the same with `data/decrypted`. Somebody with write access to the drive while it was out of the owner's hands could plant a link under that name. The next unlock wrote the vault's cleartext wherever the link pointed — off the drive — while reporting the drive directory. `verify-usb` does not look below `data/`.
+
+**Impact:** cleartext of the vault is written to a place of the attacker's choosing on the owner's machine (for example a synchronised or shared folder). The attacker needs write access to the drive and a place on the owner's machine that they can read.
+
+**Fixed in 1.4.10 / 1.5.0:** the destination and `data/` itself are claimed as real directories and written without following a link; a link, junction or non-directory is refused. `verify-usb` reports a link at `data/unlocked` or `data/decrypted`. The drive's own script is part of the drive: drives created with an earlier release get the fixed script when the drive is created again with 1.4.10.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 and re-create portable drives. Until then: check that `data/unlocked` and `data/decrypted` are not links before unlocking a drive that was out of your hands.
+
+**Disclosure:** tracked as gitlab#418 / GHSA-gjmc-jfqm-8p5v, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-58: `keystore export-qr` Wrote the Key Image With the Umask's Mode, Through a Link and Over an Existing File — Resolved
+
+**Severity:** Medium · **CWE-732** (Incorrect Permission Assignment for Critical Resource), **CWE-59** (Improper Link Resolution Before File Access)
+**Affected versions:** up to and including **1.4.9** / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `keystore export-qr` exports the private key unless `--public-only` is given, and the image holds it decrypted. The image was written by the image library like any file: with the mode the umask leaves (world-readable as a rule), through a link at the output name, and over an existing file.
+
+**Impact:** an image of a private export was readable by other local users, and for every export a link planted at the output name redirected the write and an existing file was overwritten. In the project's own test a private export of an ML-KEM key stopped with an error before anything was written (the key is larger than the QR path accepted), so the exposure of a private key depends on the key type; which key types exported successfully on released versions was not measured.
+
+**Fixed in 1.4.10 / 1.5.0:** every image is created exclusively and without following a link, owner-only (0600) when it holds a private key; an existing name is refused, and a failed export removes what it created. New option `--include-private`: the 1.5 line refuses an export that names neither `--public-only` nor `--include-private`; the 1.4 line keeps the previous default and warns.
+
+**Mitigation for existing installs:** upgrade to 1.4.10; set the mode of existing key images to owner-only or delete them, and consider a key whose private image was readable by others as disclosed.
+
+**Disclosure:** tracked as gitlab#417 / GHSA-7c75-682p-25w3, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own pre-release review.
+
+### ADVISORY 2026-57: `--algorithm` Without a Hash or KDF Option Was Silently Replaced by the Default Cascade — an ML-KEM Request Produced a File Without Post-Quantum Protection — Resolved
+
+**Severity:** Medium · **CWE-757** (Selection of Less-Secure Algorithm During Negotiation), **CWE-684** (Incorrect Provision of Specified Functionality)
+**Affected versions:** **1.4.2** up to and including **1.4.9** (measured by running the tags: 1.4.1 writes the requested algorithm, 1.4.2 and 1.4.9 write the cascade) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `encrypt --algorithm X` without any hash-rounds or `--enable-*` option, and `encrypt --standard --algorithm X`, applied the standard profile. That profile selects a cascade preset, and the encryption then used the cascade — AES-256-GCM followed by ChaCha20-Poly1305 — instead of the requested algorithm. `rekey --algorithm X` behaved the same. With `--algorithm ml-kem-768-hybrid --pqc-store-key` (the form several guides showed) a key pair was generated and then not used: the file is a symmetric cascade file with no post-quantum key encapsulation. The only trace were the status lines "Using cascade preset" and "Encrypting content with cascade", which `--quiet` suppresses; the command exited 0. With `--quick`, `--paranoid`, a template (`-t`) or any explicit hash or KDF option the requested algorithm was used.
+
+**Impact:** the symmetric protection of such files is not weaker than requested — the cascade contains AES-256-GCM, and the profile's Argon2 + RandomX key derivation was applied. But a file its owner believes to be protected by ML-KEM against an attacker with a quantum computer has no post-quantum component, and a file meant for a specific single cipher (for example for another implementation) was written as a cascade.
+
+**How to recognise an affected file:** `info` shows "Cipher Chain: aes-256-gcm -> chacha20-poly1305" and no post-quantum section for a file that was encrypted with `--algorithm ml-kem-...`.
+
+**Fixed in 1.4.10 / 1.5.0:** an algorithm given on the command line (other than the parser default `fernet`) wins over the cascade of the default profile and of `--standard`; the profile's key derivation stays. An explicit `--algorithm fernet` is still replaced by the profile and a note says so. `encrypt` without `--algorithm` still writes the cascade. Existing files decrypt as before.
+
+**Mitigation for existing installs:** upgrade to 1.4.10, check files that were meant to be post-quantum protected with `info`, and encrypt the affected ones again (decrypt, then `encrypt --algorithm ml-kem-768-hybrid --pqc-store-key`, or with a key file or keystore). Until the upgrade: give a hash or KDF option, `--quick` or `--paranoid` together with `--algorithm`.
+
+**Disclosure:** tracked as gitlab#411 / GHSA-8p93-7mwq-c3gf, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while verifying the README examples.
+
+### ADVISORY 2026-56: Files Encrypted With a RandomX Option but Without `--enable-randomx` Have a Key That Does Not Depend on the Password — Resolved
+
+**Severity:** High · **CWE-321** (Use of Hard-coded Cryptographic Key), **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected versions:** **1.4.2** up to and including **1.4.9** (measured by running the tags; 1.4.0 and 1.4.1 are not affected) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `encrypt` with a RandomX option at a non-default value — `--randomx-mode fast`, `--randomx-height N` (N other than 1) or `--randomx-hash-len N` (N other than 32) — but without `--enable-randomx` recorded a RandomX stage as enabled with zero rounds; the option also replaced the default Argon2 + RandomX profile, so nothing else was configured. On the independent-XOR key derivation the component of the zero-round stage cancels the component that carries the password. When nothing else on the command line reached the key — no other key-derivation stage and no rounds of a hash this derivation applies (a PBKDF2 iteration count, a hardware-token pepper and rounds of SHA-384, SHA-224, SHA3-384, SHA3-224 or SHAKE-128, which this derivation records but does not run, do not count) — the file key is the same for every password (measured on 1.4.9, for example with `--randomx-mode fast --sha384-rounds 100000`). That derivation is the default of 1.4.8 and 1.4.9; in 1.4.2 to 1.4.7 it is used with `--independent-xor` (with the default derivation of those releases the same command line fails and writes nothing).
+
+**Impact:** anyone who has such a file can decrypt it with any password, and can create or change such a file so that it decrypts "successfully" with the owner's password. A successful decryption therefore proves nothing about who wrote the file. Not affected: command lines that also gave `--enable-randomx`, `--enable-argon2`, `--standard` or `--use-xor-composition`, and files written without a RandomX option. Where rounds of an applied hash (for example SHA-256, SHA-512, SHA3-256, SHA3-512, BLAKE2b, BLAKE3 or SHAKE-256) or another KDF stage ran beside the zero-round stage, the key still depends on the password; the stage merely contributed nothing.
+
+**How to recognise an affected file:** `info` and the compatibility assessment print "key derivation stage ran zero times: randomx"; the header records `randomx` as enabled with `rounds: 0`.
+
+**Fixed in 1.4.10 / 1.5.0:** no writer produces a zero-round RandomX stage any more, on the command line or through the Python API. The 1.4 line still decrypts existing files of this kind — so that their content can be recovered — and prints a warning that `--quiet` does not suppress and that names the file in the `warnings` member of the `--json` document. The 1.5 line refuses them and names the reason; `OPENSSL_ENCRYPT_ALLOW_DROPPED_KDF=randomx-zero-round` allows the decryption once. `OPENSSL_ENCRYPT_REFUSE_DROPPED_KDF=1` makes both lines refuse such files. On both lines `add-recovery` and `remove-recovery` refuse such a file and `rekey` re-encrypts it with a new file key instead of re-wrapping the old one.
+
+**Mitigation for existing installs:** upgrade to 1.4.10, run `info` on files that were encrypted with a RandomX option, decrypt the affected ones and encrypt them again. Treat their content as disclosed to everyone who could read the file, and as unauthenticated. Until the upgrade: always give `--enable-randomx` together with any other RandomX option.
+
+**Disclosure:** tracked as gitlab#409 / GHSA-grgp-9m9r-jcrh, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while working on gitlab#398.
+
+### ADVISORY 2026-55: `derive-password --enable-randomx` Without Rounds Printed the Password Itself as the Derived Value — Resolved
+
+**Severity:** Medium · **CWE-200** (Exposure of Sensitive Information), **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected versions:** releases up to and including **1.4.9** whose `derive-password` command accepts `--enable-randomx` (measured on 1.4.9) / pre-**1.5.0** (1.5.x). **Fixed in 1.5.0 (1.5.x line); warned about in 1.4.10 (1.4.x line)** — see "Fixed in".
+
+**Summary:** `derive-password --enable-randomx` without `--randomx-rounds` and without any hash rounds enabled a RandomX stage that runs zero times. The enabled stage also stopped the PBKDF2 fallback, so no hashing and no stretching happened at all: the printed "derived" value was the hex encoding of the password followed by the salt, cut to `--output-length`.
+
+**Impact:** a user who stored or pasted that value somewhere — as a site password, as a key for another tool — handed out the password it was derived from.
+
+**Fixed in 1.4.10 / 1.5.0:** the 1.5 line refuses the configuration and, as a backstop, any result that starts with the password. The 1.4 line keeps the rule that a value derived by 1.4.9 stays reproducible: the value is unchanged, and a warning that `--quiet` does not suppress, and that is carried in the `warnings` member of the `--json` document, says that the value is the password. Both lines additionally check that at least one stage does real work (gitlab#398).
+
+**Mitigation for existing installs:** if you used `derive-password --enable-randomx` without `--randomx-rounds` and without hash rounds, change the source password and every place the derived value was used. Give `--randomx-rounds` (or hash rounds) explicitly.
+
+**Disclosure:** tracked as gitlab#407 / GHSA-cq2c-g8xq-m8px, published with the 1.4.10 / 1.5.0 release. **Credit:** found by the project's own review while working on gitlab#398.
+
+### ADVISORY 2026-54: Plugin "Sandbox" Did Not Contain Plugin Code — Zero-Capability Plugin Could Read, Write and Delete Arbitrary Files — Resolved
+
+**Severity:** High · **CWE-693** (Protection Mechanism Failure), **CWE-501** (Trust Boundary Violation)
+**Affected versions:** the plugin system up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line)** — on Linux; see "Fixed in" for what remains by design.
+
+**Summary:** the documentation described plugins as running in a "sandbox" in which a plugin without capabilities could not access files, the network or processes. Every one of those restrictions lived inside the Python interpreter that executes the plugin: a patched `open`, an import guard, a list of patched `os` functions and a static scan of the plugin source. Plugin code could step around all of them without importing a blocked module — `import posixpath; posixpath.os.open(...)` reaches the live `os` module — and several narrower routes existed as well (`__getattribute__` instead of a blocked dunder name, `os.posix_spawn` / `execve` / `fork`, `gc.get_objects()`, `functools.reduce(getattr, ...)`).
+
+**Impact:** a plugin that declared no capability could read, create, overwrite and delete any file the user can, start programs and open network connections. Under the default `enforce` signature policy this requires a plugin signed by a key the user enrolled (or by the project key); under `warn` / `off` any plugin file in a plugin directory. The capability a plugin declared was not a limit on what it could do.
+
+**Fixed in 1.4.10 / 1.5.0:** (1) the specific routes above are closed in the static scan and the runtime guards (gitlab#302). (2) Plugins that execute in the worker process (pre- and post-processor plugins) are confined by the kernel on Linux, to the capabilities the plugin itself declared (not to what the calling pipeline offers), before the plugin's code is loaded into the worker. The worker leaves the user's session (no terminal, no inherited descriptors, no agent variables; its output is passed on by the host, escaped). Landlock (kernel 5.13+) takes away the contents of every file outside its scratch directory, its own data directory, the plugin's own file or package directory and the Python runtime unless the plugin holds `READ_FILES`, and program execution unless it holds `EXECUTE_PROCESSES`. A seccomp filter (x86-64, aarch64) takes away what Landlock does not mediate: changing permissions, ownership, attributes or timestamps of files, by path or through a descriptor (and truncating them, before kernel 6.2), unless `READ_FILES`; executing a program held in memory, and any program where Landlock is absent, unless `EXECUTE_PROCESSES`; sockets of any kind unless `NETWORK_ACCESS`, and then all but IPv4 / IPv6 - so the session's unix sockets (D-Bus, ssh-agent, gpg-agent, display) stay out of reach; new processes unless `EXECUTE_PROCESSES`; and always signals to, limits of and tracing of other processes, kernel keyrings, System V IPC and POSIX message queues, io_uring, new namespaces. The worker executes the validated bytes of the plugin's file (further modules of a package plugin are imported inside the confinement). `OPENSSL_ENCRYPT_PLUGIN_OS_SANDBOX=require` refuses to run such a plugin where the confinement is unavailable. (3) The documentation no longer calls the plugin system a sandbox for untrusted code. **Remaining by design:** every other plugin type (HSM, pepper, keyserver, telemetry, ...), every plugin's `initialize()` and a plugin's module-level code at load time run inside the main process with the user's privileges; `READ_FILES` is unrestricted file access, reading and writing; a worker can still learn whether a path exists and read file metadata; a malicious plugin that is loaded is therefore not contained - the confinement limits what the `execute()` step of a processor plugin can do; on systems without Landlock (other operating systems, older kernels) or without the syscall filter (other architectures) only part or none of the confinement applies. The trust boundary is the signature gate: loaded plugin code is trusted code.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. On every version: keep the plugin signature policy at `enforce` (the default), enroll only signing keys of plugin authors you trust, and do not place plugin files from untrusted sources in a plugin directory.
+
+**Disclosure:** tracked as gitlab#302 / GHSA-mfpv-pq4w-727m (the reported routes) and gitlab#303 / GHSA-hpm4-x8c3-495q (the missing containment), published with the 1.4.10 / 1.5.0 release. **Credit:** GHSA-mfpv-pq4w-727m was reported externally; the containment failure was found by the project's security reviews of 2026-09-10 and 2026-12-13.
+
+### ADVISORY 2026-53: `--argon2-preset` Given Alone, and `derive-password` Stages Without Rounds, Never Ran the Requested KDF — Resolved
+
+**Severity:** Medium · **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected versions:** all releases from **1.0.0** up to and including **1.4.9** (measured by running 1.0.0, 1.4.0 and 1.4.9; the releases in between by their code) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** two command lines recorded a key-derivation stage as enabled with zero rounds, so the stage ran zero times while the tool reported it as used. (1) `encrypt --argon2-preset low|medium|high|paranoid` without `--enable-argon2` / `--argon2-rounds`: the implicit rounds fill ran before the preset enabled Argon2. On the sequential key derivation the file was written with a header that lists Argon2 as enabled with the preset's parameters and `rounds: 0`, and Argon2 was never called. That derivation was the default of older releases (measured: 1.0.0 and 1.4.0); in 1.4.9 it is reached with `--use-xor-composition`, while the default derivation of 1.4.9 fails for this command line and writes nothing. What stretched the key instead depends on the release: in 1.4.0 a PBKDF2 fallback (100000 chained single-iteration calls); in 1.4.9 with `--use-xor-composition` nothing but the configured hash rounds (none by default). (2) `derive-password --enable-argon2` (also `--enable-scrypt`, `--enable-balloon`) without the matching `--*-rounds` option: the stage ran zero times; when no other KDF stage ran, the value was derived through the same PBKDF2 fallback instead (measured on 1.4.9), and with `--enable-randomx` not even that.
+
+**Impact:** files encrypted that way, and credentials derived that way, are protected by less work than the user asked for and the output claimed - by a PBKDF2 fallback in the better case, by the hash rounds alone in the worse. An attacker who obtains such a file or a verifier for such a credential can test password guesses far faster than against the memory-hard KDF that was requested.
+
+**Fixed in 1.4.10 / 1.5.0:** the rounds are filled after the preset enables the stage, so `--argon2-preset` alone runs Argon2; encryption refuses an enabled sequential stage with fewer than one round (gitlab#391). `derive-password`: release 1.5.0 refuses an enabled stage without rounds; release 1.4.10 keeps deriving the value earlier 1.4 releases derived, so that existing credentials stay reproducible, and prints a warning that `--quiet` does not suppress. Release 1.4.10 decrypts existing files unchanged. Release 1.5.0 has no PBKDF2 fallback: a file whose key was stretched by that fallback (the 1.4.0-era `--argon2-preset` files above), and a credential derived through it, cannot be reproduced there.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 first and, with it, re-encrypt (or `rekey`) files that were encrypted with `--argon2-preset` as the only Argon2 option on the sequential derivation (any release up to 1.4.x that used it by default, or `--use-xor-composition`); such a file's header shows `argon2` with `"enabled": true` and `"rounds": 0` (`info` prints the header). Move credentials that were derived with `derive-password --enable-<kdf>` without a rounds option to a value derived with explicit rounds (`--argon2-rounds 1` or more). Do both before moving to 1.5.0, which cannot decrypt or derive what depended on the PBKDF2 fallback. Until upgrading, always give `--enable-argon2 --argon2-rounds N` explicitly.
+
+**Disclosure:** tracked as gitlab#394 / gitlab#395 and GHSA-7m3m-w8pp-p6wx (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the security review of gitlab#391 (2026-12-18); releases 1.2.1 and 1.3.6 could not be run for measurement and are assumed affected like their neighbours.
+
+### ADVISORY 2026-52: Portable Drive Key Was a Single SHA-256 When the Configuration Asked for Stages the Drive Does Not Run — Resolved
+
+**Severity:** Medium · **CWE-916** (Use of Password Hash With Insufficient Computational Effort)
+**Affected versions:** the portable-drive feature (`create-usb`) up to and including **1.4.9** (1.4.x; reproduced on 1.4.9) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** the key of a portable drive is derived from the master password and the drive's salt with hash rounds only (sha512, sha256, sha3_256, sha3_512, blake2b, blake3, shake256; whirlpool on 1.4.x). Every other entry of the key-derivation configuration was ignored without a word: the Argon2, scrypt, Balloon, HKDF and RandomX settings, `pbkdf2_iterations`, and hash names the derivation has no branch for (sha384, sha224, sha3_384, sha3_224, shake128, blake2s). When no entry applied, the key was `SHA-256(password || salt)`. Two command lines made such a drive (both reproduced on 1.4.9): the keystore command's `create-usb` with `--enable-argon2`, `--enable-scrypt`, `--enable-balloon` or `--enable-hkdf` and no supported hash-round option, and the main command's `create-usb` with only hash-round options the drive does not run (for example `--sha384-rounds`). `create-usb` with its default configuration (600000 rounds of SHA-512) is not affected.
+
+**Impact:** such a drive's integrity seal, an included keystore (`config/keystore.encrypted`) and the workspace vault as creation wrote it are protected by one SHA-256 of the password and a salt that is stored on the drive in plain text. (On a drive made with KDF options through the keystore command, the drive's own script could not read the stored configuration and derived with PBKDF2-HMAC-SHA256 instead; a vault it re-sealed is protected by that.) Whoever obtains the drive can test password guesses at the speed of a single hash each; the key derivation the user asked for was never run.
+
+**Fixed in 1.4.10 / 1.5.0:** `create-usb` refuses a configuration that asks for a stage the drive key derivation does not run, a configuration to which no stage applies, hash rounds whose module is missing (BLAKE3 rounds were silently replaced by BLAKE2b), and a configuration the drive would not accept back when it is opened. Only the stages that run are stored on the drive. The message names the hash-round options that work. An affected drive can still be opened the way it could before (a drive made with KDF options through the keystore command verifies with the same options given to `keystore verify-usb`, and its own script opens what it sealed itself; one made with an unsupported hash name opens with its own script), so nobody is locked out of their data, and a warning says that the drive is not protected the way its configuration says.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0 and replace every drive that was created with KDF options through `keystore create-usb` or with only unsupported hash-round options: save its files, remove the `openssl_encrypt_portable` directory from the drive (creating over it would stop at the old workspace vault, which the new configuration cannot open) and create the drive again with `create-usb` and its defaults or with `--sha512-rounds`. If such a drive was ever out of your hands, treat its master password and the keys in an included keystore as exposed. Until upgrading, create drives with `create-usb` and its default configuration only.
+
+**Disclosure:** tracked as gitlab#399 and GHSA-79qm-5j68-jj7q (published with the 1.4.10 / 1.5.0 release). **Credit:** found during the gitlab#398 hardening work (2026-12-20).
+
+### ADVISORY 2026-51: Crafted Header Could Hide KDF Cost From the Decrypt Memory and Time Ceilings — Resolved
+
+**Severity:** Medium · **CWE-400** (Uncontrolled Resource Consumption) / **CWE-770** (Allocation of Resources Without Limits or Throttling)
+**Affected versions:** releases with the pre-decryption KDF-cost ceilings, up to and including **1.4.9** (1.4.x; reproduced on 1.4.9) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** the fixes for ADVISORY 2026-37 and the earlier memory-ceiling advisories refuse a decrypt whose estimated key-derivation cost exceeds 8 GiB of memory or 120 s. The estimate is computed from the file's own, attacker-controlled header, and several header shapes made it come out lower than what the derivation then did. (1) Each KDF stage's time was `rounds × time per round`, summed over the stages; a negative `rounds` in one entry subtracted time and cancelled an expensive stage next to it. (2) `rounds: 0` estimated a scrypt, balloon or hkdf stage at 0 s, although the default (independent-XOR) derivation runs these stages once whatever `rounds` says. (3) A KDF entry placed directly in `derivation_config.hash_config` rather than `kdf_config` survived into the configuration handed to the derivation but was never estimated: an Argon2 entry there ran with its own `memory_cost`. (4) Hash rounds in a table nested inside `hash_config` ran on the sequential chain without being estimated. (5) Members a header left out were estimated with one derivation path's defaults whichever path ran the file (sequential Balloon about 175 times too low), sequential Balloon time ignored `parallelism`, and asymmetric decrypt let the header's `xor_mode` select the cheaper defaults. (6) An entry that could not be estimated counted as 0 s, and a failed estimate was checked for memory only.
+
+**Impact:** a single crafted file makes `decrypt` (and the other commands that derive a key from a file header) run an arbitrarily expensive KDF before the password is checked: CPU exhaustion past the time ceiling in cases (1), (2) and (4)-(6), and memory exhaustion past the memory ceiling in case (3) - the reproduction called Argon2 with 64 GiB at an estimate of 64 KB. No confidentiality or integrity impact.
+
+**Fixed in 1.4.10 / 1.5.0:** the estimator costs every entry any derivation path can read (the `kdf_config` entry, the flat `hash_config` entry, the nested shapes and nested hash tables) with the defaults of the path that runs the file, treats a stage as running if any of them enables it, counts at least one pass for scrypt, balloon and hkdf, and models Balloon's `delta` and `parallelism`. An entry that cannot be costed - a `rounds` that is not an integer >= 0, a negative or non-finite figure, a non-object entry - is recorded as over both ceilings, the ceiling checks refuse NaN and negative figures, and a failed estimate is refused for time as well as memory. Regression-pinned by `test_time_ceiling_rounds_392.py`, including crafted files decrypted end to end. The cost model itself was corrected in the same releases (gitlab#393): it was below the derivation's real runtime for hash rounds (the loop's per-round overhead), Balloon (linear space cost, instances of the sequential chain), Argon2 (lanes) and `--parallel-kdf`, and the keystore's own gate checked memory only; the constants are now measured against the executors and re-checked by `test_cost_model_393.py`. The estimate remains a model calibrated on one benchmark machine: read the 120 s ceiling as an order of magnitude on other hardware.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0; until then do not decrypt files from untrusted sources unattended. After upgrading, a file whose header carries a negative or non-integer KDF `rounds` is refused unless `--allow-high-kdf-cost` is given; the tool never wrote such a header except for an explicitly negative `--hkdf-rounds`. Files that really take minutes to unlock are now above the 120 s ceiling and need the confirmation or the flag: sequential-derivation files with default Balloon settings and more than three Balloon rounds (the CLI default there is 10), and the `paranoid` template used with `--use-xor-composition`; files of the default derivation are not affected.
+
+**Disclosure:** tracked as gitlab#392 / gitlab#393 and GHSA-rp9p-phcm-pq4x (published with the 1.4.10 / 1.5.0 release). **Credit:** found during the gitlab#391 hardening work and its security review (2026-12-18).
+
+### ADVISORY 2026-50: Keyserver Client Trusted Unbound Key Bundles and Its Certificate Pinning Never Functioned — Resolved
+
+**Severity:** High · **CWE-295** (Improper Certificate Validation) / **CWE-345** (Insufficient Verification of Data Authenticity)
+**Affected versions:** the keyserver plugin (`openssl-encrypt keyserver …`, keyserver lookups during `encrypt --for-identity`) up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** two defects in the keyserver client. (1) A public-key bundle fetched for an identifier (name, email or fingerprint) was accepted after verifying only its own self-signature; nothing bound it to the identifier that was requested. The search endpoint's first result was used as is, the local cache matched fingerprints by prefix and returned the newest of several same-name entries, and the trust prompt showed whatever bundle came back. (2) Certificate pinning (`enable_cert_pinning` with `cert_fingerprints`) was implemented in `HTTPAdapter.cert_verify`, which requests invokes with the connection pool before a connection exists; every pinned request therefore failed with `AttributeError`. Pinning could not protect anything, and the only way to use the keyserver with pinning configured was to turn pinning off.
+
+**Impact:** a hostile or compromised keyserver, or anyone able to register a look-alike identity on a legitimate one, could answer a lookup for `alice` with a validly self-signed bundle for another identity; the user was shown a trust prompt for that bundle and, if they accepted, encrypted to the attacker's key. Deployments that configured certificate pins received no pinning at all. The local identity store, the self-signature check and the trust prompt remained in place, which limits the exposure to users who confirmed a prompt for a name they did not scrutinise.
+
+**Fixed in 1.4.10 / 1.5.0:** a bundle must name the requested identifier itself (full fingerprint by value, email case-insensitively, name exactly; a prefix is never an identifier), at every layer: the plugin's fetch, the search-result selection, the fingerprint endpoint, the cache (exact match, refusal when several keys claim one name or address, bundle content authoritative over row columns) and the resolver before the trust prompt. Certificate pinning is enforced by the urllib3 connection after the TLS handshake against the peer certificate of that connection, in addition to CA and hostname verification; pins are normalised and validated, an adapter without pins is refused, a configuration that enables pinning without fingerprints is refused instead of running unpinned, an unverified (CA-less) connection is refused rather than pinned-only, proxied connections keep their proxy pool class and are pinned too, the keyserver session never follows redirects (credential-bearing requests included), and `keyserver enable`/`disable` no longer drop the pin configuration when rewriting the file.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Review contacts imported from a keyserver (`identity list`) for names that do not match the person you intended; re-verify fingerprints out of band for any contact you are unsure about and remove the rest. If you had configured certificate pins, confirm after upgrading that the keyserver is reachable (the pin is now really checked) and that the pinned fingerprint is the server's current certificate. The credential-file paths (`api_token_file`, `refresh_token_file`, `password_file`) are now required to be absolute; a configuration that persisted a missing path as the literal `None` is refused, and a file literally named `None` in a working directory may hold a stored keyserver password or token from such a configuration and should be deleted.
+
+**Disclosure:** tracked as gitlab#323 and GHSA-6v8j-7r3c-725p (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review (two independent reviewer runs).
+
+### ADVISORY 2026-49: The Default `encrypt` Route Applied No Password Policy; `rekey` Ignored Its Policy Option — Resolved
+
+**Severity:** Medium · **CWE-521** (Weak Password Requirements) / **CWE-693** (Protection Mechanism Failure)
+**Affected versions:** the `encrypt` and `rekey` subcommands up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** the `encrypt` subcommand declared `--force-password` ("force acceptance of weak passwords") but none of the password-policy options; the CLI's compatibility layer then set the policy to `none` for it, so a password supplied with `-p`, through the environment variable, `--password-file` or the interactive prompt was never checked against any policy, while the documentation and the monolithic parser advertised a `standard` default. `rekey` accepted `--password-policy` and never consulted it (and offered `strict`, a level the policy engine does not implement). The `generate-password` and `encrypt --random` paths read the same compatibility default, so a requested length below the policy minimum was not raised either; `add-recovery` (own option, mapped to `standard`) was not affected.
+
+**Impact:** users who relied on the tool to refuse weak passwords (the documented default) could encrypt files, and re-key existing files, with passwords such as `weak` or `password123` without any warning or refusal. The KDF chain and ciphers are unaffected; the exposure is to offline guessing of files protected by weak passwords that the tool should have rejected.
+
+**Fixed in 1.4.10 / 1.5.0:** `encrypt` and `rekey` share one password-policy option group (`--password-policy` with the real levels `minimal`/`basic`/`standard`/`paranoid`, default `standard`, plus the length, entropy, strict-strength, common-password and custom-list overrides); `none` is not a choice and `--force-password` is the single, documented override. The compatibility default for subcommands without the group is `standard`; the gates apply to `encrypt` only, so `decrypt` and the rekey old password never refuse an existing credential and files encrypted with weak passwords stay decryptable. `rekey` validates the new password on every input path; `generate-password` and `encrypt --random` raise a requested length to the policy minimum (`generate-password` has `--force-password` to keep it). A refusal under `--json` is one error document, and the reason is printed even under `--quiet`; the legacy parser's `--password-policy none` is refused for `encrypt`, and the single prompt of `--quiet encrypt` is gated as well. The explicit overrides (`--min-password-length`, `--min-password-entropy`, `--disable-common-password-check`) were discarded by the policy engine whenever a level was set, i.e. always; they now apply on top of the level in the commands that expose them (`encrypt`, `rekey`, `generate-password`, `encrypt --random`). Residual: the `PYTEST_CURRENT_TEST` environment variable still disables the three pre-existing encrypt gates (env-var, `-p` and confirmed-prompt paths; test scaffolding, tracked as gitlab#351).
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Files already encrypted with a weak password are not made weaker by this change, but they were never protected by the policy: re-key them with a strong password (`rekey` now enforces the policy) and consider `check-password` to assess existing passwords.
+
+**Disclosure:** tracked as gitlab#322 and GHSA-rw52-ccm6-h467 (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review.
+
+### ADVISORY 2026-48: Asymmetric Decrypt Echoed the Plaintext to stdout Alongside the Output File — Resolved
+
+**Severity:** Medium · **CWE-532** (Insertion of Sensitive Information into Log File) / **CWE-200** (Exposure of Sensitive Information to an Unauthorized Actor)
+**Affected versions:** the `decrypt --with-key` (asymmetric, identity-based) route up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** after `decrypt_file_asymmetric` had written the plaintext to the output file (`-o`, `--overwrite`, or the name derived from the input), the CLI additionally printed the entire plaintext to stdout — in quiet and non-quiet mode alike. Under `--json` the plaintext preceded the JSON envelope on the machine-readable channel. The symmetric route printed only when no output file was requested.
+
+**Impact:** decrypted content that the user directed into a file also ended up wherever stdout went: terminal scrollback and multiplexer history, `script(1)`/CI transcripts, shell pipes and redirections, and the stdout captured by front-ends such as the GUI. Consumers of `--json` output received plaintext bytes before the envelope and could misparse or log them. No cryptographic weakness; the exposure is local to the machine running the decryption and to whatever captured its stdout.
+
+**Fixed in 1.4.10 / 1.5.0:** the asymmetric route never prints the plaintext. Plain mode reports success on stderr; `--json` emits exactly one `{"status": "ok", "data": {"action": "decrypt", "input": …, "output": …}}` document, the same shape as the symmetric path. `-o /dev/stdout` still delivers the plaintext, once, from the file writer.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Until then, run asymmetric decryption with stdout redirected to `/dev/null` (`… --with-key ID -o out 1>/dev/null`) and review terminal/transcript histories where sensitive files were decrypted.
+
+**Disclosure:** tracked as gitlab#321 and GHSA-45rm-255x-rvwj (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review.
+
+### ADVISORY 2026-47: GPG Signature Verification Matched the Expected Fingerprint by Suffix — Short-Id Collision Accepted a Foreign Signing Key — Resolved
+
+**Severity:** High · **CWE-347** (Improper Verification of Cryptographic Signature) / **CWE-295** (Improper Certificate Validation)
+**Affected versions:** plugin-signature and source-integrity verification up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `integrity/gpg_runner.verify_detached` compared the signing key's primary fingerprint against the expected value suffix-tolerantly (either value accepted as a suffix of the other), and the plugin trust-anchor model documented 16-character key ids as an acceptable stored form. A 64-bit key id is a tractable collision target: an attacker who grinds an OpenPGP key whose full fingerprint ends in a trusted anchor's short id produces a `GOODSIG`/`VALIDSIG` that passed the anchor check. The same verifier guards plugin signatures (the ENFORCE policy that gates third-party plugin loading) and the source-integrity manifests.
+
+**Impact:** with a colliding key, an attacker could sign a malicious plugin or a tampered source-integrity manifest that the tool accepted as trusted. Exploitation requires a short-id anchor to be in use or a verifier called with a short expected value; anchors derived from enrolled keys carry full fingerprints, and enrollment already refused short ids (gitlab#136), which limits exposure to older or hand-edited anchors and to callers passing abbreviated values.
+
+**Fixed in 1.4.10 / 1.5.0:** `verify_detached` requires both the expected and the reported fingerprint to be full primary-key fingerprints (40 hex characters for v4 keys, 64 for v5) and exactly equal after normalisation; a short expected value, a short reported value, or two equal short ids are all rejected. The trust-anchor documentation no longer admits short ids.
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Review `~/.openssl_encrypt/plugins/trusted_keys` (or your configured trust-anchor store) for anchors whose stored fingerprint is shorter than 40 characters and re-enroll them with the full fingerprint confirmed out of band.
+
+**Disclosure:** tracked as gitlab#318 and GHSA-g775-3c2p-qpcp (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review.
+
+### ADVISORY 2026-46: Plugin Sandbox Result Channel Unpickled Untrusted Child Output — Host Code Execution From a Sandboxed Plugin — Resolved
+
+**Severity:** Critical · **CWE-502** (Deserialization of Untrusted Data)
+**Affected versions:** the process-isolated plugin executor up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** `PluginSandbox._execute_in_process` ran the plugin in a spawned child and read its result with `multiprocessing.Queue.get()`, which deserialises with `pickle.loads()`. The child executes the untrusted plugin, so the plugin controlled the object it returned — and, with little effort, the raw bytes written to the queue's pipe. A crafted `__reduce__` therefore executed arbitrary code in the host process, outside every sandbox restriction (file, network and process patches, import guard, resource limits). The existing `__setstate__` hardening protected only objects sent *into* the child.
+
+**Impact:** a third-party plugin whose source passes the AST scan — or any plugin loaded under a `warn`/`off` signature policy — could escalate from the sandboxed child to full host code execution with the user's privileges. Under the default ENFORCE signature policy, exploitation requires a plugin signed by a trusted anchor (see also ADVISORY 2026-47).
+
+**Fixed in 1.4.10 / 1.5.0:** the result channel is a one-way pipe. The child serialises its outcome as a JSON document of a fixed schema (`status`, `message`, `data` restricted to JSON types, `bytes` as base64 under a reserved tag, bounded depth and size); the parent reads raw bytes with a size-capped `recv_bytes`, validates the document and rebuilds the `PluginResult` explicitly. No code path unpickles or evaluates child output; pickle streams, malformed documents and oversized results become error results. The exported but unused `IsolatedPluginExecutor` — a restricted-`__builtins__` `exec` that was trivially escapable and carried its own `Queue.get()` result path — is removed (gitlab#317).
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Until then, keep the plugin signature policy at ENFORCE (the default) and load only plugins signed by anchors you enrolled yourself.
+
+**Disclosure:** tracked as gitlab#316 and GHSA-m33q-5hq7-4w55 (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review.
+
+### ADVISORY 2026-45: Cascade Envelope Key Re-Wrap Reused Per-Layer Keys and Nonces — Slot-Count Binding Forgeable — Resolved
+
+**Severity:** High · **CWE-323** (Reusing a Nonce, Key Pair in Encryption) / **CWE-347** (Improper Verification of Cryptographic Signature)
+**Affected versions:** cascade envelope files on which `add-recovery` or `remove-recovery` was run, up to and including **1.4.9** (1.4.x) / pre-**1.5.0** (1.5.x). **Fixed in 1.4.10 (1.4.x line) and 1.5.0 (1.5.x line).**
+
+**Summary:** an envelope file whose bulk cipher is a cascade wraps its data key (DEK) under the same cipher chain (`encryption.wrapped_dek`). The cascade derives every layer's key *and nonce* from HKDF(wrap_key, master_salt), and the wrap key is a function of the password key alone. The wrap used a fixed master salt on the assumption that a DEK is wrapped exactly once per password key. Recovery-slot management (`add-recovery`, `remove-recovery`) re-wraps the same DEK under the same password key with a different slot-count associated data, so each slot change produced a second AEAD output under identical (key, nonce) on every cascade layer.
+
+**Impact:** an attacker holding two versions of such a file's header (sync history, backups, version control, the `.slotbak_*` copy left by an interrupted slot change) can apply standard nonce-reuse analysis to recover the per-layer authentication keys (GCM GHASH key, Poly1305 one-time key) and forge a `wrapped_dek` that authenticates under `dek_slot_count 0` — which defeats the slot-stripping defense of ADVISORY 2026-44 for cascade envelopes — or produce a wrap of a corrupted DEK (denial of decryption). Confidentiality of the DEK and payload was not broken (identical plaintext under identical keys yields identical ciphertext). Plain AES-GCM envelopes draw a random wrap nonce and were never affected; files on which no slot change was ever made carry a single wrap and are not exposed.
+
+**Fixed in 1.4.10 / 1.5.0:** every cascade DEK wrap draws its own random 32-byte salt, stored as `encryption.cascade_wrap_salt` next to `wrapped_dek` and excluded from the bulk AEAD associated data for the same reason `wrapped_dek` is. `encrypt`, `rekey`, `add-recovery` and `remove-recovery` all redraw it; the reader derives the wrap's master salt from the field and uses the historical fixed salt only when the field is absent. A present field that is malformed or not exactly 32 bytes is rejected, and a salted wrap never falls back to the fixed salt. FORMAT.md 1.5.0 records the reader and writer rules (§8.1, §14.8, §6.2).
+
+**Mitigation for existing installs:** upgrade to 1.4.10 / 1.5.0. Cascade envelope files written by earlier versions still decrypt; running `rekey`, `add-recovery` or `remove-recovery` once on the fixed release re-wraps the DEK with a fresh salt. Headers already exposed through sync or backup history should be treated as having leaked their wrap authentication keys: re-encrypt such files (a new DEK and password salt) rather than relying on a re-wrap alone.
+
+**Disclosure:** tracked as gitlab#319 and GHSA-m6gc-3343-m4hc (published with the 1.4.10 / 1.5.0 release). **Credit:** found by the 2026-12-13 deep security review (two independent reviewers).
+
 ### ADVISORY 2026-44: Recovery-Slot Presence Was Not Authenticated — Recovery Slots Could Be Stripped Undetected — Resolved
 
 **Severity:** Medium · **CWE-354** (Improper Validation of Integrity Check Value) / **CWE-347** (Improper Verification of Cryptographic Signature)
@@ -376,7 +761,7 @@ relevant.
 
 **Fixed in 1.4.9:** new peppers are sealed in a self-describing v2 blob — `magic "OEPPWRP2" || salt(16) || nonce(12) || AES-GCM(ct‖tag)` — whose wrap key is `Argon2id(password, fresh-per-blob random salt)` (memory-hard and unique per blob, defeating both hardware-speed guessing and fleet-wide precompute), with the pepper's server-side name bound as AEAD AAD (so blobs cannot be swapped between names undetected). The Argon2id parameters are fixed by the magic version and are **not** read from the untrusted blob, so a hostile server cannot drive a decrypt-time memory-exhaustion DoS. Peppers written by earlier versions (no magic) remain readable through the legacy path. Regression-pinned by `test_remote_pepper_wrap_kdf_244.py`. **Behavior change:** a pepper written by 1.4.9+ cannot be opened by an older client (forward-incompatible by design).
 
-**Mitigation for existing installs:** upgrade to 1.4.9; re-encrypt files whose peppers were stored by an earlier version to re-seal them under the v2 wrap; only use a remote-pepper server you trust.
+**Mitigation for existing installs:** upgrade to 1.4.9; re-encrypt files whose peppers were stored by an earlier version to re-seal them under the v2 wrap; only use a remote-pepper server you trust. **Updated (1.4.10/1.5.0, gitlab#274):** re-encrypting now actually re-seals *named* peppers in place too — before 1.4.10 only auto-generated peppers were re-wrapped, so a `--pepper-name` pepper silently stayed on the weak legacy wrap no matter how often its files were re-encrypted. In addition, every legacy unwrap now prints a loud deprecation warning, files record the wrap version (`encryption.pepper_wrap_version`), and decrypting a file that recorded the v2 wrap refuses a legacy-format blob served by the keyserver (a downgrade signature) unless `OPENSSL_ENCRYPT_ALLOW_LEGACY_PEPPER_WRAP=1` is set deliberately. Legacy-wrap read support will be removed in a future release.
 
 **Disclosure:** tracked as gitlab#244 and GHSA-3v63-778v-3mvp (published with the 1.4.9 release). **Credit:** found by the 1.4.9 pre-release security scan (finding F2).
 
@@ -496,7 +881,7 @@ relevant.
 
 **Fixed in 1.4.9:** the shadowing reassignment is removed, so the settings file always resolves to the absolute per-user path regardless of the working directory. `load_settings` additionally warns loudly when the loaded configuration provides no memory-hard/iterated key stretching (no Argon2/scrypt/balloon/RandomX and no significant hash rounds). Regression-pinned by `test_crypt_settings_config_path_235.py`.
 
-**Mitigation for existing installs:** upgrade to 1.4.9; on earlier versions, launch the GUI from a trusted directory and verify `~/.crypt_settings.json` is the config in effect.
+**Mitigation for existing installs:** upgrade to 1.4.9; on earlier versions, launch the GUI from a trusted directory and verify `~/.crypt_settings.json` is the config in effect. The legacy tkinter GUI, including `crypt_settings.py`, is removed entirely in 1.4.10.
 
 **Disclosure:** tracked as gitlab#235 and GHSA-7j2v-g84w-m75v (published with the 1.4.9 release). **Credit:** found by the 1.4.9 pre-release security scan (finding F34).
 
@@ -1406,7 +1791,7 @@ unified and equivalent.
 > derivation** — only v3–v6 use the legacy predictable rule. v8 was deliberately
 > aligned with v10 (commit `22059bab`, v1.4.0); see
 > [openssl_encrypt/docs/FORMAT.md](openssl_encrypt/docs/FORMAT.md) §7.2 and
-> [metadata-formats.md](openssl_encrypt/docs/metadata-formats.md). A hypothetical
+> [FORMAT.md](openssl_encrypt/docs/FORMAT.md). A hypothetical
 > predictable-salt v8 file (only producible on a pre-beta.10 build) would not
 > decrypt under current code; this is accepted as out of scope.
 
@@ -1446,8 +1831,7 @@ per password guess.
 **Disclosure:** discovered during an internal security audit; fixed before any
 third-party disclosure. **Credit:** internal security review.
 
-References: [Format Version 9 Specification](metadata-formats.md#version-9-specification),
-[Migration Guide](metadata-formats.md#migration-guide).
+References: [FORMAT.md §5 (key derivation) and Appendix A (legacy versions)](openssl_encrypt/docs/FORMAT.md).
 
 ## Security Hall of Fame
 

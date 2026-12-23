@@ -137,7 +137,7 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-commit]
-        files: '^(openssl_encrypt/integrity/protected_files\.txt|openssl_encrypt/modules/.*\.py|openssl_encrypt/(__init__|__main__|cli|crypt|crypt_gui|versions|post_install)\.py|requirements(-(prod|dev|hsm))?\.(txt|in)|threefish_native/(Cargo\.toml|pyproject\.toml|src/.*\.rs))$'
+        files: '^(openssl_encrypt/integrity/protected_files\.txt|openssl_encrypt/modules/.*\.py|openssl_encrypt/(__init__|__main__|cli|crypt|versions|post_install)\.py|requirements(-(prod|dev|hsm))?\.(txt|in)|threefish_native/(Cargo\.toml|Cargo\.lock|pyproject\.toml|src/.*\.rs))$'
 
 # Configuration for specific checks
 default_install_hook_types: [pre-commit, pre-push]

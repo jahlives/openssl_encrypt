@@ -40,6 +40,10 @@ def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
     Returns:
         The completed process with captured stdout/stderr.
     """
+    # fixture passwords, not policy tests (the suite no longer runs with the
+    # password policy switched off, gitlab#351)
+    if "encrypt" in cli_args and "--force-password" not in cli_args:
+        cli_args = tuple(cli_args) + ("--force-password",)
     return subprocess.run(
         [sys.executable, "-m", "openssl_encrypt.crypt", *cli_args],
         capture_output=True,
@@ -128,3 +132,96 @@ class TestMlKemCliEncryption(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(LIBOQS_AVAILABLE, "liboqs not available")
+class TestMlKemSpellingsWithTemplates(unittest.TestCase):
+    """gitlab#383: ``--algorithm ml-kem-N-hybrid`` (space-separated) failed
+    together with a template such as ``--quick``: the entry-point wrapper
+    rewrote it to the legacy kyber name, which the core refuses to encrypt
+    with. Both spellings must take the same route."""
+
+    PASSWORD = "Mlkem-383-Strong-Password!"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.plain = os.path.join(self.tmp, "in.txt")
+        with open(self.plain, "w") as handle:
+            handle.write("gitlab#383\n")
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _round_trip(self, *algorithm_args, template=None):
+        encrypted = os.path.join(self.tmp, "out.enc")
+        decrypted = os.path.join(self.tmp, "out.dec")
+        for path in (encrypted, decrypted):
+            if os.path.exists(path):
+                os.remove(path)
+        env = dict(os.environ, OPENSSL_ENCRYPT_PASSWORD=self.PASSWORD)
+        env.pop("PYTEST_CURRENT_TEST", None)
+        extra = [template] if template else []
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "openssl_encrypt.crypt",
+                "encrypt",
+                "-i",
+                self.plain,
+                "-o",
+                encrypted,
+                *algorithm_args,
+                "--pqc-store-key",
+                *extra,
+                "-q",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-600:])
+        result = subprocess.run(
+            [sys.executable, "-m", "openssl_encrypt.crypt", "decrypt", "-i", encrypted]
+            + ["-o", decrypted, "-q"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-600:])
+        with open(decrypted) as handle:
+            self.assertEqual(handle.read(), "gitlab#383\n")
+
+    def test_space_separated_with_a_template(self):
+        self._round_trip("--algorithm", "ml-kem-768-hybrid", template="--quick")
+
+    def test_both_spellings_for_every_level(self):
+        for level in ("512", "768", "1024"):
+            for args in (
+                ("--algorithm", f"ml-kem-{level}-hybrid"),
+                (f"--algorithm=ml-kem-{level}-hybrid",),
+            ):
+                with self.subTest(args=args):
+                    self._round_trip(*args, template="--quick")
+
+    def test_nothing_is_rewritten_any_more(self):
+        """The wrapper passes the command line on as it was typed."""
+        from unittest import mock
+
+        from openssl_encrypt.modules import crypt_cli, ml_kem_patch
+
+        seen = []
+        with mock.patch.object(crypt_cli, "main", lambda: seen.append(list(sys.argv))):
+            ml_kem_patch.apply_patches()
+            patched = crypt_cli.main
+            argv = ["crypt.py", "encrypt", "--algorithm", "ml-kem-768-hybrid", "--quick"]
+            with mock.patch.object(sys, "argv", list(argv)):
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("OPENSSL_ENCRYPT_ORIGINAL_MLKEM_ALGORITHM", None)
+                    patched()
+                    self.assertNotIn("OPENSSL_ENCRYPT_ORIGINAL_MLKEM_ALGORITHM", os.environ)
+        self.assertEqual(seen, [argv])

@@ -18,12 +18,20 @@ import os
 import secrets
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 from argon2.low_level import Type, hash_secret_raw
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .crypt_utils import eprint, tty_write
+from .hsm_cr_pepper import (
+    CR_PEPPER_DERIVATION_HKDF_V1,
+    CR_PEPPER_DERIVATION_RAW,
+    CR_PEPPER_LENGTH,
+    CR_RESPONSE_LENGTH,
+    HSMBackendUnavailableError,
+    HSMDeviceSelectionError,
+)
 from .secure_memory import SecureBytes, secure_memzero
 
 
@@ -122,6 +130,10 @@ class HSMProtectionConfig:
     pkcs11_lib_path: Optional[str] = None
     piv_slot: Optional[int] = None
     biometric: bool = False
+    # gitlab#324: how the challenge-response pepper is derived. None = the
+    # legacy raw HMAC-SHA1 response (identities created before the field
+    # existed); new YubiKey/OnlyKey identities record "hkdf-sha256-v1".
+    pepper_derivation: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -139,6 +151,8 @@ class HSMProtectionConfig:
             data["piv_slot"] = self.piv_slot
         if self.biometric:
             data["biometric"] = self.biometric
+        if self.pepper_derivation is not None:
+            data["pepper_derivation"] = self.pepper_derivation
         return data
 
     @classmethod
@@ -152,6 +166,7 @@ class HSMProtectionConfig:
             pkcs11_lib_path=data.get("pkcs11_lib_path"),
             piv_slot=data.get("piv_slot"),
             biometric=data.get("biometric", False),
+            pepper_derivation=data.get("pepper_derivation"),
         )
 
 
@@ -412,13 +427,29 @@ class IdentityKeyProtectionService:
         return init_result.success
 
     def detect_hsm_slot(self) -> Optional[int]:
-        """Detect configured HSM slot (1 or 2)."""
+        """Detect configured HSM slot (1 or 2).
+
+        Returns:
+            The slot number, or None when no slot is configured.
+
+        Raises:
+            HSMNotAvailableError: The backend library the plugin needs is
+                missing or incompatible (the message carries the install hint).
+        """
         plugin = self._get_hsm_plugin()
         if plugin is None:
             return None
         # Call the plugin's slot detection
         try:
             return plugin._find_challenge_response_slot()
+        except HSMBackendUnavailableError as e:
+            # gitlab#375: "install yubikey-manager" must not become "no slot";
+            # typed like every other HSM failure of this service, hint kept
+            raise HSMNotAvailableError(str(e)) from None
+        except HSMDeviceSelectionError as e:
+            # gitlab#355: several devices (or a named one that is absent) is
+            # not "no slot configured"; the message says what to do
+            raise HSMNotAvailableError(str(e)) from None
         except Exception:
             return None
 
@@ -443,7 +474,7 @@ class IdentityKeyProtectionService:
         # Yubikey Challenge-Response expects 16-byte challenge
         return full_challenge[:16]
 
-    def _get_hsm_pepper(self, hsm_config: HSMProtectionConfig, identity_name: str) -> bytes:
+    def _get_hsm_pepper(self, hsm_config: HSMProtectionConfig, identity_name: str) -> bytearray:
         """
         Get HSM pepper via Challenge-Response.
 
@@ -452,7 +483,11 @@ class IdentityKeyProtectionService:
             identity_name: Identity name (used in challenge)
 
         Returns:
-            20-byte HMAC-SHA1 response from Yubikey
+            The HSM pepper: the raw 20-byte HMAC-SHA1 response for legacy
+            identities, 32 HKDF-normalised bytes otherwise (gitlab#324).
+            Returned as a fresh bytearray COPY owned by the caller, who must
+            secure_memzero() it when done; the cached original is wiped by
+            clear_pepper_cache() (gitlab#329).
 
         Raises:
             HSMNotAvailableError: Yubikey not found
@@ -460,7 +495,7 @@ class IdentityKeyProtectionService:
         """
         # Check cache first
         if self._cached_pepper is not None:
-            return self._cached_pepper
+            return bytearray(self._cached_pepper)
 
         plugin = self._get_hsm_plugin()
         if plugin is None:
@@ -476,6 +511,8 @@ class IdentityKeyProtectionService:
 
         # Generate challenge
         challenge = self._generate_hsm_challenge(hsm_config.challenge_salt, identity_name)
+        # gitlab#324: derivation recorded with the identity (None = legacy raw)
+        cr_derivation = hsm_config.pepper_derivation or CR_PEPPER_DERIVATION_RAW
 
         # Determine slot. Only the Challenge-Response devices use an HMAC-SHA1
         # slot; PIV keys are addressed by their configured piv_slot at plugin
@@ -488,7 +525,9 @@ class IdentityKeyProtectionService:
                 raise HSMNotAvailableError(
                     f"No Challenge-Response slot configured on your "
                     f"{self._device_label}. Please configure an HMAC-SHA1 "
-                    "Challenge-Response slot."
+                    "Challenge-Response slot. If more than one "
+                    f"{self._device_label} is connected, leave only the one "
+                    "holding the secret."
                 )
 
         # Write touch prompt directly to the terminal (bypasses stdout/stderr
@@ -516,6 +555,10 @@ class IdentityKeyProtectionService:
             # falling back), breaking real PIV derivation (gitlab#218).
             if slot is not None:
                 context.config["slot"] = slot
+            # gitlab#324: tell challenge-response plugins how to derive the
+            # pepper (legacy identities: the raw response). PIV derives its own.
+            if self._hsm_type in ("yubikey", "onlykey"):
+                context.config["pepper_derivation"] = cr_derivation
 
             result = plugin.get_hsm_pepper(challenge, context)
             if not result.success:
@@ -528,13 +571,24 @@ class IdentityKeyProtectionService:
             # unexpected length rejects a truncated/garbage response. For a given
             # identity the same device+challenge yields the same length every
             # time, so create and unlock stay consistent.
-            expected_len = 20 if self._hsm_type in ("yubikey", "onlykey") else 32
+            if self._hsm_type in ("yubikey", "onlykey"):
+                expected_len = (
+                    CR_RESPONSE_LENGTH
+                    if cr_derivation == CR_PEPPER_DERIVATION_RAW
+                    else CR_PEPPER_LENGTH
+                )
+            else:
+                expected_len = 32
             if pepper is None or len(pepper) != expected_len:
                 raise HSMNotAvailableError("Invalid HSM pepper returned")
 
-            # Cache as bytearray so secure_memzero can operate on actual data
-            self._cached_pepper = bytearray(pepper)
-            return bytes(self._cached_pepper)
+            # Cache in a SecureBytes so secure_memzero can operate on actual
+            # data AND the container wipes itself when an abandoned instance is
+            # collected without clear_pepper_cache() (gitlab#379). `pepper`
+            # itself is immutable bytes from the plugin result and cannot be
+            # wiped in place - an unavoidable residual, gitlab#329.
+            self._cached_pepper = SecureBytes(pepper)
+            return bytearray(self._cached_pepper)
 
         except TimeoutError:
             raise HSMTouchTimeoutError(
@@ -543,6 +597,8 @@ class IdentityKeyProtectionService:
         except Exception as e:
             if isinstance(e, (HSMNotAvailableError, HSMTouchTimeoutError)):
                 raise
+            if isinstance(e, HSMBackendUnavailableError):
+                raise HSMNotAvailableError(str(e))  # gitlab#375: keep the install hint
             raise HSMNotAvailableError(f"HSM operation failed: {e}")
 
     def clear_pepper_cache(self):
@@ -554,9 +610,9 @@ class IdentityKeyProtectionService:
     def _derive_key(
         self,
         password: Optional[str],
-        hsm_pepper: Optional[bytes],
+        hsm_pepper: Optional[Union[bytes, bytearray]],
         password_config: PasswordProtectionConfig,
-    ) -> bytes:
+    ) -> bytearray:
         """
         Derive encryption key using Argon2id.
 
@@ -566,13 +622,16 @@ class IdentityKeyProtectionService:
             password_config: KDF parameters
 
         Returns:
-            32-byte derived key
+            32-byte derived key as a bytearray; the caller owns it and must
+            secure_memzero() it when done (gitlab#329)
 
         Raises:
             ValueError: If neither password nor hsm_pepper provided
         """
-        # Build key material
-        key_material = b""
+        # Build key material in a wipeable buffer. (password.encode() yields a
+        # transient immutable bytes object that cannot be wiped - a residual
+        # inherent to str passwords, gitlab#329.)
+        key_material = bytearray()
 
         if password:
             key_material += password.encode("utf-8")
@@ -583,31 +642,40 @@ class IdentityKeyProtectionService:
         if not key_material:
             raise ValueError("Either password or HSM pepper must be provided")
 
-        # Bound the (untrusted, file-supplied) Argon2 cost before deriving: these
-        # parameters are consumed before the AEAD tag authenticates the private
-        # key, so an oversized memory_cost would OOM the host pre-authentication
-        # (gitlab#129). Legitimate identities use the 64 MB default, far under
-        # the cap.
-        _validate_identity_argon2_params(
-            password_config.time_cost,
-            password_config.memory_cost,
-            password_config.parallelism,
-        )
+        try:
+            # Bound the (untrusted, file-supplied) Argon2 cost before deriving:
+            # these parameters are consumed before the AEAD tag authenticates
+            # the private key, so an oversized memory_cost would OOM the host
+            # pre-authentication (gitlab#129). Legitimate identities use the
+            # 64 MB default, far under the cap.
+            _validate_identity_argon2_params(
+                password_config.time_cost,
+                password_config.memory_cost,
+                password_config.parallelism,
+            )
 
-        # Derive key with Argon2id
-        derived_key = hash_secret_raw(
-            secret=key_material,
-            salt=password_config.salt,
-            time_cost=password_config.time_cost,
-            memory_cost=password_config.memory_cost,
-            parallelism=password_config.parallelism,
-            hash_len=self.KEY_SIZE,
-            type=Type.ID,
-        )
-
-        # Zero key_material
-        key_material_array = bytearray(key_material)
-        secure_memzero(key_material_array)
+            # Derive key with Argon2id. argon2-cffi's hash_secret_raw builds its
+            # C buffer with ffi.new("uint8_t[]", secret), which rejects a
+            # bytearray (verified against argon2-cffi 23.1.0), so the bytes(...)
+            # copy of the key material is an unavoidable immutable residual. The
+            # KDF output is likewise returned as bytes and is wrapped in a
+            # bytearray immediately so the copy the caller works with can be
+            # wiped (gitlab#329).
+            derived_key = bytearray(
+                hash_secret_raw(
+                    secret=bytes(key_material),
+                    salt=password_config.salt,
+                    time_cost=password_config.time_cost,
+                    memory_cost=password_config.memory_cost,
+                    parallelism=password_config.parallelism,
+                    hash_len=self.KEY_SIZE,
+                    type=Type.ID,
+                )
+            )
+        finally:
+            # Real in-place wipe of password||pepper (the former wipe of a
+            # throwaway bytearray copy left the real buffer intact).
+            secure_memzero(key_material)
 
         return derived_key
 
@@ -642,21 +710,23 @@ class IdentityKeyProtectionService:
         if protection.password_config is None:
             raise ValueError("Password config required")
 
-        # Get HSM pepper if required
+        # Get HSM pepper if required. _get_hsm_pepper returns a bytearray copy
+        # this method owns; it is wiped in the finally below (gitlab#329).
         hsm_pepper = None
-        if protection.requires_hsm():
-            if protection.hsm_config is None:
-                raise ValueError("HSM config required for this protection level")
-            hsm_pepper = self._get_hsm_pepper(protection.hsm_config, identity_name)
-
-        # Derive encryption key
-        encryption_key = self._derive_key(
-            password=password if protection.requires_password() else None,
-            hsm_pepper=hsm_pepper,
-            password_config=protection.password_config,
-        )
-
+        encryption_key = None
         try:
+            if protection.requires_hsm():
+                if protection.hsm_config is None:
+                    raise ValueError("HSM config required for this protection level")
+                hsm_pepper = self._get_hsm_pepper(protection.hsm_config, identity_name)
+
+            # Derive encryption key (a bytearray; wiped in the finally below)
+            encryption_key = self._derive_key(
+                password=password if protection.requires_password() else None,
+                hsm_pepper=hsm_pepper,
+                password_config=protection.password_config,
+            )
+
             # Build AAD to bind ciphertext to identity and key purpose
             aad = (
                 f"identity:{identity_name}:purpose:{key_purpose}".encode("utf-8")
@@ -672,10 +742,16 @@ class IdentityKeyProtectionService:
             return nonce + ciphertext
 
         finally:
-            # Secure cleanup
-            secure_memzero(bytearray(encryption_key))
-            if hsm_pepper:
-                secure_memzero(bytearray(hsm_pepper))
+            # Secure cleanup: both buffers are bytearrays this method owns, so
+            # these are real in-place wipes. The former wipes of throwaway
+            # bytearray copies left the key material in the heap (gitlab#329).
+            if encryption_key is not None:
+                secure_memzero(encryption_key)
+            if hsm_pepper is not None:
+                secure_memzero(hsm_pepper)
+            # the cached original is wiped too: the service is constructed per
+            # operation in production, so the cache never outlives this call
+            self.clear_pepper_cache()
 
     def decrypt_private_key(
         self,
@@ -684,7 +760,7 @@ class IdentityKeyProtectionService:
         protection: IdentityProtection,
         identity_name: str,
         key_purpose: str = "",
-    ) -> bytes:
+    ) -> bytearray:
         """
         Decrypt a private key with password and/or HSM.
 
@@ -695,7 +771,9 @@ class IdentityKeyProtectionService:
             identity_name: Identity name (for HSM challenge)
 
         Returns:
-            Decrypted private key bytes
+            Decrypted private key as a bytearray the caller owns and must
+            secure_memzero() once it has been copied into its secure container
+            (gitlab#329)
 
         Raises:
             ValueError: If required credentials not provided
@@ -712,21 +790,23 @@ class IdentityKeyProtectionService:
         if len(encrypted_data) < self.NONCE_SIZE + 16:  # nonce + min tag
             raise InvalidCredentialsError("Invalid encrypted data size")
 
-        # Get HSM pepper if required
+        # Get HSM pepper if required. _get_hsm_pepper returns a bytearray copy
+        # this method owns; it is wiped in the finally below (gitlab#329).
         hsm_pepper = None
-        if protection.requires_hsm():
-            if protection.hsm_config is None:
-                raise ValueError("HSM config required for this protection level")
-            hsm_pepper = self._get_hsm_pepper(protection.hsm_config, identity_name)
-
-        # Derive encryption key
-        encryption_key = self._derive_key(
-            password=password if protection.requires_password() else None,
-            hsm_pepper=hsm_pepper,
-            password_config=protection.password_config,
-        )
-
+        encryption_key = None
         try:
+            if protection.requires_hsm():
+                if protection.hsm_config is None:
+                    raise ValueError("HSM config required for this protection level")
+                hsm_pepper = self._get_hsm_pepper(protection.hsm_config, identity_name)
+
+            # Derive encryption key (a bytearray; wiped in the finally below)
+            encryption_key = self._derive_key(
+                password=password if protection.requires_password() else None,
+                hsm_pepper=hsm_pepper,
+                password_config=protection.password_config,
+            )
+
             # Extract nonce and ciphertext
             nonce = encrypted_data[: self.NONCE_SIZE]
             ciphertext = encrypted_data[self.NONCE_SIZE :]
@@ -749,17 +829,28 @@ class IdentityKeyProtectionService:
                         plaintext = aesgcm.decrypt(nonce, ciphertext, None)
                 else:
                     plaintext = aesgcm.decrypt(nonce, ciphertext, None)
-                return plaintext
+                # AESGCM.decrypt returns immutable bytes - that object is an
+                # unavoidable residual. Hand the caller a bytearray copy it can
+                # wipe once the key is wrapped in its secure container; keeping
+                # the wrap here (one copy) beats a second copy at the call site
+                # (gitlab#329).
+                return bytearray(plaintext)
             except Exception:
                 raise InvalidCredentialsError(
                     "Failed to decrypt private key. Invalid password or HSM response."
                 )
 
         finally:
-            # Secure cleanup
-            secure_memzero(bytearray(encryption_key))
-            if hsm_pepper:
-                secure_memzero(bytearray(hsm_pepper))
+            # Secure cleanup: both buffers are bytearrays this method owns, so
+            # these are real in-place wipes. The former wipes of throwaway
+            # bytearray copies left the key material in the heap (gitlab#329).
+            if encryption_key is not None:
+                secure_memzero(encryption_key)
+            if hsm_pepper is not None:
+                secure_memzero(hsm_pepper)
+            # the cached original is wiped too: the service is constructed per
+            # operation in production, so the cache never outlives this call
+            self.clear_pepper_cache()
 
     def create_protection_config(
         self,
@@ -808,6 +899,13 @@ class IdentityKeyProtectionService:
                 pkcs11_lib_path=self._pkcs11_lib_path,
                 piv_slot=self._piv_slot,
                 biometric=self._biometric,
+                # gitlab#324: new challenge-response identities use the
+                # HKDF-normalised pepper; PIV derives its own.
+                pepper_derivation=(
+                    CR_PEPPER_DERIVATION_HKDF_V1
+                    if self._hsm_type in ("yubikey", "onlykey")
+                    else None
+                ),
             )
 
         return IdentityProtection(

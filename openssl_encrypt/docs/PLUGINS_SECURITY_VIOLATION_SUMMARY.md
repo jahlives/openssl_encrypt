@@ -1,5 +1,13 @@
 # Plugin Security Violation Demonstrations
 
+> **Status note (2026-12, gitlab#303 / ADVISORY 2026-54).** The demonstrations below were run against the
+> in-interpreter guards of the plugin sandbox. Those guards can be bypassed by plugin code (the live `os` module is
+> reachable without a blocked import), so "blocked" in this document means "blocked for these particular attempts",
+> not "contained". What actually limits a plugin: the signature gate decides whether its code is loaded at all;
+> pre- and post-processor plugins then run in a worker process that the kernel confines on Linux (Landlock and a
+> seccomp filter) to the capabilities the plugin declared; every other plugin type runs in the main process with the
+> user's privileges. Treat plugins as trusted code.
+
 ## Executive Summary
 
 This document demonstrates **7 different types of malicious plugins** attempting to violate security boundaries in the OpenSSL Encrypt plugin system. All attacks were successfully **blocked by multiple defense layers**.
@@ -341,7 +349,10 @@ The plugin security system uses **6 layers of defense**:
 - Temporary directory created for plugin
 - Python standard library (read-only)
 
-### What Plugins CANNOT Access ❌
+### What the plugin interfaces do not hand to a plugin, and what a confined worker cannot reach ❌
+
+(For plugin types that run in the main process only the first three lines hold - see the status note at the top.)
+
 - Passwords, passphrases, or encryption keys
 - Salts, IVs, nonces, or cryptographic material
 - Plaintext or ciphertext file contents

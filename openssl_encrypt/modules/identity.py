@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import secrets
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -121,13 +122,54 @@ from .crypt_utils import eprint, sanitize_for_display
 
 # Strict pattern for identity names: alphanumeric, hyphens, underscores, dots.
 # No path separators, no ".." sequences, no leading dots.
-_IDENTITY_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+_IDENTITY_NAME_RE = re.compile(r"\A[a-zA-Z0-9][a-zA-Z0-9._-]*\Z")
 
 # Directory name the store uses for pinned contacts; never a valid entry name.
 _CONTACTS_DIR_NAME = "contacts"
 
 
-def validate_identity_name(name: str) -> None:
+#: gitlab#419: until 1.4.10 the name and algorithm patterns ended in "$",
+#: which also matches before ONE trailing line break, so release 1.4.9 could
+#: store (and load) an identity called "alice\n". Nothing new of that kind
+#: can be created, imported or added. An identity that is already stored is
+#: still loaded and found on the 1.4 line, with a warning that names it; the
+#: 1.5 line refuses it.
+STORED_TRAILING_LINE_BREAK_ACCEPTED = True
+
+_warned_trailing_line_break = set()
+
+
+def _stored_value_of_1_4_9(value, pattern, what: str) -> bool:
+    """Whether ``value`` is what 1.4.9 accepted beyond the pattern (gitlab#419).
+
+    Args:
+        value: The stored value.
+        pattern: The compiled pattern the value has to match.
+        what: What the value is, for the warning.
+
+    Returns:
+        bool: True when the value is a valid one followed by exactly one
+        line break and this line still accepts that for stored identities.
+    """
+    if (
+        not STORED_TRAILING_LINE_BREAK_ACCEPTED
+        or not isinstance(value, str)
+        or not value.endswith("\n")
+        or not pattern.match(value[:-1])
+    ):
+        return False
+    if (what, value) not in _warned_trailing_line_break:
+        _warned_trailing_line_break.add((what, value))
+        eprint(
+            f"WARNING: stored identity {what} '{sanitize_for_display(value)}' ends with a "
+            "line break. Releases up to 1.4.9 accepted that; it is still read, but it "
+            "can be mistaken for the name without the line break. Remove or re-create "
+            "this identity (release 1.5 refuses it)."
+        )
+    return True
+
+
+def validate_identity_name(name: str, stored: bool = False) -> None:
     """Validate that an identity name is safe for use as a directory name.
 
     Rejects path traversal attempts (e.g., "../../etc"), absolute paths,
@@ -135,6 +177,9 @@ def validate_identity_name(name: str) -> None:
 
     Args:
         name: Identity name to validate.
+        stored: The name is read from, or looks up, an identity that is
+            already stored (see ``STORED_TRAILING_LINE_BREAK_ACCEPTED``);
+            never set for a name that is being created, imported or added.
 
     Raises:
         IdentityError: If the name is invalid or potentially malicious.
@@ -143,7 +188,12 @@ def validate_identity_name(name: str) -> None:
         raise IdentityError("Identity name cannot be empty")
     if len(name) > 255:
         raise IdentityError("Identity name too long (max 255 characters)")
-    if not _IDENTITY_NAME_RE.match(name):
+    # A stored name that only differs from a valid one by the one trailing
+    # line break release 1.4.9 let through skips the pattern - and nothing
+    # else: the checks below are applied to it exactly as 1.4.9 applied them.
+    if not (stored and _stored_value_of_1_4_9(name, _IDENTITY_NAME_RE, "name")) and not (
+        _IDENTITY_NAME_RE.match(name)
+    ):
         # The rejected value is echoed in error output; a name carrying ANSI
         # escapes must not reach the terminal verbatim (gitlab#172).
         raise IdentityError(
@@ -259,20 +309,83 @@ def validate_identity_created_at(created_at) -> None:
 # and "." are deliberately excluded — no identity algorithm ever used them;
 # if 1.5.x exposes SLH-DSA under the legacy "SPHINCS+..." spelling, widen
 # this to the new canonical name, not to "+".
-_IDENTITY_ALGORITHM_RE = re.compile(r"^[A-Za-z0-9-]{1,32}$")
+_IDENTITY_ALGORITHM_RE = re.compile(r"\A[A-Za-z0-9-]{1,32}\Z")
 
 
-def validate_identity_algorithm(algorithm) -> None:
+# gitlab#339: bounds for key material taken from an untrusted document or key
+# store. The largest value in use is an SLH-DSA signature of about 50 KiB
+# (about 67 KiB encoded); public keys and wrapped private keys are far smaller.
+MAX_ENCODED_KEY_FIELD_CHARS = 256 * 1024
+MAX_KEY_FILE_BYTES = 1024 * 1024
+
+
+def decode_key_field(value, field: str) -> bytes:
+    """Decode a base64 key or signature field of an untrusted document.
+
+    Not strict on the 1.4 line: characters outside the alphabet are skipped,
+    as every earlier 1.4 release did, so no stored or exchanged document that
+    was accepted before is refused.
+
+    Args:
+        value: The field value as parsed from JSON.
+        field: The field name, for the error message.
+
+    Returns:
+        The decoded bytes.
+
+    Raises:
+        IdentityError: If the value is not a string, is longer than
+            MAX_ENCODED_KEY_FIELD_CHARS or is not valid base64.
+    """
+    if not isinstance(value, str):
+        raise IdentityError(f"{field} must be a base64 string")
+    if len(value) > MAX_ENCODED_KEY_FIELD_CHARS:
+        raise IdentityError(
+            f"{field} exceeds the maximum of {MAX_ENCODED_KEY_FIELD_CHARS} characters"
+        )
+    try:
+        return base64.b64decode(value, validate=False)
+    except ValueError:  # binascii.Error is a ValueError
+        raise IdentityError(f"{field} is not valid base64") from None
+
+
+def read_key_file(path) -> bytes:
+    """Read one key file of an identity directory with a size bound.
+
+    Args:
+        path: Path of the key file.
+
+    Returns:
+        The file contents.
+
+    Raises:
+        IdentityError: If the file is larger than MAX_KEY_FILE_BYTES.
+    """
+    with open(path, "rb") as f:
+        data = f.read(MAX_KEY_FILE_BYTES + 1)
+    if len(data) > MAX_KEY_FILE_BYTES:
+        raise IdentityError(
+            f"key file '{sanitize_for_display(os.path.basename(str(path)))}' exceeds "
+            f"the maximum of {MAX_KEY_FILE_BYTES} bytes"
+        )
+    return data
+
+
+def validate_identity_algorithm(algorithm, stored: bool = False) -> None:
     """Validate an algorithm identifier from an untrusted source.
 
     Args:
         algorithm: Value of an ``encryption_algorithm`` /
             ``signing_algorithm`` field.
+        stored: The value is read from an identity that is already stored
+            (see ``STORED_TRAILING_LINE_BREAK_ACCEPTED``).
 
     Raises:
         IdentityError: If the value is not a plausible algorithm name. The
             offending value is never interpolated into the message.
     """
+    if stored and _stored_value_of_1_4_9(algorithm, _IDENTITY_ALGORITHM_RE, "algorithm"):
+        return
     if not isinstance(algorithm, str) or not _IDENTITY_ALGORITHM_RE.match(algorithm):
         raise IdentityError("Identity algorithm is not a valid algorithm name")
 
@@ -281,7 +394,7 @@ def validate_identity_algorithm(algorithm) -> None:
 # byte pairs joined by colons (pqc_signing.calculate_fingerprint). 191 chars
 # is a SHA-512 fingerprint (64 pairs); nothing legitimate is longer.
 _IDENTITY_FINGERPRINT_MAX = 191
-_IDENTITY_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2})+$")
+_IDENTITY_FINGERPRINT_RE = re.compile(r"\A[0-9a-f]{2}(:[0-9a-f]{2})+\Z")
 
 
 def validate_identity_fingerprint(fingerprint) -> None:
@@ -311,6 +424,306 @@ def validate_identity_fingerprint(fingerprint) -> None:
         or not _IDENTITY_FINGERPRINT_RE.match(fingerprint)
     ):
         raise IdentityError("Identity fingerprint is not a colon-separated hex fingerprint")
+
+
+def _sync_directory(directory) -> None:
+    """Flush a directory's entries to the medium where the platform can."""
+    try:
+        descriptor = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+#: The files of a stored identity; ``_replace_identity_files`` writes siblings
+#: ``.<file>.<16 hex>.tmp`` and backups ``.<file>.<16 hex>.bak`` beside them.
+_IDENTITY_FILE_NAMES = (
+    "encryption_private.pem",
+    "signing_private.pem",
+    "encryption_public.pem",
+    "signing_public.pem",
+    "identity.json",
+)
+_IDENTITY_LEFTOVER_RE = re.compile(
+    r"\A\.(?P<target>"
+    + "|".join(re.escape(name) for name in _IDENTITY_FILE_NAMES)
+    + r")\.[0-9a-f]{16}\.(?:bak|tmp)\Z"
+)
+_warned_leftover_directories = set()
+
+
+def _leftover_identity_entries(directory, targets=None) -> List[Path]:
+    """Backups and siblings an interrupted save left in an identity directory (gitlab#419).
+
+    A backup holds the PREVIOUS private key, sealed under the previous
+    passphrase: left behind, it keeps an old passphrase useful.
+
+    Args:
+        directory: The identity directory.
+        targets: Limit the result to leftovers of these file names.
+
+    Returns:
+        List[Path]: Regular files (never links or directories) whose name is
+        exactly ``.<identity file>.<16 hex digits>.bak`` or ``.tmp``.
+    """
+    found = []
+    try:
+        names = sorted(os.listdir(str(directory)))
+    except OSError:
+        return found
+    for name in names:
+        match = _IDENTITY_LEFTOVER_RE.match(name)
+        if not match or (targets is not None and match.group("target") not in targets):
+            continue
+        entry = Path(directory) / name
+        try:
+            if stat.S_ISREG(os.lstat(str(entry)).st_mode):
+                found.append(entry)
+        except OSError:
+            continue
+    return found
+
+
+def _shown_names(paths) -> str:
+    return ", ".join(sanitize_for_display(Path(path).name) for path in paths)
+
+
+def _refuse_save_over_unresolved_backups(directory) -> None:
+    """Refuse a save that would delete the only copy of previous private keys (gitlab#419).
+
+    A ``.bak`` leftover is harmless when the save it belongs to went through:
+    every sibling was renamed, so no ``.tmp`` leftover exists, and the
+    identity in the directory is whole. Then the backups are stale copies of
+    the previous keys and the caller sweeps them.
+
+    After a rollback that failed - or a save that was killed between its
+    renames - the directory can hold new files beside old ones, and the
+    backups are the previous files that have to be put back. Sweeping them
+    would destroy those. That state is recognised by ``.tmp`` leftovers
+    beside the backups, by a missing identity file, or by an identity that
+    does not load with a fingerprint consistent with its keys.
+
+    Args:
+        directory: The identity directory about to be saved into.
+
+    Raises:
+        IdentityError: When backups exist and the identity is not known to be whole.
+    """
+    leftovers = _leftover_identity_entries(directory)
+    backups = [entry for entry in leftovers if entry.name.endswith(".bak")]
+    if not backups:
+        return
+    whole = not any(entry.name.endswith(".tmp") for entry in leftovers)
+    if whole:
+        present = {name for name in _IDENTITY_FILE_NAMES if (Path(directory) / name).is_file()}
+        whole = {"identity.json", "encryption_public.pem", "signing_public.pem"} <= present
+        # a backup of a file that is gone: the save it belongs to did not finish
+        whole = whole and all(
+            _IDENTITY_LEFTOVER_RE.match(entry.name).group("target") in present for entry in backups
+        )
+    if whole:
+        try:
+            # recomputes the fingerprint from the stored public keys
+            Identity.load(Path(directory), None, load_private_keys=False)
+        except Exception:
+            whole = False
+    if whole:
+        return
+    shown = sanitize_for_display(str(directory))
+    raise IdentityError(
+        f"The identity in {shown} was left unfinished by an earlier save, and backups of "
+        f"its previous files are still there: {_shown_names(backups)}. Saving now would "
+        "delete them. To go back to the previous identity, rename each '.<file>.<hex>.bak' "
+        "to '<file>' in that directory and remove the '.<file>.<hex>.tmp' entries; if the "
+        "identity as it is now loads with your passphrase, remove the '.bak' and '.tmp' "
+        "entries instead. Then run the command again."
+    )
+
+
+def _replace_identity_files(files, create_secure_file) -> None:
+    """Replace the files of an identity so that a failure loses nothing (gitlab#419).
+
+    0. Backups and siblings an earlier, interrupted save left for the same
+       files are removed (regular files of exactly that name pattern only),
+       and that is said.
+    1. Every file is written completely to a sibling that is created
+       exclusively and without following a link, and synced.
+    2. Every target that exists gets a backup sibling (a hard link; a copy
+       where links are not available).
+    3. The siblings are renamed over their targets in the order given.
+
+    A failure in step 1 or 2 removes what was created and leaves every target
+    untouched. A failure in step 3 puts the backups back, so the identity is
+    the old one again - all files of it, including identity.json, whose
+    protection block the old private keys belong to - and only then removes
+    the new siblings. If putting the backups back fails as well, nothing more
+    is removed: backups and siblings stay beside the targets and the error
+    names them. A rename replaces a link at the target instead of writing
+    through it. A backup that cannot be removed after a successful save is
+    named in a warning: it still holds the previous private key.
+
+    Args:
+        files: ``(target, data, level)`` triples in the order to rename.
+        create_secure_file: The secure creator of ``file_permissions``.
+
+    Raises:
+        OSError: If a file cannot be written or renamed.
+    """
+    if not files:
+        return
+    directory = files[0][0].parent
+    stale = _leftover_identity_entries(directory, {target.name for target, _d, _l in files})
+    _refuse_save_over_unresolved_backups(directory)
+    swept = []
+    for entry in stale:
+        try:
+            os.unlink(str(entry))  # unlink never follows a link
+            swept.append(entry)
+        except OSError:
+            pass
+    if swept:
+        eprint(
+            f"Note: removed {len(swept)} file(s) an interrupted identity save had left in "
+            f"{sanitize_for_display(str(directory))}: {_shown_names(swept)}"
+        )
+    staged = []  # (sibling, target, level) not yet renamed
+    backups = []  # (backup, target) of targets that existed
+    renamed = []  # targets already replaced
+    try:
+        for target, data, level in files:
+            sibling = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+            fd = create_secure_file(sibling, level, exclusive=True)
+            staged.append((sibling, target, level))
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass  # a file system without fsync: the rename still is atomic
+        for _sibling, target, level in staged:
+            if not os.path.lexists(target):
+                continue
+            backup = target.with_name(f".{target.name}.{secrets.token_hex(8)}.bak")
+            try:
+                os.link(target, backup, follow_symlinks=False)
+            except (OSError, NotImplementedError, TypeError):
+                _copy_identity_file(target, backup, level, create_secure_file)
+            backups.append((backup, target))
+    except BaseException:
+        # nothing was renamed: the targets are untouched
+        for path in [sibling for sibling, _t, _l in staged] + [b for b, _t in backups]:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
+
+    try:
+        private = sum(1 for _s, target, _l in staged if target.name.endswith("_private.pem"))
+        for position, (sibling, target, _level) in enumerate(list(staged), start=1):
+            os.replace(sibling, target)
+            renamed.append(target)
+            staged.pop(0)
+            if position == private:
+                _sync_directory(directory)
+    except BaseException as failure:
+        try:
+            had_backup = {target for _backup, target in backups}
+            for backup, target in backups:
+                if target in renamed:
+                    os.replace(backup, target)
+                else:
+                    os.unlink(backup)  # its target was never replaced
+            for target in renamed:
+                if target not in had_backup:
+                    os.unlink(target)  # a file the old identity did not have
+        except OSError as rollback_failure:
+            left = [b for b, _t in backups if os.path.lexists(b)]
+            new = [sibling for sibling, _t, _l in staged if os.path.lexists(sibling)]
+            raise OSError(
+                f"Saving the identity failed ({failure}) and the previous files could "
+                f"not be put back ({rollback_failure}). Nothing more was removed in "
+                f"{sanitize_for_display(str(directory))}: previous files: "
+                f"{_shown_names(left) or 'none'}; new files: "
+                f"{_shown_names(new) or 'none'}."
+            ) from failure
+        for sibling, _target, _level in staged:
+            try:
+                os.unlink(sibling)
+            except OSError:
+                pass
+        _sync_directory(directory)
+        raise
+    kept = []
+    for backup, _target in backups:
+        try:
+            os.unlink(backup)
+        except OSError:
+            kept.append(backup)
+    _sync_directory(directory)
+    if kept:
+        eprint(
+            "WARNING: the identity was saved, but the backup(s) of the previous files "
+            f"could not be removed from {sanitize_for_display(str(directory))}: "
+            f"{_shown_names(kept)}. They hold the previous private key under the previous "
+            "passphrase - remove them."
+        )
+
+
+def _copy_identity_file(target, backup, level, create_secure_file) -> None:
+    """Copy ``target`` to a new ``backup`` where a hard link cannot be made (gitlab#419).
+
+    The source is opened without following a link and has to be a regular
+    file; the backup is created exclusively with the level of the target.
+
+    Raises:
+        OSError: If the source is no regular file or the copy fails.
+    """
+    # O_NONBLOCK: a FIFO planted at the name must not block the save in open()
+    source = os.open(
+        str(target),
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(source).st_mode):
+            raise OSError("an identity file to back up is not a regular file")
+        fd = create_secure_file(backup, level, exclusive=True)
+        with os.fdopen(fd, "wb") as handle:
+            while True:
+                block = os.read(source, 1 << 16)
+                if not block:
+                    break
+                handle.write(block)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+    finally:
+        os.close(source)
+
+
+def _warn_about_leftover_identity_entries(directory) -> None:
+    """Say, once per directory, that an interrupted save left files behind (gitlab#419)."""
+    key = str(directory)
+    if key in _warned_leftover_directories:
+        return
+    leftovers = _leftover_identity_entries(directory)
+    if not leftovers:
+        return
+    _warned_leftover_directories.add(key)
+    eprint(
+        f"WARNING: {sanitize_for_display(key)} holds {len(leftovers)} file(s) an "
+        f"interrupted identity save left behind: {_shown_names(leftovers)}. A '.bak' file "
+        "holds a previous private key under its previous passphrase. They are removed by "
+        "the next save of this identity; remove them yourself if none follows."
+    )
 
 
 @dataclass
@@ -423,12 +836,16 @@ class Identity:
                 kem_algorithm, enc_public_key, sig_algorithm, sig_public_key
             )
 
-            # Wrap private keys in CryptoKey for secure memory
+            # Wrap private keys in CryptoKey for secure memory. generate_keypair()
+            # returns immutable bytes, which secure_memzero() cannot wipe in
+            # place (the former calls here only zeroed throwaway copies); the
+            # originals are dropped right away and remain an unavoidable
+            # residual until the allocator reuses the block (gitlab#329).
             enc_priv_crypto = CryptoKey(key_data=enc_private_key)
-            secure_memzero(enc_private_key)  # Clean original
+            del enc_private_key
 
             sig_priv_crypto = CryptoKey(key_data=sig_private_key)
-            secure_memzero(sig_private_key)  # Clean original
+            del sig_private_key
 
             # Create protection configuration
             protection = None
@@ -495,6 +912,8 @@ class Identity:
         if not path.exists():
             raise IdentityNotFoundError(f"Identity not found at {path}")
 
+        _warn_about_leftover_identity_entries(path)
+
         # Load identity.json
         identity_json_path = path / "identity.json"
         if not identity_json_path.exists():
@@ -522,12 +941,12 @@ class Identity:
         # these fields feed list/show and the TOFU key-change warning without
         # ever having passed an import-time check (gitlab#172). Validated
         # before the private-key KDF below, so a crafted file fails cheap.
-        validate_identity_name(data["name"])
+        validate_identity_name(data["name"], stored=True)
         validate_identity_email(data.get("email"))
         validate_identity_fingerprint(data["fingerprint"])
         validate_identity_created_at(data["created_at"])
-        validate_identity_algorithm(data["encryption_algorithm"])
-        validate_identity_algorithm(data["signing_algorithm"])
+        validate_identity_algorithm(data["encryption_algorithm"], stored=True)
+        validate_identity_algorithm(data["signing_algorithm"], stored=True)
 
         name = data["name"]
         logger.debug(f"Loading identity '{name}' from {path}")
@@ -547,10 +966,8 @@ class Identity:
         enc_pub_path = path / "encryption_public.pem"
         sig_pub_path = path / "signing_public.pem"
 
-        with open(enc_pub_path, "rb") as f:
-            enc_public_key = f.read()
-        with open(sig_pub_path, "rb") as f:
-            sig_public_key = f.read()
+        enc_public_key = read_key_file(enc_pub_path)
+        sig_public_key = read_key_file(sig_pub_path)
 
         # Fail closed if the stored fingerprint does not match the fingerprint
         # recomputed from the public keys just loaded (gitlab#230, scan F6/F7,
@@ -598,10 +1015,8 @@ class Identity:
                 raise ValueError("Passphrase required to load private keys")
 
             # Load encrypted private keys
-            with open(enc_priv_path, "rb") as f:
-                enc_priv_encrypted = f.read()
-            with open(sig_priv_path, "rb") as f:
-                sig_priv_encrypted = f.read()
+            enc_priv_encrypted = read_key_file(enc_priv_path)
+            sig_priv_encrypted = read_key_file(sig_priv_path)
 
             # Decrypt private keys (pass protection and identity name)
             enc_private_key = _decrypt_private_key(
@@ -666,7 +1081,6 @@ class Identity:
             PermissionLevel,
             create_secure_directory,
             create_secure_file,
-            set_permissions,
         )
 
         if overwrite and path.exists():
@@ -694,24 +1108,16 @@ class Identity:
         if self.protection:
             identity_data["protection"] = self.protection.to_dict()
 
-        identity_json_path = path / "identity.json"
-        fd = create_secure_file(identity_json_path, PermissionLevel.OWNER_ONLY)
-        with os.fdopen(fd, "w") as f:
-            json.dump(identity_data, f, indent=2)
-
-        # Save public keys
-        enc_pub_path = path / "encryption_public.pem"
-        sig_pub_path = path / "signing_public.pem"
-
-        with open(enc_pub_path, "wb") as f:
-            f.write(self.encryption_public_key)
-        set_permissions(enc_pub_path, PermissionLevel.OWNER_WRITE_PUBLIC_READ)
-
-        with open(sig_pub_path, "wb") as f:
-            f.write(self.signing_public_key)
-        set_permissions(sig_pub_path, PermissionLevel.OWNER_WRITE_PUBLIC_READ)
-
-        # Save private keys if available
+        # gitlab#419: everything that can fail - the key derivation and any
+        # hardware-token work for BOTH private keys - happens before a single
+        # file of the identity is touched; then every file is written to an
+        # exclusively created sibling and the siblings are renamed into
+        # place, private keys first and identity.json last. The new private
+        # keys belong to the NEW identity.json (its protection block carries
+        # their salts), so a failure between the renames is rolled back from
+        # backups of the previous files: the identity is either the old one
+        # or the new one, never a mix (_replace_identity_files).
+        files = []  # (target, bytes, level) in the order they are renamed
         if self.encryption_private_key or self.signing_private_key:
             # Allow None passphrase for HSM_ONLY protection
             if not passphrase and (
@@ -720,30 +1126,57 @@ class Identity:
                 raise ValueError("Passphrase required to save private keys")
 
             if self.encryption_private_key:
-                enc_priv_encrypted = _encrypt_private_key(
-                    self.encryption_private_key.get_bytes(),
-                    passphrase,
-                    self.protection,
-                    self.name,
-                    key_purpose="encryption",
+                files.append(
+                    (
+                        path / "encryption_private.pem",
+                        _encrypt_private_key(
+                            self.encryption_private_key.get_bytes(),
+                            passphrase,
+                            self.protection,
+                            self.name,
+                            key_purpose="encryption",
+                        ),
+                        PermissionLevel.OWNER_ONLY,
+                    )
                 )
-                enc_priv_path = path / "encryption_private.pem"
-                fd = create_secure_file(enc_priv_path, PermissionLevel.OWNER_ONLY)
-                with os.fdopen(fd, "wb") as f:
-                    f.write(enc_priv_encrypted)
 
             if self.signing_private_key:
-                sig_priv_encrypted = _encrypt_private_key(
-                    self.signing_private_key.get_bytes(),
-                    passphrase,
-                    self.protection,
-                    self.name,
-                    key_purpose="signing",
+                files.append(
+                    (
+                        path / "signing_private.pem",
+                        _encrypt_private_key(
+                            self.signing_private_key.get_bytes(),
+                            passphrase,
+                            self.protection,
+                            self.name,
+                            key_purpose="signing",
+                        ),
+                        PermissionLevel.OWNER_ONLY,
+                    )
                 )
-                sig_priv_path = path / "signing_private.pem"
-                fd = create_secure_file(sig_priv_path, PermissionLevel.OWNER_ONLY)
-                with os.fdopen(fd, "wb") as f:
-                    f.write(sig_priv_encrypted)
+
+        files.append(
+            (
+                path / "encryption_public.pem",
+                self.encryption_public_key,
+                PermissionLevel.OWNER_WRITE_PUBLIC_READ,
+            )
+        )
+        files.append(
+            (
+                path / "signing_public.pem",
+                self.signing_public_key,
+                PermissionLevel.OWNER_WRITE_PUBLIC_READ,
+            )
+        )
+        files.append(
+            (
+                path / "identity.json",
+                json.dumps(identity_data, indent=2).encode("utf-8"),
+                PermissionLevel.OWNER_ONLY,
+            )
+        )
+        _replace_identity_files(files, create_secure_file)
 
         logger.info(f"Saved identity '{self.name}' to {path}")
 
@@ -801,9 +1234,11 @@ class Identity:
             created_at=data["created_at"],
             encryption_algorithm=data["encryption_algorithm"],
             signing_algorithm=data["signing_algorithm"],
-            encryption_public_key=base64.b64decode(data["encryption_public_key"]),
+            encryption_public_key=decode_key_field(
+                data["encryption_public_key"], "encryption_public_key"
+            ),
             encryption_private_key=None,
-            signing_public_key=base64.b64decode(data["signing_public_key"]),
+            signing_public_key=decode_key_field(data["signing_public_key"], "signing_public_key"),
             signing_private_key=None,
             is_own_identity=False,
         )
@@ -1002,7 +1437,7 @@ class IdentityStore:
         Returns:
             Identity or None if not found
         """
-        validate_identity_name(name)
+        validate_identity_name(name, stored=True)
 
         # is_dir(), not exists(): a stray file or dangling symlink at this
         # path must not shadow a real contact behind it (gitlab#173).
@@ -1065,7 +1500,16 @@ class IdentityStore:
             path = self.base_path / identity.name
             if not path.exists():
                 path = self.contacts_path / identity.name
-            return Identity.load(path, passphrase, load_private_keys)
+            reloaded = Identity.load(path, passphrase, load_private_keys)
+            # gitlab#419: the name was only the way back to the files (an own
+            # identity can shadow a contact of the same name): what is
+            # returned has to carry the fingerprint that was asked for
+            if reloaded.fingerprint != fingerprint:
+                raise IdentityError(
+                    "The identity found for this fingerprint could not be reloaded "
+                    "unambiguously (another identity of the same name was loaded)"
+                )
+            return reloaded
         return identity
 
     def add_identity(
@@ -1205,7 +1649,7 @@ class IdentityStore:
             List of ``{"kind": "own"|"contact", "fingerprint": str}``, own
             first; empty if the name is not present.
         """
-        validate_identity_name(name)
+        validate_identity_name(name, stored=True)
         entries: List[Dict] = []
         for kind, path in (
             ("own", self.base_path / name),
@@ -1239,7 +1683,7 @@ class IdentityStore:
         """
         import shutil
 
-        validate_identity_name(name)
+        validate_identity_name(name, stored=True)
 
         if kind not in ("own", "contact", "both"):
             raise ValueError(f"kind must be 'own', 'contact' or 'both', not {kind!r}")
@@ -1282,7 +1726,7 @@ class IdentityStore:
         Returns:
             True if identity exists
         """
-        validate_identity_name(name)
+        validate_identity_name(name, stored=True)
         path = self.base_path / name
         contact_path = self.contacts_path / name
         return path.exists() or contact_path.exists()
@@ -1363,15 +1807,19 @@ def _encrypt_private_key(
     # Generate salt
     salt = secrets.token_bytes(16)
 
-    # Derive key with Argon2id
-    key = argon2.low_level.hash_secret_raw(
-        secret=passphrase.encode("utf-8"),
-        salt=salt,
-        time_cost=3,
-        memory_cost=65536,  # 64 MB
-        parallelism=4,
-        hash_len=32,
-        type=argon2.low_level.Type.ID,
+    # Derive key with Argon2id. The KDF returns immutable bytes (an unavoidable
+    # residual); wrap it in a bytearray at once so the copy we work with can be
+    # wiped in place - secure_memzero(bytes) was a dead wipe (gitlab#329).
+    key = bytearray(
+        argon2.low_level.hash_secret_raw(
+            secret=passphrase.encode("utf-8"),
+            salt=salt,
+            time_cost=3,
+            memory_cost=65536,  # 64 MB
+            parallelism=4,
+            hash_len=32,
+            type=argon2.low_level.Type.ID,
+        )
     )
 
     # Build AAD to bind ciphertext to identity and key purpose
@@ -1381,13 +1829,15 @@ def _encrypt_private_key(
         else None
     )
 
-    # Encrypt with AES-256-GCM
-    nonce = secrets.token_bytes(12)
-    cipher = AESGCM(key)
-    ciphertext = cipher.encrypt(nonce, private_key, aad)
-
-    # Clean sensitive data
-    secure_memzero(key)
+    try:
+        # Encrypt with AES-256-GCM (AESGCM copies the key into its own state;
+        # the bytearray is wiped below - gitlab#329)
+        nonce = secrets.token_bytes(12)
+        cipher = AESGCM(key)
+        ciphertext = cipher.encrypt(nonce, private_key, aad)
+    finally:
+        # Clean sensitive data (real in-place wipe: key is a bytearray)
+        secure_memzero(key)
 
     # Return: salt + nonce + ciphertext (includes tag)
     return salt + nonce + ciphertext
@@ -1445,10 +1895,13 @@ def _decrypt_private_key(
                 identity_name=identity_name,
                 key_purpose=key_purpose,
             )
-            # Wrap in CryptoKey for secure memory
-            crypto_key = CryptoKey(key_data=private_key_bytes)
-            # Clean temporary data
-            secure_memzero(private_key_bytes)
+            # decrypt_private_key hands back a bytearray copy; CryptoKey copies
+            # it into locked memory, then the bytearray is wiped in place
+            # (gitlab#329). The AEAD's own bytes output is the one residual.
+            try:
+                crypto_key = CryptoKey(key_data=private_key_bytes)
+            finally:
+                secure_memzero(private_key_bytes)
             return crypto_key
         except InvalidCredentialsError:
             raise ValueError("Failed to decrypt private key: Invalid password or HSM response")
@@ -1465,15 +1918,19 @@ def _decrypt_private_key(
     nonce = encrypted_data[16:28]
     ciphertext = encrypted_data[28:]
 
-    # Derive key with Argon2id
-    key = argon2.low_level.hash_secret_raw(
-        secret=passphrase.encode("utf-8"),
-        salt=salt,
-        time_cost=3,
-        memory_cost=65536,
-        parallelism=4,
-        hash_len=32,
-        type=argon2.low_level.Type.ID,
+    # Derive key with Argon2id - wrapped in a bytearray immediately so the
+    # wipe below is a real in-place wipe (gitlab#329); the KDF's bytes output
+    # is an unavoidable residual.
+    key = bytearray(
+        argon2.low_level.hash_secret_raw(
+            secret=passphrase.encode("utf-8"),
+            salt=salt,
+            time_cost=3,
+            memory_cost=65536,
+            parallelism=4,
+            hash_len=32,
+            type=argon2.low_level.Type.ID,
+        )
     )
 
     try:
@@ -1490,28 +1947,31 @@ def _decrypt_private_key(
         # Try with AAD first (new format), fall back to no-AAD (legacy)
         try:
             if aad:
-                private_key_bytes = cipher.decrypt(nonce, ciphertext, aad)
+                private_key_bytes = bytearray(cipher.decrypt(nonce, ciphertext, aad))
             else:
-                private_key_bytes = cipher.decrypt(nonce, ciphertext, None)
+                private_key_bytes = bytearray(cipher.decrypt(nonce, ciphertext, None))
         except Exception:
             if aad:
                 # Legacy key encrypted without AAD — fall back
-                private_key_bytes = cipher.decrypt(nonce, ciphertext, None)
+                private_key_bytes = bytearray(cipher.decrypt(nonce, ciphertext, None))
             else:
                 raise
 
-        # Wrap in CryptoKey for secure memory
-        crypto_key = CryptoKey(key_data=private_key_bytes)
-
-        # Clean temporary data
-        secure_memzero(private_key_bytes)
-        secure_memzero(key)
+        # Wrap in CryptoKey for secure memory (it copies into locked memory),
+        # then wipe the bytearray copy in place - a real wipe now (gitlab#329).
+        # AESGCM.decrypt's own bytes output is the one unavoidable residual.
+        try:
+            crypto_key = CryptoKey(key_data=private_key_bytes)
+        finally:
+            secure_memzero(private_key_bytes)
 
         return crypto_key
 
     except Exception as e:
-        secure_memzero(key)
         raise ValueError(f"Failed to decrypt private key: {e}")
+    finally:
+        # Real in-place wipe on every path (key is a bytearray)
+        secure_memzero(key)
 
 
 def resolve_recipients_with_self(recipients: list, sender, enabled: bool = True) -> list:
