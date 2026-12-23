@@ -346,7 +346,10 @@ class TestArmoredRecipientFileInPlace(_Recipient):
         self.assertEqual(stat.S_IMODE(os.stat(copies[0]).st_mode), 0o600)
         self.assertIn(copies[0], err)
         self.assertIn("INCOMPLETE", err)
-        self.assertIn("--with-key", err)
+        self.assertIn("check it before you rely", err)
+        # the temporary area does not last: the user is told to move the copy
+        self.assertIn("move it somewhere permanent NOW", err)
+        self.assertIn(f"openssl-encrypt decrypt -i {copies[0]} --with-key NAME -o NEWFILE", err)
         # ... and it is a ciphertext that opens
         out = os.path.join(self.tmp, "recovered.txt")
         code, err = _run(
@@ -394,23 +397,147 @@ class TestArmoredRecipientFileInPlace(_Recipient):
         self.assertEqual(copies, [])
         self.assertNotIn("INCOMPLETE", err)
 
-    def test_a_copy_that_is_gone_is_said_to_be_gone(self):
-        if not hasattr(crypt_cli, "_settle_fallback_ciphertext_copy"):
+    # -- review of the fallback ------------------------------------------------
+
+    def _state(self, content=b"part of the plaint", copy=True):
+        if not hasattr(crypt_cli, "_FallbackWrite"):
             self.skipTest("1.5 refuses instead of writing through")
         import argparse
 
         target = os.path.join(self.tmp, "half-written")
         with open(target, "wb") as handle:
-            handle.write(b"part of the plaint")
+            handle.write(content)
+        kept = os.path.join(self.tmp, "kept.dearmored")
+        if copy:
+            with open(kept, "wb") as handle:
+                handle.write(b"ciphertext")
+            os.chmod(kept, 0o644)
+        args = argparse.Namespace(_armored_input_sha256=b"\x00" * 32, json=False)
+        return args, crypt_cli._FallbackWrite(target, kept), kept
+
+    def _said(self, call):
         with mock.patch.object(crypt_cli, "eprint") as said:
-            crypt_cli._settle_fallback_ciphertext_copy(
-                argparse.Namespace(_armored_input_sha256=b"\x00" * 32),
-                target,
-                os.path.join(self.tmp, "no-such-copy"),
-                completed=False,
-            )
-        text = " ".join(str(call.args) for call in said.call_args_list)
+            call()
+        return " ".join(str(c.args[0]) for c in said.call_args_list)
+
+    def test_a_copy_that_is_gone_is_said_to_be_gone(self):
+        args, state, _kept = self._state(copy=False)
+        text = self._said(lambda: crypt_cli._settle_fallback_ciphertext_copy(args, state))
         self.assertIn("could not be kept", text)
+        # never "restore over it" without saying that the file may be complete
+        self.assertIn("if the file is not the complete plaintext", text)
+
+    def test_the_plaintext_is_synced_before_the_copy_is_removed(self):
+        args, state, kept = self._state(content=b"the complete plaintext")
+        order = []
+        real_remove = os.remove
+
+        def durable(target):
+            order.append(("sync", os.path.exists(kept), state.completed))
+            return True
+
+        def remove(path):
+            order.append(("remove", state.completed))
+            return real_remove(path)
+
+        with mock.patch.object(
+            crypt_cli, "_make_in_place_plaintext_durable", durable
+        ), mock.patch.object(crypt_cli.os, "remove", remove):
+            text = self._said(lambda: crypt_cli._complete_fallback_write(args, state))
+        self.assertEqual(order, [("sync", True, False), ("remove", True)])
+        self.assertEqual(text, "")
+        self.assertFalse(os.path.exists(kept))
+
+    def test_the_sync_really_syncs_the_file(self):
+        args, state, _kept = self._state()
+        synced = []
+        real = os.fsync
+        with mock.patch.object(crypt_cli.os, "fsync", lambda fd: (synced.append(fd), real(fd))[1]):
+            self.assertTrue(crypt_cli._make_in_place_plaintext_durable(state.target))
+        self.assertGreaterEqual(len(synced), 1)
+        with mock.patch.object(crypt_cli.os, "fsync", side_effect=OSError(5, "I/O error")):
+            self.assertFalse(crypt_cli._make_in_place_plaintext_durable(state.target))
+
+    def test_a_failed_sync_keeps_the_copy_and_the_run_still_succeeds(self):
+        with mock.patch.object(crypt_cli, "_make_in_place_plaintext_durable", return_value=False):
+            code, err, copies, asc, _before = self._fallback_run()
+        self.assertEqual(code, 0, err[-800:])
+        self.assertEqual(self._text(asc), b"gitlab#415\n")
+        self.assertEqual(len(copies), 1)
+        self.assertIn("could not be made durable", err)
+        self.assertIn(copies[0], err)
+        self.assertNotIn("INCOMPLETE", err)
+
+    def test_a_signal_after_completion_says_nothing_about_an_incomplete_file(self):
+        args, state, kept = self._state(content=b"the complete plaintext")
+        state.completed = True
+        text = self._said(
+            lambda: crypt_cli._settle_fallback_ciphertext_copy(args, state, interrupted=True)
+        )
+        self.assertEqual(text, "")
+        self.assertFalse(os.path.exists(kept))
+
+    def test_it_is_settled_and_said_once(self):
+        args, state, kept = self._state()
+        first = self._said(
+            lambda: crypt_cli._settle_fallback_ciphertext_copy(args, state, interrupted=True)
+        )
+        again = self._said(lambda: crypt_cli._settle_fallback_ciphertext_copy(args, state))
+        after = self._said(lambda: crypt_cli._complete_fallback_write(args, state))
+        self.assertIn("interrupted", first)
+        self.assertIn("may be INCOMPLETE", first)
+        self.assertIn("complete: check it", first)  # it may also be whole
+        self.assertNotIn("estore", first)
+        self.assertEqual((again, after), ("", ""))
+        self.assertTrue(os.path.exists(kept))
+        self.assertEqual(stat.S_IMODE(os.stat(kept).st_mode), 0o600)
+
+    def test_the_suggested_command_line_can_be_pasted(self):
+        if not hasattr(crypt_cli, "_kept_copy_text"):
+            self.skipTest("1.5 refuses instead of writing through")
+        text = crypt_cli._kept_copy_text("/tmp/my dir/it's.dearmored")
+        self.assertIn(
+            """openssl-encrypt decrypt -i '/tmp/my dir/it'"'"'s.dearmored' --with-key""", text
+        )
+        odd = crypt_cli._kept_copy_text("/tmp/odd\x1b[31m.dearmored")
+        self.assertNotIn("\x1b", odd)
+        self.assertIn("unusual characters", odd)
+        self.assertIn("decrypt -i THAT-FILE", odd)
+        for each in (text, odd):
+            self.assertIn("move it somewhere permanent NOW", each)
+
+    def test_the_notes_travel_in_the_json_document(self):
+        if not hasattr(crypt_cli, "_fallback_note"):
+            self.skipTest("1.5 refuses instead of writing through")
+        import argparse
+
+        from openssl_encrypt.modules import json_output
+
+        json_output.reset_emitted()
+        self.addCleanup(json_output.reset_emitted)
+        with mock.patch.object(crypt_cli, "eprint"):
+            crypt_cli._fallback_note(
+                argparse.Namespace(json=True), "kept at:\n  /tmp/x.dearmored", error=True
+            )
+        self.assertIn("kept at: /tmp/x.dearmored", json_output.pending_warnings())
+
+    def test_a_failing_message_never_sends_the_run_down_another_route(self):
+        """stderr closed (BrokenPipe) while the failure is reported: the outer
+        handler takes any Exception for "not a recipient file" and would go
+        on with the password route."""
+        from openssl_encrypt.modules import crypt_core
+
+        with mock.patch.object(
+            crypt_cli, "_settle_fallback_ciphertext_copy", side_effect=BrokenPipeError
+        ), mock.patch.object(
+            crypt_cli, "_report_asymmetric_decrypt_failure", side_effect=BrokenPipeError
+        ), mock.patch.object(
+            crypt_cli, "decrypt_file"
+        ) as password_route:
+            code, _err, _copies, _asc, _before = self._fallback_run(self._failing_writer())
+        self.assertEqual(code, 1)
+        password_route.assert_not_called()
+        self.assertTrue(hasattr(crypt_core, "decrypt_file"))
 
     def test_an_interrupt_after_the_write_leaves_no_plaintext_copy(self):
         """Ctrl-C between the write and the rename: the complete staged

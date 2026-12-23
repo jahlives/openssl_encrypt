@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import secrets
+import shlex
 import signal
 import stat
 import sys
@@ -8779,56 +8780,223 @@ def _still_the_armored_file(args, target) -> bool:
     return hmac.compare_digest(digest.digest(), expected)
 
 
-def _settle_fallback_ciphertext_copy(args, target, copy, completed: bool) -> None:
-    """Decide about the de-armored copy of a file that is rewritten in place (gitlab#415).
+class _FallbackWrite:
+    """The write-through of an armored file that has no sibling (gitlab#415).
 
-    Where no sibling can be created the armored file is written through
-    (1.4 line). From the first byte of that write until its end the user's
-    file is neither the ciphertext nor the plaintext, and the de-armored copy
-    in the temporary area is the only complete ciphertext. It is removed when
-    the write completed, or when the user's file was never touched; when the
-    write did not complete it is KEPT, owner-only, and its path is named.
+    Attributes:
+        target: The file the user named, which is rewritten in place.
+        copy: The de-armored copy - the only complete ciphertext while the
+            write lasts.
+        completed: True once the complete plaintext is in ``target`` and has
+            been synced. Set before the copy is removed.
+        settled: True once the fate of the copy is decided and said; nothing
+            is decided or printed twice (the signal handler and the main
+            path can both get there).
+    """
+
+    def __init__(self, target, copy) -> None:
+        self.target = target
+        self.copy = copy
+        self.completed = False
+        self.settled = False
+
+
+def _fallback_note(args, text: str, error: bool) -> None:
+    """Print a note about a write-through and put it into the JSON document.
 
     Args:
         args: The parsed command line.
-        target: The file the user named.
-        copy: The de-armored copy, or None when the run did not fall back.
-        completed: True when the user's file holds the complete plaintext.
+        text: The note; its first line stands for it in the document.
+        error: True for an ``ERROR:`` line, False for a ``Warning:`` one.
     """
-    if not copy:
-        return
-    if completed or _still_the_armored_file(args, target):
+    if getattr(args, "json", False):
         try:
-            os.remove(copy)
+            from .json_output import add_warning
+
+            add_warning(" ".join(text.split()))
+        except Exception:
+            pass
+    eprint(("ERROR: " if error else "Warning: ") + text)
+
+
+def _kept_copy_text(copy) -> str:
+    """Where the kept ciphertext copy is and what to do with it (gitlab#415).
+
+    The copy sits in the temporary area, which a reboot or a cleanup job
+    empties: the user is told to move it now. The command line that opens it
+    is given shell-quoted; a path with characters that are shown escaped gets
+    no command line that could not be pasted.
+
+    Args:
+        copy: The path of the kept copy.
+    """
+    shown = sanitize_for_display(str(copy))
+    lines = [
+        "A complete copy of the ciphertext (binary, not armored) was kept at:",
+        f"  {shown}",
+        "It is in the temporary area, which a reboot or a cleanup job empties: move it "
+        "somewhere permanent NOW.",
+    ]
+    if shown == str(copy):
+        lines.append(
+            f"It opens with: openssl-encrypt decrypt -i {shlex.quote(str(copy))} "
+            "--with-key NAME -o NEWFILE"
+        )
+    else:
+        lines.append(
+            "(Its path contains unusual characters and is shown escaped above.) It opens "
+            "with: openssl-encrypt decrypt -i THAT-FILE --with-key NAME -o NEWFILE"
+        )
+    return "\n".join(lines)
+
+
+def _keep_copy_owner_only(copy) -> bool:
+    """Make sure the copy is still there, a regular file and owner-only.
+
+    Args:
+        copy: The path of the de-armored copy.
+
+    Returns:
+        bool: True when the copy is kept.
+    """
+    try:
+        fd = os.open(copy, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _make_in_place_plaintext_durable(target) -> bool:
+    """Sync a file that was rewritten in place, and its directory if possible.
+
+    The write-through does not sync; the copy of the ciphertext must not be
+    removed while the plaintext may still be in memory only.
+
+    Args:
+        target: The rewritten file.
+
+    Returns:
+        bool: True when the file's data is on the device.
+    """
+    try:
+        fd = os.open(
+            target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        )
+    except OSError:
+        return False
+    try:
+        os.fsync(fd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    try:
+        dir_fd = os.open(os.path.dirname(os.path.abspath(target)), os.O_RDONLY)
+    except OSError:
+        return True  # the directory entry did not change: the file is what counts
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+    return True
+
+
+def _complete_fallback_write(args, state) -> None:
+    """The write-through returned: the target holds the complete plaintext (gitlab#415).
+
+    The plaintext is synced first. Only then is the write marked complete -
+    which the signal handler reads - and the ciphertext copy removed. If the
+    sync fails the copy is kept and a warning says so; the run still
+    succeeded, the content is complete.
+
+    Args:
+        args: The parsed command line.
+        state: The :class:`_FallbackWrite` of the run, or None.
+    """
+    if state is None or state.settled:
+        return
+    if not _make_in_place_plaintext_durable(state.target):
+        state.settled = True
+        kept = _keep_copy_owner_only(state.copy)
+        shown = sanitize_for_display(str(state.target))
+        _fallback_note(
+            args,
+            f"{shown} holds the complete plaintext, but it could not be made durable "
+            "(the sync failed)."
+            + ("\n" + _kept_copy_text(state.copy) if kept else " The ciphertext copy is gone."),
+            error=False,
+        )
+        return
+    state.completed = True
+    state.settled = True
+    try:
+        os.remove(state.copy)
+    except OSError:
+        pass
+
+
+def _settle_fallback_ciphertext_copy(args, state, interrupted: bool = False) -> None:
+    """Decide about the de-armored copy when a write-through did NOT return (gitlab#415).
+
+    Where no sibling can be created the armored file is written through
+    (1.4 line). From the first byte of that write until it is synced the
+    de-armored copy in the temporary area is the only complete ciphertext.
+    It is removed when the write completed or the user's file was never
+    touched (still the armored bytes the run read). Otherwise it is KEPT,
+    owner-only, and its path is named - once.
+
+    What the target then holds cannot be verified here: a write that failed
+    in the middle left a part of the plaintext, a signal just before the
+    write returned may have left all of it. The message says so and never
+    tells the user to overwrite a file that may be complete.
+
+    Args:
+        args: The parsed command line.
+        state: The :class:`_FallbackWrite` of the run, or None.
+        interrupted: True when a signal ended the run.
+    """
+    if state is None or state.settled:
+        return
+    state.settled = True
+    if state.completed or _still_the_armored_file(args, state.target):
+        try:
+            os.remove(state.copy)
         except OSError:
             pass
         return
-    shown = sanitize_for_display(str(target))
-    kept = False
-    try:
-        fd = os.open(copy, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
-        try:
-            kept = stat.S_ISREG(os.fstat(fd).st_mode)
-            if kept and hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-    except OSError:
-        kept = False
-    if kept:
-        where = sanitize_for_display(str(copy))
-        eprint(
-            f"ERROR: {shown} was being rewritten in place and is INCOMPLETE - it is "
-            "neither the ciphertext nor the complete plaintext any more.\n"
-            f"A complete copy of the ciphertext (binary, not armored) was kept at:\n  {where}\n"
-            f"It opens with: decrypt -i {where} --with-key NAME -o NEWFILE\n"
-            "Remove that copy once you have the plaintext."
+    shown = sanitize_for_display(str(state.target))
+    if interrupted:
+        what = (
+            f"the rewrite of {shown} in place was interrupted. The file may be INCOMPLETE "
+            "(a part of the plaintext) or, if the interrupt came at the very end, complete: "
+            "check it before you rely on it."
         )
     else:
-        eprint(
-            f"ERROR: {shown} was being rewritten in place and is INCOMPLETE, and the "
-            "temporary copy of the ciphertext could not be kept (it is gone). Restore "
-            "the file from another copy of the ciphertext."
+        what = (
+            f"the rewrite of {shown} in place failed. The file is most likely INCOMPLETE - "
+            "neither the ciphertext nor the complete plaintext: check it before you rely "
+            "on it."
+        )
+    if _keep_copy_owner_only(state.copy):
+        _fallback_note(args, what + "\n" + _kept_copy_text(state.copy), error=True)
+    else:
+        _fallback_note(
+            args,
+            what + " The temporary copy of the ciphertext could not be kept (it is gone); "
+            "if the file is not the complete plaintext, decrypt another copy of the "
+            "ciphertext.",
+            error=True,
         )
 
 
@@ -9006,8 +9174,7 @@ def main_with_args(args=None):
     # Register signal handlers for common termination signals
     def signal_handler(signum, frame):
         try:
-            if _in_place_fallback[0]:
-                _settle_fallback_ciphertext_copy(args, *_in_place_fallback[0], completed=False)
+            _settle_fallback_ciphertext_copy(args, _in_place_fallback[0], interrupted=True)
         except Exception:
             pass
         cleanup_temp_files()
@@ -16311,7 +16478,9 @@ def main_with_args(args=None):
                                             _fallback_copy = args.input
                                             if _fallback_copy in temp_files_to_cleanup:
                                                 temp_files_to_cleanup.remove(_fallback_copy)
-                                            _in_place_fallback[0] = (output_file, _fallback_copy)
+                                            _in_place_fallback[0] = _FallbackWrite(
+                                                output_file, _fallback_copy
+                                            )
                                     # Decrypt
                                     try:
                                         # gitlab#321: the return value (a bytes copy of the
@@ -16339,10 +16508,11 @@ def main_with_args(args=None):
                                                 _in_place_stage, output_file
                                             )
                                             temp_files_to_cleanup.remove(_in_place_stage)
-                                        _settle_fallback_ciphertext_copy(
-                                            args, output_file, _fallback_copy, completed=True
-                                        )
-                                        _in_place_fallback[0] = None
+                                        try:
+                                            # synced, marked complete, and only then the copy is removed
+                                            _complete_fallback_write(args, _in_place_fallback[0])
+                                        except Exception:
+                                            pass  # a failing message must not end a completed run
                                     except BaseException as e:
                                         # Neither a part nor - after an interrupt between the write and
                                         # the rename - a complete copy of the plaintext is left beside
@@ -16354,22 +16524,40 @@ def main_with_args(args=None):
                                             _fallback_copy is not None
                                             and _replacement_was_written(e)
                                         )
-                                        _settle_fallback_ciphertext_copy(
-                                            args, output_file, _fallback_copy, completed=_written
-                                        )
-                                        _in_place_fallback[0] = None
-                                        if _written:
-                                            # Only the mode change after the write failed: the file holds
-                                            # the complete plaintext, so the run succeeded (as rekey says).
-                                            eprint(
-                                                f"Warning: {sanitize_for_display(str(output_file))} was decrypted in "
-                                                "place, but its permissions could not be set; check the mode of the file."
-                                            )
-                                        else:
+                                        # After a write-through was attempted the run ends HERE, whatever
+                                        # happens while it is reported: an error raised by a message (a
+                                        # closed stderr) must never fall through to another decryption
+                                        # route below.
+                                        try:
+                                            if _written:
+                                                # Only the mode change after the write failed: the file
+                                                # holds the complete plaintext, so the run succeeded (as
+                                                # rekey says).
+                                                _complete_fallback_write(
+                                                    args, _in_place_fallback[0]
+                                                )
+                                                _fallback_note(
+                                                    args,
+                                                    f"{sanitize_for_display(str(output_file))} was decrypted in place, "
+                                                    "but its permissions could not be set; check the mode of the file.",
+                                                    error=False,
+                                                )
+                                            else:
+                                                _settle_fallback_ciphertext_copy(
+                                                    args,
+                                                    _in_place_fallback[0],
+                                                    interrupted=not isinstance(e, Exception),
+                                                )
+                                        except Exception:
+                                            if _fallback_copy is not None and not _written:
+                                                sys.exit(1)
+                                        if not _written:
                                             if not isinstance(e, Exception):
                                                 raise  # an interrupt or an exit keeps its meaning
-                                            _report_asymmetric_decrypt_failure(args, e)
-                                            sys.exit(1)
+                                            try:
+                                                _report_asymmetric_decrypt_failure(args, e)
+                                            finally:
+                                                sys.exit(1)
                                     # gitlab#349: the reservation IS the result now.
                                     # Commit it before anything else can fail, so no
                                     # exit cleanup or discard can ever touch it.
