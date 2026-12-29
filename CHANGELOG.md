@@ -39,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Dependencies: blake3 1.0.8.** `requirements-prod.txt` pins blake3
+  1.0.8 (was 1.0.5), and `flatpak/requirements-flatpak.txt` is regenerated
+  with the documented `uv pip compile` command so that the Flatpak installs
+  the same version. No other pin changes.
+
 - **Flatpak build** (gitlab#388). `build-flatpak.sh` adds the flathub
   remote and installs the runtime and SDK per user, the cmake and ninja
   build modules are no longer shipped in the image, and an informational
