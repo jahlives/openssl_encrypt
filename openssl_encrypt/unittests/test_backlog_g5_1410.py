@@ -684,8 +684,13 @@ class TestFlatpakBuildResiduals(unittest.TestCase):
 
         manifest = json.loads(_read("flatpak/com.opensslencrypt.OpenSSLEncrypt.json"))
         modules = {module["name"]: module for module in manifest["modules"]}
+        # since the freedesktop 26.08 runtime cmake and ninja come from the SDK and are
+        # no modules of the manifest; one that is built here again must not ship
         for name in ("cmake", "ninja"):
-            self.assertEqual(modules[name].get("cleanup"), ["*"], name)
+            if name in modules:
+                self.assertEqual(modules[name].get("cleanup"), ["*"], name)
+        self.assertEqual(manifest["sdk"], "org.freedesktop.Sdk")
+        self.assertEqual(manifest["runtime-version"], "26.08")
         # modules whose files the application needs at run time keep everything
         for name in ("liboqs", "python3-dependencies", "openssl-encrypt"):
             self.assertNotIn("*", modules[name].get("cleanup", []), name)
