@@ -70,10 +70,10 @@ pip install -r requirements-prod.txt
 
 | Dependency | Purpose | Version Constraint | License | Notes |
 |------------|---------|-------------------|---------|-------|
-| **pytest** | Testing framework | >=8.0.0,<9.0.0 | MIT | Unit testing |
+| **pytest** | Testing framework | >=9.0.3,<10.0.0 | MIT | Unit testing |
 | **pytest-cov** | Test coverage plugin | >=4.1.0,<5.0.0 | MIT | Coverage measurement |
 | **black** | Code formatter | >=26.3.1,<27.0.0 | MIT | Code formatting |
-| **pylint** | Static code analyzer | >=3.0.0,<4.0.0 | GPL-2.0 | Code quality |
+| **pylint** | Static code analyzer | >=4.0.9,<5.0.0 | GPL-2.0 | Code quality |
 | **bandit** | Security vulnerability scanner | >=1.7.0,<2.0.0 | Apache-2.0 | Security scanning |
 | **mypy** | Static type checker | >=1.0.0,<2.0.0 | MIT | Type checking |
 
@@ -154,9 +154,9 @@ The `cryptography` package is the cornerstone of cryptographic operations:
 
 #### 1.3 Development Dependencies
 - **✅ Pinned development tools** with security implications:
-  - `pytest>=8.0.0,<9.0.0`
+  - `pytest>=9.0.3,<10.0.0`
   - `black>=26.3.1,<27.0.0`
-  - `pylint>=3.0.0,<4.0.0`
+  - `pylint>=4.0.9,<5.0.0`
   - `bandit>=1.7.0,<2.0.0`
 
 ### Phase 2: Enhanced Security Monitoring
