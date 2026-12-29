@@ -684,8 +684,13 @@ class TestFlatpakBuildResiduals(unittest.TestCase):
 
         manifest = json.loads(_read("flatpak/com.opensslencrypt.OpenSSLEncrypt.json"))
         modules = {module["name"]: module for module in manifest["modules"]}
+        # since the freedesktop 26.08 runtime cmake and ninja come from the SDK and are
+        # no modules of the manifest; one that is built here again must not ship
         for name in ("cmake", "ninja"):
-            self.assertEqual(modules[name].get("cleanup"), ["*"], name)
+            if name in modules:
+                self.assertEqual(modules[name].get("cleanup"), ["*"], name)
+        self.assertEqual(manifest["sdk"], "org.freedesktop.Sdk")
+        self.assertEqual(manifest["runtime-version"], "26.08")
         # modules whose files the application needs at run time keep everything
         for name in ("liboqs", "python3-dependencies", "openssl-encrypt"):
             self.assertNotIn("*", modules[name].get("cleanup", []), name)
@@ -719,3 +724,26 @@ class TestFlatpakBuildResiduals(unittest.TestCase):
         self.assertIn("--require-hashes", audit[0])
         self.assertIn("--disable-pip", audit[0])
         self.assertIn("flatpak/requirements-flatpak.txt", audit[0])
+
+    def test_the_pillow_audit_override_is_narrow_and_temporary(self) -> None:
+        """gitlab#429: one finding is ignored, only for the pinned Pillow, until a date."""
+        import yaml
+
+        job = yaml.safe_load(_read(".gitlab-ci.yml"))["flatpak-dependency-audit"]
+        script = "\n".join(job["script"])
+        self.assertEqual(script.count("--ignore-vuln"), 1, script)
+        guard = [line for line in job["script"] if "--ignore-vuln" in line]
+        self.assertEqual(len(guard), 1)
+        # the whole line is pinned: one ID, bound to the affected pin AND to an expiry
+        # date, and reset to empty first (a CI/CD variable of that name has no effect)
+        self.assertEqual(
+            guard[0],
+            'PILLOW_AUDIT_OVERRIDE=""; '
+            'if grep -q "^pillow==13\\.0\\.0 " flatpak/requirements-flatpak.txt '
+            '&& [ "$(date -u +%Y%m%d)" -le 20270331 ]; '
+            'then PILLOW_AUDIT_OVERRIDE="--ignore-vuln CVE-2026-137940"; fi',
+        )
+        audit = [line for line in job["script"] if line.startswith("pip-audit")]
+        self.assertEqual(len(audit), 1)
+        self.assertIn(" $PILLOW_AUDIT_OVERRIDE ", audit[0])
+        self.assertLess(job["script"].index(guard[0]), job["script"].index(audit[0]))

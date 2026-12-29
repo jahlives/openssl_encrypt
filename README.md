@@ -76,6 +76,7 @@ For deep-dives into the cryptographic design and security policies of this proje
 
 - **Desktop GUI moved to its own project (1.4.10)**: the in-tree Flutter GUI (`desktop_gui/`) is removed from this repository; it is now developed and released separately as `openssl_encrypt_gui`, and this repository builds the CLI only. `--gui` now launches an *installed* GUI — resolved via `OPENSSL_ENCRYPT_GUI`, a known install location, the GUI Flatpak, or an `openssl-encrypt-gui` launcher on `PATH` — and tells you where to get it when none is found (the legacy tkinter interface and `--gui-legacy` are removed).
 - **CLI-only Flatpak (1.4.10)**: `com.opensslencrypt.OpenSSLEncrypt` is now the command-line app with all dependencies prebuilt (liboqs, pcsc-lite, Threefish); the desktop GUI ships as its own Flatpak app (`com.opensslencrypt.OpenSSLEncryptGui`, built from the GUI project). Existing installs of the old id upgrade in place to the CLI-only app.
+- **Flatpak on freedesktop 26.08 and Python 3.14 (1.4.10)**: the Flatpak app is built on the freedesktop 26.08 runtime (was 24.08) and runs on Python 3.14 (was 3.12).
 - **Uniform JSON output across the CLI (1.4.10)**: `--json` now works on the version/config reporters, the verifiers, the operations (`encrypt`, `decrypt`, `rekey`, `sign`, `armor`, `dearmor`, `shred`, `create-usb`, `derive-password`) and the grouped subcommands (`keyserver`, `hsm`, `identity`, `plugin`), each emitting exactly one `{"status": …, "data": …}` envelope document on stdout while human reports stay on stderr. The surface is fail-closed: `--json` on a command without a JSON emitter is refused instead of ignored, payload-carrying operations refuse stream output targets so a report can never share stdout with plaintext, failures arrive as JSON error documents, and a test pins every endpoint's emitted keys to the capabilities manifest's allowlist. JSON documents never carry secrets (booleans like `has_api_token`, never the token itself).
 - **`crypt capabilities` — machine-readable capability manifest (1.4.10)**: prints a JSON manifest of what this CLI build supports (commands, flags, features, JSON endpoints/fields), introspected from the live parsers so it cannot drift — built so the separately-released GUI can gate its screens on the CLI version it is actually paired with.
 - **Fixes (1.4.10)**: the YubiKey touch prompt is echoed to stderr so a GUI driving the CLI as a subprocess can surface it; README refreshed for the 1.4.9 release plus a documentation-vs-code staleness sweep.
@@ -141,7 +142,7 @@ Sequential encryption using multiple cipher algorithms with chained HKDF key der
 - Attacker must break all ciphers to decrypt data
 - Minimum 2 ciphers required, supports unlimited cascade depth
 - Each layer adds entropy to the next layer's key derivation
-- CLI support: `--cascade --algorithm "aes-256-gcm,chacha20-poly1305,xchacha20-poly1305"`
+- CLI support: presets via `--cascade standard` / `--cascade paranoia`, or a custom chain via `--cascade --algorithm "aes-256-gcm,chacha20-poly1305,xchacha20-poly1305"`
 - Automatic cipher diversity validation
 - Introduced with metadata format v8
 
@@ -762,7 +763,7 @@ For key derivation chaining:
 
 ### Flatpak (Recommended)
 
-The easiest way to install with all dependencies included (Python, liboqs, liboqs-python, pcsc-lite, Threefish). This is the command-line app; the desktop GUI is a separate Flatpak (`com.opensslencrypt.OpenSSLEncryptGui`):
+The easiest way to install with all dependencies included (Python, liboqs, liboqs-python, pcsc-lite, Threefish). It is built on the freedesktop 26.08 runtime and runs on Python 3.14. This is the command-line app; the desktop GUI is a separate Flatpak (`com.opensslencrypt.OpenSSLEncryptGui`):
 
 ```bash
 # Add the repository
@@ -808,7 +809,7 @@ See `flatpak/README.md` for detailed build instructions.
 ### PyPI / Source Installation
 
 **Requirements:**
-- Python 3.11 - 3.14 (3.12 or 3.13 recommended; 3.14 builds blake3 and the RandomX binding from source and needs a Rust toolchain; 3.15 is refused until the pinned wheels ship 3.15 builds)
+- Python 3.11 - 3.14 (3.12 or 3.13 recommended; 3.14 builds the RandomX binding from source and needs a Rust toolchain; 3.15 is refused until the pinned wheels ship 3.15 builds)
 
 **Core Dependencies:**
 ```

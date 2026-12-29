@@ -5,7 +5,7 @@ All notable changes to the openssl_encrypt project will be documented in this fi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.4.10] - 2026-12-23
+## [1.4.10] - 2026-12-29
 
 ### Removed
 
@@ -38,6 +38,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   launcher change below).
 
 ### Changed
+
+- **Flatpak: freedesktop 26.08 runtime and Python 3.14.** The Flatpak app
+  is built on `org.freedesktop.Platform` / `org.freedesktop.Sdk` 26.08 (was
+  24.08) and runs on Python 3.14 (was 3.12). Both Flatpak lockfiles are
+  resolved for Python 3.14, the cmake and ninja build modules are removed
+  from the manifest, and PyYAML moves from 6.0.2 to 6.0.3 in
+  `requirements-prod.txt` and the Flatpak lockfile.
+
+- **Dependencies: blake3 1.0.8.** `requirements-prod.txt` pins blake3
+  1.0.8 (was 1.0.5), and `flatpak/requirements-flatpak.txt` is regenerated
+  with the documented `uv pip compile` command so that the Flatpak installs
+  the same version. No other pin changes.
+
+- **CI: temporary audit override for Pillow CVE-2026-137940** (gitlab#429).
+  The informational `flatpak-dependency-audit` job ignores this one
+  finding while the Flatpak lockfile pins Pillow 13.0.0 and until
+  2027-03-31: no fixed Pillow release exists, and the defect is in
+  `PIL.ImageMath`, which this project does not use. Every other finding
+  still fails the job.
 
 - **Flatpak build** (gitlab#388). `build-flatpak.sh` adds the flathub
   remote and installs the runtime and SDK per user, the cmake and ninja

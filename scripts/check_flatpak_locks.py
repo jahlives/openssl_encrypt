@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-RUNTIME_PYTHON = "3.12"
+RUNTIME_PYTHON = "3.14"
 INDEX_URL = "https://pypi.org/simple"
 _CUTOFF_RE = re.compile(r"^# resolved-before: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s*$", re.M)
 # (lockfile, input file, extra constraint files) - mirrors the commands documented in

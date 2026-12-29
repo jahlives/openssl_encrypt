@@ -85,8 +85,8 @@ REQUIREMENTS_IN = REPO_ROOT / "requirements-prod.in"
 # The Flatpak runtime and the Python it ships. The lockfiles are resolved for
 # exactly this interpreter; bumping the runtime means regenerating both locks
 # with the new --python-version and updating this pair.
-EXPECTED_RUNTIME_VERSION = "24.08"
-EXPECTED_RUNTIME_PYTHON = "3.12"
+EXPECTED_RUNTIME_VERSION = "26.08"
+EXPECTED_RUNTIME_PYTHON = "3.14"
 CI_FILE = REPO_ROOT / ".gitlab-ci.yml"
 
 _PIN_RE = re.compile(r"'([A-Za-z0-9_.-]+)==([^']+)'")
@@ -1228,9 +1228,14 @@ class TestFlatpakExtrasLock(unittest.TestCase):
         }
         self.assertEqual(roots, declared)
 
-    def test_runtime_python_marker_dependencies_are_locked(self):
-        """The reason this lock exists: dependencies gated on the runtime's Python."""
-        self.assertIn("typing-extensions", self.lock)
+    def test_lock_is_resolved_for_the_runtime_python(self):
+        """The reason this lock exists: dependencies gated on the runtime's Python.
+
+        referencing needs typing-extensions only for python_version < "3.13", so
+        its presence would mean the lock was resolved for an older Python than
+        the runtime's (freedesktop 26.08 = Python 3.14).
+        """
+        self.assertNotIn("typing-extensions", self.lock)
         self.assertNotIn("typing-extensions", requirements_pins(REQUIREMENTS.read_text()))
         self.assertNotIn("python-pkcs11", self.lock, "PIV backend is not shipped in the Flatpak")
 

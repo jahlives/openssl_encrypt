@@ -4,9 +4,9 @@
 # Flatpak installs (--require-hashes --no-deps --ignore-installed, wheels only except the
 # source builds the manifest names with --no-binary, which use --no-build-isolation). It must be complete
 # for the runtime interpreter: ../requirements-prod.txt is compiled on the maintainers'
-# Python (3.14) and therefore lacks the marker-gated dependencies of Python 3.12 (e.g.
+# Python (3.14) and therefore lacks the marker-gated dependencies of Python 3.14 (e.g.
 # typing-extensions, which referencing needs on python_version < "3.13"); installing that
-# file with --no-deps into org.freedesktop.Platform 24.08 (Python 3.12) breaks
+# file with --no-deps into org.freedesktop.Platform 26.08 (Python 3.14) breaks
 # `import jsonschema`. This file re-resolves the production set for 3.12 instead:
 #   -r ../requirements-prod.in           the declared production dependencies
 #   --constraint requirements-prod.txt   (command line) keeps every shared pin identical
@@ -19,8 +19,8 @@
 # bundle; use the pip install for PIV (see docs/PIV_BACKEND.md).
 # Build backends live in requirements-flatpak-build.in and are installed first.
 #
-# Regenerate from the repository root (Python 3.12 = org.freedesktop.Platform 24.08):
-#   uv pip compile --no-config --generate-hashes --python-version 3.12 \
+# Regenerate from the repository root (Python 3.14 = org.freedesktop.Platform 26.08):
+#   uv pip compile --no-config --generate-hashes --python-version 3.14 \
 #       --python-platform linux --exclude-newer 2026-12-21T14:00:00Z \
 #       --constraint requirements-prod.txt \
 #       --output-file flatpak/requirements-flatpak.txt flatpak/requirements-flatpak.in
