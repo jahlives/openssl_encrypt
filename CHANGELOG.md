@@ -5,34 +5,6 @@ All notable changes to the openssl_encrypt project will be documented in this fi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.4.11] - TBD
-
-### Changed
-
-- **Development dependencies: safety removed, filelock 4.7.0.** `safety`
-  is no longer part of `requirements-dev.in`: nothing in the repository
-  ran it (the dependency scans use pip-audit), and it kept filelock below
-  4. With it 27 packages leave `requirements-dev.txt`, among them anyio,
-  authlib and nltk, which closes their Dependabot alerts (CVE-2026-63374,
-  CVE-2026-96760, CVE-2026-79657, CVE-2026-79675 and the further authlib
-  and nltk advisories). filelock moves to the 4 line for CVE-2026-112909,
-  CVE-2026-112910, CVE-2026-144334, CVE-2026-144335, CVE-2026-144340 and
-  CVE-2026-144395. Developer and CI tooling only: the released package
-  and the Flatpak do not install these packages.
-
-- **Development dependencies: black 26.10.1, virtualenv 21.19.0.** The
-  black pin moves in `requirements-dev.in` and `.pre-commit-config.yaml`
-  together (CVE-2026-114134); it formats the tree exactly as 26.3.1 did.
-  virtualenv moves to the 21 line for ten Dependabot alerts about
-  activation scripts and seed-wheel integrity (CVE-2026-102925 to
-  CVE-2026-113776) and brings distlib 0.4.5, packaging 26.4 and
-  python-discovery 1.9.16 with it. Developer and CI tooling only.
-
-- **Development dependencies: pytest 9.2.0, pylint 4.2.1.** The caps in
-  `requirements-dev.in` move to `pytest>=9.0.3,<10` (CVE-2025-71176) and
-  `pylint>=4.0.9,<5` (CVE-2026-114608, with astroid 4.4.2); the CI jobs
-  already ran on pytest 9 and pylint 4. Developer and CI tooling only.
-
 ## [1.4.10] - 2026-12-29
 
 ### Removed
@@ -66,6 +38,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   launcher change below).
 
 ### Changed
+
+- **Development dependencies: safety removed, filelock 4.7.0.** `safety`
+  is no longer part of `requirements-dev.in`: nothing in the repository
+  ran it (the dependency scans use pip-audit), and it kept filelock below
+  4. With it 27 packages leave `requirements-dev.txt`, among them anyio,
+  authlib and nltk, which closes their Dependabot alerts (CVE-2026-63374,
+  CVE-2026-96760, CVE-2026-79657, CVE-2026-79675 and the further authlib
+  and nltk advisories). filelock moves to the 4 line for CVE-2026-112909,
+  CVE-2026-112910, CVE-2026-144334, CVE-2026-144335, CVE-2026-144340 and
+  CVE-2026-144395. Developer and CI tooling only: the released package
+  and the Flatpak do not install these packages.
+
+- **Development dependencies: black 26.10.1, virtualenv 21.19.0.** The
+  black pin moves in `requirements-dev.in` and `.pre-commit-config.yaml`
+  together (CVE-2026-114134); it formats the tree exactly as 26.3.1 did.
+  virtualenv moves to the 21 line for ten Dependabot alerts about
+  activation scripts and seed-wheel integrity (CVE-2026-102925 to
+  CVE-2026-113776) and brings distlib 0.4.5, packaging 26.4 and
+  python-discovery 1.9.16 with it. Developer and CI tooling only.
+
+- **Development dependencies: pytest 9.2.0, pylint 4.2.1.** The caps in
+  `requirements-dev.in` move to `pytest>=9.0.3,<10` (CVE-2025-71176) and
+  `pylint>=4.0.9,<5` (CVE-2026-114608, with astroid 4.4.2); the CI jobs
+  already ran on pytest 9 and pylint 4. Developer and CI tooling only.
 
 - **Flatpak: freedesktop 26.08 runtime and Python 3.14.** The Flatpak app
   is built on `org.freedesktop.Platform` / `org.freedesktop.Sdk` 26.08 (was
