@@ -39,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Flatpak: freedesktop 26.08 runtime and Python 3.14.** The Flatpak app
+  is built on `org.freedesktop.Platform` / `org.freedesktop.Sdk` 26.08 (was
+  24.08) and runs on Python 3.14 (was 3.12). Both Flatpak lockfiles are
+  resolved for Python 3.14, the cmake and ninja build modules are removed
+  from the manifest, and PyYAML moves from 6.0.2 to 6.0.3 in
+  `requirements-prod.txt` and the Flatpak lockfile.
+
 - **Dependencies: blake3 1.0.8.** `requirements-prod.txt` pins blake3
   1.0.8 (was 1.0.5), and `flatpak/requirements-flatpak.txt` is regenerated
   with the documented `uv pip compile` command so that the Flatpak installs
