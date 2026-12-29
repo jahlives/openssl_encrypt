@@ -143,7 +143,12 @@ flatpak-dependency-audit:
   allow_failure: true
   script:
     - pip install --require-hashes --no-deps -r flatpak/requirements-audit.txt
-    - pip-audit --disable-pip --require-hashes --no-deps -r flatpak/requirements-flatpak.txt
+    # TEMPORARY override (gitlab#429): CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, PIL.ImageMath
+    # integer divide/modulo) has no fixed Pillow release and this project does not use
+    # ImageMath. Ignored only while the lockfile pins pillow==13.0.0 and only until
+    # 2027-03-31; a Pillow bump or the date ends it. Remove this line with the bump.
+    - 'PILLOW_AUDIT_OVERRIDE=""; if grep -q "^pillow==13\.0\.0 " flatpak/requirements-flatpak.txt && [ "$(date -u +%Y%m%d)" -le 20270331 ]; then PILLOW_AUDIT_OVERRIDE="--ignore-vuln CVE-2026-137940"; fi'
+    - pip-audit --disable-pip --require-hashes --no-deps $PILLOW_AUDIT_OVERRIDE -r flatpak/requirements-flatpak.txt
   rules:
     - if: $CI_COMMIT_BRANCH =~ /^feature\/.*/ && $DOCS_ONLY != "true"
 

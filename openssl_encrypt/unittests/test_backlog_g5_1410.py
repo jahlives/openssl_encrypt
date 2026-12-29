@@ -719,3 +719,26 @@ class TestFlatpakBuildResiduals(unittest.TestCase):
         self.assertIn("--require-hashes", audit[0])
         self.assertIn("--disable-pip", audit[0])
         self.assertIn("flatpak/requirements-flatpak.txt", audit[0])
+
+    def test_the_pillow_audit_override_is_narrow_and_temporary(self) -> None:
+        """gitlab#429: one finding is ignored, only for the pinned Pillow, until a date."""
+        import yaml
+
+        job = yaml.safe_load(_read(".gitlab-ci.yml"))["flatpak-dependency-audit"]
+        script = "\n".join(job["script"])
+        self.assertEqual(script.count("--ignore-vuln"), 1, script)
+        guard = [line for line in job["script"] if "--ignore-vuln" in line]
+        self.assertEqual(len(guard), 1)
+        # the whole line is pinned: one ID, bound to the affected pin AND to an expiry
+        # date, and reset to empty first (a CI/CD variable of that name has no effect)
+        self.assertEqual(
+            guard[0],
+            'PILLOW_AUDIT_OVERRIDE=""; '
+            'if grep -q "^pillow==13\\.0\\.0 " flatpak/requirements-flatpak.txt '
+            '&& [ "$(date -u +%Y%m%d)" -le 20270331 ]; '
+            'then PILLOW_AUDIT_OVERRIDE="--ignore-vuln CVE-2026-137940"; fi',
+        )
+        audit = [line for line in job["script"] if line.startswith("pip-audit")]
+        self.assertEqual(len(audit), 1)
+        self.assertIn(" $PILLOW_AUDIT_OVERRIDE ", audit[0])
+        self.assertLess(job["script"].index(guard[0]), job["script"].index(audit[0]))

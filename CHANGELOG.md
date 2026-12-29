@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the documented `uv pip compile` command so that the Flatpak installs
   the same version. No other pin changes.
 
+- **CI: temporary audit override for Pillow CVE-2026-137940** (gitlab#429).
+  The informational `flatpak-dependency-audit` job ignores this one
+  finding while the Flatpak lockfile pins Pillow 13.0.0 and until
+  2027-03-31: no fixed Pillow release exists, and the defect is in
+  `PIL.ImageMath`, which this project does not use. Every other finding
+  still fails the job.
+
 - **Flatpak build** (gitlab#388). `build-flatpak.sh` adds the flathub
   remote and installs the runtime and SDK per user, the cmake and ninja
   build modules are no longer shipped in the image, and an informational
