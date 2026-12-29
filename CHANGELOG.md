@@ -5,6 +5,18 @@ All notable changes to the openssl_encrypt project will be documented in this fi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.11] - TBD
+
+### Changed
+
+- **Development dependencies: anyio 4.14.2, authlib 1.10.0, nltk 3.10.4.**
+  `requirements-dev.in` raises the floors and `requirements-dev.txt` is
+  regenerated for the Dependabot alerts CVE-2026-63374 (anyio),
+  CVE-2026-96760 (authlib), CVE-2026-79657 and CVE-2026-79675 (nltk);
+  authlib 1.10 adds joserfc 1.8.0. These packages belong to the developer
+  and CI tooling only: the released package and the Flatpak do not install
+  them.
+
 ## [1.4.10] - 2026-12-29
 
 ### Removed
