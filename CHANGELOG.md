@@ -25,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CVE-2026-113776) and brings distlib 0.4.5, filelock 3.32.7, packaging
   26.4 and python-discovery 1.9.16 with it. Developer and CI tooling only.
 
+- **Development dependencies: pytest 9.2.0, pylint 4.2.1.** The caps in
+  `requirements-dev.in` move to `pytest>=9.0.3,<10` (CVE-2025-71176) and
+  `pylint>=4.0.9,<5` (CVE-2026-114608, with astroid 4.4.2); the CI jobs
+  already ran on pytest 9 and pylint 4. filelock stays on the 3 line:
+  its fixes for CVE-2026-112909, CVE-2026-112910, CVE-2026-144334,
+  CVE-2026-144335, CVE-2026-144340 and CVE-2026-144395 need filelock 4,
+  which safety (up to 3.8.1) does not allow. Developer and CI tooling
+  only.
+
 ## [1.4.10] - 2026-12-29
 
 ### Removed

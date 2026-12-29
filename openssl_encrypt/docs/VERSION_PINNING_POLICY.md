@@ -62,7 +62,7 @@ bcrypt~=4.3.0
 For tools used in the development process but not in production:
 
 ```python
-pytest>=8.0.0,<9.0.0
+pytest>=9.0.3,<10.0.0
 ```
 
 **Guidelines**:
@@ -71,7 +71,7 @@ pytest>=8.0.0,<9.0.0
 - Still prevents major version jumps that might break CI pipelines
 
 **Examples**:
-- `pytest>=8.0.0,<9.0.0`
+- `pytest>=9.0.3,<10.0.0`
 - `black>=26.3.1,<27.0.0`
 
 ### Platform-Specific Dependencies

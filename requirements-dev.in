@@ -3,10 +3,10 @@
 -r requirements-prod.in
 
 # Development tools
-pytest>=8.0.0,<9.0.0
+pytest>=9.0.3,<10.0.0  # 9.0.3: tmpdir handling (CVE-2025-71176)
 pytest-cov>=4.1.0,<5.0.0
 black==26.10.1  # keep in sync with the black rev pinned in .pre-commit-config.yaml (CVE-2026-32274, CVE-2026-114134)
-pylint>=3.0.0,<4.0.0
+pylint>=4.0.9,<5.0.0  # 4.0.9: pickled stats file (CVE-2026-114608)
 
 # Optional runtime extra: pattern-aware password strength estimation.
 # Not a production dependency -- password_policy falls back to a built-in
@@ -22,6 +22,9 @@ pre-commit>=3.6.0,<4.0.0
 bandit>=1.7.8,<1.8.0
 safety>=3.7.0
 filelock>=3.20.3  # Security fix for TOCTOU symlink vulnerability
+# filelock 4.x (CVE-2026-112909/112910, CVE-2026-144334/144335/144340/144395) is blocked:
+# safety, up to and including 3.8.1, requires filelock<4.0. Raise the floor to >=4.3.0
+# as soon as a safety release allows it.
 virtualenv>=21.14.9  # Security fixes: TOCTOU symlink in directory creation; activation-script command injection and seed-wheel integrity (Dependabot, CVE-2026-102925 ... CVE-2026-113776)
 wheel>=0.46.2  # Security fix for path traversal in wheel unpack
 authlib>=1.9.0  # Security fix per Dependabot alert (CVE-2026-27962, CVE-2026-28490, CVE-2026-28498, CVE-2026-96760)
