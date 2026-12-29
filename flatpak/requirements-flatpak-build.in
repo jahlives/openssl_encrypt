@@ -5,14 +5,14 @@
 # pure Python) and the manifest installs this file with --only-binary :all:, so this step
 # never builds a source distribution.
 #   maturin     openssl-encrypt-randomx (pyproject: maturin>=1.4,<2.0; PyPI has only a
-#               cp313 x86_64 wheel, so the Python 3.12 runtime builds the sdist on every
+#               cp313 x86_64 wheel, so the Python 3.14 runtime builds the sdist on every
 #               arch) and the threefish_native wheel. Keep in sync with the
 #               `pip install maturin==...` lines of ../.gitlab-ci.yml.
 #   setuptools  pyscard (no Linux wheels), whirlpool-py311 (1.4.x, sdist-only),
 #   wheel       and liboqs-python (the project itself builds with the SDK's setuptools).
 #   swig        pyscard's second build requirement (the PyPI swig wheel ships the binary).
 # Regenerate from the repository root:
-#   uv pip compile --no-config --generate-hashes --python-version 3.12 \
+#   uv pip compile --no-config --generate-hashes --python-version 3.14 \
 #       --python-platform linux --exclude-newer 2026-12-21T14:00:00Z \
 #       --output-file flatpak/requirements-flatpak-build.txt flatpak/requirements-flatpak-build.in
 # The cut-off below makes the resolution reproducible: the resolver ignores every file

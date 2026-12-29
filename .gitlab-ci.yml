@@ -648,8 +648,8 @@ flatpak-build:
   before_script:
     - dnf install -y flatpak flatpak-builder git xz which python3
     - flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-    - flatpak install -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
-    - flatpak install -y flathub org.freedesktop.Sdk.Extension.rust-stable//24.08
+    - flatpak install -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
+    - flatpak install -y flathub org.freedesktop.Sdk.Extension.rust-stable//26.08
   script:
     # Extract version from setup.py to use as flatpak branch
     - export FLATPAK_BRANCH=$(grep '^VERSION = ' setup.py | cut -d '"' -f 2)
@@ -695,8 +695,8 @@ flatpak-publish:
   before_script:
     - dnf install -y flatpak flatpak-builder ostree gnupg2 rsync git
     - flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-    - flatpak install -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
-    - flatpak install -y flathub org.freedesktop.Sdk.Extension.rust-stable//24.08
+    - flatpak install -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
+    - flatpak install -y flathub org.freedesktop.Sdk.Extension.rust-stable//26.08
     - echo "$FLATPAK_GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
     - gpg --list-secret-keys
   script:

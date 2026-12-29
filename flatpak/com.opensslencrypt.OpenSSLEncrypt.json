@@ -1,7 +1,7 @@
 {
   "app-id": "com.opensslencrypt.OpenSSLEncrypt",
   "runtime": "org.freedesktop.Platform",
-  "runtime-version": "24.08",
+  "runtime-version": "26.08",
   "sdk": "org.freedesktop.Sdk",
   "sdk-extensions": [
     "org.freedesktop.Sdk.Extension.rust-stable"
@@ -11,7 +11,7 @@
     "--socket=pcsc",
     "--filesystem=host",
     "--filesystem=/run/udev:ro",
-    "--env=PYTHONPATH=/app/lib/python3.12/site-packages"
+    "--env=PYTHONPATH=/app/lib/python3.14/site-packages"
   ],
   "build-options": {
     "append-path": "/usr/lib/sdk/rust-stable/bin",
@@ -21,38 +21,6 @@
     }
   },
   "modules": [
-    {
-      "name": "cmake",
-      "buildsystem": "cmake-ninja",
-      "cleanup": [
-        "*"
-      ],
-      "sources": [
-        {
-          "type": "archive",
-          "url": "https://github.com/Kitware/CMake/releases/download/v4.3.0/cmake-4.3.0.tar.gz",
-          "sha256": "f51b3c729f85d8dde46a92c071d2826ea6afb77d850f46894125de7cc51baa77"
-        }
-      ]
-    },
-    {
-      "name": "ninja",
-      "buildsystem": "simple",
-      "cleanup": [
-        "*"
-      ],
-      "build-commands": [
-        "python3 configure.py --bootstrap",
-        "install -Dm755 ninja /app/bin/ninja"
-      ],
-      "sources": [
-        {
-          "type": "archive",
-          "url": "https://github.com/ninja-build/ninja/archive/v1.11.1.tar.gz",
-          "sha256": "31747ae633213f1eda3842686f83c2aa1412e0f5691d1c14dbbcc67fe7400cea"
-        }
-      ]
-    },
     {
       "name": "liboqs",
       "buildsystem": "cmake-ninja",
@@ -105,7 +73,7 @@
         "append-path": "/usr/lib/sdk/rust-stable/bin",
         "env": {
           "CARGO_HOME": "/run/build/python3-dependencies/cargo",
-          "PYTHONPATH": "/app/lib/python3.12/site-packages",
+          "PYTHONPATH": "/app/lib/python3.14/site-packages",
           "MATURIN_PEP517_ARGS": "--locked"
         }
       },
