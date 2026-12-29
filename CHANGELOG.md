@@ -9,13 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Development dependencies: anyio 4.14.2, authlib 1.10.0, nltk 3.10.4.**
-  `requirements-dev.in` raises the floors and `requirements-dev.txt` is
-  regenerated for the Dependabot alerts CVE-2026-63374 (anyio),
-  CVE-2026-96760 (authlib), CVE-2026-79657 and CVE-2026-79675 (nltk);
-  authlib 1.10 adds joserfc 1.8.0. These packages belong to the developer
-  and CI tooling only: the released package and the Flatpak do not install
-  them.
+- **Development dependencies: safety removed, filelock 4.7.0.** `safety`
+  is no longer part of `requirements-dev.in`: nothing in the repository
+  ran it (the dependency scans use pip-audit), and it kept filelock below
+  4. With it 27 packages leave `requirements-dev.txt`, among them anyio,
+  authlib and nltk, which closes their Dependabot alerts (CVE-2026-63374,
+  CVE-2026-96760, CVE-2026-79657, CVE-2026-79675 and the further authlib
+  and nltk advisories). filelock moves to the 4 line for CVE-2026-112909,
+  CVE-2026-112910, CVE-2026-144334, CVE-2026-144335, CVE-2026-144340 and
+  CVE-2026-144395. Developer and CI tooling only: the released package
+  and the Flatpak do not install these packages.
 
 - **Development dependencies: black 26.10.1, virtualenv 21.19.0.** The
   black pin moves in `requirements-dev.in` and `.pre-commit-config.yaml`
@@ -28,11 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Development dependencies: pytest 9.2.0, pylint 4.2.1.** The caps in
   `requirements-dev.in` move to `pytest>=9.0.3,<10` (CVE-2025-71176) and
   `pylint>=4.0.9,<5` (CVE-2026-114608, with astroid 4.4.2); the CI jobs
-  already ran on pytest 9 and pylint 4. filelock stays on the 3 line:
-  its fixes for CVE-2026-112909, CVE-2026-112910, CVE-2026-144334,
-  CVE-2026-144335, CVE-2026-144340 and CVE-2026-144395 need filelock 4,
-  which safety (up to 3.8.1) does not allow. Developer and CI tooling
-  only.
+  already ran on pytest 9 and pylint 4. Developer and CI tooling only.
 
 ## [1.4.10] - 2026-12-29
 

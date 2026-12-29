@@ -20,13 +20,6 @@ pip-tools>=7.4.0,<8.0.0
 # Security tools
 pre-commit>=3.6.0,<4.0.0
 bandit>=1.7.8,<1.8.0
-safety>=3.7.0
-filelock>=3.20.3  # Security fix for TOCTOU symlink vulnerability
-# filelock 4.x (CVE-2026-112909/112910, CVE-2026-144334/144335/144340/144395) is blocked:
-# safety, up to and including 3.8.1, requires filelock<4.0. Raise the floor to >=4.3.0
-# as soon as a safety release allows it.
+filelock>=4.3.0  # Security fixes: TOCTOU symlink; lock-file truncation/overwrite and async lock issues (CVE-2026-112909 ... CVE-2026-144395)
 virtualenv>=21.14.9  # Security fixes: TOCTOU symlink in directory creation; activation-script command injection and seed-wheel integrity (Dependabot, CVE-2026-102925 ... CVE-2026-113776)
 wheel>=0.46.2  # Security fix for path traversal in wheel unpack
-authlib>=1.9.0  # Security fix per Dependabot alert (CVE-2026-27962, CVE-2026-28490, CVE-2026-28498, CVE-2026-96760)
-anyio>=4.14.2  # Security fix per Dependabot alert (CVE-2026-63374); transitive via httpx
-nltk>=3.10.3  # Security fix per Dependabot alert (CVE-2026-79657, CVE-2026-79675, CVE-2026-33236, CVE-2026-33231, CVE-2026-33230, GHSA-rf74-v2fm-23pw; +CVE-2026-12061/12072/12074/12075 fixed in 3.10.0)
