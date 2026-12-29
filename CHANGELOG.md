@@ -25,8 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   together (CVE-2026-114134); it formats the tree exactly as 26.3.1 did.
   virtualenv moves to the 21 line for ten Dependabot alerts about
   activation scripts and seed-wheel integrity (CVE-2026-102925 to
-  CVE-2026-113776) and brings distlib 0.4.5, filelock 3.32.7, packaging
-  26.4 and python-discovery 1.9.16 with it. Developer and CI tooling only.
+  CVE-2026-113776) and brings distlib 0.4.5, packaging 26.4 and
+  python-discovery 1.9.16 with it. Developer and CI tooling only.
 
 - **Development dependencies: pytest 9.2.0, pylint 4.2.1.** The caps in
   `requirements-dev.in` move to `pytest>=9.0.3,<10` (CVE-2025-71176) and
