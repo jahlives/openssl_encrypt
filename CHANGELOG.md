@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and CI tooling only: the released package and the Flatpak do not install
   them.
 
+- **Development dependencies: black 26.10.1, virtualenv 21.19.0.** The
+  black pin moves in `requirements-dev.in` and `.pre-commit-config.yaml`
+  together (CVE-2026-114134); it formats the tree exactly as 26.3.1 did.
+  virtualenv moves to the 21 line for ten Dependabot alerts about
+  activation scripts and seed-wheel integrity (CVE-2026-102925 to
+  CVE-2026-113776) and brings distlib 0.4.5, filelock 3.32.7, packaging
+  26.4 and python-discovery 1.9.16 with it. Developer and CI tooling only.
+
 ## [1.4.10] - 2026-12-29
 
 ### Removed
